@@ -16,6 +16,7 @@ pub struct MotionControl {
     epoch: u64,
     sequence: u64,
     active: bool,
+    watch_stopped: bool,
     exhausted: bool,
 }
 
@@ -28,6 +29,7 @@ impl Default for MotionControl {
             epoch: 0,
             sequence: 0,
             active: false,
+            watch_stopped: false,
             exhausted: false,
         }
     }
@@ -73,10 +75,20 @@ impl MotionControl {
     ) -> Option<Transition> {
         let previous = self.resolution().effective;
         let wanted = ((configured.is_none() && relevant) || canvas) && !self.exhausted;
-        if self.configured != configured || self.active != wanted || (foreground_resume && wanted) {
+        // A healthy watch already tracks owner replacement and setting changes.
+        // Refocus can still retry a stopped watch or an unsuccessful read.
+        let retry_on_focus = foreground_resume
+            && wanted
+            && (self.watch_stopped
+                || !matches!(
+                    self.source,
+                    Source::Initializing | Source::Portal | Source::NoService
+                ));
+        if self.configured != configured || self.active != wanted || retry_on_focus {
             self.configured = configured;
             self.sequence = 0;
             self.observed = SystemMotion::Unavailable;
+            self.watch_stopped = false;
             if let Some(epoch) = self.epoch.checked_add(1) {
                 self.epoch = epoch;
                 self.active = wanted;
@@ -103,6 +115,7 @@ impl MotionControl {
         self.sequence = event.sequence;
         self.observed = event.observed;
         self.source = event.source;
+        self.watch_stopped = event.watch_stopped;
         self.transition(previous)
     }
 
@@ -138,6 +151,7 @@ mod tests {
             sequence,
             observed,
             source: Source::Portal,
+            watch_stopped: false,
         }
     }
 
@@ -175,9 +189,56 @@ mod tests {
         control.observe(reduced);
         assert_eq!(control.observe(stale), None);
         assert_eq!(control.observe(reduced), None);
+        let epoch = control.subscription_epoch();
         control.reconcile(None, true, true);
         assert_eq!(control.observe(stale), None);
+        assert_eq!(control.subscription_epoch(), epoch);
+        assert!(control.system_reduced());
         assert_eq!(control.resolution().effective, Motion::Calm);
+    }
+
+    #[test]
+    fn refocus_restarts_a_stopped_watch_but_retains_a_live_owner_watch() {
+        let mut control = MotionControl::default();
+        control.reconcile(None, true, false);
+        let no_service = Event {
+            source: Source::NoService,
+            ..event(&control, 1, SystemMotion::Unavailable)
+        };
+        let epoch = Some(no_service.subscription_epoch);
+        control.observe(no_service);
+        control.reconcile(None, true, true);
+        assert_eq!(control.subscription_epoch(), epoch);
+
+        let stopped = Event {
+            sequence: 2,
+            watch_stopped: true,
+            ..no_service
+        };
+        control.observe(stopped);
+        control.reconcile(None, true, false);
+        assert_eq!(control.subscription_epoch(), epoch);
+        control.reconcile(None, true, true);
+        assert_ne!(control.subscription_epoch(), epoch);
+        assert_eq!(control.source(), Source::Initializing);
+        assert!(control.observe(stopped).is_none());
+    }
+
+    #[test]
+    fn refocus_still_retries_an_expired_read_on_a_live_watch() {
+        let mut control = MotionControl::default();
+        control.reconcile(None, true, false);
+        let timeout = Event {
+            source: Source::Timeout,
+            ..event(&control, 1, SystemMotion::Unavailable)
+        };
+        control.observe(timeout);
+        control.reconcile(None, true, true);
+        assert_ne!(
+            control.subscription_epoch(),
+            Some(timeout.subscription_epoch)
+        );
+        assert_eq!(control.source(), Source::Initializing);
     }
 
     #[test]

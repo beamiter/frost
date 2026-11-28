@@ -28,12 +28,14 @@ pub struct Event {
     pub sequence: u64,
     pub observed: SystemMotion,
     pub source: Source,
+    pub watch_stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Fact {
     observed: SystemMotion,
     source: Source,
+    watch_stopped: bool,
 }
 
 impl Fact {
@@ -41,6 +43,14 @@ impl Fact {
         Self {
             observed: SystemMotion::Unavailable,
             source,
+            watch_stopped: false,
+        }
+    }
+
+    fn stopped(source: Source) -> Self {
+        Self {
+            watch_stopped: true,
+            ..Self::unavailable(source)
         }
     }
 }
@@ -61,7 +71,7 @@ pub fn subscription(subscription_epoch: u64) -> iced::Subscription<Event> {
             let stopped = native::watch(&mut output, &mut emitter).await;
             #[cfg(not(target_os = "linux"))]
             let stopped = Source::Unavailable;
-            if emitter.send(&mut output, Fact::unavailable(stopped)).await {
+            if emitter.send(&mut output, Fact::stopped(stopped)).await {
                 // Keep the subscription alive without a timer, socket or retry.
                 iced::futures::future::pending::<()>().await;
             }
@@ -91,7 +101,7 @@ impl Emitter {
         self.sequence += 1;
         if self.sequence == u64::MAX {
             // Reserve the last identity to clear any previously observed Full.
-            fact = Fact::unavailable(Source::IdentityExhausted);
+            fact = Fact::stopped(Source::IdentityExhausted);
         }
         self.last = Some(fact);
         Some(Event {
@@ -99,6 +109,7 @@ impl Emitter {
             sequence: self.sequence,
             observed: fact.observed,
             source: fact.source,
+            watch_stopped: fact.watch_stopped,
         })
     }
 
@@ -460,6 +471,7 @@ mod native {
             Value::U32(value) => Fact {
                 observed: decode_portal_motion(Some(*value)),
                 source: Source::Portal,
+                watch_stopped: false,
             },
             _ => Fact::unavailable(Source::InvalidType),
         }
@@ -776,9 +788,21 @@ mod tests {
         let observed = Fact {
             observed: SystemMotion::NoPreference,
             source: Source::Portal,
+            watch_stopped: false,
         };
         assert_eq!(emitter.event(observed).unwrap().sequence, 3);
         assert!(emitter.event(observed).is_none());
+    }
+
+    #[test]
+    fn stopped_worker_is_delivered_after_the_same_live_unavailable_reason() {
+        let mut emitter = Emitter::new(7);
+        let live = emitter.event(Fact::unavailable(Source::Timeout)).unwrap();
+        assert!(!live.watch_stopped);
+        let stopped = emitter.event(Fact::stopped(Source::Timeout)).unwrap();
+        assert!(stopped.watch_stopped);
+        assert_eq!(live.source, stopped.source);
+        assert!(stopped.sequence > live.sequence);
     }
 
     #[test]
@@ -789,11 +813,13 @@ mod tests {
             .event(Fact {
                 observed: SystemMotion::NoPreference,
                 source: Source::Portal,
+                watch_stopped: false,
             })
             .unwrap();
         assert_eq!(event.sequence, u64::MAX);
         assert_eq!(event.observed, SystemMotion::Unavailable);
         assert_eq!(event.source, Source::IdentityExhausted);
+        assert!(event.watch_stopped);
         assert!(emitter.event(Fact::unavailable(Source::Denied)).is_none());
     }
 }
