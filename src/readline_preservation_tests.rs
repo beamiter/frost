@@ -256,8 +256,12 @@ fn run_child(root: &Path) {
         app.focus_prev_pane();
         assert_eq!(app.active, 0);
         let _ = app.update(Message::BlockGoLive);
-        app.history_reflow_due = Some(Instant::now());
-        let _ = app.update(Message::HistoryReflowTick);
+        let due = Instant::now();
+        app.history_reflow_due = Some(due);
+        let _ = app.update(Message::HistoryReflowTick(due - Duration::from_millis(1)));
+        assert_eq!(app.history_reflow_due, Some(due));
+        assert!(app.history_reflow_sessions.contains(&original.0));
+        let _ = app.update(Message::HistoryReflowTick(due));
         assert!(
             !app.history_reflow_sessions.contains(&original.0),
             "history normalization completed"

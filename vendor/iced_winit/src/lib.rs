@@ -33,6 +33,7 @@ pub mod conversion;
 pub mod native_events;
 pub mod ime_control;
 pub mod presentation_observer;
+pub mod redraw_control;
 
 mod error;
 mod event_budget;
@@ -994,8 +995,8 @@ async fn run_instance<P>(
                         }
 
                         if window.raw.defer_native_frame() {
-                            // Keep the published snapshot stable until scene
-                            // feedback. Its completion wakes this deferred draw.
+                            // Native remapping or publication feedback will
+                            // wake the deferred draw.
                             continue;
                         }
 
@@ -1074,7 +1075,7 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
-                                let actions = update(&mut program, &mut runtime, &mut messages);
+                                let (actions, _) = update(&mut program, &mut runtime, &mut messages);
 
                                 user_interfaces =
                                     ManuallyDrop::new(build_user_interfaces(
@@ -1441,6 +1442,7 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        let native_events_pending = !events.is_empty();
                         let mut uis_stale = force_refresh || fault_needs_refresh;
                         fault_displayed |= fault_needs_refresh;
                         force_refresh = false;
@@ -1540,7 +1542,12 @@ async fn run_instance<P>(
                                     .map(|(id, ui)| (id, ui.into_cache()))
                                     .collect();
 
-                            let actions = update(&mut program, &mut runtime, &mut messages);
+                            let (actions, update_redraw) =
+                                update(&mut program, &mut runtime, &mut messages);
+                            let redraw = uis_stale
+                                || native_events_pending
+                                || update_redraw
+                                || !actions.is_empty();
 
                             user_interfaces =
                                 ManuallyDrop::new(build_user_interfaces(
@@ -1567,8 +1574,10 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
+                            if redraw {
+                                for (_id, window) in window_manager.iter_mut() {
+                                    window.raw.request_redraw();
+                                }
                             }
                         }
 
@@ -1637,16 +1646,19 @@ fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     messages: &mut Vec<P::Message>,
-) -> Vec<Action<P::Message>>
+) -> (Vec<Action<P::Message>>, bool)
 where
     P::Theme: theme::Base,
 {
     use futures::futures;
 
     let mut actions = Vec::new();
+    let mut redraw = false;
 
     'messages: for message in messages.drain(..) {
-        let task = runtime.enter(|| program.update(message));
+        let (task, requests_redraw) =
+            redraw_control::measure(|| runtime.enter(|| program.update(message)));
+        redraw |= requests_redraw;
 
         if let Some(mut stream) = runtime::task::into_stream(task) {
             let waker = futures::task::noop_waker_ref();
@@ -1663,6 +1675,7 @@ where
                             subscription::Event::report_input_overload();
                             drop(action);
                             actions.clear();
+                            redraw = true;
                             break 'messages;
                         }
                     }
@@ -1683,7 +1696,7 @@ where
 
     runtime.track(recipes);
 
-    actions
+    (actions, redraw)
 }
 
 fn run_action<'a, P, C>(

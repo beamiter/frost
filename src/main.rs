@@ -4916,7 +4916,7 @@ enum Message {
     AgentSessionsSurface,
     AgentSessionsClose,
     AgentSessionsRefresh,
-    AgentSessionsTick,
+    AgentSessionsTick(std::time::Instant),
     AgentSessionsQuery(String),
     AgentSessionsLive(bool),
     AgentSessionsPinned(bool),
@@ -4956,7 +4956,7 @@ enum Message {
     AgentSessionsCopy(agent_sessions::SessionKey),
     /// Periodic reducer/driver poll while the dashboard is open or a provider
     /// session is active.
-    TaskTick,
+    TaskTick(std::time::Instant),
     /// Result of the background jsh update check (boxed: one rare message must
     /// not widen every other variant).
     JshChecked(Box<jterm_core::jsh_install::Status>),
@@ -5231,12 +5231,18 @@ enum Message {
     ConfigSave,
     ConfigReset,
     ConfigTick,
+    GitMetaReady {
+        id: usize,
+        fd: RawFd,
+        cwd: String,
+        meta: Option<jterm_core::git_meta::RepoMeta>,
+    },
     BlinkTick,
     /// Redraw the compact elapsed-time badge on a visible running block.
     BlockElapsedTick,
     SearchRefreshTick,
-    HistoryReflowTick,
-    TerminalPresentationTick,
+    HistoryReflowTick(std::time::Instant),
+    TerminalPresentationTick(std::time::Instant),
     /// Right-click on a tab opened its context menu (close/duplicate/etc).
     TabMenuOpen(usize),
     /// Dismiss the tab context menu without an action.
@@ -5473,11 +5479,10 @@ struct Session {
     /// refreshed on the same cadence as `cwd_cache`. Empty/None when the
     /// shell itself is in the foreground so tab labels can hide it.
     fg_proc_cache: Option<String>,
-    /// Git metadata for `cwd_cache`, refreshed on the same cadence (plus once
-    /// when a command finishes) via the coalesced background probe in
-    /// `jterm_core::git_meta` — the pane header and bottom bar only ever read
-    /// this cache, so git never runs per frame. None outside a repo.
+    /// Git metadata for `cwd_cache`, read by split headers and the terminal
+    /// Context inspector. Probes run on demand via the shared Git worker.
     git_meta_cache: Option<jterm_core::git_meta::RepoMeta>,
+    git_meta_pending: bool,
     /// Exit code of the last OSC 133 command that finished in this session,
     /// retained for the bottom bar. None until a command completes (or when
     /// the shell omitted the code).
@@ -6011,6 +6016,7 @@ impl Session {
             cwd_cache: None,
             fg_proc_cache: None,
             git_meta_cache: None,
+            git_meta_pending: false,
             last_exit: None,
             hold_after_exit: false,
             last_duration_ms: None,
@@ -6084,13 +6090,41 @@ impl Session {
         }
     }
 
-    /// Git metadata for the pane header and bottom bar, probed through the
-    /// coalesced background worker in `jterm_core::git_meta` (bounded UI wait,
-    /// git runs off-thread). Callers cache the result; None outside a
-    /// repository or while `cwd_cache` is unknown.
-    fn git_meta(&self) -> Option<jterm_core::git_meta::RepoMeta> {
-        let cwd = self.cwd_cache.as_deref()?;
-        jterm_core::git_meta::read(std::path::Path::new(cwd))
+    fn queue_git_meta(&mut self) -> Option<Task<Message>> {
+        if self.git_meta_pending {
+            return None;
+        }
+        let cwd = self.cwd_cache.clone()?;
+        let path = cwd.clone();
+        let id = self.id;
+        let fd = self.master_fd;
+        self.git_meta_pending = true;
+        Some(Task::perform(
+            async move {
+                // The shared Git worker already coalesces subprocesses. Move
+                // its bounded result wait off the UI thread too, with a fixed
+                // number of blocking tasks regardless of the tab count.
+                static WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+                let _permit = WAITS.acquire().await.expect("Git wait slots stay open");
+                tokio::task::spawn_blocking(move || {
+                    jterm_core::git_meta::read(std::path::Path::new(&path))
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("Git metadata task failed: {error}");
+                    None
+                })
+            },
+            move |meta| Message::GitMetaReady { id, fd, cwd, meta },
+        ))
+    }
+
+    fn refresh_cwd_cache(&mut self) {
+        let cwd = self.cwd();
+        if self.cwd_cache != cwd {
+            self.git_meta_cache = None;
+            self.cwd_cache = cwd;
+        }
     }
 
     /// Short, human-friendly form of an absolute cwd: "~" for $HOME, just the
@@ -6222,6 +6256,20 @@ impl Session {
         self.resize_repaint.is_some() || self.terminal.vt.sync_output.active
     }
 
+    fn presentation_deadline(&self) -> Option<std::time::Instant> {
+        let sync = &self.terminal.vt.sync_output;
+        // Match the engine's FrostLegacy timeout from the first begin marker.
+        let sync_due = sync.started.map(|started| started + std::time::Duration::from_secs(1));
+        let resize_due = self.resize_repaint.as_ref().map(|repaint| {
+            if sync.active {
+                repaint.limit
+            } else {
+                repaint.publish_at
+            }
+        });
+        sync_due.into_iter().chain(resize_due).min()
+    }
+
     fn inline_text_frame(&self) -> Option<InlineTextFrame> {
         Some(InlineTextFrame {
             scope: self.terminal.inline_text_scope()?,
@@ -6244,7 +6292,7 @@ impl Session {
     }
 
     fn settle_presentation(&mut self, now: std::time::Instant) {
-        if !self.presentation_held() {
+        if self.presentation_deadline().is_none_or(|due| now < due) {
             return;
         }
         self.terminal.check_sync_output_timeout(now);
@@ -7528,6 +7576,7 @@ struct Frost {
     eva_preview_pose: jterm_core::companion_host::atlas::Pose,
     eva_preview_mood: jterm_core::companion_host::atlas::Mood,
     reference_inspector_tab: native_shell::InspectorTab,
+    git_meta_visible: smallvec::SmallVec<[usize; MAX_PANES]>,
     reference_inspector_open: bool,
     reference_inspector_drawer: bool,
     reference_navigation_drawer: bool,
@@ -7587,6 +7636,7 @@ struct Frost {
     osc52_writes_in_window: usize,
     agent: agent::AgentUi,
     agent_sessions: agent_sessions::SessionLibrary,
+    agent_sessions_polled_at: Option<std::time::Instant>,
     /// Review-first command-correction requests and presented cards, keyed by
     /// stable terminal-session id (per-pane, generation-guarded).
     command_corrections: command_correction::CorrectionRegistry,
@@ -7950,6 +8000,7 @@ impl Frost {
             eva_preview_pose: jterm_core::companion_host::atlas::Pose::Idle,
             eva_preview_mood: jterm_core::companion_host::atlas::Mood::Neutral,
             reference_inspector_tab: native_shell::InspectorTab::Agent,
+            git_meta_visible: smallvec::SmallVec::new(),
             reference_inspector_open: false,
             reference_inspector_drawer: false,
             reference_navigation_drawer: false,
@@ -7997,6 +8048,7 @@ impl Frost {
             osc52_writes_in_window: 0,
             agent: agent::AgentUi::new(),
             agent_sessions: agent_sessions::SessionLibrary::default(),
+            agent_sessions_polled_at: None,
             command_corrections: command_correction::CorrectionRegistry::default(),
             ai_chats: ai_chats::AiChatsUi::new(is_first_instance),
             ai_ask: None,
@@ -10327,11 +10379,13 @@ impl Frost {
         false
     }
 
-    fn sync_block_reading_bar_geometry(&mut self) {
+    fn sync_block_reading_bar_geometry(&mut self) -> bool {
         if self.refresh_glass_grid_dimensions() {
             self.relayout();
             self.refresh_active_context();
+            return true;
         }
+        false
     }
 
     fn term_height(&self) -> f32 {
@@ -10423,6 +10477,64 @@ impl Frost {
         self.sessions
             .iter_mut()
             .find(|session| session.id == id && session.master_fd == fd)
+    }
+
+    fn git_meta_targets(&self) -> smallvec::SmallVec<[usize; MAX_PANES]> {
+        fn collect(tree: &PaneTree, panes: &mut smallvec::SmallVec<[usize; MAX_PANES]>) {
+            match tree {
+                PaneTree::Leaf(index) => panes.push(*index),
+                PaneTree::Split { children, .. } => {
+                    for child in children {
+                        collect(child, panes);
+                    }
+                }
+            }
+        }
+
+        let mut panes = smallvec::SmallVec::new();
+        if !self.config.show_repo_strip && !self.config.bottom_bar {
+            return panes;
+        }
+        if self.config.show_repo_strip
+            && !self.pane_zoomed
+            && !self.ai_chats.is_open
+            && self
+                .agent_sessions
+                .workspace_task
+                .is_none_or(|id| self.task_manager.get(id).is_none())
+        {
+            if let Some(tab) = self.tabs.get(self.active_tab).filter(|tab| !tab.tree.is_leaf()) {
+                collect(&tab.tree, &mut panes);
+            }
+        }
+        if !panes.contains(&self.active) && self.reference_terminal_context_shows_git() {
+            panes.push(self.active);
+        }
+        panes
+    }
+
+    fn sync_git_meta_visibility(&mut self, resumed: bool) -> Task<Message> {
+        let panes = self.git_meta_targets();
+        if panes.is_empty() {
+            self.git_meta_visible.clear();
+            return Task::none();
+        }
+        let ids = panes
+            .iter()
+            .filter_map(|&index| self.sessions.get(index).map(|session| session.id))
+            .collect();
+        if !resumed && self.git_meta_visible == ids {
+            return Task::none();
+        }
+        let previous = std::mem::replace(&mut self.git_meta_visible, ids);
+        Task::batch(panes.into_iter().filter_map(|index| {
+            let session = self.sessions.get_mut(index)?;
+            if !resumed && previous.contains(&session.id) {
+                return None;
+            }
+            session.refresh_cwd_cache();
+            session.queue_git_meta()
+        }))
     }
 
     /// Compare only the bounded visible tree (at most MAX_PANES leaves), using
@@ -11972,6 +12084,14 @@ impl Frost {
             return (old_dimensions.0 != cols).then_some(sess.id);
         }
         None
+    }
+
+    fn terminal_presentation_deadline(&self) -> Option<std::time::Instant> {
+        self.sessions
+            .iter()
+            .filter_map(Session::presentation_deadline)
+            .chain(self.window_resize_due)
+            .min()
     }
 
     /// Resize only visible panes for the current layout. Hidden PTYs retain
@@ -15814,6 +15934,16 @@ impl Frost {
     /// `SearchRefreshTick` debounce plus the zero-copy `search_lines` text
     /// keep the full refresh cheap enough.
     fn recompute_search(&mut self) {
+        self.refresh_search_matches(false);
+    }
+
+    fn active_history_reflow_pending(&self) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_some_and(|session| self.history_reflow_sessions.contains(&session.id))
+    }
+
+    fn refresh_search_matches(&mut self, preserve_match: bool) {
         if !self.active_projection_interaction_allowed() {
             self.search.matches.clear();
             // A PTY batch may invalidate the source before Session::refresh
@@ -15831,7 +15961,7 @@ impl Frost {
             return;
         };
         self.search
-            .refresh_matches(sess.terminal.search_lines(), sess.id);
+            .refresh_matches(&sess.terminal, sess.id, preserve_match);
     }
 
     fn navigate_search(&mut self, previous: bool) {
@@ -15840,7 +15970,7 @@ impl Frost {
         }
         if let Some(session) = self.sessions.get(self.active) {
             self.search.navigate(
-                session.terminal.search_lines(),
+                &session.terminal,
                 &mut self.search_dirty,
                 session.id,
                 previous,
@@ -17966,6 +18096,31 @@ impl Frost {
         task
     }
 
+    fn inactive_pty_title(&self, id: usize, fd: RawFd) -> Option<(usize, String)> {
+        let active_tab = self.tabs.get(self.active_tab)?;
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| session.id == id && session.master_fd == fd)?;
+        // A split, an observer or a task/companion surface can show output
+        // even when the source does not own keyboard focus.
+        if active_tab.contains(index)
+            || !self.observers.is_empty()
+            || (self.eva.is_some()
+                && self.reference_inspector_visible()
+                && self.reference_inspector_tab == native_shell::InspectorTab::Agent)
+            || self.legacy_organism_enabled()
+            || self.agent.is_open
+            || self.agent_runtime.has_any_activity()
+            || self.has_desktop_agent_sessions()
+            || self.tasks_surface_visible()
+            || !self.terminal_input_active()
+        {
+            return None;
+        }
+        Some((index, self.sessions[index].terminal.window_title().to_owned()))
+    }
+
     fn update_owner(&mut self, message: Message) -> Task<Message> {
         if iced::advanced::subscription::Event::input_overloaded() {
             // The latch was set synchronously by admission. Reject even a
@@ -17982,6 +18137,32 @@ impl Frost {
                 }
                 _ => Task::none(),
             };
+        }
+
+        // A wake queued just before another resize can survive cancellation.
+        let stale_timer = match &message {
+            Message::HistoryReflowTick(due) => self.history_reflow_due != Some(*due),
+            Message::TerminalPresentationTick(due) => {
+                self.terminal_presentation_deadline() != Some(*due)
+            }
+            Message::SearchRefreshTick => {
+                !self.search.is_open || !self.search_dirty || self.active_history_reflow_pending()
+            }
+            _ => false,
+        };
+        if stale_timer {
+            iced_winit::redraw_control::unchanged();
+            return Task::none();
+        }
+
+        let passive_host_poll = matches!(
+            &message,
+            Message::TaskTick(scheduled_at) if self.hosted_poll_is_only_work(*scheduled_at)
+        );
+        let poll_host_early = passive_host_poll && self.eva.is_none();
+        if poll_host_early && !self.poll_agent_runtime() {
+            iced_winit::redraw_control::unchanged();
+            return Task::none();
         }
 
         if let Message::WindowKey(id, ..) | Message::CapturedEnterPress(id, _) = &message {
@@ -18013,7 +18194,17 @@ impl Frost {
             Message::PtyExited(..) | Message::WindowClose | Message::TabCloseConfirmYes => false,
             _ => true,
         };
-        let task = self.update_message(message);
+        let inactive_pty_title = match &message {
+            Message::PtyOutput(id, fd, ..) => self.inactive_pty_title(*id, *fd),
+            _ => None,
+        };
+        let was_focused = self.focused;
+        let (task, host_poll_unchanged) = if passive_host_poll {
+            (Task::none(), !poll_host_early && !self.poll_agent_runtime())
+        } else {
+            (self.update_message(message), false)
+        };
+        let previous_input_dock = self.input_dock_hold;
         let input_hold = self.sync_input_dock_hold().map(|generation| {
             Task::perform(
                 async move {
@@ -18032,17 +18223,18 @@ impl Frost {
             .get(self.active)
             .filter(|session| !session.transcript_read_only())
             .map(|session| (session.id, session.master_fd));
-        if geometry_allowed && geometry_owner.is_some() && current_owner == geometry_owner {
-            // One deduplicated budget sync covers early-return reducers too.
-            self.sync_block_reading_bar_geometry();
-        }
+        // One deduplicated budget sync covers early-return reducers too.
+        let layout_changed = geometry_allowed
+            && geometry_owner.is_some()
+            && current_owner == geometry_owner
+            && self.sync_block_reading_bar_geometry();
         if self
             .block_reading_menu
             .is_some_and(|owner| !self.block_reading_menu_available(owner))
         {
             self.close_block_reading_menu();
         }
-        self.sync_organism_motion(false);
+        let motion_changed = self.sync_organism_motion(false);
         self.organism.observe_agent(
             self.agent
                 .session
@@ -18063,7 +18255,7 @@ impl Frost {
             );
         }
         self.sync_desktop_sessions();
-        self.sync_eva();
+        let eva_needs_redraw = self.sync_eva();
         if self
             .eva
             .as_ref()
@@ -18076,7 +18268,31 @@ impl Frost {
         if self.eva.as_ref().is_some_and(|eva| eva.ready_to_close()) {
             return Task::batch([task, self.exit_flushing_durable_state()]);
         }
-        Task::batch([task, self.dispatch_block_search_work()])
+        let task = Task::batch([
+            task,
+            self.dispatch_block_search_work(),
+            self.sync_git_meta_visibility(!was_focused && self.focused),
+        ]);
+        // A quiet host poll with shared Eva still runs its normal companion,
+        // terminal layout and motion maintenance before suppressing paint.
+        let quiet_host_poll = host_poll_unchanged
+            && self.input_dock_hold == previous_input_dock
+            && !layout_changed
+            && !motion_changed;
+        // The inactive terminal still runs its parser and output handlers.
+        // Its OSC title is the only direct tab-strip change in this path.
+        if !eva_needs_redraw
+            && task.units() == 0
+            && (quiet_host_poll
+                || inactive_pty_title.is_some_and(|(index, title)| {
+                    self.sessions
+                        .get(index)
+                        .is_some_and(|session| session.terminal.window_title() == title)
+                }))
+        {
+            iced_winit::redraw_control::unchanged();
+        }
+        task
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
@@ -18734,26 +18950,31 @@ impl Frost {
                     }
                 }
 
-                // A finished command may have changed branch/dirty state;
-                // re-probe the pane's git meta now instead of waiting for the
-                // next periodic tick (same immediate refresh anvil does).
-                // Both the pane-header strip and the bottom bar read the cache.
-                if !completed_commands.is_empty()
-                    && (self.config.show_repo_strip || self.config.bottom_bar)
-                {
-                    if let Some(sess) = self.session_by_identity(id, fd) {
-                        sess.git_meta_cache = sess.git_meta();
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                let session_index = self
+                    .sessions
+                    .iter()
+                    .position(|session| session.id == id && session.master_fd == fd);
+                // The first prompt of a newly revealed pane can report its
+                // cwd after the split was shown. Refresh on that report or a
+                // completed command while the pane has a visible reader.
+                if let Some(index) = session_index {
+                    let session = &self.sessions[index];
+                    let cwd_changed = session.terminal.current_working_dir().is_some_and(|cwd| {
+                        session.cwd_cache.as_deref() != Some(cwd)
+                    });
+                    if (cwd_changed || !completed_commands.is_empty())
+                        && self.git_meta_targets().contains(&index)
+                    {
+                        let session = &mut self.sessions[index];
+                        session.refresh_cwd_cache();
+                        tasks.extend(session.queue_git_meta());
                     }
                 }
 
                 // Clipboard set/query via OSC 52. The query path reads the
                 // system clipboard asynchronously and writes the base64
                 // response back to the originating session's PTY.
-                let mut tasks: Vec<Task<Message>> = Vec::new();
-                let session_index = self
-                    .sessions
-                    .iter()
-                    .position(|session| session.id == id && session.master_fd == fd);
                 if refresh_block_search {
                     tasks.push(self.begin_block_search_rebuild());
                 }
@@ -19967,65 +20188,8 @@ impl Frost {
                 }
                 self.agent_sessions.notice = None;
             }
-            Message::AgentSessionsTick => {
-                self.sync_workspace_inspector();
-                let old_error = self.agent_sessions.store.error().map(str::to_owned);
-                let was_editing = self.agent_sessions.editing();
-                let scroll = self.agent_sessions.poll();
-                {
-                    let state = &mut self.agent_sessions;
-                    if state.store.is_loaded()
-                        && state.workspace.sync(&state.catalog, state.store.snapshot())
-                    {
-                        state.refresh_workspace_metadata();
-                    }
-                }
-                for result in self.agent_sessions.settle_cli_deletions() {
-                    match result {
-                        Ok(_) => self.push_toast(
-                            "Session deleted from Agent Workspace.",
-                            ToastKind::Success,
-                        ),
-                        Err(error) => self.push_toast(error, ToastKind::Warning),
-                    }
-                }
-                self.finish_pending_agent_resume();
-                if !self.agent_sessions.open
-                    && self.agent_sessions.store.error() != old_error.as_deref()
-                {
-                    if let Some(error) = self.agent_sessions.store.error().map(str::to_owned) {
-                        self.push_toast(
-                            format!("Saved session library: {error}"),
-                            ToastKind::Warning,
-                        );
-                    }
-                }
-                if was_editing && !self.agent_sessions.editing() && self.agent_sessions.open {
-                    return Task::batch([
-                        self.agent_sessions_scroll_task(),
-                        iced::widget::operation::focus(AGENT_SESSIONS_INPUT_ID.clone()),
-                    ]);
-                }
-                let requests = self.ai_chats.drive_workspace(&self.config);
-                let mut jobs = requests
-                    .into_iter()
-                    .map(|request| self.ai_chats_request_task(request))
-                    .collect::<Vec<_>>();
-                if let Some((id, position)) = self.ai_chats.restore_read.take() {
-                    jobs.push(iced::widget::operation::snap_to(
-                        iced::widget::Id::from(format!("workspace-api-transcript-{id}")),
-                        iced::widget::operation::RelativeOffset {
-                            x: 0.0,
-                            y: 1.0 - position,
-                        },
-                    ));
-                }
-                if scroll {
-                    jobs.push(self.agent_sessions_scroll_task());
-                }
-                if !jobs.is_empty() {
-                    return Task::batch(jobs);
-                }
+            Message::AgentSessionsTick(scheduled_at) => {
+                return self.poll_agent_sessions(scheduled_at);
             }
             Message::AgentSessionsCapturedNavigation(event) => {
                 if self.agent_sessions.open && !self.agent_sessions.editing() {
@@ -20237,7 +20401,16 @@ impl Frost {
                     self.task_focus_terminal(task_id, agent_task::TaskTerminalRole::Validation);
                 }
             }
-            Message::TaskTick => self.tasks_tick(),
+            Message::TaskTick(scheduled_at) => {
+                self.tasks_tick();
+                if self.agent_sessions_idle_poll_needed()
+                    && !self.agent_sessions_background_work()
+                    && !self.has_desktop_agent_sessions()
+                    && agent_sessions_idle_poll_due(self.agent_sessions_polled_at, scheduled_at)
+                {
+                    return self.poll_agent_sessions(scheduled_at);
+                }
+            }
             Message::AgentInput(value) => self.agent.set_input(value),
             Message::AgentSubmit => {
                 self.agent.submit_input();
@@ -22748,16 +22921,8 @@ impl Frost {
                 self.blink_on = !self.blink_on;
             }
             Message::BlockElapsedTick => {}
-            Message::SearchRefreshTick => {
-                let active_reflow_pending = self
-                    .sessions
-                    .get(self.active)
-                    .is_some_and(|session| self.history_reflow_sessions.contains(&session.id));
-                if self.search_dirty && !active_reflow_pending {
-                    self.recompute_search();
-                }
-            }
-            Message::TerminalPresentationTick => {
+            Message::SearchRefreshTick => self.refresh_search_matches(true),
+            Message::TerminalPresentationTick(_) => {
                 let now = std::time::Instant::now();
                 if self.window_resize_due.is_some_and(|due| now >= due) {
                     self.window_resize_due = None;
@@ -22767,39 +22932,30 @@ impl Frost {
                     session.settle_presentation(now);
                 }
             }
-            Message::HistoryReflowTick => {
-                if self
-                    .history_reflow_due
-                    .is_some_and(|due| std::time::Instant::now() >= due)
-                {
-                    let pending = std::mem::take(&mut self.history_reflow_sessions);
-                    let mut normalized_any = false;
-                    for session in &mut self.sessions {
-                        if pending.contains(&session.id) {
-                            if session.terminal.normalize_scrollback_width() {
-                                normalized_any = true;
-                            } else {
-                                self.history_reflow_sessions.insert(session.id);
-                            }
-                            session.refresh();
+            Message::HistoryReflowTick(_) => {
+                let pending = std::mem::take(&mut self.history_reflow_sessions);
+                let mut normalized_any = false;
+                for session in &mut self.sessions {
+                    if pending.contains(&session.id) {
+                        if session.terminal.normalize_scrollback_width() {
+                            normalized_any = true;
+                        } else {
+                            self.history_reflow_sessions.insert(session.id);
                         }
+                        session.refresh();
                     }
-                    self.history_reflow_due = (!self.history_reflow_sessions.is_empty())
-                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(500));
-                    let active_reflow_pending = self
-                        .sessions
-                        .get(self.active)
-                        .is_some_and(|session| self.history_reflow_sessions.contains(&session.id));
-                    if self.search.is_open
-                        && !active_reflow_pending
-                        && (normalized_any || self.search_dirty)
-                    {
-                        self.recompute_search();
-                        // Reflow is maintenance, not a new navigation request.
-                        // Preserve any newer manual scroll or Go live intent.
-                    }
-                    self.links_cache_key = None;
                 }
+                self.history_reflow_due = (!self.history_reflow_sessions.is_empty())
+                    .then(|| std::time::Instant::now() + std::time::Duration::from_millis(500));
+                if self.search.is_open
+                    && !self.active_history_reflow_pending()
+                    && (normalized_any || self.search_dirty)
+                {
+                    self.refresh_search_matches(true);
+                    // Reflow is maintenance, not a new navigation request.
+                    // Preserve any newer manual scroll or Go live intent.
+                }
+                self.links_cache_key = None;
             }
             Message::SetTheme(name) => {
                 if let Some(name) =
@@ -22929,9 +23085,8 @@ impl Frost {
             }
             Message::SetShowRepoStrip(show) => {
                 self.config.show_repo_strip = show;
-                // Hide immediately; the periodic tick would otherwise show a
-                // stale strip until the next refresh. The bottom bar reads the
-                // same cache, so keep it while the bar still wants git.
+                // Keep the existing Context inspector settings gate
+                // independently of the split-pane strip.
                 if !show && !self.config.bottom_bar {
                     for sess in self.sessions.iter_mut() {
                         sess.git_meta_cache = None;
@@ -23289,6 +23444,24 @@ impl Frost {
                     return self.queue_sidebar_load(request);
                 }
             }
+            Message::GitMetaReady { id, fd, cwd, meta } => {
+                let wanted = self.git_meta_targets().into_iter().any(|index| {
+                    self.sessions
+                        .get(index)
+                        .is_some_and(|session| session.id == id && session.master_fd == fd)
+                });
+                if let Some(sess) = self.session_by_identity(id, fd) {
+                    sess.git_meta_pending = false;
+                    if wanted {
+                        sess.refresh_cwd_cache();
+                        if sess.cwd_cache.as_deref() == Some(cwd.as_str()) {
+                            sess.git_meta_cache = meta;
+                        } else if let Some(task) = sess.queue_git_meta() {
+                            return task;
+                        }
+                    }
+                }
+            }
             Message::ConfigTick => {
                 // Reconcile external writers before local auto-save so a dirty
                 // instance cannot erase a newer file without noticing it.
@@ -23345,15 +23518,21 @@ impl Frost {
                 // Refresh cwd + foreground-process caches for every session so
                 // tab labels reflect both. These are cheap /proc reads at 1.5s
                 // cadence and let inactive tabs still show "vim · src" etc.
-                // The git meta rides the same cadence; its probe is served by
-                // a coalesced background worker with a bounded wait. Probed
-                // while either consumer (pane header, bottom bar) is on.
-                let want_git = self.config.show_repo_strip || self.config.bottom_bar;
-                for sess in self.sessions.iter_mut() {
+                // Only the split headers and live Context inspector display
+                // Git metadata, so update those sessions at this cadence.
+                let git_targets = self.git_meta_targets();
+                let git_disabled = !self.config.show_repo_strip && !self.config.bottom_bar;
+                let mut tasks = Vec::new();
+                for (index, sess) in self.sessions.iter_mut().enumerate() {
                     sess.refresh();
-                    sess.cwd_cache = sess.cwd();
+                    sess.refresh_cwd_cache();
+                    if git_disabled {
+                        sess.git_meta_cache = None;
+                    }
                     sess.fg_proc_cache = sess.fg_proc();
-                    sess.git_meta_cache = if want_git { sess.git_meta() } else { None };
+                    if git_targets.contains(&index) {
+                        tasks.extend(sess.queue_git_meta());
+                    }
                 }
                 // The removed per-pane status cards used to keep organism
                 // maintenance alive even while the body was hidden. Reuse
@@ -23374,12 +23553,12 @@ impl Frost {
                         }
                     }
                 }
-                let remote_follow_task = self.poll_sidebar_remote_follow();
+                tasks.push(self.poll_sidebar_remote_follow());
                 self.expire_toasts();
                 if let Some(request) = sidebar_reload_request {
-                    return Task::batch([self.queue_sidebar_load(request), remote_follow_task]);
+                    tasks.push(self.queue_sidebar_load(request));
                 }
-                return remote_follow_task;
+                return Task::batch(tasks);
             }
             Message::TabMenuOpen(id) => {
                 // The menu is keyed on the tab id the strip handed out, not on
@@ -27248,7 +27427,8 @@ impl Frost {
     fn apply_organism_motion_transition(
         &mut self,
         transition: Option<organism_motion_control::Transition>,
-    ) {
+    ) -> bool {
+        let mut changed = transition.is_some();
         if let Some(change) = transition {
             self.organism
                 .motion_changed(Some(change.previous.into()), Some(change.effective.into()));
@@ -27257,8 +27437,10 @@ impl Frost {
         for session in &mut self.sessions {
             if session.transcript_canvas.set_reduced_motion(reduced) {
                 session.refresh();
+                changed = true;
             }
         }
+        changed
     }
 
     fn prepare_organism_motion_config(&mut self, configured: Option<organism::Motion>) {
@@ -27273,7 +27455,7 @@ impl Frost {
         self.apply_organism_motion_transition(transition);
     }
 
-    fn sync_organism_motion(&mut self, foreground_resume: bool) {
+    fn sync_organism_motion(&mut self, foreground_resume: bool) -> bool {
         let relevant =
             self.eva.is_some() || self.legacy_organism_enabled() || self.organism_preview_visible();
         let transition = self.organism_motion_control.reconcile_with_canvas(
@@ -27282,7 +27464,7 @@ impl Frost {
             foreground_resume,
             self.config.is_card_mode(),
         );
-        self.apply_organism_motion_transition(transition);
+        self.apply_organism_motion_transition(transition)
     }
 
     fn organism_motion_description(&self) -> &'static str {
@@ -32590,6 +32772,124 @@ impl Frost {
         }
     }
 
+    fn agent_sessions_idle_poll_needed(&self) -> bool {
+        self.sidebar_open
+            || self.agent_sessions.missions.open
+            || self.reference_inspector_visible()
+            || self.agent_sessions.open
+            || self.agent_sessions.workspace_pending
+    }
+
+    fn agent_sessions_background_work(&self) -> bool {
+        self.ai_chats.workspace.has_work()
+            || self.agent_sessions.remote.open
+            || self.agent_sessions.missions.controller.busy
+            || self.agent_sessions.context.loading()
+            || self.agent_sessions.context.saving()
+            || self.agent_sessions.context.building()
+            || self.agent_sessions.tools.searching()
+            || self.agent_sessions.tools.document_loading
+            || self.agent_sessions.review.report_loading
+            || self.agent_sessions.review.queue_saving
+            || self.agent_sessions.scanner.is_scanning()
+            || self.agent_sessions.preflight.is_busy()
+            || self.agent_sessions.store.is_busy()
+            || !self.agent_sessions.store.is_loaded()
+    }
+
+    /// Only isolate the passive host poll while all other task work and
+    /// UI maintenance are handled by their own updates.
+    fn hosted_poll_is_only_work(&self, scheduled_at: std::time::Instant) -> bool {
+        self.agent_runtime.needs_host_poll()
+            && !self.agent_runtime.has_any_activity()
+            && !self.task_panel.prompt_poll_active()
+            && self.task_panel.pending_creation.is_none()
+            && !self.task_panel.diff.state().loading
+            && !self.task_panel.show_hidden
+            && !self.tasks_surface_visible()
+            && self.agent_sessions.workspace_task.is_none()
+            && !self.agent_sessions_background_work()
+            && !self.has_desktop_agent_sessions()
+            && (!self.agent_sessions_idle_poll_needed()
+                || !agent_sessions_idle_poll_due(self.agent_sessions_polled_at, scheduled_at))
+            && (self.eva.is_none()
+                || (!self.config_panel_open
+                    && !(self.reference_inspector_visible()
+                        && self.reference_inspector_tab == native_shell::InspectorTab::Agent)))
+            && !self.legacy_organism_enabled()
+            && self.observers.is_empty()
+            && self.vim9_tabs.is_empty()
+            && self.block_search.is_none()
+            && self.block_reading_menu.is_none()
+            && self
+                .input_dock_hold
+                .as_ref()
+                .is_none_or(|hold| hold.generation.is_none())
+    }
+
+    fn poll_agent_sessions(&mut self, scheduled_at: std::time::Instant) -> Task<Message> {
+        self.agent_sessions_polled_at = Some(
+            self.agent_sessions_polled_at
+                .map_or(scheduled_at, |last| last.max(scheduled_at)),
+        );
+        self.sync_workspace_inspector();
+        let old_error = self.agent_sessions.store.error().map(str::to_owned);
+        let was_editing = self.agent_sessions.editing();
+        let scroll = self.agent_sessions.poll();
+        {
+            let state = &mut self.agent_sessions;
+            if state.store.is_loaded()
+                && state.workspace.sync(&state.catalog, state.store.snapshot())
+            {
+                state.refresh_workspace_metadata();
+            }
+        }
+        for result in self.agent_sessions.settle_cli_deletions() {
+            match result {
+                Ok(_) => self.push_toast(
+                    "Session deleted from Agent Workspace.",
+                    ToastKind::Success,
+                ),
+                Err(error) => self.push_toast(error, ToastKind::Warning),
+            }
+        }
+        self.finish_pending_agent_resume();
+        if !self.agent_sessions.open
+            && self.agent_sessions.store.error() != old_error.as_deref()
+        {
+            if let Some(error) = self.agent_sessions.store.error().map(str::to_owned) {
+                self.push_toast(
+                    format!("Saved session library: {error}"),
+                    ToastKind::Warning,
+                );
+            }
+        }
+        if was_editing && !self.agent_sessions.editing() && self.agent_sessions.open {
+            return Task::batch([
+                self.agent_sessions_scroll_task(),
+                iced::widget::operation::focus(AGENT_SESSIONS_INPUT_ID.clone()),
+            ]);
+        }
+        let requests = self.ai_chats.drive_workspace(&self.config);
+        let mut jobs = requests
+            .into_iter()
+            .map(|request| self.ai_chats_request_task(request))
+            .collect::<Vec<_>>();
+        if let Some((id, position)) = self.ai_chats.restore_read.take() {
+            jobs.push(iced::widget::operation::snap_to(
+                iced::widget::Id::from(format!("workspace-api-transcript-{id}")),
+                iced::widget::operation::RelativeOffset {
+                    x: 0.0,
+                    y: 1.0 - position,
+                },
+            ));
+        }
+        if scroll {
+            jobs.push(self.agent_sessions_scroll_task());
+        }
+        Task::batch(jobs)
+    }
+
     /// Drain pending worktree creation, native provider events, and the diff
     /// worker. Driven by the iced tick subscription; never blocks.
     fn tasks_tick(&mut self) {
@@ -32708,53 +33008,7 @@ impl Frost {
         }
 
         if self.agent_runtime.has_any_activity() || self.agent_runtime.needs_host_poll() {
-            let selected = if self.ai_chats.is_open {
-                None
-            } else {
-                self.agent_sessions.workspace_task.or_else(|| {
-                    self.tasks_surface_visible()
-                        .then_some(self.task_panel.selected)
-                        .flatten()
-                })
-            };
-            self.agent_runtime.select_hosted_view(selected);
-            let report = self.agent_runtime.poll(
-                &mut self.task_manager,
-                agent_task_ui::prompt_policy(&self.config),
-            );
-            for outcome in self.agent_runtime.take_prompt_outcomes() {
-                self.task_panel
-                    .resolve_hosted_follow_up(&outcome.receipt, outcome.result.is_ok());
-            }
-            for (task_id, terminal) in self.agent_runtime.take_owned_terminal_launches() {
-                if selected == Some(task_id) {
-                    self.open_owned_validation_terminal(terminal);
-                }
-            }
-            for (task_id, session) in self.agent_runtime.take_terminal_handoffs() {
-                if selected == Some(task_id) {
-                    self.open_hosted_native_terminal(session);
-                }
-            }
-            for issue in report.issues {
-                self.push_toast(
-                    crate::review_text::visible_bounded(
-                        &issue.detail,
-                        agent_task_ui::MAX_TASK_DETAIL_DISPLAY_BYTES,
-                    ),
-                    ToastKind::Warning,
-                );
-            }
-            if let Some(message) = agent_task_ui::task_completion_feedback(
-                &self.task_manager,
-                report
-                    .completions
-                    .into_iter()
-                    .map(|completion| (completion.task_id, completion.outcome)),
-            ) {
-                // Passive feedback must not select a task or move terminal focus.
-                self.push_toast(message, ToastKind::Info);
-            }
+            self.poll_agent_runtime();
         }
 
         self.task_panel.diff.poll();
@@ -32763,6 +33017,69 @@ impl Frost {
         if self.task_panel.show_hidden && self.task_manager.archived_count() == 0 {
             self.task_panel.set_show_hidden(false);
         }
+    }
+
+    /// Report all runtime data that can change the view, including replies
+    /// to requests made while the task panel was visible in an earlier tick.
+    fn poll_agent_runtime(&mut self) -> bool {
+        let selected = if self.ai_chats.is_open {
+            None
+        } else {
+            self.agent_sessions.workspace_task.or_else(|| {
+                self.tasks_surface_visible()
+                    .then_some(self.task_panel.selected)
+                    .flatten()
+            })
+        };
+        self.agent_runtime.select_hosted_view(selected);
+        let report = self.agent_runtime.poll(
+            &mut self.task_manager,
+            agent_task_ui::prompt_policy(&self.config),
+        );
+        let outcomes = self.agent_runtime.take_prompt_outcomes();
+        let mut changed = report.made_progress()
+            || report.events_applied != 0
+            || report.budget_exhausted
+            || !report.completions.is_empty()
+            || !outcomes.is_empty();
+        for outcome in outcomes {
+            self.task_panel
+                .resolve_hosted_follow_up(&outcome.receipt, outcome.result.is_ok());
+        }
+        let terminals = self.agent_runtime.take_owned_terminal_launches();
+        changed |= !terminals.is_empty();
+        for (task_id, terminal) in terminals {
+            if selected == Some(task_id) {
+                self.open_owned_validation_terminal(terminal);
+            }
+        }
+        let handoffs = self.agent_runtime.take_terminal_handoffs();
+        changed |= !handoffs.is_empty();
+        for (task_id, session) in handoffs {
+            if selected == Some(task_id) {
+                self.open_hosted_native_terminal(session);
+            }
+        }
+        for issue in report.issues {
+            self.push_toast(
+                crate::review_text::visible_bounded(
+                    &issue.detail,
+                    agent_task_ui::MAX_TASK_DETAIL_DISPLAY_BYTES,
+                ),
+                ToastKind::Warning,
+            );
+        }
+        if let Some(message) = agent_task_ui::task_completion_feedback(
+            &self.task_manager,
+            report
+                .completions
+                .into_iter()
+                .map(|completion| (completion.task_id, completion.outcome)),
+        ) {
+            // Passive feedback must not select a task or move terminal focus.
+            self.push_toast(message, ToastKind::Info);
+        }
+        changed
     }
 
     fn task_terminal_index(
@@ -35577,7 +35894,7 @@ impl Frost {
         if self.has_desktop_agent_sessions() {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(250))
-                    .map(|_| Message::AgentSessionsTick),
+                    .map(Message::AgentSessionsTick),
             );
         }
         if self
@@ -35896,12 +36213,12 @@ impl Frost {
         // an already loaded diff must not keep a hidden panel polling forever.
         let tasks_open =
             self.focused && self.config.experimental_task_sidebar && self.tasks_surface_visible();
-        if self.agent_runtime.has_any_activity()
+        let task_polling = self.agent_runtime.has_any_activity()
             || self.agent_runtime.needs_host_poll()
             || self.task_panel.pending_creation.is_some()
             || self.task_panel.diff.state().loading
-            || tasks_open
-        {
+            || tasks_open;
+        if task_polling {
             // Approval and review waits poll slowly; the user's own deny,
             // reply, finish or cancel requests a short fast burst.
             let interval = if self.agent_runtime.needs_fast_poll()
@@ -35913,50 +36230,21 @@ impl Frost {
             } else {
                 std::time::Duration::from_millis(500)
             };
-            subs.push(iced::time::every(interval).map(|_| Message::TaskTick));
+            subs.push(iced::time::every(interval).map(Message::TaskTick));
         }
-        if self.sidebar_open
-            || self.agent_sessions.remote.open
-            || self.agent_sessions.missions.open
-            || self.agent_sessions.missions.controller.busy
-            || self.reference_inspector_visible()
-            || self.agent_sessions.context.loading()
-            || self.agent_sessions.context.saving()
-            || self.agent_sessions.context.building()
-            || self.agent_sessions.tools.searching()
-            || self.agent_sessions.tools.document_loading
-            || self.agent_sessions.review.report_loading
-            || self.agent_sessions.review.queue_saving
-            || self.agent_sessions.open
-            || self.agent_sessions.workspace_pending
-            || self.ai_chats.workspace.has_work()
-            || self.agent_sessions.scanner.is_scanning()
-            || self.agent_sessions.preflight.is_busy()
-            || self.agent_sessions.store.is_busy()
-            || !self.agent_sessions.store.is_loaded()
-        {
-            let interval = if self.ai_chats.workspace.has_work()
-                || self.agent_sessions.remote.open
-                || self.agent_sessions.missions.controller.busy
-                || self.agent_sessions.context.loading()
-                || self.agent_sessions.context.saving()
-                || self.agent_sessions.context.building()
-                || self.agent_sessions.tools.searching()
-                || self.agent_sessions.tools.document_loading
-                || self.agent_sessions.review.report_loading
-                || self.agent_sessions.review.queue_saving
-                || self.agent_sessions.scanner.is_scanning()
-                || self.agent_sessions.preflight.is_busy()
-                || self.agent_sessions.store.is_busy()
-                || !self.agent_sessions.store.is_loaded()
-            {
-                100
-            } else {
-                1000
-            };
+        // Keep workers responsive even when the catalog is hidden. Idle
+        // catalog maintenance shares the already scheduled task update.
+        if self.agent_sessions_background_work() {
             subs.push(
-                iced::time::every(std::time::Duration::from_millis(interval))
-                    .map(|_| Message::AgentSessionsTick),
+                iced::time::every(std::time::Duration::from_millis(100))
+                    .map(Message::AgentSessionsTick),
+            );
+        } else if !task_polling
+            && !self.has_desktop_agent_sessions()
+            && self.agent_sessions_idle_poll_needed()
+        {
+            subs.push(
+                iced::time::every(AGENT_SESSIONS_IDLE_INTERVAL).map(Message::AgentSessionsTick),
             );
         }
         // The blink tick redraws and re-shapes the whole grid every 530ms purely
@@ -36016,7 +36304,7 @@ impl Frost {
         if let Some(interval) = running_badge_interval {
             subs.push(iced::time::every(interval).map(|_| Message::BlockElapsedTick));
         }
-        if self.search.is_open && self.search_dirty {
+        if self.search.is_open && self.search_dirty && !self.active_history_reflow_pending() {
             // Live search refreshes are debounced to 300 ms (ember's
             // LIVE_SEARCH_REFRESH_INTERVAL) instead of re-running the
             // full-buffer search every 50 ms during streaming output.
@@ -36025,18 +36313,23 @@ impl Frost {
                     .map(|_| Message::SearchRefreshTick),
             );
         }
-        if self.history_reflow_due.is_some() {
-            subs.push(
-                iced::time::every(std::time::Duration::from_millis(50))
-                    .map(|_| Message::HistoryReflowTick),
-            );
+        if let Some(due) = self.history_reflow_due {
+            subs.push(Subscription::run_with(due, |due| {
+                let due = *due;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(due.into()).await;
+                    Message::HistoryReflowTick(due)
+                })
+            }));
         }
-        if self.window_resize_due.is_some() || self.sessions.iter().any(Session::presentation_held)
-        {
-            subs.push(
-                iced::time::every(std::time::Duration::from_millis(25))
-                    .map(|_| Message::TerminalPresentationTick),
-            );
+        if let Some(due) = self.terminal_presentation_deadline() {
+            subs.push(Subscription::run_with(due, |due| {
+                let due = *due;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(due.into()).await;
+                    Message::TerminalPresentationTick(due)
+                })
+            }));
         }
         if !self.toasts.is_empty() {
             subs.push(
@@ -36046,6 +36339,15 @@ impl Frost {
         }
         Subscription::batch(subs)
     }
+}
+
+const AGENT_SESSIONS_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn agent_sessions_idle_poll_due(
+    last_poll: Option<std::time::Instant>,
+    scheduled_at: std::time::Instant,
+) -> bool {
+    last_poll.is_none_or(|last| scheduled_at.saturating_duration_since(last) >= AGENT_SESSIONS_IDLE_INTERVAL)
 }
 
 /// A labeled settings row: fixed-width label, the control, then its value.
@@ -37974,6 +38276,7 @@ mod tests {
         session.terminal.on_resize(38, 9);
         session.resize_repaint = Some(super::ResizeRepaint::new(now));
         session.note_pty_output(now + ms(5));
+        assert_eq!(session.presentation_deadline(), Some(now + ms(125)));
         session.settle_presentation(now + ms(90));
         assert!(super::Arc::ptr_eq(&before, &session.projection));
 
@@ -37991,6 +38294,7 @@ mod tests {
             assert!(super::Arc::ptr_eq(&before, &session.projection));
         }
         assert!(!session.terminal.projection_interaction_allowed(&before));
+        assert_eq!(session.presentation_deadline(), Some(now + ms(440)));
         session.settle_presentation(now + ms(439));
         assert!(super::Arc::ptr_eq(&before, &session.projection));
         session.settle_presentation(now + ms(440));
@@ -38026,8 +38330,14 @@ mod tests {
         session.terminal.process_batch(b"\x1b[?2026hSTILL_STAGED");
         session.refresh();
         assert!(super::Arc::ptr_eq(&before, &session.projection));
-        session.settle_presentation(std::time::Instant::now() + super::RESIZE_REPAINT_LIMIT);
+        let started = session.terminal.vt.sync_output.started.unwrap();
+        let due = started + std::time::Duration::from_secs(1);
+        assert_eq!(session.presentation_deadline(), Some(due));
+        session.settle_presentation(due - std::time::Duration::from_millis(1));
+        assert!(super::Arc::ptr_eq(&before, &session.projection));
+        session.settle_presentation(due);
         assert!(!session.presentation_held());
+        assert_eq!(session.presentation_deadline(), None);
         assert!(!super::Arc::ptr_eq(&before, &session.projection));
     }
 
@@ -39960,7 +40270,7 @@ expect(b'.')
     fn delayed_history_reflow_refreshes_search_without_revealing_an_old_match() {
         let source = include_str!("main.rs");
         let reflow = source
-            .split_once("            Message::HistoryReflowTick => {")
+            .split_once("            Message::HistoryReflowTick(_) => {")
             .unwrap()
             .1
             .split_once("            Message::SetTheme")
@@ -39968,7 +40278,7 @@ expect(b'.')
             .0;
         assert!(reflow.contains("session.terminal.normalize_scrollback_width()"));
         assert!(reflow.contains("session.refresh();"));
-        assert!(reflow.contains("self.recompute_search();"));
+        assert!(reflow.contains("self.refresh_search_matches(true);"));
         assert!(!reflow.contains("self.reveal_current_search_match()"));
         assert!(!reflow.contains("scroll_to_bottom()"));
     }
@@ -42515,7 +42825,7 @@ expect(b'.')
         let mut search = search::SearchState::new();
         search.toggle();
         search.set_query("needle");
-        search.refresh_matches(terminal.search_lines(), 7);
+        search.refresh_matches(&terminal, 7, false);
         assert_eq!(search.matches.len(), 2);
         let target = search_reveal_target(&search, false, 7, &terminal, &projection, &policy)
             .expect("hidden result exposes its reveal control");

@@ -1,5 +1,5 @@
 /// 搜索功能模块
-use crate::terminal::{Color, SearchLine, TerminalCell};
+use crate::terminal::{Color, RawRowId, SearchLine, TerminalCell, TerminalState};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -85,6 +85,8 @@ pub struct SearchState {
 
     /// Owner of the cached raw-row coordinates; never persisted.
     results_session_id: Option<usize>,
+    /// Absolute coordinates alone can name a different hit after history evicts.
+    current_match_anchor: Option<(RawRowId, SearchMatch)>,
 
     /// 搜索历史队列（最近在前）
     pub history: VecDeque<SearchHistoryEntry>,
@@ -118,13 +120,19 @@ impl Default for SearchState {
 
 impl SearchState {
     /// Reuse the ordinary bounded search for both the timer and explicit navigation.
-    pub(crate) fn refresh_matches<'a>(
+    pub(crate) fn refresh_matches(
         &mut self,
-        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        terminal: &TerminalState,
         session_id: usize,
-    ) {
+        preserve_match: bool,
+    ) -> bool {
+        let selected = self.current_match_anchor.filter(|(_, found)| {
+            preserve_match
+                && self.results_session_id == Some(session_id)
+                && self.current_match() == Some(*found)
+        });
         let (matches, error) = SearchEngine::search_lines(
-            lines,
+            terminal.search_lines(),
             &self.query,
             self.use_regex,
             self.case_sensitive,
@@ -133,32 +141,41 @@ impl SearchState {
         self.matches = matches;
         self.results_session_id = Some(session_id);
         self.set_error_message(error);
-        if self.matches.is_empty() || self.current_match_index >= self.matches.len() {
-            self.current_match_index = 0;
-        }
+        let retained = selected.and_then(|(row, selected)| {
+            let same_hit = |found: &SearchMatch| {
+                found.col_start == selected.col_start
+                    && found.col_end == selected.col_end
+                    && terminal.raw_row_id_at_absolute(found.line) == Some(row)
+            };
+            if self.matches.get(self.current_match_index).is_some_and(same_hit) {
+                Some(self.current_match_index)
+            } else {
+                self.matches.iter().position(same_hit)
+            }
+        });
+        self.current_match_index = retained.unwrap_or_else(|| {
+            if preserve_match || self.current_match_index >= self.matches.len() {
+                0
+            } else {
+                self.current_match_index
+            }
+        });
+        self.remember_current_match(terminal);
+        retained.is_some()
     }
 
     /// A navigation press cannot wait for the live-search debounce tick.
-    pub(crate) fn navigate<'a>(
+    pub(crate) fn navigate(
         &mut self,
-        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        terminal: &TerminalState,
         dirty: &mut bool,
         session_id: usize,
         previous: bool,
     ) {
         if *dirty || self.results_session_id != Some(session_id) {
-            let selected = (self.results_session_id == Some(session_id))
-                .then(|| self.current_match())
-                .flatten();
-            self.refresh_matches(lines, session_id);
+            let retained = self.refresh_matches(terminal, session_id, true);
             *dirty = false;
-            if let Some(index) = selected.and_then(|selected| {
-                self.matches
-                    .iter()
-                    .position(|candidate| *candidate == selected)
-            }) {
-                self.current_match_index = index;
-            } else {
+            if !retained {
                 // The old cursor no longer names a hit. Land at the edge in
                 // this direction instead of stepping past a fabricated first hit.
                 self.current_match_index = if previous {
@@ -166,6 +183,7 @@ impl SearchState {
                 } else {
                     0
                 };
+                self.remember_current_match(terminal);
                 return;
             }
         }
@@ -174,6 +192,15 @@ impl SearchState {
         } else {
             self.next_match();
         }
+        self.remember_current_match(terminal);
+    }
+
+    fn remember_current_match(&mut self, terminal: &TerminalState) {
+        self.current_match_anchor = self.current_match().and_then(|found| {
+            terminal
+                .raw_row_id_at_absolute(found.line)
+                .map(|row| (row, found))
+        });
     }
 
     /// 创建新的搜索状态
@@ -186,6 +213,7 @@ impl SearchState {
             matches: Vec::new(),
             current_match_index: 0,
             results_session_id: None,
+            current_match_anchor: None,
             history: VecDeque::new(),
             history_nav_index: None,
             history_draft: None,
@@ -958,14 +986,14 @@ mod tests {
             terminal.process_input(b"needle A\r\nneedle B\r\nneedle C");
             let mut state = SearchState::new();
             state.set_query("needle");
-            state.refresh_matches(terminal.search_lines(), 1);
+            state.refresh_matches(&terminal, 1, false);
             let old_matches = state.matches.clone();
             assert_eq!(old_matches.len(), 3);
             // The selected first match disappears while two matches survive.
             terminal.process_input(b"\x1b[1;1H\x1b[2Kgone");
             assert_eq!(state.matches.len(), 3, "no timer/frame refreshed yet");
             let mut dirty = true;
-            state.navigate(terminal.search_lines(), &mut dirty, 1, previous);
+            state.navigate(&terminal, &mut dirty, 1, previous);
             assert!(!dirty);
             assert_eq!(state.matches.len(), 2);
             assert_eq!(
@@ -984,10 +1012,10 @@ mod tests {
             terminal.process_input(b"needle A\r\nneedle B");
             let mut state = SearchState::new();
             state.set_query("needle");
-            state.refresh_matches(terminal.search_lines(), 1);
+            state.refresh_matches(&terminal, 1, false);
             terminal.process_input(b"\r\nneedle C");
             let mut dirty = true;
-            state.navigate(terminal.search_lines(), &mut dirty, 1, previous);
+            state.navigate(&terminal, &mut dirty, 1, previous);
             assert!(!dirty);
             assert_eq!(state.matches.len(), 3);
             assert_eq!(
@@ -1000,9 +1028,45 @@ mod tests {
             other.process_input(b"needle X\r\nneedle Y");
             // The other session deliberately reuses the same raw row/column IDs.
             let mut dirty = false;
-            state.navigate(other.search_lines(), &mut dirty, 2, previous);
+            state.navigate(&other, &mut dirty, 2, previous);
             assert_eq!(state.matches.len(), 2);
             assert_eq!(state.current_match_index, usize::from(previous));
+        }
+    }
+
+    #[test]
+    fn search_keeps_the_selected_hit_when_an_earlier_retained_row_is_evicted() {
+        for refresh_before_navigation in [false, true] {
+            let mut terminal = TerminalState::new(24, 4);
+            terminal.set_max_scrollback(3);
+            terminal.process_input(b"needle A\r\nneedle B\r\nneedle C\r\nfiller\r\nfiller\r\nfiller\r\n");
+            let mut state = SearchState::new();
+            state.set_query("needle");
+            state.refresh_matches(&terminal, 1, false);
+            assert_eq!(state.matches.len(), 3);
+            let mut dirty = false;
+            state.navigate(&terminal, &mut dirty, 1, false);
+            assert_eq!(state.current_match_index, 1);
+            let bravo = terminal.raw_row_id_at_absolute(1).unwrap();
+            let charlie = terminal.raw_row_id_at_absolute(2).unwrap();
+
+            terminal.process_input(b"new filler\r\n");
+            assert_eq!(terminal.raw_row_id_at_absolute(0), Some(bravo));
+            assert_eq!(terminal.raw_row_id_at_absolute(1), Some(charlie));
+            dirty = true;
+            if refresh_before_navigation {
+                assert!(state.refresh_matches(&terminal, 1, true));
+                assert_eq!(state.matches.len(), 2);
+                assert_eq!(state.current_match_index, 0, "the same hit is now first");
+                dirty = false;
+            }
+            state.navigate(&terminal, &mut dirty, 1, false);
+            assert!(!dirty);
+            assert_eq!(state.matches.len(), 2);
+            assert_eq!(
+                terminal.raw_row_id_at_absolute(state.current_match().unwrap().line),
+                Some(charlie)
+            );
         }
     }
 
@@ -1012,20 +1076,20 @@ mod tests {
         terminal.process_input(b"needle");
         let mut state = SearchState::new();
         state.set_query("needle");
-        state.refresh_matches(terminal.search_lines(), 1);
+        state.refresh_matches(&terminal, 1, false);
         terminal.process_input(b"\r\x1b[2Kgone");
         let previous = false;
         let mut dirty = true;
-        state.navigate(terminal.search_lines(), &mut dirty, 1, previous);
+        state.navigate(&terminal, &mut dirty, 1, previous);
         assert!(!dirty);
         assert!(state.matches.is_empty());
         assert_eq!(state.current_match(), None);
 
         terminal.process_input(b"\r\x1b[2Kneedle");
-        state.refresh_matches(terminal.search_lines(), 1);
+        state.refresh_matches(&terminal, 1, false);
         terminal.on_resize(16, 6);
         let mut dirty = true;
-        state.navigate(terminal.search_lines(), &mut dirty, 1, previous);
+        state.navigate(&terminal, &mut dirty, 1, previous);
         assert!(!dirty);
         assert_eq!(state.matches.len(), 1);
         assert!(state.current_match().is_some());

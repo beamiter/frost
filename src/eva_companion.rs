@@ -392,7 +392,7 @@ impl Eva {
         self.input_generation = self.input_generation.wrapping_add(1);
         self.input_until = Some(Instant::now() + Duration::from_millis(900));
     }
-    fn advance(&mut self) {
+    fn advance(&mut self) -> bool {
         self.host.begin_frame(self.generation);
         let submitted = self.submission.submitted.swap(0, Ordering::AcqRel);
         if submitted != 0 {
@@ -403,7 +403,7 @@ impl Eva {
             self.host.body_submitted(body);
             self.host.frame_presented(body);
         }
-        self.host.poll();
+        let received = self.host.poll();
         let comfort = (self.host.gate.quiet(), self.host.gate.night());
         if comfort != self.comfort {
             self.comfort = comfort;
@@ -543,6 +543,14 @@ impl Eva {
             }
         }
         self.generation = self.generation.saturating_add(1);
+        received || submitted != 0 || body != 0
+    }
+    fn needs_native_draw(&self) -> bool {
+        self.closing
+            || self.cached.is_some()
+            || self.host.gate.possible_body_token().is_some()
+            || self.submission.pending.load(Ordering::Acquire)
+            || self.submission.body_pending.load(Ordering::Acquire)
     }
     fn send(&mut self, r: Request) {
         self.host.send(r)
@@ -1307,13 +1315,14 @@ impl Frost {
     /// Approved Eva handoffs open the task composer; what happened to them,
     /// and the task runtime's own state for tasks created from them, is
     /// reported back. Reports are facts, never commands to the task runtime.
-    fn sync_eva_handoffs(&mut self) {
+    fn sync_eva_handoffs(&mut self) -> bool {
         let mut handoffs = Vec::new();
         if let Some(eva) = self.eva.as_mut() {
             while let Some(handoff) = eva.host.take_handoff() {
                 handoffs.push(handoff);
             }
         }
+        let mut handled = !handoffs.is_empty();
         for handoff in handoffs {
             let op = handoff.operation_id.clone();
             let outcome = self.open_eva_handoff(handoff);
@@ -1344,12 +1353,13 @@ impl Frost {
             self.push_toast(message, kind);
         }
         if let Some(op) = self.take_abandoned_eva_handoff() {
+            handled = true;
             if let Some(eva) = self.eva.as_mut() {
                 eva.host.handoff_closed(&op);
             }
         }
         let Some(eva) = self.eva.as_mut() else {
-            return;
+            return handled;
         };
         let linked: Vec<String> = eva
             .host
@@ -1371,6 +1381,7 @@ impl Frost {
                 );
             }
         }
+        handled
     }
 
     /// The task runtime registered the task the user created from a handoff.
@@ -1380,11 +1391,12 @@ impl Frost {
         }
     }
 
-    pub(crate) fn sync_eva(&mut self) {
+    /// Report whether this update still needs Eva's normal native paint.
+    pub(crate) fn sync_eva(&mut self) -> bool {
         if self.eva.is_none() {
-            return;
+            return false;
         }
-        self.sync_eva_handoffs();
+        let handoff = self.sync_eva_handoffs();
         let navigation = self.reference_layout().navigation;
         let session = self.sessions.get(self.active);
         let selecting = session.is_some_and(|s| s.terminal.has_text_selection());
@@ -1429,14 +1441,15 @@ impl Frost {
             .map(|s| (s.id, s.terminal.is_command_running()));
         let eva = self.eva.as_mut().unwrap();
         if eva.closed {
-            return;
+            return handoff;
         }
-        eva.advance();
+        let was_drawing = eva.needs_native_draw();
+        let advanced = eva.advance();
         if eva.closing {
             eva.cached = None;
             eva.deadline = None;
             eva.slot_size = None;
-            return;
+            return true;
         }
         self.config.eva_companion_skin = eva.host.gate.skin().to_string();
         let skin = atlas::Skin::from_key(eva.host.gate.skin()).unwrap_or(atlas::Skin::Cat);
@@ -1481,6 +1494,7 @@ impl Frost {
         // Reserve layout while an inspector field owns input. Painting and
         // offered geometry remain gated by `safe`; typing must not remove the
         // canvas and replace the focused field's retained widget state.
+        let slot_changed = eva.slot_size != slot_size;
         eva.slot_size = slot_size;
         let slot = eva.geometry.filter(|r| {
             slot_size.is_some_and(|(w, h)| {
@@ -1558,6 +1572,7 @@ impl Frost {
             });
         }
         eva.cached = frame;
+        handoff || advanced || slot_changed || was_drawing || eva.needs_native_draw()
     }
     pub(crate) fn eva_navigation_avatar(&self) -> Element<'_, Message> {
         let Some(eva) = self.eva.as_ref() else {

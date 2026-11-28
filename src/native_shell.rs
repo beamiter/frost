@@ -49,7 +49,7 @@ pub(crate) const INPUT_DOCK_HOLD: std::time::Duration = std::time::Duration::fro
 
 /// The active prompt's last docked input. `generation` is set once a command
 /// takes the prompt; only the expiry message of that generation ends the hold.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InputDockHold {
     pub session_id: usize,
     pub metrics: crate::native_input_surface::DockMetrics,
@@ -1712,6 +1712,17 @@ impl Frost {
             &expected,
             current,
         )
+    }
+
+    pub(crate) fn reference_terminal_context_shows_git(&self) -> bool {
+        self.reference_inspector_tab == InspectorTab::Context
+            && self.reference_inspector_visible()
+            && !self.reference_private_title()
+            && self
+                .sessions
+                .get(self.active)
+                .is_some_and(|session| !session.managed_remote)
+            && !self.workspace_inspector_active()
     }
 
     fn reference_context_inspector(&self) -> Element<'_, Message> {
