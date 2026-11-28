@@ -647,8 +647,8 @@ impl Window {
         { false }
     }
 
-    /// Defer all native presentation while an evidence frame awaits compositor
-    /// feedback. Records a deferred repaint; receipt completion wakes it once.
+    /// Defer presentation for an unmapped X11 window or while the previous
+    /// evidence frame awaits feedback. Mapping or feedback wakes the next draw.
     /// Call before consuming UI input/deltas or acquiring a surface texture.
     pub fn defer_native_frame(&self) -> bool {
         #[cfg(x11_platform)]

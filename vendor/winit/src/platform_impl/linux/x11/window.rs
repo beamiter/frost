@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::mem::replace;
 use std::os::raw::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
@@ -124,6 +125,8 @@ pub struct UnownedWindow {
     pub shared_state: Mutex<SharedState>,
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<super::ActivationToken>,
+    // Confirmed by the X server, independently of client visibility requests.
+    native_mapped: AtomicBool,
     frame_feedback: Mutex<Option<super::frame_feedback::Feedback>>,
 }
 
@@ -352,6 +355,7 @@ impl UnownedWindow {
             shared_state: SharedState::new(guessed_monitor, &window_attrs),
             redraw_sender: event_loop.redraw_sender.clone(),
             activation_sender: event_loop.activation_sender.clone(),
+            native_mapped: AtomicBool::new(false),
             frame_feedback: Mutex::new(None),
         };
 
@@ -1844,7 +1848,9 @@ impl UnownedWindow {
 
     #[inline]
     pub fn request_redraw(&self) {
-        self.redraw_sender.send(WindowId(self.xwindow as _)).unwrap();
+        if self.native_mapped.load(Ordering::Acquire) {
+            self.redraw_sender.send(WindowId(self.xwindow as _)).unwrap();
+        }
     }
 
     #[inline]
@@ -1852,6 +1858,10 @@ impl UnownedWindow {
         self.frame_feedback.lock().unwrap().as_ref().is_some_and(|f| f.needs_frame())
     }
     pub fn defer_native_frame(&self) -> bool {
+        // A redraw queued before UnmapNotify can still reach the shell.
+        if !self.native_mapped.load(Ordering::Acquire) {
+            return true;
+        }
         self.frame_feedback.lock().unwrap().as_mut()
             .is_some_and(|f| f.defer(&self.xconn).unwrap_or(true))
     }
@@ -1859,12 +1869,15 @@ impl UnownedWindow {
         if let Some(f) = self.frame_feedback.lock().unwrap().as_mut() { f.invalidate(); }
     }
     pub fn native_frame_mapping_changed(&self, mapped: bool) {
+        let was_mapped = self.native_mapped.swap(mapped, Ordering::AcqRel);
         let redraw = self.frame_feedback.lock().unwrap().as_mut().is_some_and(|f| {
             f.mapping_changed(mapped);
             tracing::debug!(target: "eva_native_publication", window = self.xwindow, mapped, "native mapping changed; pending frame generation invalidated");
             f.take_redraw()
         });
-        if redraw { self.request_redraw(); }
+        if redraw || (mapped && !was_mapped) {
+            self.request_redraw();
+        }
     }
     pub fn native_frame_selection_changed(&self, selection: u32) {
         let redraw = self.frame_feedback.lock().unwrap().as_mut()
