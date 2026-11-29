@@ -8906,6 +8906,14 @@ impl Frost {
     }
 
     fn terminal_input_active(&self) -> bool {
+        !self.file_preview.owns_keyboard() && self.terminal_input_unblocked()
+    }
+
+    fn focus_terminal_input_widget() -> Task<Message> {
+        iced::widget::operation::focus(iced::widget::Id::new("frost-terminal-input-owner"))
+    }
+
+    fn terminal_input_unblocked(&self) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id)
         })
@@ -15288,6 +15296,7 @@ impl Frost {
             } => {
                 self.sidebar_files_focused = false;
                 self.task_panel.input_focused = false;
+                let return_terminal_focus = self.file_preview.release_keyboard();
                 self.set_focus(index);
                 self.session_dirty = true;
                 self.refresh_active_context();
@@ -15315,6 +15324,9 @@ impl Frost {
                         last_app_position: None,
                         consumed: false,
                     });
+                }
+                if return_terminal_focus {
+                    return Self::focus_terminal_input_widget();
                 }
             }
             MouseInput::Drag { row, col, .. } if owns_drag => {
@@ -18295,6 +18307,7 @@ impl Frost {
             }
         }
 
+        self.sync_file_preview_keyboard_owner();
         self.sync_terminal_focus_owner();
         self.sync_terminal_ime_owner();
         self.sync_terminal_pane_owners();
@@ -18366,6 +18379,7 @@ impl Frost {
         // Also cover early-return reducers. This runs before the next queued
         // message, not after an Iced message batch or a widget tree redraw.
         self.sync_terminal_pane_owners();
+        self.sync_file_preview_keyboard_owner();
         self.sync_terminal_ime_owner();
         self.sync_terminal_focus_owner();
         let active = self.sessions.get(self.active).map(|s| s.id);
@@ -18498,6 +18512,10 @@ impl Frost {
                     | Message::ImeCancelledCommit
             )
         {
+            if let Message::WindowKey(_, event @ keyboard::Event::KeyReleased { .. }, _) = &message {
+                // An editor can replace the terminal while a preview key is held.
+                let _ = self.route_file_preview_escape(event);
+            }
             return Task::none();
         }
         // Defer focus operations until normal viewport/cache bookkeeping finishes.
@@ -18600,9 +18618,8 @@ impl Frost {
             Message::ReferenceFocusTerminal => {
                 self.reference_tools_selection = None;
                 self.sidebar_files_focused = false;
-                return iced::widget::operation::focus(iced::widget::Id::new(
-                    "frost-terminal-input-owner",
-                ));
+                self.file_preview.release_keyboard();
+                return Self::focus_terminal_input_widget();
             }
             Message::ReferenceCommand(command) => {
                 self.reference_tools_selection = None;
@@ -20874,6 +20891,9 @@ impl Frost {
                 }
             }
             Message::OverlayEscape(event) => {
+                if let Some(task) = self.route_file_preview_escape(&event) {
+                    return task;
+                }
                 if self.eva_closing() {
                     self.native_enter_ownership.lock().claim_held();
                 }
@@ -20930,6 +20950,9 @@ impl Frost {
                 return self.update(Message::Key(event, native_keyboard));
             }
             Message::Key(event, native_keyboard) => {
+                if let Some(task) = self.route_file_preview_escape(&event) {
+                    return task;
+                }
                 if self.remote_desktop.is_some() {
                     self.native_enter_ownership.lock().claim_held();
                     if matches!(
@@ -21473,7 +21496,8 @@ impl Frost {
                     let task_input = self.task_input_owns_keys()
                         || self.workspace_context_owns_keys()
                         || self.eva_input_owns_keys()
-                        || self.eva_closing();
+                        || self.eva_closing()
+                        || self.file_preview.owns_keyboard();
                     if task_input
                         && resolve_keybinding_command(&self.keybindings, &key, modifiers)
                             .is_some_and(|command| command_targets_terminal(&command))
@@ -21643,8 +21667,7 @@ impl Frost {
                     if self.handle_scroll_shortcut(&key, modifiers) {
                         return Task::none();
                     }
-                    // The hard stop for a focused Tasks field: nothing it did
-                    // not consume reaches the PTY.
+                    // Unhandled inspector input must stay out of the PTY.
                     if task_input {
                         return Task::none();
                     }
@@ -21943,6 +21966,7 @@ impl Frost {
                     .update_message(Message::TranscriptScroll(session_id, epoch, rows, precise));
             }
             Message::MousePane(session_id, input, coordinates) => {
+                let mut return_terminal_focus = false;
                 if matches!(
                     input,
                     MouseInput::Press { .. }
@@ -21995,6 +22019,7 @@ impl Frost {
                     if !self.layout().contains_session(session) {
                         return Task::none();
                     }
+                    return_terminal_focus = self.file_preview.release_keyboard();
                     self.set_focus(session);
                     self.session_dirty = true;
                     self.refresh_active_context();
@@ -22012,7 +22037,12 @@ impl Frost {
                 }) {
                     self.organism.accepted_input();
                 }
-                return self.handle_mouse(session_id, input, coordinates);
+                let task = self.handle_mouse(session_id, input, coordinates);
+                return if return_terminal_focus {
+                    Task::batch([task, Self::focus_terminal_input_widget()])
+                } else {
+                    task
+                };
             }
             Message::ImageDropped(path) => {
                 if !self.terminal_input_active() {

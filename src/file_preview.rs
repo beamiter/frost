@@ -5,7 +5,8 @@ use iced::widget::{
     button, checkbox, column, container, pick_list, rich_text, row, scrollable, span, text,
     text_input, Space,
 };
-use iced::{Element, Length, Task};
+use iced::{keyboard, Element, Length, Task};
+use jterm_protocol::terminal::Attachment;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -525,16 +526,106 @@ impl Page {
     }
 }
 
+struct KeyboardOwner {
+    window: iced::window::Id,
+    attachment: Attachment,
+    view_token: u64,
+}
+
+struct HeldEscape {
+    physical_key: keyboard::key::Physical,
+    dismiss_on_release: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscapeAction {
+    Pass,
+    Consume,
+    Close,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     page: Option<Page>,
     reader: Option<(usize, u64)>,
     next_token: u64,
+    keyboard_owner: Option<KeyboardOwner>,
+    held_escape: Option<HeldEscape>,
     #[cfg(target_os = "linux")]
     pub(crate) notebook: crate::notebook::Panel,
 }
 
 impl Panel {
+    pub(crate) fn owns_keyboard(&self) -> bool {
+        self.keyboard_owner.is_some()
+    }
+
+    pub(crate) fn release_keyboard(&mut self) -> bool {
+        // Keep consuming a captured key until release, even if focus moves.
+        if let Some(held) = &mut self.held_escape {
+            held.dismiss_on_release = false;
+        }
+        self.keyboard_owner.take().is_some()
+    }
+
+    fn route_escape(&mut self, event: &keyboard::Event, composing: bool) -> EscapeAction {
+        use keyboard::{key::Named, Event, Key};
+        match event {
+            Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                physical_key,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                if self
+                    .held_escape
+                    .as_ref()
+                    .is_some_and(|held| held.physical_key == *physical_key)
+                {
+                    // X11 can label the first repeat after native refocus as
+                    // a fresh press. Only an observed release retires it.
+                    return EscapeAction::Consume;
+                }
+                if *repeat {
+                    return if self.owns_keyboard() {
+                        EscapeAction::Consume
+                    } else {
+                        EscapeAction::Pass
+                    };
+                }
+                if self.owns_keyboard() && modifiers.is_empty() && !composing {
+                    self.held_escape = Some(HeldEscape {
+                        physical_key: *physical_key,
+                        dismiss_on_release: true,
+                    });
+                    EscapeAction::Consume
+                } else {
+                    EscapeAction::Pass
+                }
+            }
+            Event::KeyReleased {
+                physical_key,
+                ..
+            } if self
+                .held_escape
+                .as_ref()
+                .is_some_and(|held| held.physical_key == *physical_key) =>
+            {
+                let dismiss = self
+                    .held_escape
+                    .take()
+                    .is_some_and(|held| held.dismiss_on_release);
+                if dismiss && self.owns_keyboard() {
+                    EscapeAction::Close
+                } else {
+                    EscapeAction::Consume
+                }
+            }
+            _ => EscapeAction::Pass,
+        }
+    }
+
     pub(crate) fn is_visible_for(&self, active: Option<usize>) -> bool {
         #[cfg(target_os = "linux")]
         if self.notebook.visible_for(active) {
@@ -562,6 +653,7 @@ impl Panel {
 
     pub(crate) fn close(&mut self) {
         // The reading slot remains occupied until its blocking task returns.
+        self.release_keyboard();
         self.page = None;
         #[cfg(target_os = "linux")]
         self.notebook.close();
@@ -603,6 +695,53 @@ fn both_axes() -> scrollable::Direction {
 }
 
 impl Frost {
+    pub(crate) fn sync_file_preview_keyboard_owner(&mut self) {
+        let Some(owner) = &self.file_preview.keyboard_owner else {
+            return;
+        };
+        let current = self.focused
+            && self.owner_window == Some(owner.window)
+            && self.terminal_input_unblocked()
+            && !self.overlay_owns_escape()
+            && self.reference_inspector_visible()
+            && self.reference_inspector_tab == InspectorTab::Files
+            && self.file_preview.page.as_ref().is_some_and(|page| {
+                page.view_token == owner.view_token
+                    && page.target.is_current(&self.sidebar)
+                    && self.sessions.get(self.active).is_some_and(|session| {
+                        session.id == page.session
+                            && !session.transcript_read_only()
+                            && session.view_attachment.matches(&owner.attachment)
+                    })
+            });
+        if !current {
+            self.file_preview.release_keyboard();
+        }
+    }
+
+    pub(crate) fn route_file_preview_escape(
+        &mut self,
+        event: &keyboard::Event,
+    ) -> Option<Task<Message>> {
+        let composing = self.file_preview.owns_keyboard()
+            && self.native_enter_ownership.lock().ime_composing();
+        match self.file_preview.route_escape(event, composing) {
+            EscapeAction::Pass => None,
+            EscapeAction::Consume => Some(Task::none()),
+            EscapeAction::Close => Some(self.close_file_preview_from_input()),
+        }
+    }
+
+    fn close_file_preview_from_input(&mut self) -> Task<Message> {
+        let return_focus = self.file_preview.owns_keyboard();
+        self.file_preview.close();
+        if return_focus {
+            Self::focus_terminal_input_widget()
+        } else {
+            Task::none()
+        }
+    }
+
     pub(crate) fn begin_file_preview(&mut self, session_id: usize, path: &str) -> Task<Message> {
         let Some(session) = self
             .sessions
@@ -669,6 +808,7 @@ impl Frost {
                 return Task::none();
             }
         };
+        self.file_preview.release_keyboard();
         self.file_preview.page = None;
         self.show_file_inspector();
         let path = path.to_owned();
@@ -700,6 +840,7 @@ impl Frost {
         };
         #[cfg(target_os = "linux")]
         self.file_preview.notebook.close();
+        self.file_preview.release_keyboard();
         self.file_preview.next_token = token;
         self.file_preview.page = Some(Page {
             session: session_id,
@@ -726,7 +867,23 @@ impl Frost {
         });
         self.show_file_inspector();
         if confirm {
-            Task::none()
+            self.file_preview.keyboard_owner = self
+                .owner_window
+                .zip(self.sessions.get(self.active).and_then(|session| {
+                    session.view_attachment.input_ticket()
+                }))
+                .map(|(window, attachment)| KeyboardOwner {
+                    window,
+                    attachment,
+                    view_token: token,
+                });
+            self.sync_file_preview_keyboard_owner();
+            if self.file_preview.owns_keyboard() {
+                // The approval has no text field. Clear any earlier chrome focus.
+                Self::focus_terminal_input_widget()
+            } else {
+                Task::none()
+            }
         } else {
             self.start_file_preview_read()
         }
@@ -817,8 +974,9 @@ impl Frost {
                             == page.target.base.to_str()
                 });
                 if !still_local {
-                    page.notice =
-                        Some("Terminal context changed. Ctrl-click the file again.".into());
+                    page.notice = Some(
+                        "Terminal context changed. Click the file reference again.".into(),
+                    );
                     return Task::none();
                 }
                 return self.start_file_preview_read();
@@ -826,7 +984,7 @@ impl Frost {
             Action::Reload if matches!(page.phase, Phase::Ready(_) | Phase::Failed(_)) => {
                 return self.start_file_preview_read();
             }
-            Action::Close => self.file_preview.close(),
+            Action::Close => return self.close_file_preview_from_input(),
             Action::CopyPath => {
                 if let Phase::Ready(preview) = &page.phase {
                     return iced::clipboard::write(display_path(&preview.path));
@@ -1274,6 +1432,60 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    fn escape_events(physical_key: keyboard::key::Physical, repeat: bool) -> (keyboard::Event, keyboard::Event) {
+        use keyboard::{key::Named, Event, Key, Location, Modifiers};
+        let key = Key::Named(Named::Escape);
+        (
+            Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key.clone(),
+                physical_key,
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+                text: None,
+                repeat,
+            },
+            Event::KeyReleased {
+                key: key.clone(),
+                modified_key: key,
+                physical_key,
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+            },
+        )
+    }
+
+    #[test]
+    fn preview_escape_closes_only_on_its_own_release() {
+        use keyboard::key::{Code, Physical};
+        let mut panel = Panel {
+            keyboard_owner: Some(KeyboardOwner {
+                window: iced::window::Id::unique(),
+                attachment: crate::terminal_attachment::TerminalViewAttachment::new(1).ticket(),
+                view_token: 1,
+            }),
+            ..Panel::default()
+        };
+        let (press, release) = escape_events(Physical::Code(Code::Escape), false);
+        let (repeat, _) = escape_events(Physical::Code(Code::Escape), true);
+        let (_, other_release) = escape_events(Physical::Code(Code::KeyA), false);
+        assert_eq!(panel.route_escape(&press, true), EscapeAction::Pass);
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Pass);
+        assert_eq!(panel.route_escape(&repeat, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Pass);
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&repeat, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&other_release, false), EscapeAction::Pass);
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Close);
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
+        assert!(panel.release_keyboard());
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&repeat, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Pass);
+    }
+
     #[test]
     fn request_identity_rejects_stale_closed_and_foreign_session_results() {
         assert!(accepts_request(Some((1, 2)), (1, 2), Some(1)));
