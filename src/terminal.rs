@@ -3406,6 +3406,7 @@ impl TerminalState {
                 }
                 links.push(crate::link::Link {
                     group: None,
+                    location: None,
                     line,
                     col_start,
                     col_end: col,
@@ -13024,6 +13025,7 @@ mod tests {
             osc8_spans(&mut terminal),
             [crate::link::Link {
                 group: None,
+                location: None,
                 line: 0,
                 col_start: 0,
                 col_end: 5,

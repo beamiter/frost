@@ -6,6 +6,7 @@ use iced::widget::{
     text_input, Space,
 };
 use iced::{keyboard, Element, Length, Task};
+use jterm_core::link::SourceLocation;
 use jterm_protocol::terminal::Attachment;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -181,6 +182,7 @@ struct ReadTarget {
     base: PathBuf,
     relative: PathBuf,
     fallback: Option<(PathBuf, usize, Option<usize>)>,
+    location: Option<SourceLocation>,
     remote: Option<RemoteRead>,
 }
 
@@ -192,17 +194,22 @@ struct RemoteRead {
 }
 
 impl ReadTarget {
-    fn reference(path: &str, cwd: &Path) -> Result<Self, String> {
+    fn reference(path: &str, cwd: &Path, location: Option<SourceLocation>) -> Result<Self, String> {
         let relative = relative_path(path, cwd)?;
-        let fallback = source_location(path).and_then(|(path, line, column)| {
-            relative_path(path, cwd)
-                .ok()
-                .map(|path| (path, line, column))
-        });
+        let fallback = if location.is_none() {
+            source_location(path).and_then(|(path, line, column)| {
+                relative_path(path, cwd)
+                    .ok()
+                    .map(|path| (path, line, column))
+            })
+        } else {
+            None
+        };
         Ok(Self {
             base: cwd.into(),
             relative,
             fallback,
+            location,
             remote: None,
         })
     }
@@ -222,6 +229,7 @@ impl ReadTarget {
             base: PathBuf::from("/"),
             relative: relative.to_path_buf(),
             fallback: None,
+            location: None,
             remote: None,
         })
     }
@@ -237,6 +245,7 @@ impl ReadTarget {
             base,
             mut relative,
             fallback,
+            location,
             remote,
         } = self;
         if let Some(remote) = remote {
@@ -246,7 +255,7 @@ impl ReadTarget {
                 .map_err(|error| error.to_string())?;
             return decode_preview(bytes, path, None, image);
         }
-        let mut location = None;
+        let mut location = location.map(|location| (location.line, location.column));
         let file = match open_regular(&base, &relative) {
             Ok(file) => file,
             Err(original) => {
@@ -286,7 +295,7 @@ pub(crate) fn read_tree_notebook(path: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 pub(crate) fn load(path: &str, cwd: &Path) -> Result<Preview, String> {
-    ReadTarget::reference(path, cwd)?.load()
+    ReadTarget::reference(path, cwd, None)?.load()
 }
 
 fn preview_format(path: &Path) -> (bool, u64, &'static str) {
@@ -742,7 +751,12 @@ impl Frost {
         }
     }
 
-    pub(crate) fn begin_file_preview(&mut self, session_id: usize, path: &str) -> Task<Message> {
+    pub(crate) fn begin_file_preview(
+        &mut self,
+        session_id: usize,
+        path: &str,
+        location: Option<SourceLocation>,
+    ) -> Task<Message> {
         let Some(session) = self
             .sessions
             .get(self.active)
@@ -769,7 +783,7 @@ impl Frost {
         };
         self.present_file_preview(
             session_id,
-            ReadTarget::reference(path, Path::new(&cwd)),
+            ReadTarget::reference(path, Path::new(&cwd), location),
             true,
         )
     }
@@ -1145,7 +1159,9 @@ impl Frost {
                 text(display_path(&exact)).font(iced::Font::MONOSPACE),
             ]
             .spacing(8);
-            if let Some((file, line, column)) = &page.target.fallback {
+            if let Some(location) = page.target.location {
+                disclosure = disclosure.push(text(location_label(location.line, location.column)));
+            } else if let Some((file, line, column)) = &page.target.fallback {
                 disclosure = disclosure.push(text(format!(
                     "If this filename is missing, read {} ({})",
                     display_path(&page.target.base.join(file)),
@@ -1596,6 +1612,20 @@ mod tests {
         std::fs::write(f.0.join("app.tsx:2:99"), "literal filename").unwrap();
         let exact = load("app.tsx:2:99", &f.0).unwrap();
         assert!(exact.location.is_none());
+        let location = Some(SourceLocation {
+            line: 2,
+            column: Some(99),
+        });
+        let outside = ReadTarget::reference("app.tsx", &f.0, location)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(outside.path, f.0.join("app.tsx"));
+        assert_eq!(outside.location, Some((2, Some(99))));
+        assert!(ReadTarget::reference("app.tsx:5", &f.0, location)
+            .unwrap()
+            .load()
+            .is_err());
         assert!(ReadTarget::tree_file(&f.0.join("app.tsx:5"))
             .unwrap()
             .load()

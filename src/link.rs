@@ -89,6 +89,7 @@ pub enum LinkType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub(crate) group: Option<(usize, usize)>,
+    pub(crate) location: Option<jterm_core::link::SourceLocation>,
     /// 链接所在行
     pub line: usize,
     /// 列起始位置
@@ -107,6 +108,7 @@ impl Link {
             other.group == Some(group)
                 && self.link_type == other.link_type
                 && self.text == other.text
+                && self.location == other.location
         } else {
             self == other
         }
@@ -236,6 +238,7 @@ impl LinkDetector {
                 }
                 links.push(Link {
                     group: None,
+                    location: None,
                     line: line_idx,
                     col_start,
                     col_end,
@@ -280,6 +283,7 @@ impl LinkDetector {
                 {
                     links.push(Link {
                         group: None,
+                        location: None,
                         line: line_idx,
                         col_start,
                         col_end,
@@ -325,6 +329,7 @@ impl LinkDetector {
                 {
                     links.push(Link {
                         group: None,
+                        location: None,
                         line: line_idx,
                         col_start,
                         col_end,
@@ -444,14 +449,24 @@ impl LinkDetector {
             .map(|(text, fills)| (text.as_str(), *fills))
             .collect();
         let quoted_rows: Vec<_> = rows.iter().map(|(text, _)| *text).collect();
-        let quoted = jterm_core::link::detect_quoted_file_references(&quoted_rows)
-            .into_iter()
-            .map(|reference| crate::delimited_reference::Reference {
-                target: reference.target,
-                web: reference.web,
-                ambiguous: reference.blocked,
-                spans: reference.spans,
-            });
+        let quoted =
+            jterm_core::link::detect_quoted_file_references_with_wrapping(&quoted_rows, soft_wraps)
+                .into_iter()
+                .map(|reference| {
+                    let first = reference.spans[0].0;
+                    let last = reference.spans.last().unwrap().0;
+                    // Reserve the whole quoted region across an ambiguous early
+                    // wide wrap, so a shorter path inside it cannot activate.
+                    let ambiguous = reference.blocked
+                        || (first..last).any(|row| !safe_wraps.get(row).copied().unwrap_or(false));
+                    crate::delimited_reference::Reference {
+                        target: reference.target,
+                        location: reference.location,
+                        web: reference.web,
+                        ambiguous,
+                        spans: reference.spans,
+                    }
+                });
         let mut links = Vec::new();
         let mut blocked = Vec::new();
         for reference in quoted.chain(crate::delimited_reference::detect(&rows, &safe_wraps)) {
@@ -475,6 +490,7 @@ impl LinkDetector {
                 };
                 output.push(Link {
                     group,
+                    location: reference.location,
                     line,
                     col_start: cells[start].1,
                     col_end: cells[end - 1].2,
@@ -543,6 +559,7 @@ impl LinkDetector {
                     if from < to {
                         all_links.push(Link {
                             group,
+                            location: link.location,
                             line,
                             col_start: columns[from].0,
                             col_end: columns[to - 1].1,
@@ -851,6 +868,7 @@ mod tests {
         let (cells, wraps) = parsed_link_cells("界 192.0.2.1.", 80);
         let expected = vec![Link {
             group: None,
+            location: None,
             line: 0,
             col_start: 3,
             col_end: 12,
@@ -869,6 +887,7 @@ mod tests {
             vec![
                 Link {
                     group: Some((0, 3)),
+                    location: None,
                     line: 0,
                     col_start: 3,
                     col_end: 8,
@@ -877,6 +896,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 3)),
+                    location: None,
                     line: 1,
                     col_start: 0,
                     col_end: 4,
@@ -942,6 +962,7 @@ mod tests {
             assert!(cells[0].iter().any(|cell| cell.flags.wide_continuation()));
             let expected = vec![Link {
                 group: None,
+                location: None,
                 line: 0,
                 col_start: start,
                 col_end: end,
@@ -1048,6 +1069,8 @@ mod tests {
         for input in [
             "(reports/a-界.md)",
             "(reports/a- 界.md)",
+            "\"reports/a-界.md\"",
+            "\"reports/a- 界.md\"",
             "(https://x.test/界/path)",
         ] {
             let width = if input.contains("https") { 17 } else { 12 };
@@ -1163,6 +1186,7 @@ mod tests {
             vec![
                 Link {
                     group: Some((0, 0)),
+                    location: None,
                     line: 0,
                     col_start: 0,
                     col_end: 22,
@@ -1171,6 +1195,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 0)),
+                    location: None,
                     line: 1,
                     col_start: 0,
                     col_end: 1,
@@ -1234,6 +1259,7 @@ mod tests {
             links,
             vec![Link {
                 group: None,
+                location: None,
                 line: 7,
                 col_start: 2,
                 col_end: 2 + target.chars().count(),
@@ -1266,6 +1292,7 @@ mod tests {
             vec![
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 0,
                     col_start: 2,
                     col_end: 10,
@@ -1274,6 +1301,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 1,
                     col_start: 0,
                     col_end: 12,
@@ -1282,6 +1310,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 2,
                     col_start: 0,
                     col_end: 7,
@@ -1290,6 +1319,7 @@ mod tests {
                 },
                 Link {
                     group: None,
+                    location: None,
                     line: 3,
                     col_start: 0,
                     col_end: 9,

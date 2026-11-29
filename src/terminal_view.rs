@@ -7454,6 +7454,7 @@ mod mode_gesture_tests {
                 fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
             let links = [crate::link::Link {
                 group: Some((row.saturating_sub(1), 20)),
+                location: None,
                 line: row,
                 col_start: 0,
                 col_end: col + 1,
@@ -7494,6 +7495,7 @@ mod mode_gesture_tests {
             fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
         let target = |kind, text: &str| crate::link::Link {
             group: None,
+            location: None,
             line: row,
             col_start: 0,
             col_end: col + 1,

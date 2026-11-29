@@ -7,6 +7,7 @@ const MAX_BYTES: usize = 4096;
 
 pub(crate) struct Reference {
     pub target: String,
+    pub location: Option<jterm_core::link::SourceLocation>,
     pub web: bool,
     pub ambiguous: bool,
     pub spans: Vec<(usize, Range<usize>)>,
@@ -87,6 +88,7 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
         if ambiguous {
             references.push(Reference {
                 target,
+                location: None,
                 web: raw_web,
                 ambiguous,
                 spans,
@@ -101,6 +103,7 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
         }
         references.push(Reference {
             target,
+            location: None,
             web: raw_web,
             ambiguous: false,
             spans,

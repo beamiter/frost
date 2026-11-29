@@ -15614,7 +15614,7 @@ impl Frost {
             self.terminal_mouse_gestures[button.slot()] = None;
             if let Some(link) = current_link {
                 if link.link_type == link::LinkType::FilePath {
-                    return self.begin_file_preview(source_session_id, &link.text);
+                    return self.begin_file_preview(source_session_id, &link.text, link.location);
                 }
                 let cwd = self
                     .session_index_by_id(source_session_id)
