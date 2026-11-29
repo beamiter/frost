@@ -1156,9 +1156,10 @@ the profile be selected again for a retry.
 ### Local file preview
 
 In **Files**, right-click a single local file and choose **Preview file**.
-Ctrl-click a supported path in terminal output to review the exact local path
-and any source-location fallback before choosing **Read local file**. Terminal
-references stay within the originating local terminal's working directory.
+Click a supported path in local terminal output to review the exact path and
+any source-location fallback before choosing **Read local file**. Ctrl-click
+also works on file references and opens web links. Terminal references stay
+within the originating local terminal's working directory.
 
 **Go to line** reveals and highlights a one-based source line. The toolbar
 offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. **Find**

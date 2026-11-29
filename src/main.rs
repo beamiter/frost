@@ -6751,6 +6751,13 @@ impl Session {
         user_input_blocked(self.hold_after_exit)
     }
 
+    fn allows_plain_file_preview(&self) -> bool {
+        !self.managed_remote
+            && !self.transcript_read_only()
+            && !self.terminal.is_alt_buffer_active()
+            && !self.terminal.application_owns_pointer()
+    }
+
     /// Current PTY ownership admits every ordinary close path. Process names
     /// are display metadata and cannot decide whether a command is idle.
     fn close_blocker(&self) -> Option<&'static str> {
@@ -15551,7 +15558,7 @@ impl Frost {
             self.block_menu = None;
         }
 
-        // The widget has resolved this Ctrl-click at release. Check the
+        // The widget has resolved this click at release. Check the
         // current pane and its exact link revision before opening the target.
         if let MouseInput::Press {
             col,
@@ -15559,6 +15566,7 @@ impl Frost {
             button,
             ctrl,
             shift,
+            alt,
             count,
             link_eligible,
             link: true,
@@ -15566,26 +15574,30 @@ impl Frost {
             ..
         } = input
         {
-            let revision_matches = self
+            let current_link = self
                 .session_index_by_id(source_session_id)
                 .and_then(|source| self.sessions.get(source))
-                .is_some_and(|session| {
+                .filter(|session| {
                     link_projection_matches(link_revision, session.projection.view_revision())
-                });
-            let current_link = revision_matches
-                .then(|| {
-                    terminal_view::ctrl_link_eligible(button, count, ctrl, shift, link_eligible)
-                        .then(|| {
-                            self.links
-                                .iter()
-                                .find(|link| {
-                                    link.line == row && col >= link.col_start && col < link.col_end
-                                })
-                                .cloned()
-                        })
-                        .flatten()
                 })
-                .flatten();
+                .and_then(|session| {
+                    let ctrl_link =
+                        terminal_view::ctrl_link_eligible(button, count, ctrl, shift, link_eligible);
+                    let plain_file = !self.modifiers.logo()
+                        && session.allows_plain_file_preview()
+                        && terminal_view::plain_file_link_eligible(
+                            button, count, ctrl, shift, alt, link_eligible,
+                        );
+                    self.links
+                        .iter()
+                        .find(|link| {
+                            link.line == row && col >= link.col_start && col < link.col_end
+                        })
+                        .filter(|link| {
+                            ctrl_link || (plain_file && link.link_type == link::LinkType::FilePath)
+                        })
+                        .cloned()
+                });
             self.click_tracker.cancel();
             self.terminal_mouse_gestures[button.slot()] = None;
             if let Some(link) = current_link {
@@ -28777,6 +28789,7 @@ impl Frost {
         .block_markers(block_markers)
         .block_bookmark_markers(block_bookmark_markers)
         .links(links, sess.projection.view_revision())
+        .local_file_click(!self.modifiers.logo() && sess.allows_plain_file_preview())
         .dynamic_palette(sess.terminal.palette_overrides())
         .dynamic_defaults(
             sess.terminal.foreground_override(),
