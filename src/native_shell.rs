@@ -2647,29 +2647,23 @@ impl Frost {
         let cli_owns_input = self.sessions.get(self.active).is_some_and(|session| {
             session.terminal.is_alt_buffer_active() || self.agent_sessions.owns_terminal(session.id)
         });
-        let center_content: Element<'_, Message> = if self.ai_chats.is_open
-            || self.agent_sessions.workspace_task.is_some()
-            || cli_owns_input
-        {
-            column![
-                self.font_zoom_region(font_zoom::Group::Chrome, self.reference_header()),
-                pane
-            ]
-            .height(Length::Fill)
-            .into()
-        } else {
-            stack![
-                column![
-                    self.font_zoom_region(font_zoom::Group::Chrome, self.reference_header()),
-                    pane,
-                    tools
-                ]
-                .height(Length::Fill),
-                glow
-            ]
-            .height(Length::Fill)
-            .into()
-        };
+        let show_tools = !self.ai_chats.is_open
+            && self.agent_sessions.workspace_task.is_none()
+            && !cli_owns_input;
+        let mut center_content = column![
+            self.font_zoom_region(font_zoom::Group::Chrome, self.reference_header()),
+            pane
+        ]
+        .height(Length::Fill);
+        if show_tools {
+            center_content = center_content.push(tools);
+        }
+        // Leaving an alternate-screen pane can reveal the toolbar during a
+        // focus click. Keep the pane's widget tree alive through button-up.
+        let center_content = crate::widget_identity_scope::transient_overlay(
+            center_content.into(),
+            show_tools.then(|| glow.into()),
+        );
         let center = container(center_content)
             .width(Length::Fill)
             .height(Length::Fill)
