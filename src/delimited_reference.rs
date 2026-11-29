@@ -93,7 +93,10 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
             });
             continue;
         }
-        if !multiline && (raw_web || !target.contains(char::is_whitespace)) {
+        if !multiline
+            && (raw_web
+                || (!target.contains(char::is_whitespace) && !target.contains(['"', '\'', '`'])))
+        {
             continue;
         }
         references.push(Reference {

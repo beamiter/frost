@@ -395,7 +395,10 @@ impl LinkDetector {
         let rows: Vec<_> = rows.collect();
         if !rows
             .iter()
-            .any(|row| row.iter().any(|cell| cell.character == '('))
+            .any(|row| {
+                row.iter()
+                    .any(|cell| matches!(cell.character, '(' | '"' | '\'' | '`' | '「' | '“'))
+            })
         {
             return (Vec::new(), Vec::new());
         }
@@ -440,9 +443,18 @@ impl LinkDetector {
             .iter()
             .map(|(text, fills)| (text.as_str(), *fills))
             .collect();
+        let quoted_rows: Vec<_> = rows.iter().map(|(text, _)| *text).collect();
+        let quoted = jterm_core::link::detect_quoted_file_references(&quoted_rows)
+            .into_iter()
+            .map(|reference| crate::delimited_reference::Reference {
+                target: reference.target,
+                web: reference.web,
+                ambiguous: reference.blocked,
+                spans: reference.spans,
+            });
         let mut links = Vec::new();
         let mut blocked = Vec::new();
-        for reference in crate::delimited_reference::detect(&rows, &safe_wraps) {
+        for reference in quoted.chain(crate::delimited_reference::detect(&rows, &safe_wraps)) {
             let link_type = if reference.web {
                 LinkType::Url
             } else {
@@ -983,6 +995,22 @@ mod tests {
             .detect_links_in_visible_cells_with_wrapping(&hard_cells, &hard_wraps)
             .is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quoted_targets_replace_partial_file_links_in_terminal_cells() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (text, expected) in [
+            ("`./docs/中 文.md:3:2`", Some("./docs/中 文.md:3:2")),
+            ("打开「编号 记录.md:3:4」预览", Some("编号 记录.md:3:4")),
+            ("(/tmp/O'Brien.rs:2:3)", Some("/tmp/O'Brien.rs:2:3")),
+            ("\"./docs/one\\ two.md\"", None),
+        ] {
+            let (cells, wraps) = parsed_link_cells(text, 80);
+            let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+            let targets: Vec<_> = links.iter().map(|link| link.text.as_str()).collect();
+            assert_eq!(targets, expected.into_iter().collect::<Vec<_>>(), "{text}");
+        }
     }
 
     #[test]
