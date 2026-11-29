@@ -464,7 +464,13 @@ mod unix_pty {
                     (shell_cstr.clone(), argv)
                 };
 
-            let env_cstrings = jterm_core::child_env::envp(&child_env_options(), extra_env)
+            // Codex checks TERM_PROGRAM to select the Kitty graphics protocol.
+            // Keep the xterm-256color terminfo entry for terminal capabilities.
+            let child_overrides: Vec<_> = [("TERM_PROGRAM", "frost-kitty")]
+                .into_iter()
+                .chain(extra_env.iter().copied())
+                .collect();
+            let env_cstrings = jterm_core::child_env::envp(&child_env_options(), &child_overrides)
                 .map(crate::agent_cli::environment)
                 .map_err(|error| anyhow!("Failed to build the child environment: {error}"))?;
             let cwd_cstr = cwd.map(CString::new).transpose().map_err(|error| {
@@ -1286,7 +1292,8 @@ mod tests {
         let argv = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "printf 'argv0=%s arg=%s' \"$0\" \"$1\"".to_string(),
+            "printf 'argv0=%s term=%s program=%s arg=%s' \"$0\" \"$TERM\" \"$TERM_PROGRAM\" \"$1\""
+                .to_string(),
             "jterm-command-label".to_string(),
             "payload".to_string(),
         ];
@@ -1316,6 +1323,7 @@ mod tests {
             seen.contains("arg=payload"),
             "remaining arguments must reach the child: {seen:?}"
         );
+        assert!(seen.contains("term=xterm-256color program=frost-kitty"));
     }
 
     #[cfg(unix)]
