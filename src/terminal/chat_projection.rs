@@ -55,7 +55,7 @@ impl TerminalState {
         }
         if let ZoneState::OutputStarted(_, _, output_start) = self.current_zone_state {
             self.chat_native_takeover = self.is_mouse_enabled()
-                || !self.kitty_graphics.get_placements().is_empty()
+                || self.has_active_kitty_placements()
                 || self.scrollback.len() + self.vt.screen.cursor_row
                     < output_start.saturating_sub(self.pending_zone_row_trim);
         }
@@ -91,7 +91,7 @@ impl TerminalState {
         // surfaces and cursor-addressed rewrites must not inherit Chat chrome.
         if self.chat_native_takeover
             || self.is_mouse_enabled()
-            || !self.kitty_graphics.get_placements().is_empty()
+            || self.has_active_kitty_placements()
         {
             return None;
         }

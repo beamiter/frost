@@ -18,6 +18,7 @@ impl jterm_engine::native_alternate::NativeAlternateHost for TerminalState {
                 self.provisional_alt_snapshot = None;
             }
             Hook::OwnershipChanged { entering } => {
+                self.kitty_graphics.reset_transfers();
                 self.watch_batch.interrupted = true;
                 self.watch_batch.boundary = true;
                 self.projection_scroll_guard.revoke();
@@ -27,12 +28,16 @@ impl jterm_engine::native_alternate::NativeAlternateHost for TerminalState {
             }
             Hook::FinalizeAlternate => self.provisional_alt_snapshot = None,
             Hook::ClearSelection => self.clear_text_selection(),
-            Hook::ClearAlternate => self.clear_screen(),
+            Hook::ClearAlternate => {
+                self.kitty_graphics.clear_alternate();
+                self.clear_screen();
+            }
             Hook::Repaint { rows } => {
                 self.grid_version += rows.len() as u64 + 1;
                 self.row_versions.fill(self.grid_version);
             }
             Hook::EntryCleared { rows } => {
+                self.kitty_graphics.clear_alternate();
                 self.clear_text_selection();
                 self.inline_cli_screen_erased();
                 self.invalidate_live_output_provenance();

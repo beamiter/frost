@@ -24313,8 +24313,9 @@ impl Frost {
                 break;
             }
             let graphics = &session.terminal.kitty_graphics;
-            for (image_id, crop) in graphics.render_crops(&mut remaining) {
-                if let Some(image) = graphics.get_image(image_id) {
+            let alternate_rows = session.terminal.kitty_alternate_rows();
+            for (image_id, crop) in graphics.render_crops(&mut remaining, alternate_rows) {
+                if let Some(image) = graphics.get_image_on(image_id, alternate_rows.is_some()) {
                     live.insert((session.id, image_id, crop), image);
                 }
             }
@@ -24342,10 +24343,11 @@ impl Frost {
     /// cached handles. Placements are already z-sorted by the graphics state.
     fn kitty_images(&self, sess: &Session) -> Vec<KittyRender> {
         let kg = &sess.terminal.kitty_graphics;
-        kg.get_placements()
-            .iter()
+        let alternate = sess.terminal.is_alt_buffer_active();
+        kg.placements_on(alternate)
             .filter_map(|p| {
-                let img = kg.get_image(p.image_id)?;
+                let buffer_row = sess.terminal.kitty_placement_row(p)?;
+                let img = kg.get_image_on(p.image_id, alternate)?;
                 let crop = kitty_graphics::placement_crop(img, p)?;
                 let (handle, _) = self.kitty_handles.get(&(sess.id, p.image_id, crop))?;
                 // `row` records the protocol-time screen coordinate; retained
@@ -24355,7 +24357,7 @@ impl Frost {
                 let anchor = projected_kitty_anchor(
                     &sess.terminal,
                     &sess.projection,
-                    p.buffer_row,
+                    buffer_row,
                     p.col as usize,
                     (p.cols as usize).max(1),
                     rows,
@@ -27848,7 +27850,7 @@ impl Frost {
                 !session.terminal.has_text_selection()
                     && !session.terminal.is_mouse_enabled()
                     && session.terminal.preedit_text.is_empty()
-                    && session.terminal.kitty_graphics.get_placements().is_empty(),
+                    && !session.terminal.has_active_kitty_placements(),
                 || session.terminal.live_activity_facts().knowledge(),
             )
         })
@@ -28441,7 +28443,7 @@ impl Frost {
             selected: session.terminal.has_text_selection(),
             mouse_reporting: session.terminal.is_mouse_enabled(),
             preedit: !session.terminal.preedit_text.is_empty(),
-            images: !session.terminal.kitty_graphics.get_placements().is_empty(),
+            images: session.terminal.has_active_kitty_placements(),
         };
         if !guards.allows() {
             return None;

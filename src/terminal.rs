@@ -76,7 +76,9 @@ pub use jterm_engine::{
     UnderlineStyle,
 };
 
-use crate::kitty_graphics::{KittyGraphicsState, KittyImage, KittyPlacement};
+use crate::kitty_graphics::{
+    alternate_anchor_row, KittyGraphicsState, KittyImage, KittyPlacement, PlacementPosition,
+};
 use base64::Engine;
 use jterm_core::click_cursor;
 use smallvec::SmallVec;
@@ -5598,8 +5600,7 @@ impl TerminalState {
         // second Clear Blocks cannot destroy the snapshot (anvil's rule).
         let stashed_placements: Vec<KittyPlacement> = self
             .kitty_graphics
-            .get_placements()
-            .iter()
+            .placements_on(false)
             .filter(|placement| live_start.is_none_or(|start| placement.buffer_row < start))
             .cloned()
             .collect();
@@ -6761,8 +6762,12 @@ impl TerminalState {
         if self.vt.screen.use_alt_buffer && !allow_alt_buffer {
             return;
         }
+        let old_history = self.scrollback.len();
         let mut trimmed = 0;
         let retained = self.scrollback.retain_latest(line, self.max_scrollback, |_| trimmed += 1);
+        if retained && self.vt.screen.use_alt_buffer {
+            self.kitty_graphics.on_alternate_history_appended(old_history);
+        }
         self.on_scrollback_rows_trimmed(trimmed);
         self.scrollback_pushes = self.scrollback_pushes.wrapping_add(1);
         self.bump_history_revision();
@@ -6880,12 +6885,18 @@ impl TerminalState {
     /// that address a command with `i=` (kitten icat) no longer wait for a
     /// timeout.
     fn handle_kitty_graphics_apc(&mut self, payload: &[u8]) {
-        let cursor_col = self.vt.screen.cursor_col as u32;
-        let cursor_row = self.vt.screen.cursor_row as u32;
-        let buffer_row = self.scrollback.len().saturating_add(self.vt.screen.cursor_row);
+        let screen = &self.vt.screen;
+        let position = PlacementPosition {
+            col: screen.cursor_col as u32,
+            row: screen.cursor_row as u32,
+            buffer_row: self.scrollback.len().saturating_add(screen.cursor_row),
+            alternate_rows: screen.use_alt_buffer.then(|| {
+                screen.grid.row_ids().get(screen.cursor_row..).unwrap_or_default()
+            }),
+        };
         if let Err(_error) = self
             .kitty_graphics
-            .parse_graphics_payload_at_buffer_row(payload, cursor_col, cursor_row, buffer_row)
+            .parse_graphics_payload_at_position(payload, position)
         {
             crate::debug_log!("[APC] Kitty graphics error: {}", _error);
         }
@@ -7241,6 +7252,31 @@ impl TerminalState {
                 .raw_row_id(absolute_row - self.scrollback.len())
                 .filter(|row| row.is_tracked())
         }
+    }
+
+    pub fn kitty_placement_row(&self, placement: &KittyPlacement) -> Option<usize> {
+        let screen = &self.vt.screen;
+        if !placement.is_on_screen(screen.use_alt_buffer) {
+            return None;
+        }
+        match placement.alternate_rows() {
+            Some(anchor) => self
+                .scrollback
+                .len()
+                .checked_add(alternate_anchor_row(screen.grid.row_ids(), anchor)?),
+            None => Some(placement.buffer_row),
+        }
+    }
+
+    pub fn has_active_kitty_placements(&self) -> bool {
+        self.kitty_graphics
+            .placements_on(self.vt.screen.use_alt_buffer)
+            .any(|placement| self.kitty_placement_row(placement).is_some())
+    }
+
+    pub fn kitty_alternate_rows(&self) -> Option<&[RawRowId]> {
+        let screen = &self.vt.screen;
+        screen.use_alt_buffer.then(|| screen.grid.row_ids())
     }
 
     /// Stable identity of one currently retained absolute buffer cell.
@@ -7890,7 +7926,7 @@ impl TerminalState {
     fn native_chrome_tail_rows(&self, policy: &ProjectionPolicy) -> usize {
         // Kitty placements are independent of cell contents. Until their exact
         // footprint is proven clear, retain the entire live grid conservatively.
-        if policy.chat || !policy.native_chrome || !self.kitty_graphics.get_placements().is_empty()
+        if policy.chat || !policy.native_chrome || self.has_active_kitty_placements()
         {
             return 0;
         }
@@ -11273,7 +11309,19 @@ impl TerminalState {
             for row_id in row_ids { self.invalidate_finished_output_span(row_id, 0, usize::MAX); }
         }
         if rows != self.vt.screen.grid.rows() || cols != self.vt.screen.grid.row_len() { self.retire_native_wheel(); }
-        let geometry = self.vt.screen.resize_frost_legacy(rows, cols);
+        let geometry = self
+            .vt
+            .screen
+            .resize_frost_legacy_with_alternate_cursor_gravity(rows, cols)
+            .geometry;
+        if geometry.old_rows != rows {
+            let alternate = if self.vt.screen.use_alt_buffer {
+                &self.vt.screen.grid
+            } else {
+                &self.vt.screen.alt_grid
+            };
+            self.kitty_graphics.retain_alternate_anchors(alternate.row_ids());
+        }
         for line in geometry.transferred {
             self.push_scrollback_compressed(line);
         }
@@ -17058,6 +17106,64 @@ mod tests {
         let placement = &terminal.kitty_graphics.get_placements()[0];
         assert_eq!((placement.col, placement.row), (3, 2));
         assert_eq!((placement.src_x, placement.src_y), (1, 1));
+    }
+
+    #[test]
+    fn kitty_alternate_resize_keeps_images_on_their_rows_and_screen() {
+        let mut terminal = TerminalState::new(12, 8);
+        terminal.process_input(b"\x1b[2;4H\x1b_Gf=32,s=1,v=1,a=T,i=41,p=7;AQIDBA==\x1b\\");
+        terminal.process_input(b"\x1b[?1049h\x1b[7;4H\x1b_Gf=32,s=1,v=1,a=T,i=41,p=7;BQYHCA==\x1b\\");
+        let row = terminal.vt.screen.grid.row_ids()[6];
+        let find = |terminal: &TerminalState, id, alternate| {
+            terminal.kitty_graphics.placements_on(alternate)
+                .find(|placement| placement.image_id == id)
+                .and_then(|placement| terminal.kitty_placement_row(placement))
+        };
+        assert_eq!(find(&terminal, 41, false), None);
+        assert_eq!(find(&terminal, 41, true), Some(6));
+        assert_eq!(terminal.kitty_graphics.get_image_on(41, true).unwrap().data, [5, 6, 7, 8]);
+
+        terminal.on_resize(12, 5);
+        assert_eq!(terminal.vt.screen.grid.row_ids()[4], row);
+        assert_eq!(find(&terminal, 41, true), Some(4));
+        terminal.process_input(b"\x1b[5;12HAB");
+        assert_eq!(find(&terminal, 41, true), Some(3));
+        let archived = terminal.vt.screen.archive_frost_legacy_row(0);
+        terminal.push_scrollback_compressed_with_options(archived, true);
+        assert_eq!(find(&terminal, 41, true), Some(4));
+        terminal.process_input(b"\x1b_Ga=d,d=I,i=41;\x1b\\\x1b[?1049l");
+        assert_eq!(find(&terminal, 41, false), Some(2));
+        assert_eq!(find(&terminal, 41, true), None);
+        assert_eq!(terminal.kitty_graphics.get_image(41).unwrap().data, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn kitty_alt_resize_keeps_the_first_chunk_anchor_only_if_its_rows_survive() {
+        for (first_row, expected_row) in [(1, None), (6, Some(3))] {
+            let mut terminal = TerminalState::new(12, 8);
+            let head = format!("\x1b[?1049h\x1b[{first_row};1H\x1b_Gf=32,s=1,v=1,a=T,i=43,m=1;AQID\x1b\\");
+            terminal.process_input(head.as_bytes());
+            terminal.process_input(b"\x1b[7;1H");
+            terminal.on_resize(12, 5);
+            terminal.process_input(b"\x1b_Gm=0;BA==\x1b\\");
+
+            assert_eq!(terminal.kitty_graphics.get_image_on(43, true).unwrap().data, [1, 2, 3, 4]);
+            let row = terminal.kitty_graphics.placements_on(true).next()
+                .and_then(|placement| terminal.kitty_placement_row(placement));
+            assert_eq!(row, expected_row);
+            terminal.on_resize(12, 8);
+            let row = terminal.kitty_graphics.placements_on(true).next()
+                .and_then(|placement| terminal.kitty_placement_row(placement));
+            assert_eq!(row, expected_row);
+        }
+
+        let mut terminal = TerminalState::new(12, 5);
+        terminal.process_input(b"\x1b[?1049h\x1b[5;1H\x1b_Gf=32,s=1,v=1,a=T,i=44,r=2;AQIDBA==\x1b\\");
+        terminal.on_resize(12, 8);
+        assert!(!terminal.has_active_kitty_placements());
+        assert!(terminal.kitty_graphics.get_image_on(44, true).is_some());
+        terminal.process_input(b"\x1b_Ga=p,i=44,r=2;\x1b\\");
+        assert!(terminal.has_active_kitty_placements());
     }
 
     #[test]

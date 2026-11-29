@@ -10,6 +10,7 @@
 
 use jterm_core::kitty_graphics as protocol;
 use jterm_core::kitty_graphics::{Action, Assembled, Assembler, Caps, Command, Format, Step};
+use jterm_engine::RawRowId;
 use std::collections::HashMap;
 
 /// 本终端使用的协议预算：屏幕型终端（一张图可能铺满整个窗口）。
@@ -59,7 +60,7 @@ pub struct KittyImage {
 ///
 /// 屏幕位置来自命令抵达时的光标格（`col`/`row`）——协议里 `x=`/`y=` **不是**
 /// 屏幕坐标，而是裁剪源图的像素偏移，见 `src_x`/`src_y`。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KittyPlacement {
     pub image_id: u32,
     pub placement_id: Option<u32>,
@@ -71,6 +72,9 @@ pub struct KittyPlacement {
     /// renderer still consumes `row`; block/history lifecycle operations use
     /// this stable coordinate to remove or rebase images with their text.
     pub buffer_row: usize,
+    // Alternate images follow the rows occupied at placement time. Primary
+    // images still use the retained history's absolute coordinate.
+    alternate_rows: Option<Box<[RawRowId]>>,
     /// 占用的单元格列数（`c=`）。
     pub cols: u32,
     /// 占用的单元格行数（`r=`）。
@@ -84,6 +88,45 @@ pub struct KittyPlacement {
     /// `h=`：源图裁剪高度；`None`（含 `h=0`）表示一直到下边缘。
     pub src_height: Option<u32>,
     pub z_index: i32,
+}
+
+impl KittyPlacement {
+    pub fn alternate_rows(&self) -> Option<&[RawRowId]> {
+        self.alternate_rows.as_deref()
+    }
+
+    pub fn is_on_screen(&self, alternate: bool) -> bool {
+        self.alternate_rows.is_some() == alternate
+    }
+}
+
+impl std::fmt::Debug for KittyPlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut record = f.debug_struct("KittyPlacement");
+        record
+            .field("image_id", &self.image_id)
+            .field("placement_id", &self.placement_id)
+            .field("col", &self.col)
+            .field("row", &self.row)
+            .field("buffer_row", &self.buffer_row)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("src_x", &self.src_x)
+            .field("src_y", &self.src_y)
+            .field("src_width", &self.src_width)
+            .field("src_height", &self.src_height)
+            .field("z_index", &self.z_index);
+        if let Some(rows) = &self.alternate_rows {
+            record.field("alternate_rows", rows);
+        }
+        record.finish()
+    }
+}
+
+pub(crate) fn alternate_anchor_row(grid: &[RawRowId], anchor: &[RawRowId]) -> Option<usize> {
+    let first = anchor.first().filter(|id| id.is_tracked())?;
+    let row = grid.iter().position(|id| id == first)?;
+    (anchor.iter().all(|id| id.is_tracked()) && grid[row..].starts_with(anchor)).then_some(row)
 }
 
 /// 源图裁剪矩形，已对图像尺寸做过夹取。
@@ -263,12 +306,12 @@ impl ResponseTarget {
 }
 
 /// `a=T` / `a=p` 带来的放置控制。核心不建模这些键，由本模块从控制对里读出。
-#[derive(Debug, Clone, Copy)]
 struct PlacementRequest {
     placement_id: Option<u32>,
     col: u32,
     row: u32,
     buffer_row: usize,
+    alternate_rows: Option<Box<[RawRowId]>>,
     cols: u32,
     rows: u32,
     src_x: u32,
@@ -278,21 +321,54 @@ struct PlacementRequest {
     z: i32,
 }
 
+#[cfg(test)]
+impl std::fmt::Debug for PlacementRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut record = f.debug_struct("PlacementRequest");
+        record
+            .field("placement_id", &self.placement_id)
+            .field("col", &self.col)
+            .field("row", &self.row)
+            .field("buffer_row", &self.buffer_row)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("src_x", &self.src_x)
+            .field("src_y", &self.src_y)
+            .field("src_width", &self.src_width)
+            .field("src_height", &self.src_height)
+            .field("z", &self.z);
+        if let Some(rows) = &self.alternate_rows {
+            record.field("alternate_rows", rows);
+        }
+        record.finish()
+    }
+}
+
+pub(crate) struct PlacementPosition<'a> {
+    pub col: u32,
+    pub row: u32,
+    pub buffer_row: usize,
+    /// The active alternate rows from the cursor through the grid's bottom.
+    pub alternate_rows: Option<&'a [RawRowId]>,
+}
+
 impl PlacementRequest {
     fn from_command(
         command: &Command<'_>,
-        cursor_col: u32,
-        cursor_row: u32,
-        buffer_row: usize,
+        position: &PlacementPosition<'_>,
     ) -> Result<Self, Failure> {
+        let rows = command.u32_value("r")?.unwrap_or(1).max(1);
         Ok(Self {
             placement_id: command.placement.filter(|id| *id != 0),
             // 屏幕位置来自光标，不是 x=/y=。
-            col: cursor_col,
-            row: cursor_row,
-            buffer_row,
+            col: position.col,
+            row: position.row,
+            buffer_row: position.buffer_row,
+            alternate_rows: position
+                .alternate_rows
+                .map(|ids| Box::from(ids.get(..rows as usize).unwrap_or_default())),
             cols: command.u32_value("c")?.unwrap_or(1).max(1),
-            rows: command.u32_value("r")?.unwrap_or(1).max(1),
+            rows,
             src_x: command.u32_value("x")?.unwrap_or(0),
             src_y: command.u32_value("y")?.unwrap_or(0),
             // w=0 / h=0 在协议里就是「到边缘为止」。
@@ -303,9 +379,13 @@ impl PlacementRequest {
     }
 }
 
+// Client image IDs are scoped to a screen, while both screens share the
+// terminal's image-cache and in-flight memory budgets.
+type ImageKey = (u32, bool);
+
 /// Kitty 图像协议状态管理
 pub struct KittyGraphicsState {
-    images: HashMap<u32, KittyImage>,
+    images: HashMap<ImageKey, KittyImage>,
     placements: Vec<KittyPlacement>,
     assembler: Assembler,
     /// 待发往 PTY 的协议应答。
@@ -319,7 +399,7 @@ pub struct KittyGraphicsState {
     total_decoded: u32,
     total_bytes_processed: u64,
     total_image_memory: u64,
-    access_order: std::collections::VecDeque<u32>,
+    access_order: std::collections::VecDeque<ImageKey>,
 }
 
 impl KittyGraphicsState {
@@ -348,17 +428,24 @@ impl KittyGraphicsState {
         while self.images.len() > MAX_KITTY_IMAGES
             || self.total_image_memory > MAX_KITTY_CACHE_MB * 1024 * 1024
         {
-            if let Some(oldest_id) = self.access_order.pop_front() {
-                if let Some(img) = self.images.remove(&oldest_id) {
-                    self.total_image_memory = self
-                        .total_image_memory
-                        .saturating_sub(img.data.len() as u64);
-                    self.placements.retain(|p| p.image_id != oldest_id);
-                }
+            if let Some((id, alternate)) = self.access_order.pop_front() {
+                self.remove_image(id, alternate);
+                self.placements
+                    .retain(|p| p.image_id != id || !p.is_on_screen(alternate));
             } else {
                 break;
             }
         }
+    }
+
+    fn remove_image(&mut self, id: u32, alternate: bool) {
+        let key = (id, alternate);
+        if let Some(image) = self.images.remove(&key) {
+            self.total_image_memory = self
+                .total_image_memory
+                .saturating_sub(image.data.len() as u64);
+        }
+        self.access_order.retain(|&entry| entry != key);
     }
 
     /// 处理一个 APC-G 负载（`ESC _` 与 `ESC \` 之间的字节），光标位于原点。
@@ -379,25 +466,26 @@ impl KittyGraphicsState {
         cursor_col: u32,
         cursor_row: u32,
     ) -> Result<(), String> {
-        self.parse_graphics_payload_at_buffer_row(
+        self.parse_graphics_payload_at_position(
             payload,
-            cursor_col,
-            cursor_row,
-            cursor_row as usize,
+            PlacementPosition {
+                col: cursor_col,
+                row: cursor_row,
+                buffer_row: cursor_row as usize,
+                alternate_rows: None,
+            },
         )
     }
 
     /// Terminal-owned entry point that records both the grid row needed by
     /// today's renderer and the absolute buffer row needed by block clearing,
     /// scrollback trimming and width normalization.
-    pub(crate) fn parse_graphics_payload_at_buffer_row(
+    pub(crate) fn parse_graphics_payload_at_position(
         &mut self,
         payload: &[u8],
-        cursor_col: u32,
-        cursor_row: u32,
-        buffer_row: usize,
+        position: PlacementPosition<'_>,
     ) -> Result<(), String> {
-        let result = match self.dispatch(payload, cursor_col, cursor_row, buffer_row) {
+        let result = match self.dispatch(payload, &position) {
             Ok(Reply::Silent) => Ok(()),
             Ok(Reply::Ok(target)) => {
                 self.answer(target, None);
@@ -421,22 +509,19 @@ impl KittyGraphicsState {
     fn dispatch(
         &mut self,
         payload: &[u8],
-        cursor_col: u32,
-        cursor_row: u32,
-        buffer_row: usize,
+        position: &PlacementPosition<'_>,
     ) -> Result<Reply, Failure> {
         if !protocol::is_graphics_payload(payload) {
             return Ok(Reply::Silent);
         }
+        let alternate = position.alternate_rows.is_some();
         // 首块携带的放置控制和收件人核心都不保留，先自己读一遍。控制段很短，
         // 这次解析相对 base64 解码可以忽略不计；解析失败留给 feed 去报错。
         let mut direct_placement = None;
         if let Ok(command) = protocol::parse_command(payload, &CAPS) {
             if command.action.is_transmit() && !command.is_continuation() {
                 let request = match command.action {
-                    Action::Display => Some(PlacementRequest::from_command(
-                        &command, cursor_col, cursor_row, buffer_row,
-                    )?),
+                    Action::Display => Some(PlacementRequest::from_command(&command, position)?),
                     _ => None,
                 };
                 if command.more {
@@ -462,7 +547,7 @@ impl KittyGraphicsState {
             Step::NeedMore => Ok(Reply::Silent),
             Step::Ready(assembled) => {
                 let target = ResponseTarget::from_assembled(&assembled);
-                self.store(assembled, direct_placement)?;
+                self.store(assembled, direct_placement, alternate)?;
                 Ok(Reply::Ok(target))
             }
             Step::Other {
@@ -484,11 +569,11 @@ impl KittyGraphicsState {
                         Ok(Reply::Ok(target))
                     }
                     Action::Placement => {
-                        self.handle_placement(&command, cursor_col, cursor_row, buffer_row)?;
+                        self.handle_placement(&command, position)?;
                         Ok(Reply::Ok(target))
                     }
                     Action::Delete => {
-                        self.handle_delete(&command)?;
+                        self.handle_delete(&command, alternate)?;
                         Ok(Reply::Ok(target))
                     }
                     _ => Err(Failure::new("ENOTSUP", "unsupported kitty graphics action")),
@@ -505,6 +590,7 @@ impl KittyGraphicsState {
         &mut self,
         assembled: Assembled,
         direct: Option<PlacementRequest>,
+        alternate: bool,
     ) -> Result<(), Failure> {
         let image_id = assembled
             .id
@@ -512,7 +598,8 @@ impl KittyGraphicsState {
         let format = assembled.format;
         let display = assembled.display;
         // 无论这次是不是 a=T 都取走记账，免得半途中断的传输把放置留给下一张同 id 的图。
-        let placement = direct.or_else(|| self.pending_placements.remove(&image_id));
+        let pending = self.pending_placements.remove(&image_id);
+        let placement = direct.or(pending);
         let (data, width, height) = match format {
             // 核心已经按 IHDR 校验过尺寸，解码器不会被一个 100 字节的负载
             // 骗去分配一整块画布。
@@ -526,24 +613,20 @@ impl KittyGraphicsState {
         // Re-transmitting an existing id replaces the old image: drop its
         // memory and its stale access-order entry so the counter doesn't
         // drift (and later underflow in enforce_image_limits).
-        if let Some(old) = self.images.get(&image_id) {
-            self.total_image_memory = self
-                .total_image_memory
-                .saturating_sub(old.data.len() as u64);
-            self.access_order.retain(|&id| id != image_id);
-        }
+        self.remove_image(image_id, alternate);
         // A successful retransmission starts a new image lifecycle. Old
         // placements must not silently display unrelated replacement pixels.
         // Decode completed above, so a failed transfer preserves the old image.
-        self.placements
-            .retain(|placement| placement.image_id != image_id);
+        self.placements.retain(|placement| {
+            placement.image_id != image_id || !placement.is_on_screen(alternate)
+        });
         self.total_image_memory += data_size;
-        self.access_order.push_back(image_id);
+        self.access_order.push_back((image_id, alternate));
 
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.images.insert(
-            image_id,
+            (image_id, alternate),
             KittyImage {
                 generation,
                 format,
@@ -601,19 +684,20 @@ impl KittyGraphicsState {
     fn handle_placement(
         &mut self,
         command: &Command<'_>,
-        cursor_col: u32,
-        cursor_row: u32,
-        buffer_row: usize,
+        position: &PlacementPosition<'_>,
     ) -> Result<(), Failure> {
         let image_id = command
             .id
             .ok_or_else(|| Failure::invalid("kitty a=p without an image id (i=)"))?;
-        if !self.images.contains_key(&image_id) {
+        if self
+            .get_image_on(image_id, position.alternate_rows.is_some())
+            .is_none()
+        {
             return Err(Failure::missing(format!(
                 "kitty image {image_id} does not exist"
             )));
         }
-        let request = PlacementRequest::from_command(command, cursor_col, cursor_row, buffer_row)?;
+        let request = PlacementRequest::from_command(command, position)?;
         self.add_placement(image_id, request);
         Ok(())
     }
@@ -626,8 +710,11 @@ impl KittyGraphicsState {
             .placement_id
             .filter(|id| *id != 0 && image_id != 0);
         if let Some(id) = placement_id {
+            let alternate = placement.alternate_rows.is_some();
             self.placements.retain(|existing| {
-                existing.image_id != image_id || existing.placement_id != Some(id)
+                existing.image_id != image_id
+                    || existing.placement_id != Some(id)
+                    || !existing.is_on_screen(alternate)
             });
         }
 
@@ -637,6 +724,7 @@ impl KittyGraphicsState {
             col: placement.col,
             row: placement.row,
             buffer_row: placement.buffer_row,
+            alternate_rows: placement.alternate_rows,
             cols: placement.cols,
             rows: placement.rows,
             src_x: placement.src_x,
@@ -668,7 +756,7 @@ impl KittyGraphicsState {
     }
 
     /// 处理删除操作 (a=d)
-    fn handle_delete(&mut self, command: &Command<'_>) -> Result<(), Failure> {
+    fn handle_delete(&mut self, command: &Command<'_>, alternate: bool) -> Result<(), Failure> {
         if let Some(selector) = command.get("d") {
             // Explicit image deletion follows the Kitty lowercase/uppercase
             // distinction and never expands a placement-specific request to
@@ -685,27 +773,27 @@ impl KittyGraphicsState {
             let placement_id = command.placement.filter(|id| *id != 0);
             self.placements.retain(|placement| {
                 placement.image_id != image_id
+                    || !placement.is_on_screen(alternate)
                     || placement_id.is_some_and(|id| placement.placement_id != Some(id))
             });
             if selector == "I" {
-                self.prune_unreferenced_images(&std::collections::HashSet::from([image_id]));
+                self.prune_unreferenced_images(
+                    &std::collections::HashSet::from([image_id]),
+                    alternate,
+                );
             }
             return Ok(());
         }
         // Preserve Frost's original selector-less, explicitly addressed delete
         // shorthand. New callers should use d=i or d=I for protocol semantics.
         if let Some(image_id) = command.id {
-            if let Some(img) = self.images.remove(&image_id) {
-                self.total_image_memory = self
-                    .total_image_memory
-                    .saturating_sub(img.data.len() as u64);
-            }
-            self.placements.retain(|p| p.image_id != image_id);
-            self.access_order.retain(|&id| id != image_id);
+            self.remove_image(image_id, alternate);
+            self.placements
+                .retain(|p| p.image_id != image_id || !p.is_on_screen(alternate));
             log::info!("[KITTY_GRAPHICS] Deleted image {}", image_id);
         } else if let Some(placement_id) = command.placement {
             self.placements
-                .retain(|p| p.placement_id != Some(placement_id));
+                .retain(|p| p.placement_id != Some(placement_id) || !p.is_on_screen(alternate));
             log::info!("[KITTY_GRAPHICS] Deleted placement {}", placement_id);
         } else {
             return Err(Failure::invalid(
@@ -793,19 +881,81 @@ impl KittyGraphicsState {
     }
 
     /// 获取所有放置
+    #[cfg(test)]
     pub fn get_placements(&self) -> &[KittyPlacement] {
         &self.placements
+    }
+
+    pub fn placements_on(
+        &self,
+        alternate: bool,
+    ) -> impl DoubleEndedIterator<Item = &KittyPlacement> {
+        self.placements
+            .iter()
+            .filter(move |p| p.is_on_screen(alternate))
+    }
+
+    pub fn clear_alternate(&mut self) {
+        self.reset_transfers();
+        self.placements.retain(|p| p.is_on_screen(false));
+        let retired: Vec<_> = self
+            .images
+            .keys()
+            .filter_map(|&(id, alt)| alt.then_some(id))
+            .collect();
+        for id in retired {
+            self.remove_image(id, true);
+        }
+    }
+
+    /// A clipped placement can't regain its original rows later. A transfer
+    /// with a clipped first-chunk anchor may still finish storing its pixels.
+    pub fn retain_alternate_anchors(&mut self, rows: &[RawRowId]) {
+        let retained = |anchor: Option<&[RawRowId]>| {
+            anchor.is_none_or(|ids| alternate_anchor_row(rows, ids).is_some())
+        };
+        self.placements.retain(|p| retained(p.alternate_rows()));
+        self.pending_placements
+            .retain(|_, p| retained(p.alternate_rows.as_deref()));
+    }
+
+    // Frost can retain synchronized alternate text before the hidden primary
+    // grid. The insertion moves primary live anchors without moving history.
+    pub fn on_alternate_history_appended(&mut self, history: usize) {
+        self.placements.retain_mut(|placement| {
+            if !placement.is_on_screen(false) {
+                return true;
+            }
+            if placement.buffer_row >= history {
+                placement.buffer_row = placement.buffer_row.saturating_add(1);
+                return true;
+            }
+            placement.buffer_row.saturating_add(placement.rows as usize) <= history
+        });
     }
 
     /// Select unique crop textures before allocating pixel copies.
     /// The decoded-image budget does not bound this cache: many placements can
     /// crop the same image differently. Highest-z/latest placements win when
     /// the byte budget fills; source images and placements remain untouched.
-    pub fn render_crops(&self, remaining: &mut usize) -> Vec<(u32, Crop)> {
+    pub fn render_crops(
+        &self,
+        remaining: &mut usize,
+        alternate_rows: Option<&[RawRowId]>,
+    ) -> Vec<(u32, Crop)> {
+        let alternate = alternate_rows.is_some();
         let mut seen = std::collections::HashSet::new();
         let mut crops = Vec::new();
-        for placement in self.placements.iter().rev() {
-            let Some(image) = self.get_image(placement.image_id) else {
+        for placement in self.placements_on(alternate).rev() {
+            if let (Some(grid), Some(anchor)) = (alternate_rows, placement.alternate_rows()) {
+                let Some(row) = alternate_anchor_row(grid, anchor) else {
+                    continue;
+                };
+                if placement.rows as usize > grid.len() - row {
+                    continue;
+                }
+            }
+            let Some(image) = self.get_image_on(placement.image_id, alternate) else {
                 continue;
             };
             let Some(crop) = placement_crop(image, placement) else {
@@ -830,22 +980,23 @@ impl KittyGraphicsState {
         crops
     }
 
-    fn prune_unreferenced_images(&mut self, candidates: &std::collections::HashSet<u32>) {
+    fn prune_unreferenced_images(
+        &mut self,
+        candidates: &std::collections::HashSet<u32>,
+        alternate: bool,
+    ) {
         for &image_id in candidates {
             if self
-                .placements
-                .iter()
+                .placements_on(alternate)
                 .any(|placement| placement.image_id == image_id)
-                || self.pending_placements.contains_key(&image_id)
+                || self
+                    .pending_placements
+                    .get(&image_id)
+                    .is_some_and(|p| p.alternate_rows.is_some() == alternate)
             {
                 continue;
             }
-            if let Some(image) = self.images.remove(&image_id) {
-                self.total_image_memory = self
-                    .total_image_memory
-                    .saturating_sub(image.data.len() as u64);
-            }
-            self.access_order.retain(|&id| id != image_id);
+            self.remove_image(image_id, alternate);
         }
     }
 
@@ -857,13 +1008,14 @@ impl KittyGraphicsState {
         let mut removed_images = std::collections::HashSet::new();
         let before = self.placements.len();
         self.placements.retain(|placement| {
-            let keep = live_start.is_some_and(|start| placement.buffer_row >= start);
+            let keep = !placement.is_on_screen(false)
+                || live_start.is_some_and(|start| placement.buffer_row >= start);
             if !keep {
                 removed_images.insert(placement.image_id);
             }
             keep
         });
-        self.prune_unreferenced_images(&removed_images);
+        self.prune_unreferenced_images(&removed_images, false);
         before - self.placements.len()
     }
 
@@ -880,22 +1032,26 @@ impl KittyGraphicsState {
         images: Vec<(u32, KittyImage)>,
     ) {
         if inserted_rows > 0 {
-            for placement in &mut self.placements {
+            for placement in self.placements.iter_mut().filter(|p| p.is_on_screen(false)) {
                 placement.buffer_row = placement.buffer_row.saturating_add(inserted_rows);
             }
-            for request in self.pending_placements.values_mut() {
+            for request in self
+                .pending_placements
+                .values_mut()
+                .filter(|p| p.alternate_rows.is_none())
+            {
                 request.buffer_row = request.buffer_row.saturating_add(inserted_rows);
             }
         }
         for (image_id, image) in images {
-            if self.images.contains_key(&image_id) {
+            if self.images.contains_key(&(image_id, false)) {
                 continue;
             }
             self.total_image_memory = self
                 .total_image_memory
                 .saturating_add(image.data.len() as u64);
-            self.access_order.push_back(image_id);
-            self.images.insert(image_id, image);
+            self.access_order.push_back((image_id, false));
+            self.images.insert((image_id, false), image);
         }
         // The stash predates the survivors; keeping it ahead of them preserves
         // arrival paint order for equal z-indexes under the stable re-sort.
@@ -921,6 +1077,9 @@ impl KittyGraphicsState {
         }
         let mut removed_images = std::collections::HashSet::new();
         self.placements.retain_mut(|placement| {
+            if !placement.is_on_screen(false) {
+                return true;
+            }
             if placement.buffer_row < count {
                 removed_images.insert(placement.image_id);
                 false
@@ -929,10 +1088,14 @@ impl KittyGraphicsState {
                 true
             }
         });
-        for request in self.pending_placements.values_mut() {
+        for request in self
+            .pending_placements
+            .values_mut()
+            .filter(|p| p.alternate_rows.is_none())
+        {
             request.buffer_row = request.buffer_row.saturating_sub(count);
         }
-        self.prune_unreferenced_images(&removed_images);
+        self.prune_unreferenced_images(&removed_images, false);
     }
 
     /// Rebase placements that remained in the unchanged grid after scrollback
@@ -942,6 +1105,9 @@ impl KittyGraphicsState {
     pub fn on_scrollback_reflow(&mut self, old_rows: usize, new_rows: usize) {
         let mut removed_images = std::collections::HashSet::new();
         self.placements.retain_mut(|placement| {
+            if !placement.is_on_screen(false) {
+                return true;
+            }
             if placement.buffer_row < old_rows {
                 removed_images.insert(placement.image_id);
                 false
@@ -951,19 +1117,27 @@ impl KittyGraphicsState {
                 true
             }
         });
-        for request in self.pending_placements.values_mut() {
+        for request in self
+            .pending_placements
+            .values_mut()
+            .filter(|p| p.alternate_rows.is_none())
+        {
             request.buffer_row = if request.buffer_row < old_rows {
                 0
             } else {
                 new_rows.saturating_add(request.buffer_row - old_rows)
             };
         }
-        self.prune_unreferenced_images(&removed_images);
+        self.prune_unreferenced_images(&removed_images, false);
     }
 
     /// 获取图像
     pub fn get_image(&self, id: u32) -> Option<&KittyImage> {
-        self.images.get(&id)
+        self.get_image_on(id, false)
+    }
+
+    pub fn get_image_on(&self, id: u32, alternate: bool) -> Option<&KittyImage> {
+        self.images.get(&(id, alternate))
     }
 
     pub fn image_count(&self) -> usize {
@@ -1009,7 +1183,12 @@ impl Default for KittyGraphicsState {
 #[cfg(test)]
 impl KittyGraphicsState {
     pub(crate) fn title_oracle_snapshot(&self) -> serde_json::Value {
-        let mut images = self.images.iter().collect::<Vec<_>>();
+        // The sealed parser/title corpus covers primary graphics.
+        let mut images = self
+            .images
+            .iter()
+            .filter_map(|((id, alt), image)| (!alt).then_some((id, image)))
+            .collect::<Vec<_>>();
         images.sort_by_key(|(id, _)| **id);
         let mut pending = self.pending_placements.iter().collect::<Vec<_>>();
         pending.sort_by_key(|(id, _)| **id);
@@ -1042,7 +1221,7 @@ impl KittyGraphicsState {
             "total_decoded":self.total_decoded,
             "total_bytes_processed":self.total_bytes_processed,
             "total_image_memory":self.total_image_memory,
-            "access_order":self.access_order,
+            "access_order":self.access_order.iter().filter_map(|&(id, alt)| (!alt).then_some(id)).collect::<Vec<_>>(),
         })
     }
 }
@@ -1099,7 +1278,7 @@ mod tests {
         assert_eq!(old_bytes, 532_480, "one 16 KiB source amplified 32.5 times");
         let budget = 32 * 1024;
         let mut remaining = budget;
-        let crops = state.render_crops(&mut remaining);
+        let crops = state.render_crops(&mut remaining, None);
         let bytes: usize = crops
             .iter()
             .map(|(_, crop)| crop.2 as usize * crop.3 as usize * 4)
@@ -1110,7 +1289,7 @@ mod tests {
         assert_eq!(crops.first().unwrap().1 .0, 63, "latest topmost crop wins");
         assert_eq!(state.get_placements().len(), 64);
         assert_eq!(state.get_image(1).unwrap().data, data);
-        assert!(state.render_crops(&mut 0).is_empty());
+        assert!(state.render_crops(&mut 0, None).is_empty());
     }
 
     #[test]
@@ -1125,9 +1304,12 @@ mod tests {
                 .unwrap();
         }
         let mut remaining = 5;
-        assert_eq!(state.render_crops(&mut remaining), vec![(1, (0, 0, 1, 1))]);
+        assert_eq!(
+            state.render_crops(&mut remaining, None),
+            vec![(1, (0, 0, 1, 1))]
+        );
         assert_eq!(remaining, 1);
-        assert!(state.render_crops(&mut remaining).is_empty());
+        assert!(state.render_crops(&mut remaining, None).is_empty());
         assert_eq!(remaining, 1);
     }
 
@@ -1226,7 +1408,7 @@ mod tests {
         state.parse_graphics_payload(b"Ga=d,d=I,i=10,p=2;").unwrap();
         assert!(state.get_image(10).is_none());
         assert_eq!(state.total_image_memory, 0);
-        assert!(!state.access_order.contains(&10));
+        assert!(!state.access_order.contains(&(10, false)));
     }
 
     #[test]
