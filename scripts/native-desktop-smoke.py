@@ -492,7 +492,27 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
             self.run(['swaymsg', '[con_id=' + str(found) + ']', 'focus'])
         return found
 
-    def exercise(self, mode):
+    def run_alternate_probe(self, probe):
+        report = self.out / 'alternate-screen.json'
+        status = self.out / 'alternate-screen.exit'
+        wrapper = Path(self.env['HOME']) / '.family-alt'
+        command = shlex.join(['python3', str(probe), '--host', 'frost', '--output', str(report)])
+        wrapper.write_text(command + '\nprintf "%s\\n" "$?" > ' + shlex.quote(str(status)) + '\n')
+        self.text('bash ~/.family-alt')
+        self.key('Return')
+        code = wait_for(lambda: status.read_text().strip() if status.exists() else '',
+                        'alternate-screen real applications', timeout=240)
+        if code != '0':
+            raise RuntimeError(f'alternate-screen probe exit {code}; see {report}')
+        result = json.loads(report.read_text())
+        expected = {'vim', 'nvim', 'less', 'less-X', 'htop', 'tmux'}
+        cases = result['cases']
+        if (result['host'] != 'frost' or len(cases) != len(expected)
+                or {case['app'] for case in cases} != expected
+                or any(case['status'] != 'passed' for case in cases)):
+            raise RuntimeError(f'incomplete alternate-screen probe report: {report}')
+
+    def exercise(self, mode, alternate_probe=None):
         self.config.write_text('shell = "/bin/bash"\nterminal_mode = "' + mode + '"\ninitial_width = 1100\ninitial_height = 760\nrestore_session = false\n')
         self.config.chmod(0o600)
         app = self.spawn([str(self.binary)], 'frost-' + mode)
@@ -503,6 +523,8 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
             self.screenshot(mode + '-startup')
             self.select_terminal(require_terminal=True)
             first_identity = self.command(mode + '-typed')
+            if mode == 'normal' and alternate_probe:
+                self.run_alternate_probe(alternate_probe)
             self.command(mode + '-paste', paste=True)
             self.key('t', ('ctrl', 'shift'))
             time.sleep(1)
@@ -565,8 +587,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--backend', required=True, choices=['x11', 'wayland'])
+    parser.add_argument('--alternate-probe', type=Path, help='Run the pinned core in_window.py inside the normal pane')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
+    if args.alternate_probe:
+        args.alternate_probe = args.alternate_probe.resolve(strict=True)
     args.binary = args.binary.resolve(strict=True)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -582,7 +607,7 @@ def main():
             # selection can remain nil until the next input device is created.
             smoke.spawn(['wtype', '-s', '600000', '-k', 'F24'], 'smoke-seat-keyboard')
         for mode in ('normal', 'block', 'chat'):
-            smoke.exercise(mode)
+            smoke.exercise(mode, args.alternate_probe)
             result['passed_modes'].append(mode)
         result['status'] = 'pass'
     except Exception as error:

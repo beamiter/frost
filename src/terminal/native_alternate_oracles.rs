@@ -143,3 +143,43 @@ fn native_alternate_matches_frozen_frost_history_style_and_protocol() {
         }
     }
 }
+
+#[test]
+fn dec_1047_entry_preserves_the_retained_alternate_grid() {
+    let mut terminal = TerminalState::new(8, 3);
+    for byte in b"\x1b[?47h\x1b[HA\x1b[?47l\x1b[?1047h" {
+        terminal.process_input(std::slice::from_ref(byte));
+    }
+    assert_eq!(terminal.vt.screen.grid[0][0].character, 'A');
+    terminal.process_input(b"\x1b[?47$p\x1b[?1047$p\x1b[?1049$p");
+    assert_eq!(
+        terminal.output_buffer.as_slice(),
+        b"\x1b[?47;1$y\x1b[?1047;1$y\x1b[?1049;1$y"
+    );
+}
+
+#[test]
+fn dec_1047_reset_clears_the_alternate_grid_before_restoring_primary() {
+    let mut terminal = TerminalState::new(8, 3);
+    terminal.process_input(b"P\x1b[?47h\x1b[HB\x1b[?1047l");
+    assert_eq!(terminal.vt.screen.grid[0][0].character, 'P');
+    terminal.process_input(b"\x1b[?47h");
+    assert_eq!(terminal.vt.screen.grid[0][0].character, ' ');
+}
+
+#[test]
+fn repeated_dec_1049_clears_stale_selection_without_archiving_or_losing_primary_cursor() {
+    let mut terminal = TerminalState::new(8, 3);
+    terminal.process_input(b"main\x1b[2;3H\x1b[?1049h\x1b[Habc");
+    terminal.start_selection((0, 0));
+    terminal.update_selection((0, 2));
+    assert!(terminal.has_text_selection());
+    let history = terminal.scrollback_len();
+    terminal.process_input(b"\x1b[?1049h");
+    assert!(terminal.is_alt_buffer_active());
+    assert!(!terminal.has_text_selection());
+    assert_eq!(terminal.vt.screen.grid[0][0].character, ' ');
+    assert_eq!(terminal.scrollback_len(), history);
+    terminal.process_input(b"\x1b[3;6H\x1b[?1048h\x1b[?1049l\x1b[6n");
+    assert_eq!(terminal.output_buffer.as_slice(), b"\x1b[2;3R");
+}

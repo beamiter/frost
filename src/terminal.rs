@@ -2840,6 +2840,8 @@ struct CompletedCommandMetadata {
 pub struct TerminalState {
     /// Current admitted native input owner, independent of terminal resets.
     host_input_focused: bool,
+    #[cfg(test)]
+    replay_legacy_alternate: bool,
     pub vt: jterm_engine::native_terminal::NativeTerminal,
     pub scrollback: RetainedHistory<ScrollbackLine>,
     pub selection: Option<Selection>,
@@ -3128,6 +3130,8 @@ impl TerminalState {
         screen.enable_extended_rendition();
         TerminalState {
             host_input_focused: false,
+            #[cfg(test)]
+            replay_legacy_alternate: false,
             vt: jterm_engine::native_terminal::NativeTerminal::adopt(
                 jterm_engine::native_terminal::NativeProfile::FrostLegacy,
                 screen,
@@ -6967,7 +6971,7 @@ impl TerminalState {
         self.watch_batch.boundary = true;
         self.watch_batch.interrupted = true;
         if self.vt.screen.use_alt_buffer {
-            self.leave_alternate_screen(1049);
+            self.apply_alternate_mode(1049, false);
         }
         self.record_reset_interrupted_agent_command();
         jterm_engine::native_reset::reset_frost_attributes(&mut self.vt.screen, &mut self.vt.protocol);
@@ -7085,9 +7089,9 @@ impl TerminalState {
                 self.retire_native_wheel();
             },
             NativeModeEffect::AlternateScreen { mode, enabled } => {
-                let before = self.vt.screen.use_alt_buffer;
-                if enabled { self.enter_alternate_screen(mode); } else { self.leave_alternate_screen(mode); }
-                if before != self.vt.screen.use_alt_buffer { self.retire_native_wheel(); }
+                if self.apply_alternate_mode(mode, enabled) {
+                    self.retire_native_wheel();
+                }
             }
             NativeModeEffect::SynchronizedOutput { enabled } => {
                 if enabled {
@@ -7099,10 +7103,27 @@ impl TerminalState {
             }
         }
     }
+    fn apply_alternate_mode(&mut self, mode: u16, enabled: bool) -> bool {
+        // Recorded pre-migration host fixtures replay their original DEC policy.
+        #[cfg(test)]
+        if self.replay_legacy_alternate {
+            let before = self.vt.screen.use_alt_buffer;
+            if enabled {
+                self.enter_alternate_screen(mode);
+            } else {
+                self.leave_alternate_screen(mode);
+            }
+            return before != self.vt.screen.use_alt_buffer;
+        }
+        jterm_engine::native_alternate::apply_frost_mode(self, mode, enabled)
+    }
+
+    #[cfg(test)]
     fn enter_alternate_screen(&mut self, mode: u16) {
         jterm_engine::native_alternate::enter_frost(self, mode);
     }
 
+    #[cfg(test)]
     fn leave_alternate_screen(&mut self, mode: u16) {
         jterm_engine::native_alternate::leave_frost(self, mode);
     }
@@ -7264,7 +7285,7 @@ impl TerminalState {
         // buffer must first restore the primary buffer. The option only blocks
         // future *entries*; exit sequences are always honored.
         if disable_alt_screen && !self.disable_alt_screen && self.vt.screen.use_alt_buffer {
-            self.leave_alternate_screen(1049);
+            self.apply_alternate_mode(1049, false);
         }
         self.disable_alt_screen = disable_alt_screen;
     }
@@ -17417,14 +17438,15 @@ mod tests {
 
     #[test]
     fn mixed_dec_modes_commit_in_wire_order_before_queries() {
+        // Frost reports physical CPR under DECOM. The 2;4 margins now span 1049 switches.
         for (modes, expected) in [
             (
                 "6;1049",
-                &b"\x1b[?6;1$y\x1b[?1049;1$y\x1b[1;1R\x1b[?6;1$y\x1b[?1049;2$y\x1b[2;1R"[..],
+                &b"\x1b[?6;1$y\x1b[?1049;1$y\x1b[2;1R\x1b[?6;1$y\x1b[?1049;2$y\x1b[2;1R"[..],
             ),
             (
                 "1049;6",
-                &b"\x1b[?6;1$y\x1b[?1049;1$y\x1b[1;1R\x1b[?6;2$y\x1b[?1049;2$y\x1b[4;5R"[..],
+                &b"\x1b[?6;1$y\x1b[?1049;1$y\x1b[2;1R\x1b[?6;2$y\x1b[?1049;2$y\x1b[4;5R"[..],
             ),
         ] {
             let input = format!(
@@ -17660,7 +17682,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_buffer_switch_clears_selection_and_scroll_region() {
+    fn alt_buffer_switch_clears_selection_and_keeps_global_margins() {
         let mut terminal = TerminalState::new(4, 4);
         // Set a partial scroll region and a selection on the main buffer.
         terminal.process_input(b"\x1b[2;3r");
@@ -17678,8 +17700,8 @@ mod tests {
             terminal.selection.is_none(),
             "selection must clear on alt switch"
         );
-        assert_eq!(terminal.vt.screen.scroll_region_top, 0);
-        assert_eq!(terminal.vt.screen.scroll_region_bottom, 3);
+        assert_eq!(terminal.vt.screen.scroll_region_top, 1);
+        assert_eq!(terminal.vt.screen.scroll_region_bottom, 2);
 
         // Restore some region & selection in alt buffer, then leave.
         terminal.process_input(b"\x1b[1;2r");
@@ -17693,7 +17715,7 @@ mod tests {
             "selection must clear on alt restore"
         );
         assert_eq!(terminal.vt.screen.scroll_region_top, 0);
-        assert_eq!(terminal.vt.screen.scroll_region_bottom, 3);
+        assert_eq!(terminal.vt.screen.scroll_region_bottom, 1);
     }
 
     #[test]
@@ -17831,48 +17853,31 @@ mod tests {
     }
 
     #[test]
-    fn alternate_modes_restore_primary_cursor_wrap_and_keep_decsc_separate() {
-        for mode in [47, 1047, 1049] {
+    fn alternate_modes_follow_xterm_cursor_slots_and_restore_primary_row_identity() {
+        // CPR checkpoints captured from a 12x6 xterm. DECSET 1049 saves in
+        // the current screen's DECSC slot, including on repeated entry.
+        for (mode, after_exit, after_decrc) in [
+            (47, (4, 6), (2, 5)),
+            (1047, (4, 6), (2, 5)),
+            (1049, (3, 12), (3, 12)),
+        ] {
             let mut terminal = TerminalState::new(12, 6);
+            let check = |terminal: &mut TerminalState, (row, col)| {
+                terminal.process_input(b"\x1b[6n");
+                assert_eq!(terminal.get_output(), format!("\x1b[{row};{col}R").as_bytes());
+            };
             terminal.process_input(b"\x1b[2;5H\x1b7\x1b[31;44m\x1b[3;12HX");
-            let saved_background = terminal.vt.screen.current_bg;
-            let primary_id = terminal
-                .vt.screen
-                .grid
-                .raw_row_id(2)
-                .expect("tracked primary row");
-
+            let primary_id = terminal.vt.screen.grid.raw_row_id(2).expect("tracked primary row");
             terminal.process_input(format!("\x1b[?{mode}h").as_bytes());
-            assert_eq!(
-                (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col),
-                (0, 0)
-            );
-            assert!(!terminal.vt.screen.pending_wrap);
             assert_ne!(terminal.vt.screen.grid.raw_row_id(2), Some(primary_id));
-
+            check(&mut terminal, (3, 12));
             terminal.process_input(b"\x1b[33;42m\x1b[4;6H\x1b[?1049h\x1b[?7l");
-            assert_eq!(
-                (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col),
-                (3, 5)
-            );
+            check(&mut terminal, (4, 6));
             terminal.process_input(format!("\x1b[?{mode}l").as_bytes());
             assert_eq!(terminal.vt.screen.grid.raw_row_id(2), Some(primary_id));
-            assert_eq!(
-                (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col),
-                (2, 11)
-            );
-            assert_eq!(terminal.vt.screen.current_bg, saved_background);
-            assert!(terminal.vt.screen.pending_wrap);
-            assert!(!terminal.vt.protocol.modes().contains(&7));
-
+            check(&mut terminal, after_exit);
             terminal.process_input(b"\x1b8");
-            assert_eq!(
-                (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col),
-                (1, 4)
-            );
-            assert_eq!(terminal.vt.screen.current_bg, Color::Default);
-            assert!(!terminal.vt.screen.pending_wrap);
-            assert!(!terminal.vt.protocol.modes().contains(&7));
+            check(&mut terminal, after_decrc);
         }
     }
 

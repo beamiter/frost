@@ -261,6 +261,7 @@ fn retained_snapshot(seed: &ObservedSeed) -> BTreeMap<String, Value> {
 }
 fn seed(which: usize) -> ObservedSeed {
     let mut t = TerminalState::new(6, 5);
+    t.replay_legacy_alternate = true;
     t.max_scrollback = 8;
     // First seed only in the dedicated worker must start the global ID domain.
     if which == 0 && std::env::var_os("FROST_TITLE_ALLOCATOR_FIRST").is_some() {

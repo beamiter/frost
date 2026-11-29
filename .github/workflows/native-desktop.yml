@@ -62,7 +62,7 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
             libxkbcommon-x11-0 libegl1-mesa-dev libgl1-mesa-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk \
-            xvfb openbox xdotool xclip x11-utils sway wtype wl-clipboard grim imagemagick python3-xlib python3-pil libwayland-bin tesseract-ocr
+            vim neovim less htop tmux xvfb openbox xdotool xclip x11-utils sway wtype wl-clipboard grim imagemagick python3-xlib python3-pil libwayland-bin tesseract-ocr
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
       - name: Cache native build dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -158,9 +158,13 @@ jobs:
             native-smoke-artifacts/wayland-mission
           if-no-files-found: warn
           retention-days: 14
+      - name: Extract the alternate-screen probe from the locked core archive
+        run: |
+          (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
+          tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
       - name: Exercise X11 production input
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
       - name: Verify X11 alternate screen and replies on a hidden Shell tab
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 3
@@ -177,7 +181,7 @@ jobs:
         env:
           FROST_SMOKE_WAYLAND_DEBUG: "1"
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
       - name: Exercise X11 restart and recovery
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python3 scripts/native-desktop-recovery.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-recovery

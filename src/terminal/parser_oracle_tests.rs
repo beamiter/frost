@@ -470,6 +470,7 @@ fn record(
     state_ids: &mut BTreeMap<String, usize>,
 ) -> Value {
     let mut terminal = TerminalState::new(24, 6);
+    terminal.replay_legacy_alternate = true;
     // This frozen pre-extraction oracle includes old unsafe overflow/reply
     // semantics. Keep its scope explicitly historical; production bounded
     // behavior is covered separately and must not rewrite these fixtures.

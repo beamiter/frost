@@ -2,6 +2,7 @@ use super::*;
 
 fn snapshots() -> Vec<String> {
     let mut terminal = TerminalState::new(9, 3);
+    terminal.replay_legacy_alternate = true;
     let mut out = Vec::new();
     for (step, bytes) in [
         b"".as_slice(),

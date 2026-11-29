@@ -32,7 +32,15 @@ impl jterm_engine::native_alternate::NativeAlternateHost for TerminalState {
                 self.grid_version += rows.len() as u64 + 1;
                 self.row_versions.fill(self.grid_version);
             }
-            Hook::PrepareExit | Hook::GridSwapped | Hook::EntryCleared { .. } => {
+            Hook::EntryCleared { rows } => {
+                self.clear_text_selection();
+                self.inline_cli_screen_erased();
+                self.invalidate_live_output_provenance();
+                self.projection_scroll_guard.revoke();
+                self.grid_version = self.grid_version.wrapping_add(1);
+                self.mark_rows_dirty(rows.start, rows.end.saturating_sub(1));
+            }
+            Hook::PrepareExit | Hook::GridSwapped => {
                 unreachable!("Ember-only alternate-screen hook")
             }
         }

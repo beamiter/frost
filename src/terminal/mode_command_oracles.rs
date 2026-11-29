@@ -46,6 +46,7 @@ fn snapshot(t: &mut TerminalState) -> Snapshot {
 }
 fn seeded(seed: usize) -> TerminalState {
     let mut t = TerminalState::new(6, 5);
+    t.replay_legacy_alternate = true;
     t.process_input(b"old\r\nretained\r\nmore\r\nrows\r\nlast");
     if seed & 1 != 0 {
         t.process_input(b"\x1b[?1049h");
