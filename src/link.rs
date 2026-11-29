@@ -497,6 +497,11 @@ impl LinkDetector {
         let mut links = Vec::new();
         let mut blocked = Vec::new();
         for reference in explicit.chain(crate::delimited_reference::detect(&rows, &safe_wraps)) {
+            let first = reference.spans[0].0;
+            let last = reference.spans.last().unwrap().0;
+            let ambiguous = reference.ambiguous
+                || (!reference.web
+                    && (first..last).any(|row| wrap_margins.get(row) == Some(&WrapMargin::Resized)));
             let link_type = if reference.web {
                 LinkType::Url
             } else {
@@ -510,7 +515,7 @@ impl LinkDetector {
                 let cells = &columns[line];
                 let start = cells.partition_point(|&(byte, _, _)| byte < span.start);
                 let end = cells.partition_point(|&(byte, _, _)| byte < span.end);
-                let output = if reference.ambiguous {
+                let output = if ambiguous {
                     &mut blocked
                 } else {
                     &mut links
@@ -561,8 +566,13 @@ impl LinkDetector {
                 .iter()
                 .enumerate()
                 .map(|(row, &margin)| {
-                    if !row_wrapped[row]
-                        || margin == WrapMargin::Unknown
+                    if !row_wrapped[row] {
+                        return WrapMargin::Unknown;
+                    }
+                    if margin == WrapMargin::Resized {
+                        return margin;
+                    }
+                    if margin == WrapMargin::Unknown
                         || !visible_cells
                             .get(row + 1)
                             .and_then(|cells| cells.first())
@@ -587,6 +597,7 @@ impl LinkDetector {
         // extent includes any following wide-character continuation cells.
         let mut columns: Vec<(usize, usize)> = Vec::new();
         let mut rows: Vec<(usize, usize, usize)> = Vec::new();
+        let mut resized_seams: Vec<std::ops::Range<usize>> = Vec::new();
 
         for (row, cells) in visible_cells.iter().enumerate() {
             let start = columns.len();
@@ -603,6 +614,14 @@ impl LinkDetector {
                 text.push(cell.character);
                 columns.push((col, col + 1));
             }
+            if margins.get(row) == Some(&WrapMargin::Resized) {
+                let (trailing, leading) = jterm_core::link::resized_file_token_lengths(
+                    &cells[..visible],
+                    visible_cells.get(row + 1).unwrap_or_default(),
+                );
+                let end = columns.len();
+                resized_seams.push(end - trailing..end + leading);
+            }
             rows.push((row, start, columns.len()));
             // Missing/malformed metadata means separate physical lines. Ordinary
             // spaces remain text. Only a stamped synthetic edge is skipped.
@@ -610,6 +629,13 @@ impl LinkDetector {
                 continue;
             }
             for link in self.detect_links_in_line(&text, 0) {
+                if link.link_type == LinkType::FilePath
+                    && resized_seams
+                        .iter()
+                        .any(|seam| link.col_start < seam.end && seam.start < link.col_end)
+                {
+                    continue;
+                }
                 // Start at the first overlapping row instead of rescanning the
                 // entire wrapped paragraph for every detected link.
                 let first = rows.partition_point(|&(_, _, end)| end <= link.col_start);
@@ -637,6 +663,7 @@ impl LinkDetector {
             text.clear();
             columns.clear();
             rows.clear();
+            resized_seams.clear();
         }
         let (delimited, blocked) = Self::detect_delimited_links(visible_cells.iter(), row_wrapped, &margins);
         keep_uncovered(&mut all_links, &blocked);
@@ -1195,6 +1222,56 @@ mod tests {
             assert!(detector.detect_links_in_visible_cells_with_wrapping(
                 viewport.row_view(), viewport.row_wrapped(),
             ).is_empty());
+        }
+    }
+
+    #[test]
+    fn alternate_resize_cannot_offer_changed_path_or_its_bare_fragments() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (prefix, tail, target) in [
+            ("a.md `./docs/ABCD", "ef.md` b.md", "./docs/ABCDef.md"),
+            ("a.md ./docs/ABCDE", "f.md b.md", "./docs/ABCDEf.md"),
+        ] {
+            let old_cols = prefix.len();
+            for (cols, pending) in [
+                (old_cols, true),
+                (old_cols - 2, true),
+                (old_cols + 2, true),
+                (old_cols - 2, false),
+                (old_cols + 2, false),
+            ] {
+                let mut terminal = crate::terminal::TerminalState::new(old_cols, 4);
+                terminal.process_input(b"\x1b[?1049h\x1b[2J\x1b[H");
+                terminal.process_input(prefix.as_bytes());
+                if pending {
+                    terminal.on_resize(cols, 3);
+                }
+                terminal.process_input(tail.as_bytes());
+                if !pending {
+                    terminal.on_resize(cols, 4);
+                }
+                let view = terminal.get_projected_viewport(true);
+                assert!(view.row_wrapped()[0], "{prefix} at {cols}, pending={pending}");
+                assert_eq!(
+                    view.wrap_margins()[0] == WrapMargin::Resized,
+                    cols != old_cols,
+                );
+                let links = detector.detect_links_in_visible_cells_with_wrap_margins(
+                    view.row_view(), view.row_wrapped(), view.wrap_margins(),
+                );
+                assert!(links.iter().any(|link| link.text == "a.md"), "{links:?}");
+                assert!(links.iter().any(|link| link.text == "b.md"), "{links:?}");
+                let path: Vec<_> = links
+                    .iter()
+                    .filter(|link| link.text != "a.md" && link.text != "b.md")
+                    .collect();
+                if cols == old_cols {
+                    assert_eq!(path.len(), 2, "{links:?}");
+                    assert!(path.iter().all(|link| link.text == target), "{links:?}");
+                } else {
+                    assert!(path.is_empty(), "{links:?}");
+                }
+            }
         }
     }
 
