@@ -1161,7 +1161,9 @@ any source-location fallback before choosing **Read local file**. Ctrl-click
 also works on file references and opens web links. Terminal references stay
 within the originating local terminal's working directory.
 
-**Go to line** reveals and highlights a one-based source line. The toolbar
+**Go to line** reveals and highlights a one-based source line. A terminal
+reference with a reported column also brings that character into view and
+highlights it. Columns count Unicode characters starting at one. The toolbar
 offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. **Find**
 marks literal occurrences, including multiple matches on one line. **Prev**
 and **Next** wrap through matches and reveal the active occurrence

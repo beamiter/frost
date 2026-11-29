@@ -9,6 +9,7 @@ use iced::{keyboard, Element, Length, Task};
 use jterm_core::link::SourceLocation;
 use jterm_protocol::terminal::Attachment;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 const BYTE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -58,6 +59,11 @@ fn source_line<'a>(source: &'a str, offsets: &[usize], index: usize) -> &'a str 
         Some(line) => line.strip_suffix('\r').unwrap_or(line),
         None => line,
     }
+}
+
+fn source_column(line: &str, column: usize) -> Option<Range<usize>> {
+    let (start, character) = line.char_indices().nth(column.checked_sub(1)?)?;
+    Some(start..start + character.len_utf8())
 }
 
 /// Match only the frozen, still-live request, never just the current filename.
@@ -482,17 +488,26 @@ impl Page {
         }
     }
 
-    fn match_prefix(&self) -> Option<String> {
-        let hit = self.find_open.then(|| self.matches.active()).flatten()?;
-        if self.selected_line != Some(hit.line) {
-            return None;
-        }
+    fn reported_column_range(&self, row: usize, line: &str) -> Option<Range<usize>> {
+        self.selected_line.filter(|&selected| selected == row)?;
+        source_column(line, self.reported_column?)
+    }
+
+    fn reveal_prefix(&self) -> Option<String> {
+        let row = self.selected_line?;
+        let line = self.selected_line_text()?;
         let Phase::Ready(preview) = &self.phase else {
             return None;
         };
+        let start = self
+            .matches
+            .active()
+            .filter(|hit| self.find_open && hit.line == row)
+            .map(|hit| hit.start)
+            .or_else(|| self.reported_column_range(row, line).map(|column| column.start))?;
         let digits = preview.lines.len().to_string().len();
-        let prefix = self.selected_line_text()?.get(..hit.start)?;
-        Some(format!("{:>digits$}  {prefix}", hit.line))
+        let prefix = line.get(..start)?;
+        Some(format!("{row:>digits$}  {prefix}"))
     }
 
     fn select_line(&mut self, line: usize) {
@@ -1092,7 +1107,7 @@ impl Frost {
         let viewport = page.viewport_height.max(stride);
         let max_offset = (count as f32 * stride - viewport).max(0.0);
         let centered = (line - 1) as f32 * stride - (viewport - stride) / 2.0;
-        page.scroll_x = page.match_prefix().map_or(0.0, |prefix| {
+        page.scroll_x = page.reveal_prefix().map_or(0.0, |prefix| {
             (source_text_width(&prefix, font_size) - 28.0).max(0.0)
         });
         page.scroll_y = centered.clamp(0.0, max_offset);
@@ -1348,6 +1363,15 @@ impl Frost {
             };
             let mut spans = vec![span(format!("{row:>digits$}  "))];
             let mut start = 0;
+            if let Some(column) = page.reported_column_range(row, line).filter(|_| hits.is_empty()) {
+                spans.push(span(&line[..column.start]));
+                start = column.end;
+                spans.push(
+                    span(&line[column])
+                        .background(iced::Color::from_rgb8(91, 166, 255))
+                        .color(iced::Color::from_rgb8(8, 24, 43)),
+                );
+            }
             for hit in hits {
                 if start < hit.start {
                     spans.push(span(&line[start..hit.start]));
@@ -1431,6 +1455,19 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn reported_source_columns_are_one_based_unicode_characters() {
+        let line = "a雪🗂z";
+        assert_eq!(source_column(line, 1), Some(0..1));
+        assert_eq!(source_column(line, 2), Some(1..4));
+        assert_eq!(source_column(line, 3), Some(4..8));
+        assert_eq!(source_column(line, 4), Some(8..9));
+        assert_eq!(source_column(line, 0), None);
+        assert_eq!(source_column(line, 5), None);
+        assert_eq!(source_column("", 1), None);
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
