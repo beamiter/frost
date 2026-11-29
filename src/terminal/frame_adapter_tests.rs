@@ -133,7 +133,10 @@ impl TerminalState {
             (self.vt.screen.grid.to_vec(), None)
         } else {
             let (cells, spans) = self.materialize_scrolled_viewport(rows, cols);
-            (cells, Some(std::sync::Arc::new(spans)))
+            (
+                cells.view().iter().map(<[_]>::to_vec).collect(),
+                Some(std::sync::Arc::new(spans)),
+            )
         };
 
         // Reuse the recycled Arc's outer allocation if we still solely own it.

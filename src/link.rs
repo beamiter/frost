@@ -146,6 +146,25 @@ pub(crate) fn keep_uncovered(candidates: &mut Vec<Link>, authoritative: &[Link])
     candidates.retain(|link| link.group.is_none_or(|group| !covered.contains(&group)));
 }
 
+pub(crate) fn keep_unblocked_file_rows(candidates: &mut Vec<Link>, blocked_rows: &[bool]) {
+    if !blocked_rows.contains(&true) {
+        return;
+    }
+    let blocked = |link: &Link| {
+        link.link_type == LinkType::FilePath && blocked_rows.get(link.line) == Some(&true)
+    };
+    let groups: std::collections::HashSet<_> = candidates
+        .iter()
+        .filter(|link| blocked(link))
+        .filter_map(|link| link.group)
+        .collect();
+    candidates.retain(|link| {
+        !blocked(link)
+            && (link.link_type != LinkType::FilePath
+                || link.group.is_none_or(|group| !groups.contains(&group)))
+    });
+}
+
 /// 链接检测配置
 #[derive(Clone, Debug)]
 pub struct LinkDetectionConfig {
@@ -1176,6 +1195,67 @@ mod tests {
             assert!(detector.detect_links_in_visible_cells_with_wrapping(
                 viewport.row_view(), viewport.row_wrapped(),
             ).is_empty());
+        }
+    }
+
+    #[test]
+    fn archived_wraps_keep_exact_targets_and_block_uncertain_or_cropped_fragments() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (path, expected, edited) in [
+            ("./docs/中文手册.md", WrapMargin::SyntheticGap, false),
+            ("./docs/中文 手册.md", WrapMargin::WrittenSpace, false),
+            ("./docs/A中手册.md", WrapMargin::Unknown, false),
+            ("./docs/中文手册.md", WrapMargin::Unknown, true),
+        ] {
+            let mut terminal = crate::terminal::TerminalState::new(17, 8);
+            terminal.process_input(b"\x1b[2J\x1b[H");
+            if edited {
+                terminal.process_input(b"\x1b[1;17H\x1b[X\x1b[H");
+            }
+            terminal.process_input(format!("[x](<{path}>)\r\nbare.md").as_bytes());
+            for _ in 0..16 {
+                terminal.process_input(b"\r\nretained output");
+            }
+            let oldest = terminal.scrollback.len();
+            assert!(oldest >= 3);
+            terminal.set_scroll_offset(oldest);
+
+            let links_in = |viewport: &crate::terminal::ProjectedViewport| {
+                let mut links = detector.detect_links_in_visible_cells_with_wrap_margins(
+                    viewport.row_view(),
+                    viewport.row_wrapped(),
+                    viewport.wrap_margins(),
+                );
+                keep_unblocked_file_rows(&mut links, viewport.blocked_file_rows());
+                links
+            };
+            let view = terminal.get_projected_viewport(true);
+            assert!(view.row_wrapped()[0]);
+            assert_eq!(view.wrap_margins()[0], expected);
+            let links = links_in(&view);
+            assert!(links.iter().any(|link| link.text == "bare.md"));
+            assert_eq!(
+                links.iter().filter(|link| link.text == path).count(),
+                if edited { 0 } else { 2 },
+            );
+            assert!(links.iter().all(|link| link.text != "手册.md" && link.text != "册.md"));
+            let origin = view.view_to_raw(crate::terminal::ViewportCell { row: 0, col: 16 });
+            assert_eq!(origin.is_some(), !edited && expected != WrapMargin::SyntheticGap);
+
+            terminal.set_scroll_offset(oldest - 1);
+            let clipped = terminal.get_projected_viewport(true);
+            assert!(clipped.blocked_file_rows()[0]);
+            let links = links_in(&clipped);
+            assert!(links.iter().all(|link| link.text != "手册.md" && link.text != "册.md" && link.text != path));
+
+            if edited {
+                terminal.on_resize(30, 8);
+                terminal.set_scroll_offset(oldest);
+                let remapped = terminal.get_projected_viewport(true);
+                // The uncertain source seam can move inside one displayed row.
+                assert!(remapped.blocked_file_rows()[0]);
+                assert!(links_in(&remapped).iter().all(|link| link.text != path));
+            }
         }
     }
 

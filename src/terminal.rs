@@ -1642,6 +1642,10 @@ impl ProjectedViewport {
         self.cells.wrap_margins()
     }
 
+    pub fn blocked_file_rows(&self) -> &[bool] {
+        self.cells.blocked_file_rows()
+    }
+
     pub fn row_kinds(&self) -> &[ProjectedRowKind] {
         self.row_kinds.as_ref()
     }
@@ -1970,6 +1974,10 @@ struct ProjectedLine {
     cells: Vec<TerminalCell>,
     spans: Vec<LineOriginSpan>,
     row_source: Option<RowSource>,
+    continues: bool,
+    wrapped: bool,
+    wrap_margin: WrapMargin,
+    file_links_blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8323,9 +8331,28 @@ impl TerminalState {
             });
             let mut logical_cells: Vec<TerminalCell> = Vec::new();
             let mut logical_spans: Vec<LineOriginSpan> = Vec::new();
+            let mut unknown_margin = false;
             let mut append_line = |line: &ScrollbackLine, raw_absolute_row: usize| {
                 let decompressed = decompress_history_row(line);
-                let retained = Self::strip_trailing_blanks(&decompressed);
+                let end = Self::strip_trailing_blanks(&decompressed).len();
+                let retained_end = if let Some(gap) = line.synthetic_margin_gap() {
+                    end.min(gap)
+                } else if line.is_wrapped {
+                    let last_written = decompressed[end..]
+                        .iter()
+                        .rposition(TerminalCell::is_written_space);
+                    unknown_margin |= decompressed
+                        .last()
+                        .is_some_and(|cell| {
+                            cell.character == ' '
+                                && !cell.flags.wide_continuation()
+                                && !cell.is_written_space()
+                        });
+                    last_written.map_or(end, |index| end + index + 1)
+                } else {
+                    end
+                };
+                let retained = &decompressed[..retained_end];
                 let view_col_start = logical_cells.len();
                 logical_cells.extend_from_slice(retained);
                 if !retained.is_empty() && line.raw_row_id().is_tracked() {
@@ -8346,6 +8373,9 @@ impl TerminalState {
                     append_line(&lines[i], raw_absolute_start + i);
                 }
             }
+            // A logical line that ends beyond retained history has no trusted
+            // successor here. Never join it to copied live grid rows.
+            let file_links_blocked = unknown_margin || i == lines.len();
             i += 1;
 
             if logical_cells.is_empty() {
@@ -8353,6 +8383,10 @@ impl TerminalState {
                     cells: vec![TerminalCell::default(); new_cols],
                     spans: Vec::new(),
                     row_source: group_first_source,
+                    continues: false,
+                    wrapped: false,
+                    wrap_margin: WrapMargin::Unknown,
+                    file_links_blocked,
                 });
                 continue;
             }
@@ -8387,6 +8421,11 @@ impl TerminalState {
                             raw_absolute_row: span.raw_absolute_row,
                         }),
                         spans,
+                        continues: logical_col > 0,
+                        wrapped: logical_col + 1 + usize::from(cell.flags.wide())
+                            < logical_cells.len(),
+                        wrap_margin: WrapMargin::Unknown,
+                        file_links_blocked,
                     });
                 }
                 continue;
@@ -8395,12 +8434,22 @@ impl TerminalState {
             let mut offset = 0;
             while offset < logical_cells.len() {
                 let mut end = (offset + new_cols).min(logical_cells.len());
-                if end < logical_cells.len()
+                let early_wide = end < logical_cells.len()
                     && logical_cells[end].flags.wide_continuation()
-                    && end > offset
-                {
+                    && end > offset;
+                if early_wide {
                     end -= 1;
                 }
+                let wrapped = end < logical_cells.len();
+                let wrap_margin = if file_links_blocked || !wrapped {
+                    WrapMargin::Unknown
+                } else if early_wide {
+                    WrapMargin::SyntheticGap
+                } else if logical_cells[end - 1].is_written_space() {
+                    WrapMargin::WrittenSpace
+                } else {
+                    WrapMargin::Unknown
+                };
                 let spans: Vec<LineOriginSpan> = logical_spans
                     .iter()
                     .filter_map(|span| {
@@ -8425,6 +8474,10 @@ impl TerminalState {
                     cells,
                     spans,
                     row_source,
+                    continues: offset > 0,
+                    wrapped,
+                    wrap_margin,
+                    file_links_blocked,
                 });
                 offset = end;
             }
@@ -8470,7 +8523,7 @@ impl TerminalState {
         &self,
         rows: usize,
         cols: usize,
-    ) -> (Vec<Vec<TerminalCell>>, ProjectedProvenance) {
+    ) -> (VisibleRows, ProjectedProvenance) {
         let mut start_idx = self
             .scrollback
             .len()
@@ -8483,18 +8536,25 @@ impl TerminalState {
         let skip = reflowed.len().saturating_sub(self.scroll_offset + rows);
         let visible_start = skip + (reflowed.len() - skip).saturating_sub(self.scroll_offset);
         let history_rows = (reflowed.len() - visible_start).min(rows);
-        let mut cells: Vec<Vec<TerminalCell>> = reflowed[visible_start..]
-            .iter()
-            .take(rows)
-            .map(|line| line.cells.clone())
-            .collect();
-        let mut row_sources: Vec<_> = reflowed[visible_start..]
-            .iter()
-            .take(rows)
-            .map(|line| line.row_source)
-            .collect();
+        let history = &reflowed[visible_start..visible_start + history_rows];
+        let mut cells: Vec<Vec<TerminalCell>> =
+            history.iter().map(|line| line.cells.clone()).collect();
+        let mut row_sources: Vec<_> = history.iter().map(|line| line.row_source).collect();
+        let mut wraps = Vec::with_capacity(rows);
+        let mut margins = Vec::with_capacity(rows);
+        let mut blocked = Vec::with_capacity(rows);
         let mut spans = Vec::new();
-        for (view_row, line) in reflowed[visible_start..].iter().take(rows).enumerate() {
+        let mut clipped_start = history.first().is_some_and(|line| line.continues);
+        for (view_row, line) in history.iter().enumerate() {
+            let wrap_visible = line.wrapped && view_row + 1 < history_rows;
+            wraps.push(wrap_visible);
+            margins.push(if wrap_visible {
+                line.wrap_margin
+            } else {
+                WrapMargin::Unknown
+            });
+            blocked.push(clipped_start || line.file_links_blocked);
+            clipped_start &= line.wrapped;
             spans.extend(line.spans.iter().map(|span| OriginSpan {
                 view_row,
                 view_col_start: span.view_col_start,
@@ -8503,13 +8563,39 @@ impl TerminalState {
                 raw_col_start: span.raw_col_start,
             }));
         }
+        if history.last().is_some_and(|line| line.wrapped) {
+            // The clipped tail cannot nominate a shorter file fragment either.
+            let first = history
+                .iter()
+                .rposition(|line| !line.wrapped)
+                .map_or(0, |row| row + 1);
+            blocked[first..].fill(true);
+        }
 
+        let mut clipped_live_start = self.scrollback.back().is_some_and(|line| line.is_wrapped);
         for (grid_row, raw_row) in self.vt.screen.grid.row_ids().iter().copied().enumerate() {
             let view_row = history_rows + grid_row;
             if view_row >= rows {
                 break;
             }
             cells.push(self.normalize_line_width(self.vt.screen.grid[grid_row].to_vec(), cols));
+            let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
+            let wrap_visible = wrapped && view_row + 1 < rows;
+            wraps.push(wrap_visible);
+            margins.push(if wrap_visible {
+                self.vt.screen.grid.wrap_margin(grid_row)
+            } else {
+                WrapMargin::Unknown
+            });
+            blocked.push(clipped_live_start);
+            clipped_live_start &= wrapped;
+            if wrapped && !wrap_visible {
+                let first = wraps[history_rows..view_row]
+                    .iter()
+                    .rposition(|wrapped| !wrapped)
+                    .map_or(history_rows, |row| history_rows + row + 1);
+                blocked[first..].fill(true);
+            }
             let row_source = raw_row.is_tracked().then_some(RowSource {
                 raw_row,
                 raw_absolute_row: self.scrollback.len() + grid_row,
@@ -8529,10 +8615,14 @@ impl TerminalState {
         while cells.len() < rows {
             cells.push(self.blank_line(cols));
             row_sources.push(None);
+            wraps.push(false);
+            margins.push(WrapMargin::Unknown);
+            blocked.push(false);
         }
 
         (
-            cells,
+            VisibleRows::materialized_with_wrap_margins(cells, margins)
+                .with_history_links(wraps, blocked),
             ProjectedProvenance {
                 origin_spans: spans,
                 row_sources,
@@ -9166,12 +9256,19 @@ impl TerminalState {
                     .chain(viewport.wrap_margins().iter().copied())
                     .collect()
             };
-            canvas.cells = std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
-                cells,
-                wrap_margins,
-            ));
             let mut wrapped = vec![predecessor.as_ref().is_some_and(|p| p.row_wrapped[0])];
             wrapped.extend(viewport.row_wrapped.iter().copied());
+            let mut blocked = vec![predecessor.as_ref().is_some_and(|snapshot| {
+                snapshot.blocked_file_rows().first() == Some(&true)
+            })];
+            blocked.extend(
+                (0..viewport.cells.len())
+                    .map(|row| viewport.blocked_file_rows().get(row) == Some(&true)),
+            );
+            canvas.cells = std::sync::Arc::new(
+                VisibleRows::materialized_with_wrap_margins(cells, wrap_margins)
+                    .with_history_links(wrapped.clone(), blocked),
+            );
             canvas.row_wrapped = std::sync::Arc::new(wrapped);
             canvas.row_kinds = std::sync::Arc::new(vec![ProjectedRowKind::Raw; canvas.cells.len()]);
             canvas.provenance = std::sync::Arc::new(provenance);
@@ -9770,10 +9867,7 @@ impl TerminalState {
             (VisibleRows::raw(frame, wrap_margins), None)
         } else {
             let (cells, spans) = self.materialize_scrolled_viewport(rows, cols);
-            (
-                VisibleRows::materialized(cells),
-                Some(std::sync::Arc::new(spans)),
-            )
+            (cells, Some(std::sync::Arc::new(spans)))
         };
         let cells = std::sync::Arc::new(cells);
         self.visible_cells_cache = Some((
@@ -9790,17 +9884,11 @@ impl TerminalState {
     }
 
     /// 获取当前可见行的wrapped状态，用于跨行链接检测
-    pub fn get_visible_row_wrapped(&self) -> Vec<bool> {
-        let rows = self.vt.screen.grid.rows();
-
+    pub fn get_visible_row_wrapped(&mut self) -> Vec<bool> {
         if self.scroll_offset == 0 {
-            // Fast path: just get current grid wrapped flags
             self.vt.screen.grid.row_wrapped.clone()
         } else {
-            // Slow path: need to reconstruct from scrollback
-            // For simplicity, when scrolling we disable wrapped link detection
-            // by returning all false (can be improved later with full reflow)
-            vec![false; rows]
+            self.get_visible_cells().history_wraps().to_vec()
         }
     }
 

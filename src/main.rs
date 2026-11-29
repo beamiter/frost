@@ -24383,6 +24383,7 @@ impl Frost {
                 sess.projection.row_wrapped(),
                 sess.projection.wrap_margins(),
             );
+        link::keep_unblocked_file_rows(&mut links, sess.projection.blocked_file_rows());
         // OSC 8 is metadata rather than visible URL text. Give its exact cell
         // spans precedence over heuristic matches, while still routing every
         // target through the same `is_openable_url` policy in the terminal,

@@ -15,6 +15,8 @@ enum Storage {
 pub struct VisibleRows {
     storage: Storage,
     wrap_margins: Box<[WrapMargin]>,
+    history_wraps: Box<[bool]>,
+    blocked_file_rows: Box<[bool]>,
     compatibility: OnceLock<Vec<Vec<TerminalCell>>>,
 }
 impl VisibleRows {
@@ -23,6 +25,8 @@ impl VisibleRows {
         Self {
             storage: Storage::Raw(frame),
             wrap_margins: wrap_margins.into_boxed_slice(),
+            history_wraps: Box::default(),
+            blocked_file_rows: Box::default(),
             compatibility: OnceLock::new(),
         }
     }
@@ -37,11 +41,26 @@ impl VisibleRows {
         Self {
             storage: Storage::Materialized(rows),
             wrap_margins: wrap_margins.into_boxed_slice(),
+            history_wraps: Box::default(),
+            blocked_file_rows: Box::default(),
             compatibility: OnceLock::new(),
         }
     }
     pub fn wrap_margins(&self) -> &[WrapMargin] {
         &self.wrap_margins
+    }
+    pub fn with_history_links(mut self, wraps: Vec<bool>, blocked: Vec<bool>) -> Self {
+        debug_assert_eq!(self.len(), wraps.len());
+        debug_assert_eq!(self.len(), blocked.len());
+        self.history_wraps = wraps.into_boxed_slice();
+        self.blocked_file_rows = blocked.into_boxed_slice();
+        self
+    }
+    pub fn history_wraps(&self) -> &[bool] {
+        &self.history_wraps
+    }
+    pub fn blocked_file_rows(&self) -> &[bool] {
+        &self.blocked_file_rows
     }
     pub fn raw_frame(&self) -> Option<&CellFrame> {
         match &self.storage {
