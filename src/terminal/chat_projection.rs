@@ -356,9 +356,13 @@ impl TerminalState {
                 for row in &mut group {
                     for slice in &mut row.raw_slices {
                         let content = self.chat_row_content_end(slice.source.absolute_row);
-                        slice.len = slice
-                            .len
-                            .min(content.saturating_sub(slice.source.col_start));
+                        let len = slice.len.min(content.saturating_sub(slice.source.col_start));
+                        if len < slice.len {
+                            if let Some(source) = &mut row.archived_file {
+                                source.blocked = true;
+                            }
+                        }
+                        slice.len = len;
                         max_end = max_end.max(slice.view_col_start + slice.len);
                     }
                     row.raw_slices.retain(|slice| slice.len > 0);
@@ -448,6 +452,7 @@ impl TerminalState {
             row_source: None,
             wrapped: false,
             kind: ProjectedRowKind::BlockSpacer { next },
+            archived_file: None,
         }
     }
 }
@@ -990,6 +995,97 @@ mod tests {
                     &clipped.wrap_margins,
                 );
                 assert!(links.iter().all(|link| link.text != path));
+            }
+        }
+    }
+
+    #[test]
+    fn block_and_chat_history_canvas_keeps_certified_names_and_blocks_clips() {
+        use crate::link::{keep_unblocked_file_rows, LinkDetectionConfig, LinkDetector};
+
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for bubbles in [false, true] {
+            for (path, expected, edited) in [
+                ("./docs/中文手册.md", WrapMargin::SyntheticGap, false),
+                ("./docs/中文 手册.md", WrapMargin::WrittenSpace, false),
+                ("./docs/A中手册.md", WrapMargin::Unknown, false),
+                ("./docs/中文手册.md", WrapMargin::Unknown, true),
+            ] {
+                let mut terminal = TerminalState::new(17, 18);
+                terminal.process_input(b"\x1b[2J\x1b[H");
+                if edited {
+                    terminal.process_input(b"\x1b[2;17H\x1b[X\x1b[H");
+                }
+                command(&mut terminal, "read", &format!("[x](<{path}>)\r\nother.md"));
+                command(&mut terminal, "later", &"tail output\r\n".repeat(28));
+                prompt(&mut terminal);
+
+                let mut policy = policy();
+                policy.set_command_bubbles(bubbles);
+                policy.set_native_chrome(true, 0);
+                let mut state = ProjectionViewState::new();
+                let bottom = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+                assert_eq!(bottom.mode(), ProjectionMode::Transformed);
+                assert!(bottom.max_scroll_offset() > 0);
+                state.set_offset(bottom.max_scroll_offset(), &bottom);
+                let view = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+                let canvas = terminal.canvas_viewport(&view, &policy);
+                let links = |cells, wraps, margins, blocked| {
+                    let mut links = detector
+                        .detect_links_in_visible_cells_with_wrap_margins(cells, wraps, margins);
+                    keep_unblocked_file_rows(&mut links, blocked);
+                    links
+                };
+                let canvas_links = links(
+                    canvas.row_view(),
+                    canvas.row_wrapped(),
+                    canvas.wrap_margins(),
+                    canvas.blocked_file_rows(),
+                );
+                assert!(canvas_links.iter().any(|link| link.text == "other.md"));
+                let exact: Vec<_> = canvas_links
+                    .iter()
+                    .filter(|link| link.text == path)
+                    .collect();
+                assert_eq!(exact.len(), if edited { 0 } else { 2 });
+                assert!(canvas_links
+                    .iter()
+                    .all(|link| !matches!(link.text.as_str(), "手册.md" | "册.md")));
+                if let Some(link) = exact.first() {
+                    assert_eq!(canvas.wrap_margins()[link.line], expected);
+                }
+
+                let mut plan = terminal
+                    .projection_plan_cache
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .as_ref()
+                    .clone();
+                let first = plan
+                    .rows
+                    .iter()
+                    .position(|row| row.archived_file.is_some())
+                    .unwrap();
+                assert_eq!(plan.rows[first].archived_file.unwrap().part, 0);
+                // Removing the first piece leaves a visible file-shaped suffix.
+                plan.rows.remove(first);
+                plan.chat_rows.remove(first);
+                plan.chat_dock_start = plan
+                    .chat_dock_start
+                    .map(|start| start - usize::from(start > first));
+                let clipped =
+                    terminal.materialize_projection_plan(&plan, view.scroll_offset(), 18, 17);
+                let clipped_links = links(
+                    clipped.cells.as_slice().into(),
+                    &clipped.row_wrapped,
+                    &clipped.wrap_margins,
+                    &clipped.blocked_file_rows,
+                );
+                assert!(clipped_links.iter().any(|link| link.text == "other.md"));
+                assert!(clipped_links.iter().all(|link| {
+                    link.text != path && !matches!(link.text.as_str(), "手册.md" | "册.md")
+                }));
             }
         }
     }

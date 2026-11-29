@@ -49,12 +49,15 @@ impl VisibleRows {
     pub fn wrap_margins(&self) -> &[WrapMargin] {
         &self.wrap_margins
     }
-    pub fn with_history_links(mut self, wraps: Vec<bool>, blocked: Vec<bool>) -> Self {
-        debug_assert_eq!(self.len(), wraps.len());
+    pub fn with_blocked_file_rows(mut self, blocked: Vec<bool>) -> Self {
         debug_assert_eq!(self.len(), blocked.len());
-        self.history_wraps = wraps.into_boxed_slice();
         self.blocked_file_rows = blocked.into_boxed_slice();
         self
+    }
+    pub fn with_history_links(mut self, wraps: Vec<bool>, blocked: Vec<bool>) -> Self {
+        debug_assert_eq!(self.len(), wraps.len());
+        self.history_wraps = wraps.into_boxed_slice();
+        self.with_blocked_file_rows(blocked)
     }
     pub fn history_wraps(&self) -> &[bool] {
         &self.history_wraps

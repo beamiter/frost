@@ -218,6 +218,7 @@ struct RawRowLayout {
     active_len: usize,
     wide_continuations: SmallVec<[usize; 2]>,
     wrapped: bool,
+    uncertain_file_boundary: bool,
 }
 
 impl RawRowLayout {
@@ -245,6 +246,7 @@ impl RawRowLayout {
             active_len,
             wide_continuations,
             wrapped,
+            uncertain_file_boundary: false,
         }
     }
 }
@@ -265,7 +267,7 @@ fn history_row_layout(line: &ScrollbackLine, absolute_row: usize) -> RawRowLayou
     RawRowLayout {
         absolute_row,
         raw_row: line.raw_row_id(),
-        active_len: line.reflow_content_len(),
+        active_len: line.reference_content_len(),
         wide_continuations: line
             .reflow_wide_continuations()
             .iter()
@@ -273,6 +275,7 @@ fn history_row_layout(line: &ScrollbackLine, absolute_row: usize) -> RawRowLayou
             .map(usize::from)
             .collect(),
         wrapped: line.is_wrapped,
+        uncertain_file_boundary: line.has_uncertain_reference_boundary(),
     }
 }
 
@@ -430,6 +433,17 @@ struct ProjectionPlanRow {
     row_source: Option<RowSource>,
     wrapped: bool,
     kind: ProjectedRowKind,
+    archived_file: Option<ArchivedFileRow>,
+}
+
+/// Source logical row and its piece in the reflowed display. A card may
+/// insert chrome between pieces without changing their source identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchivedFileRow {
+    group: RawRowId,
+    part: usize,
+    synthetic_gap: bool,
+    blocked: bool,
 }
 
 /// Snapshot-local placement of one physical raw row in the planned document.
@@ -532,12 +546,26 @@ impl ProjectionPlan {
                 group.clear();
             }
         }
+        // A historical line whose end has not reached the archive can leave
+        // an independently painted live suffix. It is still a file fragment.
+        let mut incomplete = None;
         if !group.is_empty() {
             Self::append_identity_group(&mut rows, &group, cols, &mut scratch);
+            incomplete = rows.last().and_then(|row| row.archived_file);
         }
         for layout in grid_layouts {
+            let wrapped = layout.wrapped;
             raw_rows.push(placement(&layout));
             Self::append_grid_row(&mut rows, layout, cols);
+            if let Some(previous) = incomplete {
+                let next = ArchivedFileRow {
+                    part: previous.part + 1,
+                    synthetic_gap: false,
+                    ..previous
+                };
+                rows.last_mut().unwrap().archived_file = Some(next);
+                incomplete = wrapped.then_some(next);
+            }
         }
 
         let raw_slice_count = rows.iter().map(|row| row.raw_slices.len()).sum();
@@ -585,6 +613,7 @@ impl ProjectionPlan {
             row_source,
             wrapped: layout.wrapped,
             kind: ProjectedRowKind::Raw,
+            archived_file: None,
         });
     }
 
@@ -603,12 +632,23 @@ impl ProjectionPlan {
         let logical_len = group
             .iter()
             .fold(0usize, |len, layout| len.saturating_add(layout.active_len));
+        let first = &group[0];
+        let incomplete = group.last().is_some_and(|line| line.wrapped);
+        let uncertain = group.iter().any(|line| line.uncertain_file_boundary);
+        let archived = (first.wrapped || logical_len > cols || uncertain).then_some(ArchivedFileRow {
+            group: first.raw_row,
+            part: 0,
+            synthetic_gap: false,
+            blocked: incomplete || uncertain || !first.raw_row.is_tracked(),
+        });
+        let first_part = output.len();
         if logical_len == 0 {
             output.push(ProjectionPlanRow {
                 raw_slices: SmallVec::new(),
                 row_source: group_first_source,
                 wrapped: false,
                 kind: ProjectedRowKind::Raw,
+                archived_file: archived,
             });
             return;
         }
@@ -646,6 +686,10 @@ impl ProjectionPlan {
                         }),
                         wrapped: true,
                         kind: ProjectedRowKind::Raw,
+                        archived_file: archived.map(|row| ArchivedFileRow {
+                            part: output.len() - first_part,
+                            ..row
+                        }),
                     });
                 }
             }
@@ -707,9 +751,9 @@ impl ProjectionPlan {
             {
                 wide_cursor += 1;
             }
-            if end < logical_len
-                && logical_wide_continuations.get(wide_cursor).copied() == Some(end)
-            {
+            let synthetic_gap = end < logical_len
+                && logical_wide_continuations.get(wide_cursor).copied() == Some(end);
+            if synthetic_gap {
                 end -= 1;
             }
             while let Some((start, slice)) = logical_sources.get(source_cursor) {
@@ -753,6 +797,11 @@ impl ProjectionPlan {
                 row_source,
                 wrapped: end < logical_len,
                 kind: ProjectedRowKind::Raw,
+                archived_file: archived.map(|row| ArchivedFileRow {
+                    part: output.len() - first_part,
+                    synthetic_gap,
+                    ..row
+                }),
             });
             logical_offset = end;
         }
@@ -760,8 +809,12 @@ impl ProjectionPlan {
 
     fn retain_source_suffix(&mut self, floor: usize) {
         for row in &mut self.rows {
+            let slices = row.raw_slices.len();
             row.raw_slices
                 .retain(|slice| slice.source.absolute_row >= floor);
+            if let Some(archive) = &mut row.archived_file {
+                archive.blocked |= row.raw_slices.len() != slices;
+            }
             row.row_source = row
                 .row_source
                 .filter(|source| source.raw_absolute_row >= floor);
@@ -848,6 +901,7 @@ impl ProjectionPlan {
         output: &mut Vec<ProjectionPlanRow>,
         slices: SmallVec<[RawSlice; 2]>,
         wrapped: bool,
+        archived_file: Option<ArchivedFileRow>,
     ) {
         if slices.is_empty() {
             return;
@@ -863,6 +917,7 @@ impl ProjectionPlan {
             row_source,
             wrapped,
             kind: ProjectedRowKind::Raw,
+            archived_file: archived_file.map(|row| ArchivedFileRow { blocked: true, ..row }),
         });
     }
 
@@ -1013,6 +1068,7 @@ impl ProjectionPlan {
                     &mut output,
                     Self::clipped_slices(row, cursor, segment.view_start),
                     false,
+                    row.archived_file,
                 );
                 if !summary_emitted[segment.collapse] {
                     let collapse = collapses[segment.collapse];
@@ -1020,6 +1076,7 @@ impl ProjectionPlan {
                         raw_slices: SmallVec::new(),
                         row_source: None,
                         wrapped: false,
+                        archived_file: None,
                         kind: ProjectedRowKind::CollapsedSummary {
                             key: SyntheticRowKey {
                                 zone_id: collapse.range.zone_id,
@@ -1037,6 +1094,7 @@ impl ProjectionPlan {
                 &mut output,
                 Self::clipped_slices(row, cursor, self.cols),
                 row.wrapped,
+                row.archived_file,
             );
         }
 
@@ -1092,6 +1150,7 @@ impl ProjectionPlan {
                         row_source: None,
                         wrapped: false,
                         kind: ProjectedRowKind::BlockSpacer { next },
+                        archived_file: None,
                     });
                     emitted.insert(next);
                 }
@@ -1150,6 +1209,7 @@ impl ProjectionPlan {
                             row_source: None,
                             wrapped: false,
                             kind: ProjectedRowKind::BlockChrome { boundary, line },
+                            archived_file: None,
                         });
                     }
                     self.spacer_count += boundary.rows;
@@ -1996,6 +2056,7 @@ struct MaterializedProjection {
     cells: Vec<Vec<TerminalCell>>,
     row_wrapped: Vec<bool>,
     wrap_margins: Vec<WrapMargin>,
+    blocked_file_rows: Vec<bool>,
     row_kinds: Vec<ProjectedRowKind>,
     provenance: ProjectedProvenance,
     scroll_offset: usize,
@@ -8334,25 +8395,8 @@ impl TerminalState {
             let mut unknown_margin = false;
             let mut append_line = |line: &ScrollbackLine, raw_absolute_row: usize| {
                 let decompressed = decompress_history_row(line);
-                let end = Self::strip_trailing_blanks(&decompressed).len();
-                let retained_end = if let Some(gap) = line.synthetic_margin_gap() {
-                    end.min(gap)
-                } else if line.is_wrapped {
-                    let last_written = decompressed[end..]
-                        .iter()
-                        .rposition(TerminalCell::is_written_space);
-                    unknown_margin |= decompressed
-                        .last()
-                        .is_some_and(|cell| {
-                            cell.character == ' '
-                                && !cell.flags.wide_continuation()
-                                && !cell.is_written_space()
-                        });
-                    last_written.map_or(end, |index| end + index + 1)
-                } else {
-                    end
-                };
-                let retained = &decompressed[..retained_end];
+                unknown_margin |= line.has_uncertain_reference_boundary();
+                let retained = &decompressed[..line.reference_content_len().min(decompressed.len())];
                 let view_col_start = logical_cells.len();
                 logical_cells.extend_from_slice(retained);
                 if !retained.is_empty() && line.raw_row_id().is_tracked() {
@@ -8940,8 +8984,48 @@ impl TerminalState {
             }
         }
 
-        // A margin belongs to the physical departure and its actual successor.
-        // History reflow and sliced/synthetic rows do not carry that boundary.
+        let archived: Vec<_> = document_row_map
+            .iter()
+            .map(|document| {
+                document
+                    .and_then(|index| plan.rows[index].archived_file.map(|source| (index, source)))
+            })
+            .collect();
+        let mut blocked_groups = BTreeSet::new();
+        for (row, entry) in archived.iter().enumerate() {
+            let Some((document, source)) = *entry else {
+                continue;
+            };
+            // Raw provenance must still be consecutive after scroll clipping,
+            // card insertion and collapse. A display neighbor is not enough.
+            let successor = row_wrapped[row]
+                && archived
+                    .get(row + 1)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(next, right)| {
+                        next == document + 1
+                            && right.group == source.group
+                            && right.part == source.part + 1
+                    });
+            let clipped_start = source.part > 0
+                && !row.checked_sub(1).is_some_and(|previous| {
+                    row_wrapped[previous]
+                        && archived[previous].is_some_and(|(left, _)| left + 1 == document)
+                });
+            let clipped_end = plan.rows[document].wrapped && !successor;
+            if source.blocked || clipped_start || clipped_end {
+                blocked_groups.insert(source.group);
+            }
+            row_wrapped[row] = successor;
+        }
+        let blocked_file_rows: Vec<_> = archived
+            .iter()
+            .map(|entry| entry.is_some_and(|(_, source)| blocked_groups.contains(&source.group)))
+            .collect();
+
+        // A live margin belongs to the physical departure and its actual
+        // successor. Sliced or moved rows do not carry that raw boundary.
         let grid = &self.vt.screen.grid;
         let exact_live_row = |planned: &ProjectionPlanRow| {
             let [slice] = planned.raw_slices.as_slice() else {
@@ -8967,6 +9051,19 @@ impl TerminalState {
             if !row_wrapped[row] {
                 return None;
             }
+            if let Some((_, source)) = archived[row] {
+                if blocked_file_rows[row] {
+                    return None;
+                }
+                return if source.synthetic_gap {
+                    Some(WrapMargin::SyntheticGap)
+                } else {
+                    cells[row]
+                        .last()
+                        .is_some_and(TerminalCell::is_written_space)
+                        .then_some(WrapMargin::WrittenSpace)
+                };
+            }
             let [Some(left), Some(right)] = document_row_map.get(row..row + 2)? else {
                 return None;
             };
@@ -8988,6 +9085,7 @@ impl TerminalState {
             cells,
             row_wrapped,
             wrap_margins,
+            blocked_file_rows,
             row_kinds,
             provenance: ProjectedProvenance {
                 origin_spans,
@@ -9136,10 +9234,13 @@ impl TerminalState {
         let viewport = std::sync::Arc::new(ProjectedViewport {
             unavailable: None,
             canvas_head: false,
-            cells: std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
-                materialized.cells,
-                materialized.wrap_margins,
-            )),
+            cells: std::sync::Arc::new(
+                VisibleRows::materialized_with_wrap_margins(
+                    materialized.cells,
+                    materialized.wrap_margins,
+                )
+                .with_blocked_file_rows(materialized.blocked_file_rows),
+            ),
             row_wrapped: std::sync::Arc::new(materialized.row_wrapped),
             chat_rows: std::sync::Arc::new(materialized.chat_rows),
             document_row_map: std::sync::Arc::new(materialized.document_row_map),
@@ -9309,10 +9410,13 @@ impl TerminalState {
         };
         let (raw_span_index, raw_row_index) = Self::projection_indexes(&materialized.provenance);
         let mut canvas = viewport.as_ref().clone();
-        canvas.cells = std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
-            materialized.cells,
-            materialized.wrap_margins,
-        ));
+        canvas.cells = std::sync::Arc::new(
+            VisibleRows::materialized_with_wrap_margins(
+                materialized.cells,
+                materialized.wrap_margins,
+            )
+            .with_blocked_file_rows(materialized.blocked_file_rows),
+        );
         canvas.row_wrapped = std::sync::Arc::new(materialized.row_wrapped);
         canvas.row_kinds = std::sync::Arc::new(materialized.row_kinds);
         canvas.chat_rows = std::sync::Arc::new(materialized.chat_rows);
@@ -10948,6 +11052,7 @@ impl TerminalState {
         self.settle_pending_saved_line_purge();
     }
 
+    #[cfg(test)]
     fn strip_trailing_blanks(cells: &[TerminalCell]) -> &[TerminalCell] {
         let mut end = cells.len();
         while end > 0 && cells[end - 1].is_reflow_trimmable_blank() {
