@@ -4732,7 +4732,7 @@ enum Message {
     TranscriptPause(usize, u64),
     TranscriptScroll(usize, u64, f64, bool),
     TranscriptFrame(usize, u64),
-    PollShellVim,
+    ShellVimReady,
     EmbeddedVim(usize, Box<vim9_ide::Message>),
     OpenVim9Ide,
     /// Observe an Enter already consumed by a widget, without repeating its action.
@@ -5432,6 +5432,60 @@ impl ResizeRepaint {
 
     fn note_output(&mut self, now: std::time::Instant) {
         self.publish_at = (now + RESIZE_REPAINT_QUIET).min(self.limit);
+    }
+}
+
+/// Existing published view keys and chrome refreshed by one ConfigTick.
+#[derive(PartialEq)]
+struct ConfigTickView {
+    config: persistence::FileRevision,
+    keybindings: persistence::FileRevision,
+    active: usize,
+    interaction_epoch: u64,
+    panes: Vec<ConfigTickPane>,
+}
+
+#[derive(PartialEq)]
+struct ConfigTickPane {
+    id: usize,
+    projection: terminal::ProjectionKey,
+    cursor: (usize, usize),
+    cursor_visible: bool,
+    cwd: Option<String>,
+    foreground: Option<String>,
+    git: Option<jterm_core::git_meta::RepoMeta>,
+}
+
+impl ConfigTickPane {
+    fn settled(session: &Session) -> Option<Self> {
+        if session.managed_remote
+            || session.transcript_read_only()
+            || session.presentation_held()
+            || !session.projection.is_identity()
+            || session.projection.has_canvas_head()
+            || !session.projection.chat_rows().is_empty()
+            || session.projection.unavailable().is_some()
+            || session.projection.scroll_offset() != 0
+            || session.transcript_canvas.enabled()
+            || !session.block_selection.is_empty()
+            || session.inline_text_frame.is_some()
+            || session.reading_agent()
+            || session.terminal.inline_text_dragging()
+            || session.terminal.has_text_selection()
+            || session.terminal.is_alt_buffer_active()
+            || session.terminal.is_command_running()
+        {
+            return None;
+        }
+        Some(Self {
+            id: session.id,
+            projection: session.projection.key(),
+            cursor: session.cursor,
+            cursor_visible: session.cursor_visible,
+            cwd: session.cwd_cache.clone(),
+            foreground: session.fg_proc_cache.clone(),
+            git: session.git_meta_cache.clone(),
+        })
     }
 }
 
@@ -18121,6 +18175,54 @@ impl Frost {
         Some((index, self.sessions[index].terminal.window_title().to_owned()))
     }
 
+    /// Only compare the visible panes of a settled Block tab. Other tabs can
+    /// expose their own cwd and foreground state in the tab strip.
+    fn config_tick_view(&self) -> Option<ConfigTickView> {
+        let [tab] = self.tabs.as_slice() else {
+            return None;
+        };
+        if self.active_tab != 0
+            || self.pane_zoomed
+            || !(1..=MAX_PANES).contains(&self.sessions.len())
+            || tab.tree.leaf_count() != self.sessions.len()
+            || !self.config.is_block_mode()
+            || !self.terminal_input_active()
+            || self.config_dirty
+            || self.config_write_blocked
+            || self.config_diagnostic.is_some()
+            || !self.keybindings_diagnostics.is_empty()
+            || self.session_dirty
+            || !self.toasts.is_empty()
+            || !self.observers.is_empty()
+            || self.eva.is_some()
+            || self.legacy_organism_enabled()
+            || self.agent.is_open
+            || self.agent_runtime.has_any_activity()
+            || self.has_desktop_agent_sessions()
+            || !self.vim9_tabs.is_empty()
+            || self.files_surface_visible()
+            || self.tasks_surface_visible()
+            || self.sidebar_follow_pending.is_some()
+            || self.sidebar_follow_observed.is_some()
+            || self.sidebar_follow_retry_once.is_some()
+            || self.sidebar_follow_retry_available.is_some()
+        {
+            return None;
+        }
+        Some(ConfigTickView {
+            config: self.config_revision.clone()?,
+            keybindings: self.keybindings_revision.clone()?,
+            active: self.active,
+            interaction_epoch: self.terminal_interaction_epoch,
+            panes: tab
+                .tree
+                .leaves()
+                .into_iter()
+                .map(|index| ConfigTickPane::settled(self.sessions.get(index)?))
+                .collect::<Option<_>>()?,
+        })
+    }
+
     fn update_owner(&mut self, message: Message) -> Task<Message> {
         if iced::advanced::subscription::Event::input_overloaded() {
             // The latch was set synchronously by admission. Reject even a
@@ -18198,6 +18300,12 @@ impl Frost {
             Message::PtyOutput(id, fd, ..) => self.inactive_pty_title(*id, *fd),
             _ => None,
         };
+        let visible_pty_output =
+            matches!(&message, Message::PtyOutput(..)) && inactive_pty_title.is_none();
+        let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
+        let config_before = matches!(&message, Message::ConfigTick)
+            .then(|| self.config_tick_view())
+            .flatten();
         let was_focused = self.focused;
         let (task, host_poll_unchanged) = if passive_host_poll {
             (Task::none(), !poll_host_early && !self.poll_agent_runtime())
@@ -18279,11 +18387,19 @@ impl Frost {
             && self.input_dock_hold == previous_input_dock
             && !layout_changed
             && !motion_changed;
+        // ConfigTick always finishes persistence, pane refresh, and dispatch
+        // before its paint intent is considered.
+        let quiet_config_tick = task.units() == 0
+            && self.input_dock_hold == previous_input_dock
+            && !layout_changed
+            && !motion_changed
+            && config_before.is_some_and(|before| self.config_tick_view() == Some(before));
         // The inactive terminal still runs its parser and output handlers.
         // Its OSC title is the only direct tab-strip change in this path.
         if !eva_needs_redraw
             && task.units() == 0
             && (quiet_host_poll
+                || quiet_config_tick
                 || inactive_pty_title.is_some_and(|(index, title)| {
                     self.sessions
                         .get(index)
@@ -18291,6 +18407,23 @@ impl Frost {
                 }))
         {
             iced_winit::redraw_control::unchanged();
+        } else if visible_pty_output
+            && !eva_needs_redraw
+            && !layout_changed
+            && !motion_changed
+            && self.input_dock_hold == previous_input_dock
+            && task.units() == 0
+        {
+            iced_winit::redraw_control::terminal_output();
+        }
+        if key_paint {
+            iced_winit::redraw_control::apply_echo_hint(
+                !eva_needs_redraw
+                    && !layout_changed
+                    && !motion_changed
+                    && self.input_dock_hold == previous_input_dock
+                    && task.units() == 0,
+            );
         }
         task
     }
@@ -18553,7 +18686,7 @@ impl Frost {
                 }
                 self.sidebar_files_focused = false;
             }
-            Message::PollShellVim => {
+            Message::ShellVimReady => {
                 let mut tasks = Vec::new();
                 for invocation in jterm_core::vim9::take_shell_vim_requests() {
                     let Some(index) = self
@@ -18725,17 +18858,22 @@ impl Frost {
                 let watch_batch_admitted = self.organism.watch_batch_admitted(id);
                 if let Some(sess) = self.session_by_identity(id, fd) {
                     sess.terminal.process_batch(&data);
+                    if !data.is_empty() && (sess.view_attachment.attached() || observed) {
+                        iced_winit::redraw_control::terminal_changed();
+                    }
                     if !data.is_empty() {
                         sess.note_pty_output(std::time::Instant::now());
                     }
-                    let retained_block_ids: Vec<u64> = sess
-                        .terminal
-                        .command_zones
-                        .iter()
-                        .map(|zone| zone.id)
-                        .collect();
-                    sess.block_selection.retain(&retained_block_ids);
-                    sess.block_bookmarks.retain(&retained_block_ids);
+                    if !sess.block_selection.is_empty() || !sess.block_bookmarks.is_empty() {
+                        let retained_block_ids: Vec<u64> = sess
+                            .terminal
+                            .command_zones
+                            .iter()
+                            .map(|zone| zone.id)
+                            .collect();
+                        sess.block_selection.retain(&retained_block_ids);
+                        sess.block_bookmarks.retain(&retained_block_ids);
+                    }
                     sess.flush_responses();
                     if sess.view_attachment.attached() || observed {
                         sess.refresh();
@@ -20968,6 +21106,10 @@ impl Frost {
                                     &session.terminal, *physical_key, metadata,
                                 ) {
                                     session.write_pty(&bytes);
+                                } else if self.config.is_block_mode()
+                                    && matches!(key, keyboard::Key::Character(_))
+                                {
+                                    iced_winit::redraw_control::note_echo_key(false);
                                 }
                                 return Task::none();
                             }
@@ -21521,6 +21663,12 @@ impl Frost {
                             // in the log.
                             dead_input = true;
                         } else {
+                            let live_echo = self.config.is_block_mode()
+                                && sess.projection.scroll_offset() == 0
+                                && sess.block_selection.is_empty()
+                                && !sess.terminal.has_text_selection()
+                                && sess.terminal.preedit_text.is_empty()
+                                && !sess.terminal.inline_cli_owner_active();
                             // Typing into the shell dismisses the block selection
                             // (any PTY-bound key, not Escape specifically).
                             if !sess.terminal.inline_cli_owner_active() {
@@ -21528,6 +21676,15 @@ impl Frost {
                                 sess.scroll_after_input();
                             }
                             let accepted = sess.write_pty(&prepared.bytes);
+                            if accepted
+                                && live_echo
+                                && no_modifier
+                                && matches!(key, keyboard::Key::Character(_))
+                                && matches!(prepared.bytes.as_slice(), [byte]
+                                    if byte.is_ascii_graphic() || *byte == b' ')
+                            {
+                                iced_winit::redraw_control::note_echo_key(true);
+                            }
                             sess.note_cli_keyboard_input(&prepared.bytes, accepted);
                             self.keyboard_reports.admit(prepared, accepted);
                             if accepted
@@ -35910,9 +36067,7 @@ impl Frost {
         if let Some(eva) = self.eva.as_ref() {
             subs.push(eva.subscription());
         }
-        subs.push(
-            iced::time::every(std::time::Duration::from_millis(100)).map(|_| Message::PollShellVim),
-        );
+        subs.push(Subscription::run(shell_vim_events));
         for (id, editor) in &self.vim9_tabs {
             let id = *id;
             subs.push(
@@ -37209,6 +37364,26 @@ fn organism_deadline_subscription(
             tokio::time::sleep_until(wake.at.into()).await;
             Message::OrganismTick(organism_wake_plan::WakeCause::Deadline(wake))
         })
+    })
+}
+
+fn shell_vim_events() -> impl iced::futures::Stream<Item = Message> {
+    use iced::futures::SinkExt;
+
+    iced::stream::channel(1, |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = ready.clone();
+        let wake = jterm_core::runtime_wake::WakeSink::new(move || wake.notify_one());
+        if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
+            log::warn!("Could not register the Vim9 shell host wake: {error}");
+            return;
+        }
+        loop {
+            ready.notified().await;
+            if output.send(Message::ShellVimReady).await.is_err() {
+                break;
+            }
+        }
     })
 }
 

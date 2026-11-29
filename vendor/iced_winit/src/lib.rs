@@ -34,7 +34,6 @@ pub mod native_events;
 pub mod ime_control;
 pub mod presentation_observer;
 pub mod redraw_control;
-
 mod error;
 mod event_budget;
 mod proxy;
@@ -670,6 +669,7 @@ async fn run_instance<P>(
         window::Id,
         UserInterface<'_, P::Message, P::Theme, P::Renderer>,
     >> = ManuallyDrop::new(FxHashMap::default());
+    let mut deferred_interfaces = None;
     let mut clipboard = Clipboard::unconnected();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
@@ -751,11 +751,14 @@ async fn run_instance<P>(
         // native source can delay idle callbacks. Rebuild before processing the
         // next admitted event, including a queued redraw or pointer event.
         if subscription::Event::input_overloaded() && !fault_displayed {
+            let previous_interfaces = ManuallyDrop::into_inner(user_interfaces);
             let cached_interfaces: FxHashMap<_, _> =
-                ManuallyDrop::into_inner(user_interfaces)
-                    .into_iter()
-                    .map(|(id, ui)| (id, ui.into_cache()))
-                    .collect();
+                deferred_interfaces.take().unwrap_or_else(|| {
+                    previous_interfaces
+                        .into_iter()
+                        .map(|(id, ui)| (id, ui.into_cache()))
+                        .collect()
+                });
             user_interfaces = ManuallyDrop::new(build_user_interfaces(
                 &program,
                 &mut window_manager,
@@ -777,6 +780,12 @@ async fn run_instance<P>(
                 make_visible,
                 on_open,
             } => {
+                restore_deferred_interfaces(
+                    &program,
+                    &mut window_manager,
+                    &mut user_interfaces,
+                    &mut deferred_interfaces,
+                );
                 if compositor.is_none() {
                     let (compositor_sender, compositor_receiver) =
                         oneshot::channel();
@@ -923,6 +932,9 @@ async fn run_instance<P>(
                         let now = Instant::now();
 
                         for (_id, window) in window_manager.iter_mut() {
+                            if window.terminal_output.as_mut().is_some_and(|output| output.take_due(now)) {
+                                window.raw.request_redraw();
+                            }
                             if let Some(redraw_at) = window.redraw_at
                                 && redraw_at <= now
                             {
@@ -942,6 +954,8 @@ async fn run_instance<P>(
                     event::Event::UserEvent(proxy_event) => {
                         let action = match proxy_event {
                             proxy::Event::Action { action, lease } => {
+                                if matches!(&action, Action::Output(_)) {
+                                }
                                 proxy_leases.push(lease);
                                 action
                             }
@@ -954,6 +968,14 @@ async fn run_instance<P>(
                             }
                             proxy::Event::Exit => Action::Exit,
                         };
+                        if !matches!(&action, Action::Output(_)) {
+                            restore_deferred_interfaces(
+                                &program,
+                                &mut window_manager,
+                                &mut user_interfaces,
+                                &mut deferred_interfaces,
+                            );
+                        }
                         run_action(
                             action,
                             &program,
@@ -986,6 +1008,8 @@ async fn run_instance<P>(
                             continue;
                         };
 
+                        // X11 updates its monitor cache after dispatching Moved.
+                        let _ = window.refresh_output_monitor();
                         let physical_size = window.state.physical_size();
                         let mut logical_size = window.state.logical_size();
 
@@ -1005,6 +1029,14 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        if let Some(caches) = deferred_interfaces.take() {
+                            user_interfaces = ManuallyDrop::new(
+                                build_user_interfaces(&program, &mut window_manager, caches),
+                            );
+                            window = window_manager.get_mut(id).expect("Redraw window");
+                            logical_size = window.state.logical_size();
+                        }
+
                         // Window was resized between redraws
                         if window.surface_version
                             != window.state.surface_version()
@@ -1018,8 +1050,8 @@ async fn run_instance<P>(
                                 .insert(id, ui.relayout(logical_size, &mut window.renderer));
                             layout_span.finish();
 
-                            current_compositor.configure_surface(
-                                window.surface.as_mut().expect("Configured surface"),
+                            window.reconfigure_surface(
+                                current_compositor,
                                 physical_size.width,
                                 physical_size.height,
                             );
@@ -1075,7 +1107,11 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
-                                let (actions, _) = update(&mut program, &mut runtime, &mut messages);
+                                let (actions, _, terminal_changed) =
+                                    update(&mut program, &mut runtime, &mut messages);
+                                if terminal_changed {
+                                    window_manager.mark_terminal_change();
+                                }
 
                                 user_interfaces =
                                     ManuallyDrop::new(build_user_interfaces(
@@ -1154,6 +1190,13 @@ async fn run_instance<P>(
                         };
                         interact_span.finish();
 
+                        if let Some(output) = window.terminal_output.as_mut() {
+                            let now = Instant::now();
+                            if output.wait_for_terminal_order(now) {
+                                continue;
+                            }
+                            output.begin_draw(now);
+                        }
                         let draw_span = debug::draw(id);
                         presentation_observer::begin_draw(id);
                         interface.draw(
@@ -1223,6 +1266,11 @@ async fn run_instance<P>(
                             window.raw.finish_native_frame_feedback(serial, known);
                             if !known { presentation_observer::cancel(id, serial); }
                         }
+                        if result.is_ok() {
+                            if let Some(output) = window.terminal_output.as_mut() {
+                                output.presented(Instant::now());
+                            }
+                        }
                         let mut rebuild_graphics = false;
                         match result {
                             Ok(()) => {
@@ -1246,15 +1294,14 @@ async fn run_instance<P>(
                                         // Destroy the old swapchain before allocating its replacement.
                                         drop(window.surface.take());
                                         window.raw.invalidate_native_frame_feedback();
-                                        window.surface = Some(current_compositor
-                                            .create_surface(
-                                                window.raw.clone(),
-                                                physical_size.width,
-                                                physical_size.height,
-                                            ));
+                                        window.replace_surface(
+                                            current_compositor,
+                                            physical_size.width,
+                                            physical_size.height,
+                                        );
                                     } else {
-                                        current_compositor.configure_surface(
-                                            window.surface.as_mut().expect("Configured surface"),
+                                        window.reconfigure_surface(
+                                            current_compositor,
                                             physical_size.width,
                                             physical_size.height,
                                         );
@@ -1312,9 +1359,9 @@ async fn run_instance<P>(
                                     for (_, window) in window_manager.iter_mut() {
                                         let size = window.state.physical_size();
                                         window.renderer = replacement.create_renderer();
-                                        window.surface = Some(replacement.create_surface(
-                                            window.raw.clone(), size.width, size.height,
-                                        ));
+                                        window.replace_surface(
+                                            &mut replacement, size.width, size.height,
+                                        );
                                         window.surface_version = window.state.surface_version();
                                         window.raw.request_redraw();
                                     }
@@ -1364,6 +1411,8 @@ async fn run_instance<P>(
                             continue;
                         }
 
+                        window.output_monitor.window_event(&window_event);
+
                         // Observe native identity before conversion discards
                         // synthetic focus snapshots. Only real key presses
                         // may be consumed; releases and focus always continue.
@@ -1395,6 +1444,12 @@ async fn run_instance<P>(
                             winit::event::WindowEvent::CloseRequested
                         ) && window.exit_on_close_request
                         {
+                            restore_deferred_interfaces(
+                                &program,
+                                &mut window_manager,
+                                &mut user_interfaces,
+                                &mut deferred_interfaces,
+                            );
                             run_action(
                                 Action::Window(runtime::window::Action::Close(id)),
                                 &program,
@@ -1424,6 +1479,11 @@ async fn run_instance<P>(
                         }
                     }
                     event::Event::AboutToWait => {
+                        for (_, window) in window_manager.iter_mut() {
+                            if window.refresh_output_monitor() {
+                                window.raw.request_redraw();
+                            }
+                        }
                         force_refresh |= proxy.take_layout_request();
                         let fault_needs_refresh = subscription::Event::input_overloaded() && !fault_displayed;
                         if events.is_empty()
@@ -1443,6 +1503,14 @@ async fn run_instance<P>(
                         }
 
                         let native_events_pending = !events.is_empty();
+                        if native_events_pending {
+                            restore_deferred_interfaces(
+                                &program,
+                                &mut window_manager,
+                                &mut user_interfaces,
+                                &mut deferred_interfaces,
+                            );
+                        }
                         let mut uis_stale = force_refresh || fault_needs_refresh;
                         fault_displayed |= fault_needs_refresh;
                         force_refresh = false;
@@ -1468,7 +1536,9 @@ async fn run_instance<P>(
                             }
                             events = remaining;
 
-                            if window_events.is_empty() && messages.is_empty() {
+                            if window_events.is_empty()
+                                && (messages.is_empty() || deferred_interfaces.is_some())
+                            {
                                 continue;
                             }
 
@@ -1536,25 +1606,67 @@ async fn run_instance<P>(
                         }
 
                         if !messages.is_empty() || uis_stale {
+                            let previous_interfaces = ManuallyDrop::into_inner(user_interfaces);
                             let cached_interfaces: FxHashMap<_, _> =
-                                ManuallyDrop::into_inner(user_interfaces)
-                                    .into_iter()
-                                    .map(|(id, ui)| (id, ui.into_cache()))
-                                    .collect();
+                                deferred_interfaces.take().unwrap_or_else(|| {
+                                    previous_interfaces
+                                        .into_iter()
+                                        .map(|(id, ui)| (id, ui.into_cache()))
+                                        .collect()
+                                });
 
-                            let (actions, update_redraw) =
+                            let (actions, update_redraw, terminal_changed) =
                                 update(&mut program, &mut runtime, &mut messages);
-                            let redraw = uis_stale
+                            if terminal_changed {
+                                window_manager.mark_terminal_change();
+                            }
+                            let immediate_redraw = uis_stale
                                 || native_events_pending
-                                || update_redraw
-                                || !actions.is_empty();
+                                || !actions.is_empty()
+                                || update_redraw == redraw_control::Intent::Immediate;
 
-                            user_interfaces =
-                                ManuallyDrop::new(build_user_interfaces(
+                            let mut redraw_deferred = false;
+                            if !immediate_redraw && update_redraw == redraw_control::Intent::TerminalOutput {
+                                redraw_deferred = !wake_ack_pending && !window_manager.is_empty();
+                                let now = Instant::now();
+                                for (_, window) in window_manager.iter_mut() {
+                                    if window.terminal_output.as_mut().is_none_or(|output| output.request(now)) {
+                                        window.raw.request_redraw();
+                                        redraw_deferred = false;
+                                    }
+                                }
+                            } else if !immediate_redraw
+                                && matches!(update_redraw, redraw_control::Intent::AwaitEcho | redraw_control::Intent::EchoRelease)
+                            {
+                                let can_hold = !wake_ack_pending && window_manager.iter_mut().take(2).count() == 1;
+                                let now = Instant::now();
+                                for (_, window) in window_manager.iter_mut() {
+                                    let deferred = can_hold && window.terminal_output.as_mut().is_some_and(|output| {
+                                        if update_redraw == redraw_control::Intent::AwaitEcho {
+                                            output.wait_for_echo(now);
+                                            true
+                                        } else {
+                                            output.waiting_for_echo()
+                                        }
+                                    });
+                                    if deferred {
+                                        redraw_deferred = true;
+                                    } else {
+                                        window.raw.request_redraw();
+                                    }
+                                }
+                            }
+
+                            if redraw_deferred {
+                                deferred_interfaces = Some(cached_interfaces);
+                                user_interfaces = ManuallyDrop::new(FxHashMap::default());
+                            } else {
+                                user_interfaces = ManuallyDrop::new(build_user_interfaces(
                                     &program,
                                     &mut window_manager,
                                     cached_interfaces,
                                 ));
+                            }
 
                             for action in actions {
                                 run_action(
@@ -1574,8 +1686,8 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            if redraw {
-                                for (_id, window) in window_manager.iter_mut() {
+                            if immediate_redraw {
+                                for (_, window) in window_manager.iter_mut() {
                                     window.raw.request_redraw();
                                 }
                             }
@@ -1608,6 +1720,21 @@ async fn run_instance<P>(
     }
 
     let _ = ManuallyDrop::into_inner(user_interfaces);
+}
+
+fn restore_deferred_interfaces<'a, P, C>(
+    program: &'a program::Instance<P>,
+    window_manager: &mut WindowManager<P, C>,
+    interfaces: &mut FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>,
+    deferred_interfaces: &mut Option<FxHashMap<window::Id, user_interface::Cache>>,
+) where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    if let Some(caches) = deferred_interfaces.take() {
+        *interfaces = build_user_interfaces(program, window_manager, caches);
+    }
 }
 
 /// Builds a window's [`UserInterface`] for the [`Program`].
@@ -1646,19 +1773,21 @@ fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     messages: &mut Vec<P::Message>,
-) -> (Vec<Action<P::Message>>, bool)
+) -> (Vec<Action<P::Message>>, redraw_control::Intent, bool)
 where
     P::Theme: theme::Base,
 {
     use futures::futures;
 
     let mut actions = Vec::new();
-    let mut redraw = false;
+    let mut redraw = redraw_control::Intent::Unchanged;
+    let mut terminal_changed = false;
 
     'messages: for message in messages.drain(..) {
-        let (task, requests_redraw) =
+        let (task, requests_redraw, changed) =
             redraw_control::measure(|| runtime.enter(|| program.update(message)));
-        redraw |= requests_redraw;
+        redraw = redraw.max(requests_redraw);
+        terminal_changed |= changed;
 
         if let Some(mut stream) = runtime::task::into_stream(task) {
             let waker = futures::task::noop_waker_ref();
@@ -1675,7 +1804,7 @@ where
                             subscription::Event::report_input_overload();
                             drop(action);
                             actions.clear();
-                            redraw = true;
+                            redraw = redraw_control::Intent::Immediate;
                             break 'messages;
                         }
                     }
@@ -1696,7 +1825,7 @@ where
 
     runtime.track(recipes);
 
-    (actions, redraw)
+    (actions, redraw, terminal_changed)
 }
 
 fn run_action<'a, P, C>(

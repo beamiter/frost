@@ -440,6 +440,12 @@ pub enum WindowEvent {
     /// The serial belongs to the submitted frame, not the current UI pass.
     /// No physical scanout guarantee is implied.
     NativeFramePresented { serial: u64 },
+
+    /// The selected X11 output identity or refresh rate changed.
+    ///
+    /// This can occur without a window move, resize, or DPI change.
+    #[doc(hidden)]
+    NativeMonitorChanged,
 }
 
 /// Identifier of an input device.

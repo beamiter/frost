@@ -571,6 +571,18 @@ impl Window {
             #[cfg(wayland_platform)] Self::Wayland(window) => window.native_frame_feedback_is_surface_bound(),
         }
     }
+    pub fn supports_native_monitor_changes(&self) -> bool {
+        match self {
+            #[cfg(x11_platform)] Self::X(window) => window.supports_native_monitor_changes(),
+            #[cfg(wayland_platform)] Self::Wayland(_) => false,
+        }
+    }
+    pub fn is_xwayland(&self) -> bool {
+        match self {
+            #[cfg(x11_platform)] Self::X(window) => window.is_xwayland(),
+            #[cfg(wayland_platform)] Self::Wayland(_) => false,
+        }
+    }
     pub fn begin_native_frame_feedback(&self, pass: u64, width: u32, height: u32) -> bool {
         match self {
             #[cfg(x11_platform)] Self::X(window) => window.begin_native_frame_feedback(pass, width, height),

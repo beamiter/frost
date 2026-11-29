@@ -858,6 +858,15 @@ impl UnownedWindow {
         Some(self.shared_state_lock().last_monitor.clone())
     }
 
+    pub fn supports_native_monitor_changes(&self) -> bool {
+        self.xconn.supports_native_monitor_changes()
+    }
+
+    pub fn is_xwayland(&self) -> bool {
+        self.xconn.xcb_connection().query_extension(b"XWAYLAND")
+            .ok().and_then(|cookie| cookie.reply().ok()).is_some_and(|reply| reply.present)
+    }
+
     pub fn available_monitors(&self) -> Vec<X11MonitorHandle> {
         self.xconn.available_monitors().expect("Failed to get available monitors")
     }
@@ -883,6 +892,22 @@ impl UnownedWindow {
             },
             _ => false,
         })
+    }
+
+    pub(super) fn refresh_monitor_metadata(&self, monitors: &[X11MonitorHandle]) -> bool {
+        let mut shared = self.shared_state_lock();
+        let rect = shared.position.zip(shared.size)
+            .map(|(position, size)| util::AaRect::new(position, size));
+        let mut selected = super::monitor::selected_monitor(monitors, rect);
+        let previous = &shared.last_monitor;
+        if selected.is_dummy() {
+            // Preserve the previous DPI while there is no usable output.
+            selected.scale_factor = previous.scale_factor;
+        }
+        let changed = selected != *previous
+            || selected.refresh_rate_millihertz() != previous.refresh_rate_millihertz();
+        shared.last_monitor = selected;
+        changed
     }
 
     /// Refresh the API for the given monitor.

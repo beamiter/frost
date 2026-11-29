@@ -1039,6 +1039,7 @@ impl crate::Surface for super::Surface {
         device: &super::Device,
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
+        super::publication::begin_surface_configuration();
         // SAFETY: `configure`'s contract guarantees there are no resources derived from the swapchain in use.
         let mut swap_chain = self.swapchain.write();
         let old = swap_chain
@@ -1047,11 +1048,23 @@ impl crate::Surface for super::Surface {
 
         let swapchain = unsafe { device.create_swapchain(self, config, old)? };
         *swap_chain = Some(swapchain);
+        super::publication::configured_surface(|| {
+            if config.present_mode != wgt::PresentMode::Fifo || device.shared.vendor_id != 0x10de {
+                return None;
+            }
+            // Read the actual selected device, not a compositor label.
+            let properties = unsafe {
+                device.shared.instance.raw.get_physical_device_properties(device.shared.physical_device)
+            };
+            (properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
+                .then_some(super::publication::SurfaceOutputOrder::NvidiaHardwareFifo)
+        });
 
         Ok(())
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
+        super::publication::unconfigured_surface();
         if let Some(sc) = self.swapchain.write().take() {
             // SAFETY: `unconfigure`'s contract guarantees there are no resources derived from the swapchain in use.
             let swapchain = unsafe { sc.release_resources(&device.shared.raw) };

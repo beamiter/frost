@@ -137,9 +137,27 @@ impl<T> EventLoopBuilderExtX11 for EventLoopBuilder<T> {
 }
 
 /// Additional methods on [`Window`] that are specific to X11.
-pub trait WindowExtX11 {}
+pub trait WindowExtX11 {
+    /// Whether the window's X server advertises the XWAYLAND extension.
+    fn is_xwayland(&self) -> bool {
+        false
+    }
 
-impl WindowExtX11 for Window {}
+    /// Whether this X11 connection can deliver native output-change notifications.
+    fn supports_native_monitor_changes(&self) -> bool {
+        false
+    }
+}
+
+impl WindowExtX11 for Window {
+    fn is_xwayland(&self) -> bool {
+        self.window.maybe_wait_on_main(|window| window.is_xwayland())
+    }
+
+    fn supports_native_monitor_changes(&self) -> bool {
+        self.window.maybe_wait_on_main(|window| window.supports_native_monitor_changes())
+    }
+}
 
 /// Additional methods on [`WindowAttributes`] that are specific to X11.
 pub trait WindowAttributesExtX11 {

@@ -61,6 +61,7 @@ pub struct XConnection {
     // Keep the extension library alive until after XCloseDisplay: Xlib retains
     // its wire-event converter pointers even after an individual window closes.
     frame_authority: OnceLock<Option<FrameAuthority>>,
+    randr_events: OnceLock<Option<x11_dl::xrandr::Xrandr>>,
 }
 
 struct FrameAuthority {
@@ -75,6 +76,20 @@ pub type XErrorHandler =
     Option<unsafe extern "C" fn(*mut ffi::Display, *mut ffi::XErrorEvent) -> std::os::raw::c_int>;
 
 impl XConnection {
+    pub(crate) fn supports_native_monitor_changes(&self) -> bool {
+        self.randr_events.get_or_init(|| {
+            let randr = x11_dl::xrandr::Xrandr::open().ok()?;
+            let mut event_base = 0;
+            let mut error_base = 0;
+            // Xlib owns the shared event queue. Query through libXrandr so
+            // it installs the wire converters before XCB selects events.
+            let supported = unsafe {
+                (randr.XRRQueryExtension)(self.display, &mut event_base, &mut error_base)
+            };
+            (supported != 0).then_some(randr)
+        }).is_some()
+    }
+
     pub fn new(error_handler: XErrorHandler) -> Result<XConnection, XNotSupported> {
         // opening the libraries
         let xlib = ffi::Xlib::open()?;
@@ -147,6 +162,7 @@ impl XConnection {
             database: RwLock::new(database),
             cursor_cache: Default::default(),
             frame_authority: OnceLock::new(),
+            randr_events: OnceLock::new(),
             randr_version: (randr_version.major_version, randr_version.minor_version),
             xsettings_screen,
         })

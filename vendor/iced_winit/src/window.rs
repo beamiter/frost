@@ -60,12 +60,14 @@ where
         let state = State::new(program, id, &window, system_theme);
         let surface_size = state.physical_size();
         let surface_version = state.surface_version();
-        let surface = compositor.create_surface(
-            window.clone(),
-            surface_size.width,
-            surface_size.height,
-        );
+        let xwayland = supports_xwayland_output_tracking(&window);
+        let (surface, fifo_proof) = observe_surface(xwayland, || {
+            compositor.create_surface(window.clone(), surface_size.width, surface_size.height)
+        });
         let renderer = compositor.create_renderer();
+        let mut output_monitor = crate::redraw_control::OutputMonitor::new(xwayland);
+        let mut terminal_output = None;
+        output_monitor.configured(fifo_proof, || monitor_refresh_rate(&window), &mut terminal_output);
 
         let _ = self.aliases.insert(window.id(), id);
 
@@ -83,6 +85,8 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                terminal_output,
+                output_monitor,
                 preedit: None,
                 ime_state: None,
             },
@@ -98,16 +102,26 @@ where
     }
 
     pub fn is_idle(&self) -> bool {
-        self.entries
-            .values()
-            .all(|window| window.redraw_at.is_none())
+        self.redraw_at().is_none()
     }
 
     pub fn redraw_at(&self) -> Option<Instant> {
         self.entries
             .values()
-            .filter_map(|window| window.redraw_at)
+            .flat_map(|window| {
+                [window.redraw_at, window.terminal_output.as_ref().and_then(|output| output.deadline)]
+                    .into_iter()
+                    .flatten()
+            })
             .min()
+    }
+
+    pub(crate) fn mark_terminal_change(&mut self) {
+        for (_, window) in self.iter_mut() {
+            if let Some(output) = window.terminal_output.as_mut() {
+                output.mark_terminal_change();
+            }
+        }
     }
 
     pub fn first(&self) -> Option<&Window<P, C>> {
@@ -178,8 +192,39 @@ where
     pub(crate) surface_recovery: crate::surface_recovery::Recovery,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    pub(crate) terminal_output: Option<crate::redraw_control::TerminalOutput>,
+    pub(crate) output_monitor: crate::redraw_control::OutputMonitor,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
+}
+
+fn supports_xwayland_output_tracking(window: &winit::window::Window) -> bool {
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    {
+        use winit::platform::x11::WindowExtX11;
+        window.is_xwayland() && window.supports_native_monitor_changes()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "x11")))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+fn monitor_refresh_rate(window: &winit::window::Window) -> Option<u32> {
+    window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz())
+}
+
+fn observe_surface<T>(xwayland: bool, configure: impl FnOnce() -> T) -> (T, bool) {
+    #[cfg(target_os = "linux")]
+    if xwayland {
+        use wgpu_hal::vulkan::publication::{self, SurfaceOutputOrder};
+        let (result, proof) = publication::observe_surface(configure);
+        return (result, proof == Some(SurfaceOutputOrder::NvidiaHardwareFifo));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = xwayland;
+    (configure(), false)
 }
 
 impl<P, C> Window<P, C>
@@ -188,6 +233,25 @@ where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    pub(crate) fn refresh_output_monitor(&mut self) -> bool {
+        self.output_monitor.refresh(|| monitor_refresh_rate(&self.raw), &mut self.terminal_output)
+    }
+
+    pub(crate) fn reconfigure_surface(&mut self, compositor: &mut C, width: u32, height: u32) {
+        let ((), proof) = observe_surface(self.output_monitor.is_xwayland(), || {
+            compositor.configure_surface(self.surface.as_mut().expect("Configured surface"), width, height);
+        });
+        self.output_monitor.configured(proof, || monitor_refresh_rate(&self.raw), &mut self.terminal_output);
+    }
+
+    pub(crate) fn replace_surface(&mut self, compositor: &mut C, width: u32, height: u32) {
+        let (surface, proof) = observe_surface(self.output_monitor.is_xwayland(), || {
+            compositor.create_surface(self.raw.clone(), width, height)
+        });
+        self.surface = Some(surface);
+        self.output_monitor.configured(proof, || monitor_refresh_rate(&self.raw), &mut self.terminal_output);
+    }
+
     pub fn position(&self) -> Option<Point> {
         self.raw
             .outer_position()

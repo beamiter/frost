@@ -194,36 +194,35 @@ impl MonitorHandle {
     }
 }
 
+pub(super) fn selected_monitor(
+    monitors: &[MonitorHandle],
+    window_rect: Option<util::AaRect>,
+) -> MonitorHandle {
+    let Some(default) = monitors.first() else {
+        return MonitorHandle::dummy();
+    };
+    let Some(window_rect) = window_rect else {
+        return default.clone();
+    };
+
+    let mut largest_overlap = 0;
+    let mut selected = default;
+    for monitor in monitors {
+        let overlapping_area = window_rect.get_overlapping_area(&monitor.rect);
+        if overlapping_area > largest_overlap {
+            largest_overlap = overlapping_area;
+            selected = monitor;
+        }
+    }
+    selected.clone()
+}
+
 impl XConnection {
     pub fn get_monitor_for_window(
         &self,
         window_rect: Option<util::AaRect>,
     ) -> Result<MonitorHandle, X11Error> {
-        let monitors = self.available_monitors()?;
-
-        if monitors.is_empty() {
-            // Return a dummy monitor to avoid panicking
-            return Ok(MonitorHandle::dummy());
-        }
-
-        let default = monitors.first().unwrap();
-
-        let window_rect = match window_rect {
-            Some(rect) => rect,
-            None => return Ok(default.to_owned()),
-        };
-
-        let mut largest_overlap = 0;
-        let mut matched_monitor = default;
-        for monitor in &monitors {
-            let overlapping_area = window_rect.get_overlapping_area(&monitor.rect);
-            if overlapping_area > largest_overlap {
-                largest_overlap = overlapping_area;
-                matched_monitor = monitor;
-            }
-        }
-
-        Ok(matched_monitor.to_owned())
+        Ok(selected_monitor(&self.available_monitors()?, window_rect))
     }
 
     fn query_monitor_list(&self) -> Result<Vec<MonitorHandle>, X11Error> {
@@ -303,9 +302,15 @@ impl XConnection {
             .extension_information(randr::X11_EXTENSION_NAME)?
             .ok_or(X11Error::MissingExtension(randr::X11_EXTENSION_NAME))?;
 
+        // Ensure Xlib can deliver both RandR event types.
+        let _ = self.supports_native_monitor_changes();
+
         // Select input data.
         let event_mask =
-            NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_PROPERTY | NotifyMask::SCREEN_CHANGE;
+            NotifyMask::CRTC_CHANGE
+                | NotifyMask::OUTPUT_CHANGE
+                | NotifyMask::OUTPUT_PROPERTY
+                | NotifyMask::SCREEN_CHANGE;
         self.xcb_connection().randr_select_input(root, event_mask)?;
 
         Ok(info.first_event)

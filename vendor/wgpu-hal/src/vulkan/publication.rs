@@ -4,6 +4,68 @@
 //! This is producer publication evidence, not compositor/physical scanout.
 use core::cell::Cell;
 
+/// Typed output-order capability of a successfully configured Vulkan surface.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum SurfaceOutputOrder {
+    NvidiaHardwareFifo,
+}
+
+#[derive(Clone, Copy)]
+enum SurfaceObservation {
+    Pending,
+    Configuring,
+    Configured(Option<SurfaceOutputOrder>),
+    Invalid,
+}
+
+std::thread_local! {
+    static SURFACE: Cell<Option<SurfaceObservation>> = const { Cell::new(None) };
+}
+
+/// Observe the actual Vulkan configuration made by one compositor operation.
+/// No Vulkan call, multiple calls, and nested/failed configurations give no policy.
+pub fn observe_surface<T>(configure: impl FnOnce() -> T) -> (T, Option<SurfaceOutputOrder>) {
+    struct Reset(Option<SurfaceObservation>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SURFACE.set(self.0.map(|_| SurfaceObservation::Invalid));
+        }
+    }
+    let previous = SURFACE.replace(Some(SurfaceObservation::Pending));
+    let _reset = Reset(previous);
+    let result = configure();
+    let policy = match (previous, SURFACE.get()) {
+        (None, Some(SurfaceObservation::Configured(policy))) => policy,
+        _ => None,
+    };
+    (result, policy)
+}
+
+pub(super) fn begin_surface_configuration() {
+    if let Some(state) = SURFACE.get() {
+        SURFACE.set(Some(match state {
+            SurfaceObservation::Pending => SurfaceObservation::Configuring,
+            _ => SurfaceObservation::Invalid,
+        }));
+    }
+}
+
+pub(super) fn configured_surface(policy: impl FnOnce() -> Option<SurfaceOutputOrder>) {
+    match SURFACE.get() {
+        Some(SurfaceObservation::Configuring) => {
+            SURFACE.set(Some(SurfaceObservation::Configured(policy())));
+        }
+        Some(_) => SURFACE.set(Some(SurfaceObservation::Invalid)),
+        None => {}
+    }
+}
+
+pub(super) fn unconfigured_surface() {
+    if SURFACE.get().is_some() {
+        SURFACE.set(Some(SurfaceObservation::Invalid));
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct State {
     calls: u32,
@@ -85,6 +147,79 @@ pub(super) fn completed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIFO: Option<SurfaceOutputOrder> = Some(SurfaceOutputOrder::NvidiaHardwareFifo);
+
+    fn configure() {
+        begin_surface_configuration();
+        configured_surface(|| FIFO);
+    }
+
+    #[test]
+    fn only_one_successful_attempt_establishes_surface_order() {
+        assert_eq!(observe_surface(|| 29), (29, None));
+        assert_eq!(observe_surface(begin_surface_configuration), ((), None));
+        assert_eq!(observe_surface(configure), ((), FIFO));
+        assert_eq!(observe_surface(|| configured_surface(|| FIFO)), ((), None));
+        assert_eq!(
+            observe_surface(|| {
+                configure();
+                configure();
+            }),
+            ((), None)
+        );
+        assert_eq!(
+            observe_surface(|| {
+                configure();
+                begin_surface_configuration();
+            }),
+            ((), None)
+        );
+        assert_eq!(
+            observe_surface(|| {
+                begin_surface_configuration();
+                configure();
+            }),
+            ((), None)
+        );
+    }
+
+    #[test]
+    fn unconfigure_and_nested_scopes_do_not_leave_prior_proof() {
+        assert_eq!(
+            observe_surface(|| {
+                configure();
+                unconfigured_surface();
+            }),
+            ((), None)
+        );
+        assert_eq!(
+            observe_surface(|| {
+                unconfigured_surface();
+                configure();
+            }),
+            ((), None)
+        );
+        assert_eq!(
+            observe_surface(|| {
+                configure();
+                assert_eq!(observe_surface(configure), ((), None));
+            }),
+            ((), None)
+        );
+    }
+
+    #[test]
+    fn a_panicking_configure_clears_the_scope() {
+        assert!(std::panic::catch_unwind(|| {
+            observe_surface(|| {
+                begin_surface_configuration();
+                panic!("configuration failed");
+            });
+        })
+        .is_err());
+        assert_eq!(observe_surface(configure), ((), FIFO));
+    }
     #[test]
     fn submission_is_distinct_from_completion_and_needs_exact_success() {
         assert!(!observe_submission(|| {}).1);

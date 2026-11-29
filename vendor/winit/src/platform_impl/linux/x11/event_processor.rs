@@ -8,6 +8,7 @@ use x11_dl::xinput2::{
     self, XIDeviceEvent, XIEnterEvent, XIFocusInEvent, XIFocusOutEvent, XIHierarchyEvent,
     XILeaveEvent, XIModifierState, XIRawEvent,
 };
+use x11_dl::xrandr;
 use x11_dl::xlib::{
     self, Display as XDisplay, Window as XWindow, XAnyEvent, XClientMessageEvent, XConfigureEvent,
     XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent,
@@ -354,8 +355,14 @@ impl EventProcessor {
                     let xev: &XkbAnyEvent = unsafe { &*(xev as *const _ as *const XkbAnyEvent) };
                     self.xkb_event(xev, &mut callback);
                 }
-                if event_type == self.randr_event_offset as c_int {
-                    self.process_dpi_change(&mut callback);
+                let randr_event = event_type - c_int::from(self.randr_event_offset);
+                if randr_event == xrandr::RRScreenChangeNotify {
+                    self.process_display_change(false, &mut callback);
+                } else if randr_event == xrandr::RRNotify {
+                    let notify = unsafe { &*(xev as *const _ as *const xrandr::XRRNotifyEvent) };
+                    if matches!(notify.subtype, xrandr::RRNotify_CrtcChange | xrandr::RRNotify_OutputChange) {
+                        self.process_display_change(false, &mut callback);
+                    }
                 }
             },
         }
@@ -913,7 +920,7 @@ impl EventProcessor {
         if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
             || atom == atoms[_XSETTINGS_SETTINGS]
         {
-            self.process_dpi_change(&mut callback);
+            self.process_display_change(true, &mut callback);
         }
     }
 
@@ -1885,37 +1892,45 @@ impl EventProcessor {
         }
     }
 
-    fn process_dpi_change<T: 'static, F>(&self, callback: &mut F)
+    fn process_display_change<T: 'static, F>(&self, reload_xft: bool, callback: &mut F)
     where
         F: FnMut(&RootAEL, Event<T>),
     {
         let wt = Self::window_target(&self.target);
-        wt.xconn.reload_database().expect("failed to reload Xft database");
-
-        // In the future, it would be quite easy to emit monitor hotplug events.
-        let prev_list = {
-            let prev_list = wt.xconn.invalidate_cached_monitor_list();
-            match prev_list {
-                Some(prev_list) => prev_list,
-                None => return,
+        if reload_xft {
+            if let Err(error) = wt.xconn.reload_database() {
+                tracing::warn!("Failed to reload Xft database: {error:?}");
             }
-        };
+        }
 
-        let new_list = wt.xconn.available_monitors().expect("Failed to get monitor list");
-        for new_monitor in new_list {
-            // Previous list may be empty, in case of disconnecting and
-            // reconnecting the only one monitor. We still need to emit events in
-            // this case.
-            let maybe_prev_scale_factor = prev_list
-                .iter()
-                .find(|prev_monitor| prev_monitor.name == new_monitor.name)
-                .map(|prev_monitor| prev_monitor.scale_factor);
-            if Some(new_monitor.scale_factor) != maybe_prev_scale_factor {
-                for window in wt.windows.borrow().iter().filter_map(|(_, w)| w.upgrade()) {
-                    window.refresh_dpi_for_monitor(&new_monitor, maybe_prev_scale_factor, |event| {
-                        callback(&self.target, event);
-                    })
+        let previous_monitors = wt.xconn.invalidate_cached_monitor_list();
+        let monitors = wt.xconn.available_monitors().unwrap_or_else(|error| {
+            tracing::warn!("Failed to read X11 monitor metadata: {error:?}");
+            Vec::new()
+        });
+        let windows: Vec<_> = wt.windows.borrow().values().filter_map(|window| window.upgrade()).collect();
+        if let Some(previous_monitors) = previous_monitors {
+            for monitor in &monitors {
+                let previous_scale = previous_monitors
+                    .iter()
+                    .find(|previous| previous.name == monitor.name)
+                    .map(|previous| previous.scale_factor);
+                if Some(monitor.scale_factor) != previous_scale {
+                    for window in &windows {
+                        window.refresh_dpi_for_monitor(monitor, previous_scale, |event| {
+                            callback(&self.target, event);
+                        });
+                    }
                 }
+            }
+        }
+
+        for window in windows {
+            if window.refresh_monitor_metadata(&monitors) {
+                callback(&self.target, Event::WindowEvent {
+                    window_id: crate::window::WindowId(window.id()),
+                    event: WindowEvent::NativeMonitorChanged,
+                });
             }
         }
     }
