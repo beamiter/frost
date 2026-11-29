@@ -15610,8 +15610,10 @@ impl Frost {
                         })
                         .cloned()
                 });
-            self.click_tracker.cancel();
-            self.terminal_mouse_gestures[button.slot()] = None;
+            if ctrl || current_link.is_some() {
+                self.click_tracker.cancel();
+                self.terminal_mouse_gestures[button.slot()] = None;
+            }
             if let Some(link) = current_link {
                 if link.link_type == link::LinkType::FilePath {
                     return self.begin_file_preview(source_session_id, &link.text, link.location);
@@ -22012,11 +22014,16 @@ impl Frost {
                 // Only a press switches the focused pane. Release/Drag aren't
                 // bounds-gated in the widget, so every pane emits them — letting
                 // those move focus would let the wrong pane steal it on release.
-                if matches!(input, MouseInput::Press { .. }) {
+                if let MouseInput::Press { link, .. } = input {
                     let Some(session) = self.session_index_by_id(session_id) else {
                         return Task::none();
                     };
                     if !self.layout().contains_session(session) {
+                        return Task::none();
+                    }
+                    // A link press emitted at release belongs to the pane
+                    // that still has focus and owns the current link cache.
+                    if link && session != self.active {
                         return Task::none();
                     }
                     return_terminal_focus = self.file_preview.release_keyboard();

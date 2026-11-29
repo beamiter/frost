@@ -1411,6 +1411,11 @@ impl<'a, Message> TermWidget<'a, Message> {
     /// rules used by press handling, so the hand cursor/highlight never
     /// promises an activation the application will refuse.
     fn link_at_position(&self, position: Point, bounds: Rectangle) -> Option<&crate::link::Link> {
+        let (col, row) = self.link_cell_at_position(position, bounds)?;
+        self.link_at(col, row)
+    }
+
+    fn link_cell_at_position(&self, position: Point, bounds: Rectangle) -> Option<(usize, usize)> {
         if !self.projection_available {
             return None;
         }
@@ -1443,7 +1448,7 @@ impl<'a, Message> TermWidget<'a, Message> {
                 block.is_some_and(|block| block.selectable),
                 block.is_some_and(|block| col < block.header_end_col),
             );
-        eligible.then(|| self.link_at(col, row)).flatten()
+        eligible.then_some((col, row))
     }
 
     /// Supply search matches (and the active match identity) to highlight.
@@ -6261,8 +6266,13 @@ where
                     .then(|| self.link_at(col, row))
                     .flatten();
                 let link = link_candidate && target.is_some();
+                // An inactive pane receives its links once this press focuses
+                // it. Its release must still match the original projection
+                // and grid cell before opening a file.
                 let plain_file = file_candidate
-                    && target.is_some_and(|link| link.link_type == crate::link::LinkType::FilePath);
+                    && target.map_or(!self.focused, |link| {
+                        link.link_type == crate::link::LinkType::FilePath
+                    });
                 let consumed = block.is_some() || link;
                 if consumed {
                     state.consumed_presses[button.slot()] = true;
@@ -6451,11 +6461,8 @@ where
                         let activated = cursor
                             .position_over(bounds)
                             .filter(|&pos| !link_dragged(press, pos))
-                            .and_then(|pos| {
-                                self.link_at_position(pos, bounds).map(|link| (pos, link))
-                            })
-                            .is_some_and(|(pos, current)| {
-                                let (col, row) = self.cell_at(pos, bounds);
+                            .and_then(|pos| self.link_cell_at_position(pos, bounds))
+                            .is_some_and(|(col, row)| {
                                 let MouseInput::Press {
                                     col: pressed_col,
                                     row: pressed_row,
@@ -6470,11 +6477,21 @@ where
                                 if !*ctrl && !self.local_file_click {
                                     return false;
                                 }
-                                if target.as_ref().map_or(
-                                    *link_revision == self.link_revision
-                                        && (*pressed_col, *pressed_row) == (col, row),
-                                    |target| current.same_reference(target),
-                                ) {
+                                let same_cell = *link_revision == self.link_revision
+                                    && (*pressed_col, *pressed_row) == (col, row);
+                                let valid = match (target.as_ref(), self.link_at(col, row)) {
+                                    (Some(target), Some(current)) => current.same_reference(target),
+                                    (None, Some(current)) => {
+                                        same_cell
+                                            && (*ctrl || current.link_type == crate::link::LinkType::FilePath)
+                                    }
+                                    // Iced can deliver both events before applying the
+                                    // press's focus change. The app then resolves the
+                                    // same cell against that pane's current file links.
+                                    (None, None) => !*ctrl && !self.focused && same_cell,
+                                    (Some(_), None) => false,
+                                };
+                                if valid {
                                     *pressed_col = col;
                                     *pressed_row = row;
                                     *link_revision = self.link_revision;
@@ -7540,6 +7557,76 @@ mod mode_gesture_tests {
                     ]
                 ),
                 file && local && release_local && !drag,
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_pane_file_click_requires_same_projection_after_focus() {
+        use crate::link::LinkType;
+
+        let mut terminal = crate::terminal::TerminalState::new(80, 8);
+        let projection = terminal.get_projected_viewport(false);
+        let revision = projection.view_revision();
+        let theme = Theme::default();
+        let point = Point::new(50.0, 25.0);
+        let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
+        for (kind, release_revision, drag, expected) in [
+            (Some(LinkType::FilePath), revision, false, true),
+            (None, revision, false, true),
+            (Some(LinkType::FilePath), revision + 1, false, false),
+            (None, revision + 1, false, false),
+            (Some(LinkType::FilePath), revision, true, false),
+            (None, revision, true, false),
+            (Some(LinkType::Url), revision, false, false),
+        ] {
+            let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
+                .links(&[], revision)
+                .local_file_click(true);
+            widget.focused = false;
+            let (col, row) = widget.cell_at(point, bounds);
+            let link = kind.map(|kind| crate::link::Link {
+                group: None,
+                location: None,
+                line: row,
+                col_start: col,
+                col_end: col + 1,
+                link_type: kind,
+                text: if kind == LinkType::FilePath {
+                    "./pane-origin.png"
+                } else {
+                    "https://example.test"
+                }
+                .into(),
+            });
+            let mut retained = tree(&widget);
+            let press = send(&mut widget, &mut retained, press(), point);
+            assert!(matches!(
+                press.as_slice(),
+                [Output::Mouse(MouseInput::Press { link: false, .. })]
+            ));
+
+            widget = widget.links(link.as_slice(), release_revision);
+            widget.focused = link.is_some();
+            diff(&mut retained, &widget);
+            if drag {
+                let farther = Point::new(point.x + 35.0, point.y);
+                let _ = send(&mut widget, &mut retained, moved(farther), farther);
+            }
+            let release = send(&mut widget, &mut retained, release(), point);
+            assert!(matches!(
+                release.first(),
+                Some(Output::Mouse(MouseInput::Release { .. }))
+            ));
+            assert_eq!(
+                matches!(
+                    release.as_slice(),
+                    [
+                        Output::Mouse(MouseInput::Release { .. }),
+                        Output::Mouse(MouseInput::Press { link: true, .. })
+                    ]
+                ),
+                expected,
             );
         }
     }
