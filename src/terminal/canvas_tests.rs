@@ -15,6 +15,21 @@ fn fixture(chat: bool) -> (TerminalState, ProjectionPolicy, ProjectionViewState)
 }
 
 #[test]
+fn identity_canvas_shifts_proven_margins_after_the_leading_padding_row() {
+    let mut terminal = TerminalState::new(6, 4);
+    terminal.process_input("\x1b[2J\x1b[Habcde界Z\x1b[3;1Habcde 界Z".as_bytes());
+    let base = terminal.get_projected_viewport(true);
+    assert_eq!(base.mode(), ProjectionMode::Identity);
+    assert_eq!(base.wrap_margins()[0], WrapMargin::SyntheticGap);
+    assert_eq!(base.wrap_margins()[2], WrapMargin::WrittenSpace);
+
+    let canvas = terminal.canvas_viewport(&base, &ProjectionPolicy::new());
+    assert!(canvas.has_canvas_head());
+    assert_eq!(canvas.wrap_margins()[0], WrapMargin::Unknown);
+    assert_eq!(&canvas.wrap_margins()[1..], base.wrap_margins());
+}
+
+#[test]
 fn canvas_overscan_preserves_cells_extent_dock_and_all_raw_provenance() {
     for chat in [false, true] {
         let (mut terminal, policy, mut state) = fixture(chat);

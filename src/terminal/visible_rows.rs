@@ -27,9 +27,16 @@ impl VisibleRows {
         }
     }
     pub fn materialized(rows: Vec<Vec<TerminalCell>>) -> Self {
+        Self::materialized_with_wrap_margins(rows, Vec::new())
+    }
+    pub fn materialized_with_wrap_margins(
+        rows: Vec<Vec<TerminalCell>>,
+        wrap_margins: Vec<WrapMargin>,
+    ) -> Self {
+        debug_assert!(wrap_margins.is_empty() || rows.len() == wrap_margins.len());
         Self {
             storage: Storage::Materialized(rows),
-            wrap_margins: Box::default(),
+            wrap_margins: wrap_margins.into_boxed_slice(),
             compatibility: OnceLock::new(),
         }
     }

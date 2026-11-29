@@ -66,6 +66,7 @@ mod replay_state;
 mod title_oracles;
 
 pub(crate) use jterm_engine::grid::SearchLine;
+use jterm_engine::WrapMargin;
 use jterm_engine::parser::{
     Parser, ParserLimits, ParserProfile, PendingKind,
     RejectReason, StringKind,
@@ -1637,7 +1638,7 @@ impl ProjectedViewport {
         self.row_wrapped.as_ref()
     }
 
-    pub fn wrap_margins(&self) -> &[jterm_engine::WrapMargin] {
+    pub fn wrap_margins(&self) -> &[WrapMargin] {
         self.cells.wrap_margins()
     }
 
@@ -1986,6 +1987,7 @@ struct ProjectedProvenance {
 struct MaterializedProjection {
     cells: Vec<Vec<TerminalCell>>,
     row_wrapped: Vec<bool>,
+    wrap_margins: Vec<WrapMargin>,
     row_kinds: Vec<ProjectedRowKind>,
     provenance: ProjectedProvenance,
     scroll_offset: usize,
@@ -8848,6 +8850,44 @@ impl TerminalState {
             }
         }
 
+        // A margin belongs to the physical departure and its actual successor.
+        // History reflow and sliced/synthetic rows do not carry that boundary.
+        let grid = &self.vt.screen.grid;
+        let exact_live_row = |planned: &ProjectionPlanRow| {
+            let [slice] = planned.raw_slices.as_slice() else {
+                return None;
+            };
+            let row = slice
+                .source
+                .absolute_row
+                .checked_sub(self.scrollback.len())?;
+            let origin = slice.origin?;
+            (planned.kind == ProjectedRowKind::Raw
+                && row < grid.rows()
+                && cols == grid.cols()
+                && origin.row == grid.row_id(row)
+                && origin.col_start == 0
+                && slice.view_col_start == 0
+                && slice.source.col_start == 0
+                && slice.len == cols
+                && !slice.narrow_wide_body)
+                .then_some(row)
+        };
+        let margin_at = |row: usize| {
+            if !row_wrapped[row] {
+                return None;
+            }
+            let [Some(left), Some(right)] = document_row_map.get(row..row + 2)? else {
+                return None;
+            };
+            let left_row = exact_live_row(&plan.rows[*left])?;
+            (*right == *left + 1 && exact_live_row(&plan.rows[*right]) == Some(left_row + 1))
+                .then(|| grid.wrap_margin(left_row))
+        };
+        let wrap_margins = (0..cells.len())
+            .map(|row| margin_at(row).unwrap_or_default())
+            .collect();
+
         MaterializedProjection {
             chat_rows: if plan.chat_rows.is_empty() {
                 Vec::new()
@@ -8857,6 +8897,7 @@ impl TerminalState {
             document_row_map,
             cells,
             row_wrapped,
+            wrap_margins,
             row_kinds,
             provenance: ProjectedProvenance {
                 origin_spans,
@@ -9005,7 +9046,10 @@ impl TerminalState {
         let viewport = std::sync::Arc::new(ProjectedViewport {
             unavailable: None,
             canvas_head: false,
-            cells: std::sync::Arc::new(VisibleRows::materialized(materialized.cells)),
+            cells: std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
+                materialized.cells,
+                materialized.wrap_margins,
+            )),
             row_wrapped: std::sync::Arc::new(materialized.row_wrapped),
             chat_rows: std::sync::Arc::new(materialized.chat_rows),
             document_row_map: std::sync::Arc::new(materialized.document_row_map),
@@ -9115,7 +9159,17 @@ impl TerminalState {
                         }),
                 );
             let (spans, rows) = Self::projection_indexes(&provenance);
-            canvas.cells = std::sync::Arc::new(VisibleRows::materialized(cells));
+            let wrap_margins = if viewport.wrap_margins().is_empty() {
+                Vec::new()
+            } else {
+                std::iter::once(WrapMargin::Unknown)
+                    .chain(viewport.wrap_margins().iter().copied())
+                    .collect()
+            };
+            canvas.cells = std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
+                cells,
+                wrap_margins,
+            ));
             let mut wrapped = vec![predecessor.as_ref().is_some_and(|p| p.row_wrapped[0])];
             wrapped.extend(viewport.row_wrapped.iter().copied());
             canvas.row_wrapped = std::sync::Arc::new(wrapped);
@@ -9158,7 +9212,10 @@ impl TerminalState {
         };
         let (raw_span_index, raw_row_index) = Self::projection_indexes(&materialized.provenance);
         let mut canvas = viewport.as_ref().clone();
-        canvas.cells = std::sync::Arc::new(VisibleRows::materialized(materialized.cells));
+        canvas.cells = std::sync::Arc::new(VisibleRows::materialized_with_wrap_margins(
+            materialized.cells,
+            materialized.wrap_margins,
+        ));
         canvas.row_wrapped = std::sync::Arc::new(materialized.row_wrapped);
         canvas.row_kinds = std::sync::Arc::new(materialized.row_kinds);
         canvas.chat_rows = std::sync::Arc::new(materialized.chat_rows);

@@ -928,6 +928,73 @@ mod tests {
     }
 
     #[test]
+    fn block_and_chat_canvas_preserve_exact_live_wrap_margins() {
+        let detector = crate::link::LinkDetector::new(crate::link::LinkDetectionConfig::default());
+        for bubbles in [false, true] {
+            for (path, expected) in [
+                ("./docs/中文手册.md", WrapMargin::SyntheticGap),
+                ("./docs/中文 手册.md", WrapMargin::WrittenSpace),
+            ] {
+                let mut terminal = TerminalState::new(17, 18);
+                terminal.process_input(b"\x1b[2J\x1b[H");
+                command(&mut terminal, "read", &format!("[x](<{path}>)"));
+                prompt(&mut terminal);
+                let mut policy = policy();
+                policy.set_command_bubbles(bubbles);
+                policy.set_native_chrome(true, 0);
+                let view = terminal.get_projected_viewport_with_state(
+                    true,
+                    &policy,
+                    &mut ProjectionViewState::new(),
+                );
+                assert_eq!(view.mode(), ProjectionMode::Transformed);
+                let row = view
+                    .wrap_margins()
+                    .iter()
+                    .position(|margin| *margin == expected)
+                    .expect("materialized plan must preserve the live output seam");
+
+                let canvas = terminal.canvas_viewport(&view, &policy);
+                assert!(canvas.has_canvas_head());
+                let links = detector.detect_links_in_visible_cells_with_wrap_margins(
+                    canvas.row_view(),
+                    canvas.row_wrapped(),
+                    canvas.wrap_margins(),
+                );
+                assert_eq!(links.len(), 2);
+                assert!(links.iter().all(|link| link.text == path));
+                assert_eq!(canvas.wrap_margins()[links[0].line], expected);
+
+                let left = view.view_document_row(row).unwrap();
+                let mut plan = terminal
+                    .projection_plan_cache
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .as_ref()
+                    .clone();
+                // Keep the painted path, but cut the successor's physical
+                // slice. The source's otherwise valid proof cannot cross it.
+                plan.rows[left + 1].raw_slices[0].len -= 1;
+                let clipped = terminal.materialize_projection_plan(
+                    &plan,
+                    view.scroll_offset(),
+                    terminal.vt.screen.grid.rows(),
+                    terminal.vt.screen.grid.cols(),
+                );
+                assert!(clipped.row_wrapped[row]);
+                assert_eq!(clipped.wrap_margins[row], WrapMargin::Unknown);
+                let links = detector.detect_links_in_visible_cells_with_wrap_margins(
+                    &clipped.cells,
+                    &clipped.row_wrapped,
+                    &clipped.wrap_margins,
+                );
+                assert!(links.iter().all(|link| link.text != path));
+            }
+        }
+    }
+
+    #[test]
     fn chat_origin_span_rejects_outside_columns_before_offset_arithmetic() {
         let terminal = TerminalState::new(40, 20);
         let raw_row = terminal.raw_row_id_at_absolute(0).unwrap();
