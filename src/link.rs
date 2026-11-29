@@ -1,4 +1,5 @@
 /// 链接检测和交互模块
+use jterm_engine::WrapMargin;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 
@@ -396,6 +397,7 @@ impl LinkDetector {
     fn detect_delimited_links<'a>(
         rows: impl Iterator<Item = &'a [crate::terminal::TerminalCell]>,
         soft_wraps: &[bool],
+        wrap_margins: &[WrapMargin],
     ) -> (Vec<Link>, Vec<Link>) {
         let rows: Vec<_> = rows.collect();
         if !rows
@@ -409,10 +411,13 @@ impl LinkDetector {
         }
         let mut text_rows = Vec::with_capacity(rows.len());
         let mut columns = Vec::with_capacity(rows.len());
-        for row in &rows {
+        for (index, row) in rows.iter().enumerate() {
             let mut text = String::new();
             let mut cells: Vec<(usize, usize, usize)> = Vec::new();
-            for (col, cell) in row.iter().enumerate() {
+            let visible = row.len().saturating_sub(usize::from(
+                wrap_margins.get(index) == Some(&WrapMargin::SyntheticGap),
+            ));
+            for (col, cell) in row.iter().take(visible).enumerate() {
                 if cell.flags.wide_continuation() {
                     if let Some(last) = cells.last_mut() {
                         last.2 = col + 1;
@@ -437,9 +442,10 @@ impl LinkDetector {
         let mut safe_wraps = soft_wraps.to_vec();
         if safe_wraps.len() == rows.len() {
             for row in 0..rows.len().saturating_sub(1) {
-                if rows[row]
-                    .last()
-                    .is_some_and(|cell| cell.character == ' ' && !cell.flags.wide_continuation())
+                if wrap_margins.get(row).copied().unwrap_or_default() == WrapMargin::Unknown
+                    && rows[row]
+                        .last()
+                        .is_some_and(|cell| cell.character == ' ' && !cell.flags.wide_continuation())
                     && rows[row + 1].first().is_some_and(|cell| cell.flags.wide())
                 {
                     safe_wraps[row] = false;
@@ -519,9 +525,44 @@ impl LinkDetector {
         visible_cells: impl Into<crate::terminal::RowView<'a>>,
         row_wrapped: &[bool],
     ) -> Vec<Link> {
+        self.detect_links_in_visible_cells_with_wrap_margins(visible_cells, row_wrapped, &[])
+    }
+
+    pub fn detect_links_in_visible_cells_with_wrap_margins<'a>(
+        &self,
+        visible_cells: impl Into<crate::terminal::RowView<'a>>,
+        row_wrapped: &[bool],
+        wrap_margins: &[WrapMargin],
+    ) -> Vec<Link> {
         let visible_cells = visible_cells.into();
         let mut all_links = Vec::new();
         let wraps_valid = row_wrapped.len() == visible_cells.len();
+        let margins: Vec<_> = if wraps_valid && wrap_margins.len() == visible_cells.len() {
+            wrap_margins
+                .iter()
+                .enumerate()
+                .map(|(row, &margin)| {
+                    if !row_wrapped[row]
+                        || margin == WrapMargin::Unknown
+                        || !visible_cells
+                            .get(row + 1)
+                            .and_then(|cells| cells.first())
+                            .is_some_and(|cell| cell.flags.wide())
+                    {
+                        return WrapMargin::Unknown;
+                    }
+                    let last = visible_cells.get(row).and_then(|cells| cells.last());
+                    match (margin, last) {
+                        (WrapMargin::SyntheticGap, Some(cell))
+                            if *cell == crate::terminal::TerminalCell::default() => margin,
+                        (WrapMargin::WrittenSpace, Some(cell)) if cell.is_written_space() => margin,
+                        _ => WrapMargin::Unknown,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut text = String::new();
         // One entry per logical character, not per terminal cell. Its physical
         // extent includes any following wide-character continuation cells.
@@ -530,7 +571,10 @@ impl LinkDetector {
 
         for (row, cells) in visible_cells.iter().enumerate() {
             let start = columns.len();
-            for (col, cell) in cells.iter().enumerate() {
+            let visible = cells.len().saturating_sub(usize::from(
+                margins.get(row) == Some(&WrapMargin::SyntheticGap),
+            ));
+            for (col, cell) in cells.iter().take(visible).enumerate() {
                 if cell.flags.wide_continuation() {
                     if columns.len() > start {
                         columns.last_mut().unwrap().1 = col + 1;
@@ -542,7 +586,7 @@ impl LinkDetector {
             }
             rows.push((row, start, columns.len()));
             // Missing/malformed metadata means separate physical lines. Ordinary
-            // spaces, including row-end padding, remain text; never guess a wrap.
+            // spaces remain text. Only a stamped synthetic edge is skipped.
             if wraps_valid && row_wrapped[row] && row + 1 < visible_cells.len() {
                 continue;
             }
@@ -575,7 +619,7 @@ impl LinkDetector {
             columns.clear();
             rows.clear();
         }
-        let (delimited, blocked) = Self::detect_delimited_links(visible_cells.iter(), row_wrapped);
+        let (delimited, blocked) = Self::detect_delimited_links(visible_cells.iter(), row_wrapped, &margins);
         keep_uncovered(&mut all_links, &blocked);
         keep_uncovered(&mut all_links, &delimited);
         all_links.extend(delimited.into_iter().filter(|link| match link.link_type {
@@ -1110,6 +1154,29 @@ mod tests {
         assert!(detector
             .detect_links_in_visible_cells_with_wrapping(&cells, &wraps)
             .is_empty());
+    }
+
+    #[test]
+    fn a_certified_edge_space_and_gap_resolve_different_files() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (path, expected) in [
+            ("./docs/中文手册.md", WrapMargin::SyntheticGap),
+            ("./docs/中文 手册.md", WrapMargin::WrittenSpace),
+        ] {
+            let mut terminal = crate::terminal::TerminalState::new(17, 3);
+            terminal.process_input(format!("\x1b[2J\x1b[H[x](<{path}>)").as_bytes());
+            let viewport = terminal.get_projected_viewport(true);
+            assert_eq!(viewport.wrap_margins()[0], expected);
+            let links = detector.detect_links_in_visible_cells_with_wrap_margins(
+                viewport.row_view(), viewport.row_wrapped(), viewport.wrap_margins(),
+            );
+            assert_eq!(links.len(), 2);
+            assert!(links.iter().all(|link| link.text == path));
+            assert_eq!(links[0].col_end, 16 + usize::from(expected == WrapMargin::WrittenSpace));
+            assert!(detector.detect_links_in_visible_cells_with_wrapping(
+                viewport.row_view(), viewport.row_wrapped(),
+            ).is_empty());
+        }
     }
 
     #[test]

@@ -1637,6 +1637,10 @@ impl ProjectedViewport {
         self.row_wrapped.as_ref()
     }
 
+    pub fn wrap_margins(&self) -> &[jterm_engine::WrapMargin] {
+        self.cells.wrap_margins()
+    }
+
     pub fn row_kinds(&self) -> &[ProjectedRowKind] {
         self.row_kinds.as_ref()
     }
@@ -9703,7 +9707,10 @@ impl TerminalState {
                 },
             )
             .expect("terminal dimensions and cursor satisfy frame bounds");
-            (VisibleRows::raw(frame), None)
+            let wrap_margins = (0..rows)
+                .map(|row| self.vt.screen.grid.wrap_margin(row))
+                .collect();
+            (VisibleRows::raw(frame, wrap_margins), None)
         } else {
             let (cells, spans) = self.materialize_scrolled_viewport(rows, cols);
             (

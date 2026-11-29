@@ -1,6 +1,6 @@
 //! Immutable paint storage. History and synthetic projections retain host policy.
 use super::TerminalCell;
-use jterm_engine::frame::CellFrame;
+use jterm_engine::{frame::CellFrame, WrapMargin};
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
@@ -14,20 +14,27 @@ enum Storage {
 #[derive(Clone, Debug)]
 pub struct VisibleRows {
     storage: Storage,
+    wrap_margins: Box<[WrapMargin]>,
     compatibility: OnceLock<Vec<Vec<TerminalCell>>>,
 }
 impl VisibleRows {
-    pub fn raw(frame: CellFrame) -> Self {
+    pub fn raw(frame: CellFrame, wrap_margins: Vec<WrapMargin>) -> Self {
+        debug_assert_eq!(frame.rows().len(), wrap_margins.len());
         Self {
             storage: Storage::Raw(frame),
+            wrap_margins: wrap_margins.into_boxed_slice(),
             compatibility: OnceLock::new(),
         }
     }
     pub fn materialized(rows: Vec<Vec<TerminalCell>>) -> Self {
         Self {
             storage: Storage::Materialized(rows),
+            wrap_margins: Box::default(),
             compatibility: OnceLock::new(),
         }
+    }
+    pub fn wrap_margins(&self) -> &[WrapMargin] {
+        &self.wrap_margins
     }
     pub fn raw_frame(&self) -> Option<&CellFrame> {
         match &self.storage {

@@ -24378,9 +24378,10 @@ impl Frost {
         self.links_cache_key = cacheable.then_some(key);
         let mut links = self
             .link_detector
-            .detect_links_in_visible_cells_with_wrapping(
+            .detect_links_in_visible_cells_with_wrap_margins(
                 sess.projection.row_view(),
                 sess.projection.row_wrapped(),
+                sess.projection.wrap_margins(),
             );
         // OSC 8 is metadata rather than visible URL text. Give its exact cell
         // spans precedence over heuristic matches, while still routing every
