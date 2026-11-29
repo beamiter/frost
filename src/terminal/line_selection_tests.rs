@@ -38,6 +38,7 @@ fn plan(
                 kind: ProjectedRowKind::BlockSpacer {
                     next: terminal.scrollback[0].raw_row_id(),
                 },
+                archived_file: None,
             });
             continue;
         };
@@ -67,6 +68,7 @@ fn plan(
             }),
             wrapped: false,
             kind: ProjectedRowKind::Raw,
+            archived_file: None,
         });
         raw_rows.push(RawRowPlacement {
             absolute_row,

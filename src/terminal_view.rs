@@ -7571,6 +7571,7 @@ mod mode_gesture_tests {
         let theme = Theme::default();
         let point = Point::new(50.0, 25.0);
         let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
+        let (col, row) = fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
         for (kind, release_revision, drag, expected) in [
             (Some(LinkType::FilePath), revision, false, true),
             (None, revision, false, true),
@@ -7580,11 +7581,6 @@ mod mode_gesture_tests {
             (None, revision, true, false),
             (Some(LinkType::Url), revision, false, false),
         ] {
-            let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
-                .links(&[], revision)
-                .local_file_click(true);
-            widget.focused = false;
-            let (col, row) = widget.cell_at(point, bounds);
             let link = kind.map(|kind| crate::link::Link {
                 group: None,
                 location: None,
@@ -7599,6 +7595,10 @@ mod mode_gesture_tests {
                 }
                 .into(),
             });
+            let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
+                .links(&[], revision)
+                .local_file_click(true);
+            widget.focused = false;
             let mut retained = tree(&widget);
             let press = send(&mut widget, &mut retained, press(), point);
             assert!(matches!(
