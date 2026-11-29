@@ -24282,43 +24282,52 @@ impl Frost {
         post_update_task
     }
 
-    /// Cache crops in the active pane with an aggregate pixel
-    /// budget independent of the protocol's decoded-image budget. Otherwise a
-    /// thousand distinct crops can amplify one retained image into GiB of copies.
+    /// Cache crops for all visible panes under one pixel budget. Prioritize the
+    /// focused pane when crops across the split exceed that budget.
     fn refresh_kitty_handles(&mut self) {
         const MAX_KITTY_HANDLE_BYTES: usize = 256 * 1024 * 1024;
-        let Some(sess) = self.sessions.get(self.active) else {
+        let Some(active) = self.sessions.get(self.active) else {
             self.kitty_handles.clear();
             return;
         };
-        let kg = &sess.terminal.kitty_graphics;
-        let crops = kg.render_crops(MAX_KITTY_HANDLE_BYTES);
-        let live: std::collections::HashMap<KittyHandleKey, u64> = crops
+        let leaves = if self.pane_zoomed {
+            Vec::new()
+        } else {
+            self.layout().leaves()
+        };
+        let other_visible = leaves
             .into_iter()
-            .filter_map(|(image_id, crop)| {
-                kg.get_image(image_id)
-                    .map(|image| ((sess.id, image_id, crop), image.generation))
-            })
-            .collect();
+            .filter(|&index| index != self.active)
+            .filter_map(|index| self.sessions.get(index));
+        let mut remaining = MAX_KITTY_HANDLE_BYTES;
+        let mut live = std::collections::HashMap::new();
+        for session in std::iter::once(active).chain(other_visible) {
+            if remaining == 0 {
+                break;
+            }
+            let graphics = &session.terminal.kitty_graphics;
+            for (image_id, crop) in graphics.render_crops(&mut remaining) {
+                if let Some(image) = graphics.get_image(image_id) {
+                    live.insert((session.id, image_id, crop), image);
+                }
+            }
+        }
         // Drop stale/over-budget handles before copying replacements. Never hold
         // a second, unbounded batch of pending RGBA buffers beside the cache.
         self.kitty_handles.retain(|key, (_, generation)| {
-            live.get(key).is_some_and(|current| current == generation)
+            live.get(key).is_some_and(|image| image.generation == *generation)
         });
-        for (key, generation) in live {
+        for (key, image) in live {
             if self.kitty_handles.contains_key(&key) {
                 continue;
             }
-            let (_, image_id, crop) = key;
-            let Some(image) = kg.get_image(image_id) else {
-                continue;
-            };
+            let (_, _, crop) = key;
             let handle = iced::advanced::image::Handle::from_rgba(
                 crop.2,
                 crop.3,
                 kitty_graphics::crop_rgba(image, crop),
             );
-            self.kitty_handles.insert(key, (handle, generation));
+            self.kitty_handles.insert(key, (handle, image.generation));
         }
     }
 
@@ -28684,7 +28693,7 @@ impl Frost {
             (Vec::new(), None)
         };
         let links: &[link::Link] = if is_active { &self.links } else { &[] };
-        let images = if projection_available && is_active {
+        let images = if projection_available {
             self.kitty_images(sess)
         } else {
             Vec::new()

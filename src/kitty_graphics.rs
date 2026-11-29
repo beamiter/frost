@@ -801,10 +801,9 @@ impl KittyGraphicsState {
     /// The decoded-image budget does not bound this cache: many placements can
     /// crop the same image differently. Highest-z/latest placements win when
     /// the byte budget fills; source images and placements remain untouched.
-    pub fn render_crops(&self, max_bytes: usize) -> Vec<(u32, Crop)> {
+    pub fn render_crops(&self, remaining: &mut usize) -> Vec<(u32, Crop)> {
         let mut seen = std::collections::HashSet::new();
         let mut crops = Vec::new();
-        let mut remaining = max_bytes;
         for placement in self.placements.iter().rev() {
             let Some(image) = self.get_image(placement.image_id) else {
                 continue;
@@ -822,10 +821,10 @@ impl KittyGraphicsState {
             else {
                 continue;
             };
-            if bytes > remaining {
+            if bytes > *remaining {
                 continue;
             }
-            remaining -= bytes;
+            *remaining -= bytes;
             crops.push(key);
         }
         crops
@@ -1099,17 +1098,19 @@ mod tests {
             .sum();
         assert_eq!(old_bytes, 532_480, "one 16 KiB source amplified 32.5 times");
         let budget = 32 * 1024;
-        let crops = state.render_crops(budget);
+        let mut remaining = budget;
+        let crops = state.render_crops(&mut remaining);
         let bytes: usize = crops
             .iter()
             .map(|(_, crop)| crop.2 as usize * crop.3 as usize * 4)
             .sum();
         assert!(bytes <= budget);
+        assert_eq!(budget - bytes, remaining);
         assert!(crops.len() < 64);
         assert_eq!(crops.first().unwrap().1 .0, 63, "latest topmost crop wins");
         assert_eq!(state.get_placements().len(), 64);
         assert_eq!(state.get_image(1).unwrap().data, data);
-        assert!(state.render_crops(0).is_empty());
+        assert!(state.render_crops(&mut 0).is_empty());
     }
 
     #[test]
@@ -1123,8 +1124,11 @@ mod tests {
                 .parse_graphics_payload_at(format!("Ga=p,i=1,p={id};").as_bytes(), 0, id)
                 .unwrap();
         }
-        assert_eq!(state.render_crops(4), vec![(1, (0, 0, 1, 1))]);
-        assert!(state.render_crops(3).is_empty());
+        let mut remaining = 5;
+        assert_eq!(state.render_crops(&mut remaining), vec![(1, (0, 0, 1, 1))]);
+        assert_eq!(remaining, 1);
+        assert!(state.render_crops(&mut remaining).is_empty());
+        assert_eq!(remaining, 1);
     }
 
     #[test]
