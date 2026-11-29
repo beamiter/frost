@@ -437,7 +437,9 @@ impl LinkDetector {
         let mut safe_wraps = soft_wraps.to_vec();
         if safe_wraps.len() == rows.len() {
             for row in 0..rows.len().saturating_sub(1) {
-                if rows[row].last().is_some_and(|cell| cell.character == ' ')
+                if rows[row]
+                    .last()
+                    .is_some_and(|cell| cell.character == ' ' && !cell.flags.wide_continuation())
                     && rows[row + 1].first().is_some_and(|cell| cell.flags.wide())
                 {
                     safe_wraps[row] = false;
@@ -1083,6 +1085,31 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn consecutive_wide_glyphs_keep_exact_markdown_path_across_wrap() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let path = "./docs/中文 手册.md";
+        let input = format!("[x](<{path}>)");
+        let (cells, wraps) = parsed_link_cells(&input, 19);
+        assert!(wraps[0]);
+        assert!(cells[0][18].flags.wide_continuation());
+        assert!(cells[1][0].flags.wide());
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 2);
+        for (link, (line, start, end)) in links.iter().zip([(0, 5, 19), (1, 0, 5)]) {
+            assert_eq!(link.text, path);
+            assert_eq!((link.line, link.col_start, link.col_end), (line, start, end));
+        }
+
+        let (cells, wraps) = parsed_link_cells(&input, 17);
+        assert!(wraps[0]);
+        assert_eq!(cells[0][16].character, ' ');
+        assert!(!cells[0][16].flags.wide_continuation());
+        assert!(detector
+            .detect_links_in_visible_cells_with_wrapping(&cells, &wraps)
+            .is_empty());
     }
 
     #[test]
