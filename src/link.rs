@@ -448,14 +448,14 @@ impl LinkDetector {
             .iter()
             .map(|(text, fills)| (text.as_str(), *fills))
             .collect();
-        let quoted_rows: Vec<_> = rows.iter().map(|(text, _)| *text).collect();
-        let quoted =
-            jterm_core::link::detect_quoted_file_references_with_wrapping(&quoted_rows, soft_wraps)
+        let explicit_rows: Vec<_> = rows.iter().map(|(text, _)| *text).collect();
+        let explicit =
+            jterm_core::link::detect_explicit_file_references_with_wrapping(&explicit_rows, soft_wraps)
                 .into_iter()
                 .map(|reference| {
                     let first = reference.spans[0].0;
                     let last = reference.spans.last().unwrap().0;
-                    // Reserve the whole quoted region across an ambiguous early
+                    // Reserve the whole delimited region across an ambiguous early
                     // wide wrap, so a shorter path inside it cannot activate.
                     let ambiguous = reference.blocked
                         || (first..last).any(|row| !safe_wraps.get(row).copied().unwrap_or(false));
@@ -469,7 +469,7 @@ impl LinkDetector {
                 });
         let mut links = Vec::new();
         let mut blocked = Vec::new();
-        for reference in quoted.chain(crate::delimited_reference::detect(&rows, &safe_wraps)) {
+        for reference in explicit.chain(crate::delimited_reference::detect(&rows, &safe_wraps)) {
             let link_type = if reference.web {
                 LinkType::Url
             } else {
