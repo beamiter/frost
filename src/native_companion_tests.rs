@@ -452,9 +452,9 @@ fn expanded_companion_reuses_one_snapshot_and_shared_geometry() {
     // glass profile has 28px side insets, a 10px top gap and a 36px tool row.
     // Keep exact pixel snapshots as well as the independent composer boundary.
     for (width, height, expected) in [
-        (1612.0, 976.0, (358.0, 101.0, 936.0, 821.0)),
-        (1356.0, 704.0, (358.0, 101.0, 680.0, 549.0)),
-        (800.0, 640.0, (358.0, 101.0, 414.0, 485.0)),
+        (1612.0, 976.0, (356.0, 101.0, 938.0, 821.0)),
+        (1356.0, 704.0, (356.0, 101.0, 682.0, 549.0)),
+        (800.0, 640.0, (356.0, 101.0, 416.0, 485.0)),
     ] {
         let layout = crate::glass_layout::Layout::for_size(width, height);
         let raw = crate::native_viewport::raw_rect(layout, 0.0, 0.0, None);
@@ -486,10 +486,10 @@ fn panel_toggles_return_native_columns_without_changing_rows_at_the_same_font() 
     // controls. Theme changes may widen navigation; hiding it must still return
     // columns to the same PTY without changing its font or vertical budget.
     for (width, height, expected_width, expected_height) in [
-        (1612.0, 976.0, 936.0, 821.0),
-        (1356.0, 704.0, 680.0, 549.0),
-        (800.0, 640.0, 414.0, 485.0),
-        (700.0, 400.0, 314.0, 245.0),
+        (1612.0, 976.0, 938.0, 821.0),
+        (1356.0, 704.0, 682.0, 549.0),
+        (800.0, 640.0, 416.0, 485.0),
+        (700.0, 400.0, 316.0, 245.0),
     ] {
         let layout = crate::glass_layout::Layout::for_size(width, height);
         let expanded =

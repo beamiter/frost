@@ -331,9 +331,9 @@ mod font_viewport_budget {
     #[test]
     fn actual_toolbar_width_fits_current_tools_and_compacts_narrow_windows() {
         let standard=app(14.0,14.0,1612.0,976.0).reference_layout();
-        close(standard.composer.width,936.0);
+        close(standard.composer.width,938.0);
         let narrow=app(14.0,14.0,800.0,640.0).reference_layout();
-        close(narrow.composer.width,414.0);
+        close(narrow.composer.width,416.0);
         let compact=app(14.0,14.0,320.0,640.0).reference_layout();
         close(compact.composer.width,214.0);
         // Fixed-size vector buttons remain clickable at maximum text zoom.

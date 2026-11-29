@@ -411,7 +411,10 @@ impl Frost {
             width,
             self.sidebar_resize.is_some_and(|drag| drag.side == side),
             self.c_accent(),
-            self.c_border(),
+            match side {
+                crate::sidebar_resize::Side::Navigation => Color::TRANSPARENT,
+                crate::sidebar_resize::Side::Inspector => self.c_border(),
+            },
             move |action| Message::SidebarResize(side, action),
         )
     }
@@ -2687,24 +2690,12 @@ impl Frost {
         .height(Length::Fill);
         body = body.push(
             column![Space::new().height(Length::Fill)]
-                .width(layout.navigation.map_or(0.0, |nav| nav.width))
+                .width(
+                    layout
+                        .navigation
+                        .map_or(layout.center.x - layout.rail.right(), |nav| nav.width),
+                )
                 .height(Length::Fill),
-        );
-        body = body.push(
-            column![
-                Space::new().height(glass::MAIN_TOP - glass::TOPBAR_HEIGHT),
-                self.reference_resize_grip(
-                    crate::sidebar_resize::Side::Navigation,
-                    if layout.navigation.is_some() {
-                        glass::LEFT_GAP
-                    } else {
-                        0.0
-                    },
-                ),
-                Space::new().height(main_bottom)
-            ]
-            .width(glass::LEFT_GAP)
-            .height(Length::Fill),
         );
         body = body.push(
             column![
@@ -2811,30 +2802,35 @@ impl Frost {
         let workspace = crate::native_popup_surface::layers(workspace, dismiss, inspector);
         let drawer = self.reference_navigation_drawer_visible();
         let navigation_width = self.reference_navigation_width();
-        let navigation = self.font_zoom_region(
-            font_zoom::Group::Chrome,
-            opaque(
-                container(self.reference_navigation())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |theme| {
-                        let mut style = panel(
-                            theme,
-                            color::NAVIGATION,
-                            color::DARK_BORDER,
-                            glass::PANEL_RADIUS,
-                        );
-                        if drawer {
-                            // This surface covers live controls. Window glass
-                            // opacity must not make those controls look active
-                            // inside the navigation drawer.
-                            let [r, g, b] = color::NAVIGATION;
-                            style.background = Some(Color::from_rgb8(r, g, b).into());
-                        }
-                        style
-                    }),
-            ),
-        );
+        let mut navigation = stack![container(self.reference_navigation())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |theme| {
+                let mut style = panel(
+                    theme,
+                    color::NAVIGATION,
+                    color::DARK_BORDER,
+                    glass::PANEL_RADIUS,
+                );
+                if drawer {
+                    // The drawer covers live controls, so its glass must be opaque.
+                    let [r, g, b] = color::NAVIGATION;
+                    style.background = Some(Color::from_rgb8(r, g, b).into());
+                }
+                style
+            })];
+        if layout.navigation.is_some() {
+            // Keep the resize target inside the dock's border.
+            navigation = navigation.push(
+                container(self.reference_resize_grip(
+                    crate::sidebar_resize::Side::Navigation,
+                    glass::NAVIGATION_RESIZE_GRIP_WIDTH,
+                ))
+                .align_right(Length::Fill)
+                .height(Length::Fill),
+            );
+        }
+        let navigation = self.font_zoom_region(font_zoom::Group::Chrome, opaque(navigation));
         let backdrop = button(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::ReferenceNavigationClose)
             .padding(0)

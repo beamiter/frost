@@ -102,9 +102,15 @@ impl Layout {
         let outer_right = token::OUTER_RIGHT.min((width - outer_left).max(0.0));
         let rail_width = rail_width.min((width - outer_left - outer_right).max(0.0));
         let rail_right = outer_left + rail_width;
-        let available = (width - rail_right - token::LEFT_GAP - outer_right).max(0.0);
+        let available = (width - rail_right - outer_right).max(0.0);
         let navigation_visible =
             navigation_open && available >= MIN_CENTER_WIDTH + MIN_SIDEBAR_WIDTH;
+        let rail_center_gap = if navigation_visible {
+            0.0
+        } else {
+            token::RAIL_CENTER_GAP.min(available)
+        };
+        let available = available - rail_center_gap;
         let inspector_visible = inspector_open
             && width >= token::INSPECTOR_DRAWER_BREAKPOINT
             && available
@@ -156,7 +162,7 @@ impl Layout {
         } else {
             0.0
         };
-        let center_x = (rail_right + navigation_width + token::LEFT_GAP).min(width - outer_right);
+        let center_x = (rail_right + navigation_width + rail_center_gap).min(width - outer_right);
         let center_right = width
             - outer_right
             - if inspector_width > 0.0 {
@@ -286,9 +292,10 @@ impl Layout {
 
     #[cfg(test)]
     pub fn without_navigation(mut self) -> Self {
-        if let Some(nav) = self.navigation.take() {
-            self.center.x -= nav.width;
-            self.center.width += nav.width;
+        if self.navigation.take().is_some() {
+            let center_right = self.center.right();
+            self.center.x = self.rail.right() + token::RAIL_CENTER_GAP;
+            self.center.width = center_right - self.center.x;
             self.update_center_geometry();
         }
         self
@@ -438,6 +445,12 @@ mod tests {
         ] {
             let current = Layout::with_panels(width, 976.0, requested.0, requested.1, left, right);
             assert!(current.center.width >= MIN_CENTER_WIDTH);
+            if let Some(navigation) = current.navigation {
+                assert_eq!(navigation.x, current.rail.right());
+                assert_eq!(current.center.x, navigation.right());
+            } else {
+                assert_eq!(current.center.x, current.rail.right() + token::RAIL_CENTER_GAP);
+            }
             if let Some(inspector) = current.inspector {
                 assert_eq!(current.center.right() + token::INSPECTOR_GAP, inspector.x);
             }
@@ -496,9 +509,9 @@ mod tests {
         assert_eq!(
             p.center,
             Rect {
-                x: 330.0,
+                x: 328.0,
                 y: 42.0,
-                width: 992.0,
+                width: 994.0,
                 height: 924.0
             }
         );
@@ -514,18 +527,18 @@ mod tests {
         assert_eq!(
             p.composer,
             Rect {
-                x: 358.0,
+                x: 356.0,
                 y: 930.0,
-                width: 936.0,
+                width: 938.0,
                 height: 36.0
             }
         );
         assert_eq!(
             p.raw_rect(0.0, 0.0, false),
             Rect {
-                x: 358.0,
+                x: 356.0,
                 y: 101.0,
-                width: 936.0,
+                width: 938.0,
                 height: 821.0
             }
         );

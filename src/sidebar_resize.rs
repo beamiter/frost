@@ -345,7 +345,7 @@ mod tests {
             Layout::with_panels(1180.0, 704.0, Some(480.0), inspector_preference, true, true);
         let navigation = original.navigation.unwrap();
         assert!((original.center.width - MIN_CENTER_WIDTH).abs() < 0.01);
-        let start = Point::new(navigation.x + navigation.width + 5.0, 200.0);
+        let start = Point::new(navigation.right() - 1.0, 200.0);
         let mut drag = Drag::new(Side::Navigation, start, navigation.width).unwrap();
         // No free center width: pushing right must stay put, never shrink.
         let width = drag

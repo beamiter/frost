@@ -827,9 +827,9 @@ fn actual_glass_inspector_boundaries_and_hidden_navigation_are_not_legacy_geomet
     a.sidebar_open = true;
     let layout = a.reference_layout();
     assert_eq!(layout.titlebar.height, 42.0);
-    assert_eq!(layout.center.x, 330.0);
-    assert_eq!(layout.center.width, 992.0);
-    assert_eq!(layout.composer.width, 936.0);
+    assert_eq!(layout.center.x, 328.0);
+    assert_eq!(layout.center.width, 994.0);
+    assert_eq!(layout.composer.width, 938.0);
     a.reference_inspector_open = false;
     let hidden = a.reference_layout();
     assert_eq!(hidden.center.width - layout.center.width, 290.0);
