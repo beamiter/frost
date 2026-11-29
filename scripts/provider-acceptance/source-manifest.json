@@ -271,7 +271,7 @@
     },
     {
       "path": "scripts/native-desktop-smoke.py",
-      "sha256": "ea661a6615193617e4b367da156fa554ce91ca17e608195b8511818b4064c751"
+      "sha256": "67c3a20b0f1e28aa14208ba78f972b1f40745ef20abb5e7cea388fa1f2db400d"
     },
     {
       "path": "scripts/native-clipboard-owner.c",
