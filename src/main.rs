@@ -38361,25 +38361,24 @@ mod tests {
             std::env::temp_dir().join(format!("frost-inline-launch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let program = root.join("codex");
-        let recorded_args = root.join("argv");
+        let recorded_args = root.join("codex.ready");
         std::fs::write(
             &program,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec /bin/sleep 30\n",
-                recorded_args.display()
-            ),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nmv -- \"$0.args\" \"$0.ready\"\nexec /bin/sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for configured_shell in [false, true] {
+        for (configured_shell, explicit_main_screen) in
+            [(false, false), (false, true), (true, false)]
+        {
             let _ = std::fs::remove_file(&recorded_args);
             let mut config = super::Config::default();
             config.vim9.auto_gui = false;
-            let argv = vec![
-                program.to_string_lossy().into_owned(),
-                "resume".into(),
-                "fixture-id".into(),
-            ];
+            let mut argv = vec![program.to_string_lossy().into_owned()];
+            if explicit_main_screen {
+                argv.push("--no-alt-screen".into());
+            }
+            argv.extend(["resume".into(), "fixture-id".into()]);
             let mut session = if configured_shell {
                 config.shell = Some(program.to_string_lossy().into_owned());
                 super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap()
@@ -38391,19 +38390,41 @@ mod tests {
             assert!(session.inline_agent_launch);
             assert!(session.reading_agent());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if std::fs::read_to_string(&recorded_args)
-                    .ok()
-                    .is_some_and(|args| args.lines().any(|arg| arg == "--no-alt-screen"))
-                {
-                    break;
+            let recorded = loop {
+                if let Ok(args) = std::fs::read_to_string(&recorded_args) {
+                    break args;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "direct CLI must receive inline renderer default"
+                    "direct CLI must receive its launch arguments"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let mut expected = Vec::new();
+            if explicit_main_screen
+                || std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                expected.push("--no-alt-screen");
             }
+            if !configured_shell {
+                expected.extend(["resume", "fixture-id"]);
+            }
+            assert_eq!(
+                recorded
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+
+            session.terminal.process_input(b"\x1b[?1049h");
+            assert!(!session.reading_agent(), "Codex owns the alternate screen");
+            session.terminal.process_input(b"\x1b[?1049l");
+            assert!(
+                session.reading_agent(),
+                "primary-screen reading stays available"
+            );
             session.projection_block_mode = false;
             session
                 .terminal

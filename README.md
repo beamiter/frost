@@ -1491,13 +1491,12 @@ transcripts.
 
 ### Claude / Codex CLI 会话滚动
 
-本地终端默认让 Claude 使用 classic renderer，并让 Codex 使用
-`--no-alt-screen`，将会话输出保留在主屏历史中。可拖动右侧滑轨向上阅读、
-向下回到最新输出；滚动范围受终端的 scrollback 容量限制。
+本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式，
+支持备用屏幕的侧栏及其中的图片预览。主屏会话可拖动右侧滑轨阅读历史，
+滚动范围受终端的 scrollback 容量限制。
 活动会话的阅读范围从当前 Claude/Codex 命令开始，不包含之前的 shell 内容。
 历史仅保留真实滚出顶端的输出；屏幕重绘和临时全文/备用界面的画面不会追加为历史页，
 备用界面也不会显示主屏历史滑轨。退出 CLI 后恢复普通终端历史。
-Codex 继续沿用用户全局 `[tui]` 的渲染及完整历史设置；本次适配不新增启动参数或改写配置。
 活动中的 Claude/Codex 会话可直接用 `PageUp` / `PageDown` 翻页，每页保留两行
 上下文；滚轮有连续过渡，触控板保留小于一行的移动量，右侧滑轨可直接拖动。
 向上阅读时新输出不会抢走阅读位置。全屏应用继续使用自身的按键和鼠标协议。
@@ -1505,8 +1504,9 @@ Codex 继续沿用用户全局 `[tui]` 的渲染及完整历史设置；本次�
 输入框高度变化触发 Codex 重绘历史；实际窗口尺寸变化在该标签重新显示时应用。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
-Codex 的兼容入口仅加入子进程 PATH；用户自己的 alias/function 仍有优先权。
-`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式；
-用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭上述兼容默认值。
+用 `JTERM_AGENT_SCROLLBACK=1` 启动终端可为 Codex 添加 `--no-alt-screen`，
+将输出保留在主屏历史中。用户也可以直接传入此参数。
+`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式。
+用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏 CLI 阅读适配及 Claude 的兼容默认值。
 
 Click the **Agent Workspace** heading to show or hide the conversation group. This preserves terminal navigation and the active conversation; `agent_workspace_enabled` is saved in config and defaults to `true`. Background sessions keep running.
