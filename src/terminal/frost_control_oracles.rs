@@ -4,7 +4,9 @@ use jterm_engine::frost_controls::FrostStateEffect;
 use std::cell::RefCell;
 impl TerminalState {
     fn save_cursor(&mut self) {
-        self.vt.screen.save_cursor(self.vt.protocol.modes().contains(&7));
+        self.vt
+            .screen
+            .save_cursor(self.vt.protocol.modes().contains(&7));
     }
     fn restore_cursor(&mut self) {
         // FrostLegacyV1 restores the drawing state and keeps the live DECAWM.

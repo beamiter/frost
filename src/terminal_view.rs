@@ -274,7 +274,10 @@ pub enum MouseInput {
         count: u32,
     },
     /// Pointer motion for an application with physical coordinate reporting.
-    AppMotion { col: usize, row: usize },
+    AppMotion {
+        col: usize,
+        row: usize,
+    },
     Release {
         col: usize,
         row: usize,
@@ -1175,7 +1178,8 @@ pub struct TermWidget<'a, Message> {
     shift: bool,
     alt: bool,
     ctrl: bool,
-    on_mouse: Option<Box<dyn Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a>>,
+    on_mouse:
+        Option<Box<dyn Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a>>,
     pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
     on_summary: Option<Box<dyn Fn(SummaryActivation) -> Message + 'a>>,
     projection_key: Option<ProjectionKey>,
@@ -5840,7 +5844,10 @@ where
         if let Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) = event {
             let state = tree.state.downcast_mut::<State>();
             state.wheel_modifiers = Some(*modifiers);
-            state.sync_app_wheel_alt((self.app_wheel_reporting && !modifiers.shift() && !modifiers.control()).then_some(modifiers.alt()));
+            state.sync_app_wheel_alt(
+                (self.app_wheel_reporting && !modifiers.shift() && !modifiers.control())
+                    .then_some(modifiers.alt()),
+            );
         }
         if !self.projection_available {
             // Keep IME input usable without positioning it at a guessed terminal
@@ -6037,9 +6044,8 @@ where
             return;
         };
         let on_mouse = |input| publish_mouse(input, None);
-        let on_pointer = |input, col, row, pos| {
-            publish_mouse(input, self.cell_offset(pos, bounds, col, row))
-        };
+        let on_pointer =
+            |input, col, row, pos| publish_mouse(input, self.cell_offset(pos, bounds, col, row));
         let state = tree.state.downcast_mut::<State>();
 
         match event {
@@ -6403,8 +6409,14 @@ where
                 }
                 let (col, row) = self.cell_at(pos, bounds);
                 shell.publish(on_pointer(
-                    MouseInput::Drag { col, row, count: state.click_count },
-                    col, row, pos,
+                    MouseInput::Drag {
+                        col,
+                        row,
+                        count: state.click_count,
+                    },
+                    col,
+                    row,
+                    pos,
                 ));
             }
             Event::Mouse(mouse::Event::ButtonReleased(btn)) => {
@@ -6483,7 +6495,9 @@ where
                                     (Some(target), Some(current)) => current.same_reference(target),
                                     (None, Some(current)) => {
                                         same_cell
-                                            && (*ctrl || current.link_type == crate::link::LinkType::FilePath)
+                                            && (*ctrl
+                                                || current.link_type
+                                                    == crate::link::LinkType::FilePath)
                                     }
                                     // Iced can deliver both events before applying the
                                     // press's focus change. The app then resolves the
@@ -6561,8 +6575,13 @@ where
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let (shift, ctrl, alt) = tree.state.downcast_ref::<State>().wheel_modifiers
-                    .map_or((self.shift,self.ctrl,self.alt), |mods| (mods.shift(),mods.control(),mods.alt()));
+                let (shift, ctrl, alt) = tree
+                    .state
+                    .downcast_ref::<State>()
+                    .wheel_modifiers
+                    .map_or((self.shift, self.ctrl, self.alt), |mods| {
+                        (mods.shift(), mods.control(), mods.alt())
+                    });
                 let Some(pos) = cursor.position_over(bounds) else {
                     return;
                 };
@@ -6599,9 +6618,17 @@ where
                     block_row.is_some_and(|block| block.app_eligible),
                 );
                 tree.state.downcast_mut::<State>().sync_app_wheel_alt(
-                    (self.app_wheel_reporting && app_eligible && !shift && !ctrl).then_some(alt));
-                let alternate_generation = alternate_wheel_generation(self.alternate_generation, shift, ctrl, app_eligible);
-                tree.state.downcast_mut::<State>().sync_alternate_generation(alternate_generation);
+                    (self.app_wheel_reporting && app_eligible && !shift && !ctrl).then_some(alt),
+                );
+                let alternate_generation = alternate_wheel_generation(
+                    self.alternate_generation,
+                    shift,
+                    ctrl,
+                    app_eligible,
+                );
+                tree.state
+                    .downcast_mut::<State>()
+                    .sync_alternate_generation(alternate_generation);
                 if !ctrl && !(self.canvas_app_mouse && app_eligible && !shift) {
                     if let Some(scroll) = &self.on_canvas_scroll {
                         tree.state.downcast_mut::<State>().scroll_accum = 0.0;
@@ -6618,17 +6645,22 @@ where
                     shell.capture_event();
                     return;
                 };
-                shell.publish(on_pointer(MouseInput::Wheel {
+                shell.publish(on_pointer(
+                    MouseInput::Wheel {
+                        col,
+                        row,
+                        up,
+                        alt,
+                        ctrl,
+                        shift,
+                        lines,
+                        app_eligible,
+                        alternate_generation,
+                    },
                     col,
                     row,
-                    up,
-                    alt,
-                    ctrl,
-                    shift,
-                    lines,
-                    app_eligible,
-                    alternate_generation,
-                }, col, row, pos));
+                    pos,
+                ));
                 shell.capture_event();
             }
             _ => {}
@@ -7527,7 +7559,11 @@ mod mode_gesture_tests {
             (LinkType::Url, true, true, false),
         ] {
             let file = link == LinkType::FilePath;
-            let text = if file { "./src/main.rs:12" } else { "https://example.test" };
+            let text = if file {
+                "./src/main.rs:12"
+            } else {
+                "https://example.test"
+            };
             let links = [target(link, text)];
             let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
                 .links(&links, projection.view_revision())
@@ -7541,10 +7577,9 @@ mod mode_gesture_tests {
             if drag {
                 let farther = Point::new(point.x + 35.0, point.y);
                 let messages = send(&mut widget, &mut retained, moved(farther), farther);
-                assert!(messages.iter().any(|message| matches!(
-                    message,
-                    Output::Mouse(MouseInput::Drag { .. })
-                )));
+                assert!(messages
+                    .iter()
+                    .any(|message| matches!(message, Output::Mouse(MouseInput::Drag { .. }))));
             }
             widget.local_file_click = release_local;
             let release = send(&mut widget, &mut retained, release(), point);
@@ -7571,7 +7606,8 @@ mod mode_gesture_tests {
         let theme = Theme::default();
         let point = Point::new(50.0, 25.0);
         let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
-        let (col, row) = fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
+        let (col, row) =
+            fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
         for (kind, release_revision, drag, expected) in [
             (Some(LinkType::FilePath), revision, false, true),
             (None, revision, false, true),

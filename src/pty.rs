@@ -1079,11 +1079,18 @@ mod tests {
                 ws_ypixel: 0,
             };
             // The live PTY owns the descriptor for the duration of the read.
-            assert_eq!(unsafe { libc::ioctl(pty.master_fd(), libc::TIOCGWINSZ, &mut size) }, 0);
+            assert_eq!(
+                unsafe { libc::ioctl(pty.master_fd(), libc::TIOCGWINSZ, &mut size) },
+                0
+            );
             (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
         }
 
-        let argv = ["/bin/sh".to_owned(), "-c".to_owned(), "read -r line".to_owned()];
+        let argv = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "read -r line".to_owned(),
+        ];
         let mut pty = Pty::new_with_cwd(80, 24, None, None, None, Some(&argv)).unwrap();
         assert_eq!(window_size(&pty), (80, 24, 0, 0));
         pty.resize_with_pixels(80, 24, (960, 576)).unwrap();

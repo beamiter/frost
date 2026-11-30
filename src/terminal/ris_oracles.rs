@@ -20,7 +20,8 @@ impl TerminalState {
         self.vt.screen.active_charset = Charset::Ascii;
         self.vt.screen.scroll_region_top = 0;
         self.vt.screen.scroll_region_bottom = self.vt.screen.grid.rows().saturating_sub(1);
-        self.vt.screen.tab_stops = default_tab_stops(self.vt.screen.grid.row_len(), TabStopOrigin::Clear);
+        self.vt.screen.tab_stops =
+            default_tab_stops(self.vt.screen.grid.row_len(), TabStopOrigin::Clear);
         self.vt.screen.saved_state = None;
         let mut modes = TerminalModes::default();
         modes.insert(25);

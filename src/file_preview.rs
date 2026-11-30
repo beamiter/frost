@@ -504,7 +504,10 @@ impl Page {
             .active()
             .filter(|hit| self.find_open && hit.line == row)
             .map(|hit| hit.start)
-            .or_else(|| self.reported_column_range(row, line).map(|column| column.start))?;
+            .or_else(|| {
+                self.reported_column_range(row, line)
+                    .map(|column| column.start)
+            })?;
         let digits = preview.lines.len().to_string().len();
         let prefix = line.get(..start)?;
         Some(format!("{row:>digits$}  {prefix}"))
@@ -628,13 +631,11 @@ impl Panel {
                     EscapeAction::Pass
                 }
             }
-            Event::KeyReleased {
-                physical_key,
-                ..
-            } if self
-                .held_escape
-                .as_ref()
-                .is_some_and(|held| held.physical_key == *physical_key) =>
+            Event::KeyReleased { physical_key, .. }
+                if self
+                    .held_escape
+                    .as_ref()
+                    .is_some_and(|held| held.physical_key == *physical_key) =>
             {
                 let dismiss = self
                     .held_escape
@@ -747,8 +748,8 @@ impl Frost {
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
-        let composing = self.file_preview.owns_keyboard()
-            && self.native_enter_ownership.lock().ime_composing();
+        let composing =
+            self.file_preview.owns_keyboard() && self.native_enter_ownership.lock().ime_composing();
         match self.file_preview.route_escape(event, composing) {
             EscapeAction::Pass => None,
             EscapeAction::Consume => Some(Task::none()),
@@ -815,7 +816,9 @@ impl Frost {
                 let location = &self.sidebar.location;
                 let hosts = self.sidebar.hosts_snapshot();
                 target.remote = Some(RemoteRead {
-                    host: remote_fs::remote_host(location, hosts).map_err(|error| error.to_string())?.clone(),
+                    host: remote_fs::remote_host(location, hosts)
+                        .map_err(|error| error.to_string())?
+                        .clone(),
                     label: location.label(hosts),
                     generation: self.sidebar.generation(),
                 });
@@ -898,9 +901,11 @@ impl Frost {
         if confirm {
             self.file_preview.keyboard_owner = self
                 .owner_window
-                .zip(self.sessions.get(self.active).and_then(|session| {
-                    session.view_attachment.input_ticket()
-                }))
+                .zip(
+                    self.sessions
+                        .get(self.active)
+                        .and_then(|session| session.view_attachment.input_ticket()),
+                )
                 .map(|(window, attachment)| KeyboardOwner {
                     window,
                     attachment,
@@ -968,7 +973,12 @@ impl Frost {
         result: Result<Preview, String>,
     ) -> Task<Message> {
         let active = self.sessions.get(self.active).map(|session| session.id);
-        if self.file_preview.page.as_ref().is_some_and(|page| !page.target.is_current(&self.sidebar)) {
+        if self
+            .file_preview
+            .page
+            .as_ref()
+            .is_some_and(|page| !page.target.is_current(&self.sidebar))
+        {
             self.file_preview.close();
         }
         let Some(page) = self.file_preview.accept_completion(session, token, active) else {
@@ -984,7 +994,8 @@ impl Frost {
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
         let active = self.sessions.get(self.active);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
-            page.token == token && Some(page.session) == active.map(|session| session.id)
+            page.token == token
+                && Some(page.session) == active.map(|session| session.id)
                 && page.target.is_current(&self.sidebar)
         }) else {
             return Task::none();
@@ -1003,9 +1014,8 @@ impl Frost {
                             == page.target.base.to_str()
                 });
                 if !still_local {
-                    page.notice = Some(
-                        "Terminal context changed. Click the file reference again.".into(),
-                    );
+                    page.notice =
+                        Some("Terminal context changed. Click the file reference again.".into());
                     return Task::none();
                 }
                 return self.start_file_preview_read();
@@ -1141,11 +1151,10 @@ impl Frost {
         if let Some(notebook) = self.file_preview.notebook.view(active) {
             return notebook;
         }
-        let Some(page) = self
-            .file_preview
-            .page
-            .as_ref()
-            .filter(|page| Some(page.session) == active && page.target.is_current(&self.sidebar))
+        let Some(page) =
+            self.file_preview.page.as_ref().filter(|page| {
+                Some(page.session) == active && page.target.is_current(&self.sidebar)
+            })
         else {
             return self.sidebar_files_view();
         };
@@ -1155,9 +1164,10 @@ impl Frost {
                 .padding([4, 8])
                 .style(button::secondary)
         };
-        let title = page.target.remote.as_ref().map_or_else(|| "Local file preview".to_string(), |remote| {
-            format!("Remote file preview · {}", remote.label)
-        });
+        let title = page.target.remote.as_ref().map_or_else(
+            || "Local file preview".to_string(),
+            |remote| format!("Remote file preview · {}", remote.label),
+        );
         let header = row![
             text(title).width(Length::Fill),
             control("Close").on_press(event(Action::Close)),
@@ -1203,11 +1213,7 @@ impl Frost {
         )]
         .spacing(4);
         if reading && matches!(page.phase, Phase::Ready(_)) {
-            details = details.push(
-                text("Reloading file…")
-                    .size(12)
-                    .style(text::secondary),
-            );
+            details = details.push(text("Reloading file…").size(12).style(text::secondary));
         }
         if let Some(notice) = &page.notice {
             details = details.push(text(notice).size(12).style(text::warning));
@@ -1363,7 +1369,10 @@ impl Frost {
             };
             let mut spans = vec![span(format!("{row:>digits$}  "))];
             let mut start = 0;
-            if let Some(column) = page.reported_column_range(row, line).filter(|_| hits.is_empty()) {
+            if let Some(column) = page
+                .reported_column_range(row, line)
+                .filter(|_| hits.is_empty())
+            {
                 spans.push(span(&line[..column.start]));
                 start = column.end;
                 spans.push(
@@ -1486,7 +1495,10 @@ mod tests {
         }
     }
 
-    fn escape_events(physical_key: keyboard::key::Physical, repeat: bool) -> (keyboard::Event, keyboard::Event) {
+    fn escape_events(
+        physical_key: keyboard::key::Physical,
+        repeat: bool,
+    ) -> (keyboard::Event, keyboard::Event) {
         use keyboard::{key::Named, Event, Key, Location, Modifiers};
         let key = Key::Named(Named::Escape);
         (
@@ -1529,7 +1541,10 @@ mod tests {
         assert_eq!(panel.route_escape(&release, false), EscapeAction::Pass);
         assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
         assert_eq!(panel.route_escape(&repeat, false), EscapeAction::Consume);
-        assert_eq!(panel.route_escape(&other_release, false), EscapeAction::Pass);
+        assert_eq!(
+            panel.route_escape(&other_release, false),
+            EscapeAction::Pass
+        );
         assert_eq!(panel.route_escape(&release, false), EscapeAction::Close);
         assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
         assert!(panel.release_keyboard());

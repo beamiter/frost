@@ -498,7 +498,10 @@ impl super::TerminalState {
         {
             self.plan_preflight(self.vt.screen.grid.cols().max(1), policy)
         } else {
-            self.cached_raw_preflight(self.vt.screen.grid.rows(), self.vt.screen.grid.cols().max(1))
+            self.cached_raw_preflight(
+                self.vt.screen.grid.rows(),
+                self.vt.screen.grid.cols().max(1),
+            )
         };
         self.projection_budget_cache = Some((
             key,

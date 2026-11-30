@@ -1114,10 +1114,7 @@ mod tests {
             },
         ];
         let mut form = WorkflowArgsState::new(0, wf);
-        assert_eq!(
-            form.live_command_preview(),
-            "deploy api --env {env} --tag "
-        );
+        assert_eq!(form.live_command_preview(), "deploy api --env {env} --tag ");
         form.set_value(1, "prod".to_string());
         assert_eq!(form.live_command_preview(), "deploy api --env prod --tag ");
     }

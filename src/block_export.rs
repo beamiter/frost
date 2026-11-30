@@ -262,12 +262,18 @@ fn snapshot_zone(
             ));
         }
     };
-    let output_annotations = zone.captured_output.as_ref()
+    let output_annotations = zone
+        .captured_output
+        .as_ref()
         .filter(|(captured, _)| captured == &output)
         .and_then(|_| OutputAnnotations::new(&output, zone.captured_annotations.as_deref()?));
     let record_bytes = output
         .len()
-        .saturating_add(output_annotations.as_ref().map_or(0, OutputAnnotations::retained_bytes))
+        .saturating_add(
+            output_annotations
+                .as_ref()
+                .map_or(0, OutputAnnotations::retained_bytes),
+        )
         .saturating_add(zone.command.as_ref().map_or(0, String::len))
         .saturating_add(zone.cwd.as_ref().map_or(0, String::len))
         .saturating_add(128);
@@ -282,8 +288,11 @@ fn snapshot_zone(
         id: zone.id,
         command: zone.command.clone(),
         output,
-        output_truncated: output_truncated || zone.output_source.as_ref()
-            .is_some_and(|source| source.execution.head_dropped),
+        output_truncated: output_truncated
+            || zone
+                .output_source
+                .as_ref()
+                .is_some_and(|source| source.execution.head_dropped),
         output_unavailable,
         output_source: zone.output_source.clone(),
         output_annotations,
@@ -712,7 +721,9 @@ mod tests {
         let snapshot = snapshot_session(&terminal, 42).unwrap();
         let block = &snapshot.blocks[0];
         assert!(block.output_source.as_ref().unwrap().execution.head_dropped);
-        assert!(block.markdown().contains("The beginning of the captured output was lost."));
+        assert!(block
+            .markdown()
+            .contains("The beginning of the captured output was lost."));
     }
 
     #[test]

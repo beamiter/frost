@@ -58,7 +58,9 @@ impl RepairKind {
             Self::LayoutPanes => "layouts discarded at the pane limit",
             Self::LayoutAdjusted => "layout ratios or focus were adjusted",
             Self::ReferencesAdjusted => "invalid or duplicate pane references were adjusted",
-            Self::InvalidPaneHistory => "invalid or duplicate completed-pane history identities removed",
+            Self::InvalidPaneHistory => {
+                "invalid or duplicate completed-pane history identities removed"
+            }
         }
     }
 }

@@ -1562,7 +1562,11 @@ pub fn start_dir(loc: &FsLocation, hosts: &[RemoteHostConfig]) -> io::Result<Pat
 }
 
 /// Read a bounded snapshot from the exact selected remote profile.
-pub(crate) fn read_preview(host: &RemoteHostConfig, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_preview(
+    host: &RemoteHostConfig,
+    path: &Path,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     run_probe(
         host,
         "preview",

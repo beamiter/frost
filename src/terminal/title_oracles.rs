@@ -161,7 +161,10 @@ fn full_snapshot(t: &TerminalState) -> BTreeMap<String, Value> {
         current_command_truncated,
         captured_output_bytes,
     );
-    for (name, g) in [("grid", &t.vt.screen.grid), ("alt_grid", &t.vt.screen.alt_grid)] {
+    for (name, g) in [
+        ("grid", &t.vt.screen.grid),
+        ("alt_grid", &t.vt.screen.alt_grid),
+    ] {
         out.insert(
             name.into(),
             lane((
@@ -335,9 +338,11 @@ fn seed(which: usize) -> ObservedSeed {
         .push(("title-sentinel".into(), "keep".into()));
     t.osc52.pending_set = Some("clipboard-sentinel".into());
     t.osc5522.pending_paste_password = Some("password-sentinel-not-a-real-secret".into());
-    t.osc5522.pending_clipboard_requests.push(ClipboardReadRequest {
-        kind: ClipboardReadKind::MimeData("text/plain".into()),
-    });
+    t.osc5522
+        .pending_clipboard_requests
+        .push(ClipboardReadRequest {
+            kind: ClipboardReadKind::MimeData("text/plain".into()),
+        });
     t.theme_default_colors = DefaultColors {
         fg: (10, 20, 30),
         bg: (40, 50, 60),

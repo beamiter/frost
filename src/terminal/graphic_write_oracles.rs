@@ -34,7 +34,8 @@ impl TerminalState {
         }
         let write_col = self.vt.screen.cursor_col;
 
-        self.vt.screen
+        self.vt
+            .screen
             .write_frost_legacy_char_in_row(ch, width, autowrap);
         // Mark the row as dirty after writing character
         observe(self, "write");

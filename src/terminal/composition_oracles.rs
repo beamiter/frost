@@ -15,7 +15,8 @@ impl TerminalState {
         };
         if base_col > 0
             && self
-                .vt.screen
+                .vt
+                .screen
                 .grid
                 .get(self.vt.screen.cursor_row, base_col)
                 .flags
@@ -23,7 +24,11 @@ impl TerminalState {
         {
             base_col -= 1;
         }
-        let cell = self.vt.screen.grid.get_mut(self.vt.screen.cursor_row, base_col);
+        let cell = self
+            .vt
+            .screen
+            .grid
+            .get_mut(self.vt.screen.cursor_row, base_col);
         let mut combined = String::with_capacity(8);
         combined.push(cell.character);
         combined.push(mark);

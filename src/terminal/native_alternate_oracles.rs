@@ -20,7 +20,8 @@ impl TerminalState {
         // for 47, 1047 and 1049 alike.
         let autowrap = self.vt.protocol.modes().contains(&7);
         let entered = self
-            .vt.screen
+            .vt
+            .screen
             .alternate_screen_controls()
             .enter(true, autowrap);
         debug_assert!(entered);
@@ -37,7 +38,8 @@ impl TerminalState {
 
     fn frozen_leave_alternate_screen(&mut self, mode: u16) {
         let Some(effect) = self
-            .vt.screen
+            .vt
+            .screen
             .alternate_screen_controls()
             .leave(AlternateRestorePolicy::Frost)
         else {

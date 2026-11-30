@@ -56,7 +56,8 @@ impl TerminalState {
                     RegionDirection::Down
                 };
                 let height = self
-                    .vt.screen
+                    .vt
+                    .screen
                     .scroll_region_bottom
                     .saturating_sub(self.vt.screen.scroll_region_top)
                     .saturating_add(1);

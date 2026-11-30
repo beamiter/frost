@@ -22,7 +22,6 @@ mod ai_command;
 mod ansi;
 mod block_compare;
 mod block_export;
-mod completed_history;
 mod block_mode;
 mod block_review;
 mod block_search_layout;
@@ -31,6 +30,7 @@ mod close_diagnostics;
 mod color;
 mod command_correction;
 mod command_palette;
+mod completed_history;
 mod config;
 mod config_retry;
 mod debug;
@@ -71,6 +71,7 @@ mod native_popup_surface;
 mod native_shell;
 #[path = "glass_native_viewport.rs"]
 mod native_viewport;
+mod observer;
 mod organism;
 mod organism_activity;
 mod organism_block;
@@ -83,6 +84,7 @@ mod organism_wake_plan;
 mod organism_watch;
 mod paste_feedback;
 mod persistence;
+mod pixel_mouse;
 mod preview_navigation;
 mod pty;
 #[cfg(all(test, unix))]
@@ -102,12 +104,10 @@ mod search_replace_panel;
 mod session_persistence;
 mod sidebar;
 mod sidebar_resize;
-mod pixel_mouse;
 mod terminal;
 mod terminal_attachment;
 mod terminal_ime;
 mod terminal_view;
-mod observer;
 mod theme;
 mod transcript_canvas;
 mod ui_typography;
@@ -4672,12 +4672,20 @@ fn main() -> iced::Result {
                 Arc::clone(&native_enter_ownership),
             );
             state.owner_window = Some(id);
-            (state, Task::batch([boot, open.map(Message::OwnerWindowOpened)]))
+            (
+                state,
+                Task::batch([boot, open.map(Message::OwnerWindowOpened)]),
+            )
         },
         Frost::update,
         Frost::view_window,
     )
-    .title(|state: &Frost, id| observer::title(observer::role(state.owner_window, id, state.observers.contains_key(&id)), || state.title()))
+    .title(|state: &Frost, id| {
+        observer::title(
+            observer::role(state.owner_window, id, state.observers.contains_key(&id)),
+            || state.title(),
+        )
+    })
     .subscription(Frost::subscription)
     .theme(|state: &Frost, _| Some(state.iced_theme()))
     .style(Frost::app_style)
@@ -6321,7 +6329,9 @@ impl Session {
     fn presentation_deadline(&self) -> Option<std::time::Instant> {
         let sync = &self.terminal.vt.sync_output;
         // Match the engine's FrostLegacy timeout from the first begin marker.
-        let sync_due = sync.started.map(|started| started + std::time::Duration::from_secs(1));
+        let sync_due = sync
+            .started
+            .map(|started| started + std::time::Duration::from_secs(1));
         let resize_due = self.resize_repaint.as_ref().map(|repaint| {
             if sync.active {
                 repaint.limit
@@ -6359,7 +6369,8 @@ impl Session {
         }
         self.terminal.check_sync_output_timeout(now);
         if self.resize_repaint.as_ref().is_some_and(|repaint| {
-            now >= repaint.limit || (!self.terminal.vt.sync_output.active && now >= repaint.publish_at)
+            now >= repaint.limit
+                || (!self.terminal.vt.sync_output.active && now >= repaint.publish_at)
         }) {
             self.resize_repaint = None;
         }
@@ -6871,7 +6882,8 @@ impl Session {
         if self.last_pixel_motion == Some(motion) {
             return false;
         }
-        let accepted = self.terminal
+        let accepted = self
+            .terminal
             .vt
             .protocol
             .modes()
@@ -6947,11 +6959,14 @@ impl Session {
             if let Some((grid_col, grid_row)) =
                 projected_live_grid_cell(&self.terminal, &self.projection, row, col)
             {
-                let report = self.app_mouse_position((grid_col, grid_row), coordinates)
-                    .and_then(|position| self.terminal.vt.protocol.modes().get_mouse_report_at(
-                        mouse_report_code(if up { 64 } else { 65 }, false, alt, false),
-                        position.wire(),
-                    ));
+                let report = self
+                    .app_mouse_position((grid_col, grid_row), coordinates)
+                    .and_then(|position| {
+                        self.terminal.vt.protocol.modes().get_mouse_report_at(
+                            mouse_report_code(if up { 64 } else { 65 }, false, alt, false),
+                            position.wire(),
+                        )
+                    });
                 if let Some(report) = report {
                     for _ in 0..lines.clamp(1, terminal_view::MAX_APP_WHEEL_LINES) {
                         self.write_pty(&report);
@@ -7321,14 +7336,18 @@ impl TerminalMouseGesture {
                     _ => None,
                 };
                 self.app_release_cell(latest, columns, rows)
-                    .map(|(col,row)| ReportPosition::Cell(col, row))
+                    .map(|(col, row)| ReportPosition::Cell(col, row))
             }
             ReportPosition::Pixel(pixel)
                 if terminal.pixel_mouse_mode()
                     && terminal.native_wheel_generation() == Some(pixel.viewport.generation)
                     && (columns, rows) == (pixel.viewport.size.0, pixel.viewport.size.1) =>
             {
-                Some(current.filter(|position| last.same_space(*position)).unwrap_or(last))
+                Some(
+                    current
+                        .filter(|position| last.same_space(*position))
+                        .unwrap_or(last),
+                )
             }
             _ => None,
         }
@@ -7594,7 +7613,10 @@ fn record_terminal_app_mouse_cell(
     (col, row): (usize, usize),
 ) {
     record_terminal_app_mouse_position(
-        gestures, session_id, button, pixel_mouse::ReportPosition::Cell(col, row),
+        gestures,
+        session_id,
+        button,
+        pixel_mouse::ReportPosition::Cell(col, row),
     );
 }
 
@@ -8878,12 +8900,13 @@ impl Frost {
         let owner = (self.focused && self.terminal_input_active())
             .then(|| {
                 self.sessions.get(self.active).and_then(|session| {
-                    session.view_attachment.input_owner().map(|instance| {
-                        terminal_ime::Owner {
+                    session
+                        .view_attachment
+                        .input_owner()
+                        .map(|instance| terminal_ime::Owner {
                             session: session.id,
                             instance,
-                        }
-                    })
+                        })
                 })
             })
             .flatten();
@@ -8932,8 +8955,7 @@ impl Frost {
     fn terminal_input_unblocked(&self) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id)
-        })
-            && !self.reference_navigation_drawer_visible()
+        }) && !self.reference_navigation_drawer_visible()
             && !self.search.is_open
             && !self.search_replace.is_open
             && !self.agent_sessions.open
@@ -8992,17 +9014,19 @@ impl Frost {
             .iter()
             .find(|session| session.id == session_id)
             .is_some_and(|session| {
-                session.view_attachment.attached() && session
-                    .terminal
-                    .projection_interaction_allowed(&session.projection)
+                session.view_attachment.attached()
+                    && session
+                        .terminal
+                        .projection_interaction_allowed(&session.projection)
             })
     }
 
     fn active_projection_interaction_allowed(&self) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
-            session.view_attachment.attached() && session
-                .terminal
-                .projection_interaction_allowed(&session.projection)
+            session.view_attachment.attached()
+                && session
+                    .terminal
+                    .projection_interaction_allowed(&session.projection)
         })
     }
 
@@ -10588,7 +10612,11 @@ impl Frost {
                 .workspace_task
                 .is_none_or(|id| self.task_manager.get(id).is_none())
         {
-            if let Some(tab) = self.tabs.get(self.active_tab).filter(|tab| !tab.tree.is_leaf()) {
+            if let Some(tab) = self
+                .tabs
+                .get(self.active_tab)
+                .filter(|tab| !tab.tree.is_leaf())
+            {
                 collect(&tab.tree, &mut panes);
             }
         }
@@ -11447,11 +11475,13 @@ impl Frost {
         self.ai_chats.persist(self.config.ai_redact_secrets);
         close_diagnostics::record(false, || "flush_session".into());
         self.save_session_snapshot();
-        if self.config.restore_session && !self.session_writes_blocked
+        if self.config.restore_session
+            && !self.session_writes_blocked
             && jterm_core::execution_journal::output_capture_enabled()
         {
             if let Some(owner) = self._instance_lock.as_ref() {
-                self.pane_history.flush(&self.sessions, owner, EXIT_FLUSH_TIMEOUT);
+                self.pane_history
+                    .flush(&self.sessions, owner, EXIT_FLUSH_TIMEOUT);
             }
         }
         close_diagnostics::record(false, || "flush_journal".into());
@@ -12120,8 +12150,10 @@ impl Frost {
     }
 
     fn grid_pixel_size(&self, cols: usize, rows: usize, scale: f32) -> (u32, u32) {
-        let width = (f64::from(self.metrics.cell_w) * cols as f64 * f64::from(scale)).round() as u32;
-        let height = (f64::from(self.metrics.cell_h) * rows as f64 * f64::from(scale)).round() as u32;
+        let width =
+            (f64::from(self.metrics.cell_w) * cols as f64 * f64::from(scale)).round() as u32;
+        let height =
+            (f64::from(self.metrics.cell_h) * rows as f64 * f64::from(scale)).round() as u32;
         (width, height)
     }
 
@@ -12134,7 +12166,9 @@ impl Frost {
 
     /// Resize one session's terminal + PTY (no-op when already that size).
     fn resize_session(&mut self, index: usize, cols: usize, rows: usize) -> Option<usize> {
-        let scale = self.native_window_scale.map(|scale| scale * self.scale_factor());
+        let scale = self
+            .native_window_scale
+            .map(|scale| scale * self.scale_factor());
         let (width, height) = self.grid_pixel_size(cols, rows, scale.unwrap_or(1.0));
         if let Some(sess) = self.sessions.get_mut(index) {
             if !sess.view_attachment.attached() {
@@ -12151,9 +12185,14 @@ impl Frost {
                 let size = (cols, rows, width, height);
                 if sess.measured_pty_size == Some(size) {
                     true
-                } else if sess.pty.resize_with_pixels(cols, rows, (width, height)).is_ok() {
+                } else if sess
+                    .pty
+                    .resize_with_pixels(cols, rows, (width, height))
+                    .is_ok()
+                {
                     sess.measured_pty_size = Some(size);
-                    sess.terminal.set_viewport_pixel_size(width.into(), height.into());
+                    sess.terminal
+                        .set_viewport_pixel_size(width.into(), height.into());
                     true
                 } else {
                     false
@@ -12558,7 +12597,11 @@ impl Frost {
                 self.edit_copy_task(matches!(cmd, C::EditCopyBlockOutput))
             }
             C::EditPaste => {
-                let view = self.sessions.get(self.active)?.view_attachment.input_ticket()?;
+                let view = self
+                    .sessions
+                    .get(self.active)?
+                    .view_attachment
+                    .input_ticket()?;
                 iced::clipboard::read().map(move |text| Message::Pasted(view.clone(), text))
             }
             C::SearchOpen => {
@@ -14177,11 +14220,15 @@ impl Frost {
             sess.terminal.command_zones.iter().rev().map(|zone| {
                 use terminal::ZoneOutputExport;
                 let (output, incomplete) = match sess.terminal.zone_output_export_capped(zone.id) {
-                    Some(ZoneOutputExport::Available { text, truncated }) => (Some(text), truncated),
+                    Some(ZoneOutputExport::Available { text, truncated }) => {
+                        (Some(text), truncated)
+                    }
                     Some(ZoneOutputExport::Empty) => (None, false),
                     Some(ZoneOutputExport::Unavailable) | None => (None, true),
                 };
-                let head_dropped = zone.output_source.as_ref()
+                let head_dropped = zone
+                    .output_source
+                    .as_ref()
                     .is_some_and(|source| source.execution.head_dropped);
                 let mut source =
                     block_mode::BlockSearchSource::new(zone.id, zone.command.clone(), output);
@@ -14810,7 +14857,11 @@ impl Frost {
     /// to the pending line; command recall goes through
     /// [`Self::recall_into_active_pane`] instead.
     fn type_into_active_pane(&mut self, text: String) -> Task<Message> {
-        let Some(view) = self.sessions.get(self.active).and_then(|session| session.view_attachment.input_ticket()) else {
+        let Some(view) = self
+            .sessions
+            .get(self.active)
+            .and_then(|session| session.view_attachment.input_ticket())
+        else {
             return Task::none();
         };
         Task::done(Message::PromptInsert(view, text))
@@ -14826,8 +14877,12 @@ impl Frost {
     }
 
     fn recall_into_session(&mut self, id: usize, command: String) -> Task<Message> {
-        let Some(view) = self.sessions.iter().find(|session| session.id == id)
-            .and_then(|session| session.view_attachment.input_ticket()) else {
+        let Some(view) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| session.view_attachment.input_ticket())
+        else {
             return Task::none();
         };
         // Claim any held Enter before asynchronous prompt revalidation, not
@@ -15269,14 +15324,17 @@ impl Frost {
         {
             use keybindings::Command as C;
             let command = resolve_keybinding_command(&self.keybindings, key, mods);
-            if let Some(command @ (C::SessionNext
+            if let Some(
+                command @ (C::SessionNext
                 | C::SessionPrev
                 | C::PaneFocusNext
                 | C::PaneFocusPrev
                 | C::PaneFocusLeft
                 | C::PaneFocusRight
                 | C::PaneFocusUp
-                | C::PaneFocusDown)) = command {
+                | C::PaneFocusDown),
+            ) = command
+            {
                 return self.dispatch_command(command);
             }
         }
@@ -15552,10 +15610,16 @@ impl Frost {
         coordinates: pixel_mouse::ReportCoordinates,
     ) {
         use pixel_mouse::ReportPosition;
-        let gesture = self.terminal_mouse_gestures.iter().flatten().next().copied();
+        let gesture = self
+            .terminal_mouse_gestures
+            .iter()
+            .flatten()
+            .next()
+            .copied();
         if gesture.is_some_and(|held| {
             held.session_id != session_id || held.consumed || !held.report_to_app
-        }) || (gesture.is_none() && self.modifiers.shift()) {
+        }) || (gesture.is_none() && self.modifiers.shift())
+        {
             return;
         }
         let Some(index) = self.session_index_by_id(session_id) else {
@@ -15566,18 +15630,28 @@ impl Frost {
         }
         let sess = &mut self.sessions[index];
         if !sess.terminal.application_owns_pointer()
-            || !sess.terminal.vt.protocol.modes().should_report_mouse_motion(gesture.is_some())
+            || !sess
+                .terminal
+                .vt
+                .protocol
+                .modes()
+                .should_report_mouse_motion(gesture.is_some())
         {
             return;
         }
-        let Some(cell) = projected_live_grid_cell(&sess.terminal, &sess.projection, row, col) else {
+        let Some(cell) = projected_live_grid_cell(&sess.terminal, &sess.projection, row, col)
+        else {
             return;
         };
-        let Some(position @ ReportPosition::Pixel(pixel)) = sess.app_mouse_position(cell, coordinates) else {
+        let Some(position @ ReportPosition::Pixel(pixel)) =
+            sess.app_mouse_position(cell, coordinates)
+        else {
             return;
         };
         if gesture.is_some_and(|held| {
-            !held.last_app_position.is_some_and(|last| last.same_space(position))
+            !held
+                .last_app_position
+                .is_some_and(|last| last.same_space(position))
         }) {
             return;
         }
@@ -15591,12 +15665,16 @@ impl Frost {
         let accepted = sess.write_pixel_motion(pixel, report);
         if let Some(held) = gesture.filter(|_| accepted) {
             record_terminal_app_mouse_position(
-                &mut self.terminal_mouse_gestures, session_id, held.button, position,
+                &mut self.terminal_mouse_gestures,
+                session_id,
+                held.button,
+                position,
             );
         }
     }
 
-    fn handle_mouse(&mut self,
+    fn handle_mouse(
+        &mut self,
         source_session_id: usize,
         input: MouseInput,
         coordinates: pixel_mouse::ReportCoordinates,
@@ -15769,12 +15847,22 @@ impl Frost {
                     link_projection_matches(link_revision, session.projection.view_revision())
                 })
                 .and_then(|session| {
-                    let ctrl_link =
-                        terminal_view::ctrl_link_eligible(button, count, ctrl, shift, link_eligible);
+                    let ctrl_link = terminal_view::ctrl_link_eligible(
+                        button,
+                        count,
+                        ctrl,
+                        shift,
+                        link_eligible,
+                    );
                     let plain_file = !self.modifiers.logo()
                         && session.allows_plain_file_preview()
                         && terminal_view::plain_file_link_eligible(
-                            button, count, ctrl, shift, alt, link_eligible,
+                            button,
+                            count,
+                            ctrl,
+                            shift,
+                            alt,
+                            link_eligible,
                         );
                     self.links
                         .iter()
@@ -15918,7 +16006,7 @@ impl Frost {
                 if report_to_app {
                     if let Some(position) =
                         projected_live_grid_cell(&sess.terminal, &sess.projection, row, col)
-                        .and_then(|cell| sess.app_mouse_position(cell, coordinates))
+                            .and_then(|cell| sess.app_mouse_position(cell, coordinates))
                     {
                         if let Some(report) = sess.terminal.vt.protocol.modes().get_mouse_report_at(
                             mouse_report_code(btn_code(button), shift, alt, ctrl),
@@ -15985,7 +16073,9 @@ impl Frost {
                         }
                     },
                     MouseButton::Middle => {
-                        let Some(view) = sess.view_attachment.input_ticket() else { return Task::none() };
+                        let Some(view) = sess.view_attachment.input_ticket() else {
+                            return Task::none();
+                        };
                         return iced::clipboard::read_primary()
                             .map(move |text| Message::Pasted(view.clone(), text));
                     }
@@ -15998,13 +16088,24 @@ impl Frost {
                         let current =
                             projected_live_grid_cell(&sess.terminal, &sess.projection, row, col);
                         if let Some(held) = gesture {
-                            let position = held.app_drag_cell(current)
+                            let position = held
+                                .app_drag_cell(current)
                                 .and_then(|cell| sess.app_mouse_position(cell, coordinates))
-                                .filter(|point| held.last_app_position.is_some_and(|last| last.same_space(*point)));
+                                .filter(|point| {
+                                    held.last_app_position
+                                        .is_some_and(|last| last.same_space(*point))
+                                });
                             if let Some(position) = position {
-                                let button = mouse_report_code(32, self.modifiers.shift(), self.modifiers.alt(), self.modifiers.control());
+                                let button = mouse_report_code(
+                                    32,
+                                    self.modifiers.shift(),
+                                    self.modifiers.alt(),
+                                    self.modifiers.control(),
+                                );
                                 let accepted = match position {
-                                    ReportPosition::Pixel(pixel) => sess.write_pixel_motion(pixel, button),
+                                    ReportPosition::Pixel(pixel) => {
+                                        sess.write_pixel_motion(pixel, button)
+                                    }
                                     ReportPosition::Cell(col, row) => sess
                                         .terminal
                                         .get_mouse_report(button, col, row)
@@ -16043,20 +16144,27 @@ impl Frost {
             }
             MouseInput::Release { col, row, button } => {
                 if report_to_app {
-                    let current = projected_live_grid_cell(&sess.terminal, &sess.projection, row, col)
-                        .and_then(|cell| sess.app_mouse_position(cell, coordinates));
-                    if let Some(position) = gesture
-                        .and_then(|held| held.app_release_position(&sess.terminal, current))
+                    let current =
+                        projected_live_grid_cell(&sess.terminal, &sess.projection, row, col)
+                            .and_then(|cell| sess.app_mouse_position(cell, coordinates));
+                    if let Some(position) =
+                        gesture.and_then(|held| held.app_release_position(&sess.terminal, current))
                     {
-                        if let Some(report) = sess.terminal.vt.protocol.modes().get_mouse_release_report_at(
-                            mouse_report_code(
-                                btn_code(button),
-                                self.modifiers.shift(),
-                                self.modifiers.alt(),
-                                self.modifiers.control(),
-                            ),
-                            position.wire(),
-                        ) {
+                        if let Some(report) = sess
+                            .terminal
+                            .vt
+                            .protocol
+                            .modes()
+                            .get_mouse_release_report_at(
+                                mouse_report_code(
+                                    btn_code(button),
+                                    self.modifiers.shift(),
+                                    self.modifiers.alt(),
+                                    self.modifiers.control(),
+                                ),
+                                position.wire(),
+                            )
+                        {
                             sess.write_pty(&report);
                             sess.last_pixel_motion = None;
                         }
@@ -16104,7 +16212,9 @@ impl Frost {
                 }
             }
             MouseInput::Wheel { up, lines, .. } => {
-                if sess.dispatch_app_wheel(input, report_to_app, coordinates) { return Task::none(); }
+                if sess.dispatch_app_wheel(input, report_to_app, coordinates) {
+                    return Task::none();
+                }
                 let step = speed * lines.max(1) as isize;
                 sess.scroll(if up { step } else { -step });
             }
@@ -16705,7 +16815,11 @@ impl Frost {
             }
             PaletteAction::Copy => self.edit_copy_task(false),
             PaletteAction::Paste => {
-                let Some(view) = self.sessions.get(self.active).and_then(|session| session.view_attachment.input_ticket()) else {
+                let Some(view) = self
+                    .sessions
+                    .get(self.active)
+                    .and_then(|session| session.view_attachment.input_ticket())
+                else {
                     return Task::none();
                 };
                 iced::clipboard::read().map(move |text| Message::Pasted(view.clone(), text))
@@ -18387,7 +18501,10 @@ impl Frost {
         {
             return None;
         }
-        Some((index, self.sessions[index].terminal.window_title().to_owned()))
+        Some((
+            index,
+            self.sessions[index].terminal.window_title().to_owned(),
+        ))
     }
 
     /// Only compare the visible panes of a settled Block tab. Other tabs can
@@ -18703,7 +18820,8 @@ impl Frost {
                     | Message::ImeCancelledCommit
             )
         {
-            if let Message::WindowKey(_, event @ keyboard::Event::KeyReleased { .. }, _) = &message {
+            if let Message::WindowKey(_, event @ keyboard::Event::KeyReleased { .. }, _) = &message
+            {
                 // An editor can replace the terminal while a preview key is held.
                 let _ = self.route_file_preview_escape(event);
             }
@@ -18740,9 +18858,13 @@ impl Frost {
             self.sync_organism_watch();
         }
         match message {
-            Message::NativeWindowEvent(..) | Message::NativeWindowClosed | Message::OwnerWindowOpened(..)
-                | Message::OpenObserver(..) | Message::ObserverOpened(..)
-                | Message::CloseObserver(..) | Message::InitialWindowScale(..) => {},
+            Message::NativeWindowEvent(..)
+            | Message::NativeWindowClosed
+            | Message::OwnerWindowOpened(..)
+            | Message::OpenObserver(..)
+            | Message::ObserverOpened(..)
+            | Message::CloseObserver(..)
+            | Message::InitialWindowScale(..) => {}
             Message::WindowRescaled(scale) => self.set_native_window_scale(scale),
             Message::Eva(event) => self.eva_event(event),
             Message::ReferenceToolsToggle => {
@@ -19345,9 +19467,10 @@ impl Frost {
                 // completed command while the pane has a visible reader.
                 if let Some(index) = session_index {
                     let session = &self.sessions[index];
-                    let cwd_changed = session.terminal.current_working_dir().is_some_and(|cwd| {
-                        session.cwd_cache.as_deref() != Some(cwd)
-                    });
+                    let cwd_changed = session
+                        .terminal
+                        .current_working_dir()
+                        .is_some_and(|cwd| session.cwd_cache.as_deref() != Some(cwd));
                     if (cwd_changed || !completed_commands.is_empty())
                         && self.git_meta_targets().contains(&index)
                     {
@@ -21339,7 +21462,10 @@ impl Frost {
                     }
                     return Task::none();
                 }
-                if let keyboard::Event::KeyReleased { key, physical_key, .. } = &event {
+                if let keyboard::Event::KeyReleased {
+                    key, physical_key, ..
+                } = &event
+                {
                     if self.block_search.as_mut().is_some_and(|state| {
                         block_search_bookmark_key_release(
                             key,
@@ -21356,7 +21482,9 @@ impl Frost {
                         {
                             if !session.transcript_read_only() {
                                 if let Some(bytes) = self.keyboard_reports.release(
-                                    &session.terminal, *physical_key, metadata,
+                                    &session.terminal,
+                                    *physical_key,
+                                    metadata,
                                 ) {
                                     session.write_pty(&bytes);
                                 } else if self.config.is_block_mode()
@@ -22277,7 +22405,10 @@ impl Frost {
                 }
                 match image_drop::prompt_payload(&[path]) {
                     Ok(payload) => {
-                        let Some(view) = self.sessions.get(self.active).and_then(|session| session.view_attachment.input_ticket())
+                        let Some(view) = self
+                            .sessions
+                            .get(self.active)
+                            .and_then(|session| session.view_attachment.input_ticket())
                         else {
                             return Task::none();
                         };
@@ -22288,7 +22419,9 @@ impl Frost {
                     }
                 }
             }
-            Message::ChangeTerminalView(ticket, attach) => return self.change_terminal_view(ticket, attach),
+            Message::ChangeTerminalView(ticket, attach) => {
+                return self.change_terminal_view(ticket, attach)
+            }
             Message::Pasted(view, Some(text)) => {
                 let Some(id) = self.view_input_session(&view) else {
                     return Task::none();
@@ -22459,16 +22592,28 @@ impl Frost {
             // to ask, and only while the button that started them is held.
             // `latest()` resolves the single application window.
             Message::WindowDrag => {
-                return self.owner_window.map(iced::window::drag).unwrap_or_else(Task::none);
+                return self
+                    .owner_window
+                    .map(iced::window::drag)
+                    .unwrap_or_else(Task::none);
             }
             Message::WindowResizeDrag(direction) => {
-                return self.owner_window.map(|id| iced::window::drag_resize(id, direction)).unwrap_or_else(Task::none);
+                return self
+                    .owner_window
+                    .map(|id| iced::window::drag_resize(id, direction))
+                    .unwrap_or_else(Task::none);
             }
             Message::WindowMinimize => {
-                return self.owner_window.map(|id| iced::window::minimize(id, true)).unwrap_or_else(Task::none);
+                return self
+                    .owner_window
+                    .map(|id| iced::window::minimize(id, true))
+                    .unwrap_or_else(Task::none);
             }
             Message::WindowToggleMaximize => {
-                return self.owner_window.map(iced::window::toggle_maximize).unwrap_or_else(Task::none);
+                return self
+                    .owner_window
+                    .map(iced::window::toggle_maximize)
+                    .unwrap_or_else(Task::none);
             }
             Message::TabDragStart(id) => {
                 if self.tab_index_by_id(id).is_some() {
@@ -23968,7 +24113,8 @@ impl Frost {
                 if self.session_dirty {
                     self.save_session_snapshot();
                 }
-                if self.config.restore_session && !self.session_writes_blocked
+                if self.config.restore_session
+                    && !self.session_writes_blocked
                     && jterm_core::execution_journal::output_capture_enabled()
                 {
                     if let Some(owner) = self._instance_lock.as_ref() {
@@ -24577,7 +24723,8 @@ impl Frost {
         // Drop stale/over-budget handles before copying replacements. Never hold
         // a second, unbounded batch of pending RGBA buffers beside the cache.
         self.kitty_handles.retain(|key, (_, generation)| {
-            live.get(key).is_some_and(|image| image.generation == *generation)
+            live.get(key)
+                .is_some_and(|image| image.generation == *generation)
         });
         for (key, image) in live {
             if self.kitty_handles.contains_key(&key) {
@@ -24910,12 +25057,15 @@ impl Frost {
                 })
         };
         let danger_row_btn = |t: &str, msg: Message| -> Element<'_, Message> {
-            button(self.popup_text(t.to_string()).color(Color::from_rgb8(255, 134, 142)))
-                .on_press(msg)
-                .padding([4, 10])
-                .width(Length::Fill)
-                .style(self.ghost_btn_style())
-                .into()
+            button(
+                self.popup_text(t.to_string())
+                    .color(Color::from_rgb8(255, 134, 142)),
+            )
+            .on_press(msg)
+            .padding([4, 10])
+            .width(Length::Fill)
+            .style(self.ghost_btn_style())
+            .into()
         };
 
         let mut menu = column![
@@ -25721,9 +25871,13 @@ impl Frost {
                     },
                     ..Default::default()
                 });
-                let info = row![index_chip, self.popup_text(label), Space::new().width(Length::Fill),]
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center);
+                let info = row![
+                    index_chip,
+                    self.popup_text(label),
+                    Space::new().width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
                 let row_btn = button(info)
                     .width(Length::Fill)
                     .padding([5, 9])
@@ -25824,7 +25978,11 @@ impl Frost {
                     let index_chip = container(
                         self.popup_text(format!("{}", index + 1))
                             .font(iced::Font::MONOSPACE)
-                            .color(if highlighted { accent } else { self.c_text_dim() }),
+                            .color(if highlighted {
+                                accent
+                            } else {
+                                self.c_text_dim()
+                            }),
                     )
                     .padding([1, 6])
                     .style(move |_| container::Style {
@@ -25867,13 +26025,13 @@ impl Frost {
                             ..Default::default()
                         });
                     let deploy_active = deploy != "off";
-                    let deploy_pill = container(
-                        self.popup_text(format!("deploy {deploy}")).color(if deploy_active {
+                    let deploy_pill = container(self.popup_text(format!("deploy {deploy}")).color(
+                        if deploy_active {
                             Color::from_rgb8(165, 200, 255)
                         } else {
                             self.c_text_dim()
-                        }),
-                    )
+                        },
+                    ))
                     .padding([1, 7])
                     .style(move |_| container::Style {
                         background: Some(
@@ -26278,9 +26436,10 @@ impl Frost {
 
         let missing = form.missing();
         if !missing.is_empty() {
-            let missing_summary = crate::workflow_picker::bound_workflow_feedback(
-                format!("Still needs a value: {}", missing.join(", ")),
-            );
+            let missing_summary = crate::workflow_picker::bound_workflow_feedback(format!(
+                "Still needs a value: {}",
+                missing.join(", ")
+            ));
             card = card.push(
                 self.popup_text(missing_summary)
                     .size(self.effective_font_size())
@@ -26294,8 +26453,11 @@ impl Frost {
             // The first field has a stable focus id; Tab traverses the rest.
             let input = workflow_argument_input(form.identity(), index, &name, form.value(index))
                 .size(self.effective_font_size());
-            let label =
-                crate::workflow_picker::bound_workflow_arg_label(&arg.name, &arg.description, is_missing);
+            let label = crate::workflow_picker::bound_workflow_arg_label(
+                &arg.name,
+                &arg.description,
+                is_missing,
+            );
             let field = row![
                 input,
                 button(self.popup_text("Reset").size(self.effective_font_size()))
@@ -27374,7 +27536,10 @@ impl Frost {
         );
         let annotations = annotated.map(|(preview_len, mut attributes)| {
             let offset = body.len() - preview_len;
-            for bytes in attributes.spans.iter_mut().map(|span| &mut span.bytes)
+            for bytes in attributes
+                .spans
+                .iter_mut()
+                .map(|span| &mut span.bytes)
                 .chain(attributes.links.iter_mut().map(|link| &mut link.bytes))
             {
                 bytes.start += offset;
@@ -27762,12 +27927,16 @@ impl Frost {
             .color(self.c_text_dim())
             .wrapping(text::Wrapping::Word);
         let preview_content: Element<'_, Message> = if let Some(annotations) = &review.annotations {
-            iced::widget::rich_text(block_review::styled_spans(&review.body, annotations, &self.theme))
-                .size(self.effective_font_size())
-                .font(iced::Font::MONOSPACE)
-                .wrapping(text::Wrapping::Word)
-                .width(Length::Fill)
-                .into()
+            iced::widget::rich_text(block_review::styled_spans(
+                &review.body,
+                annotations,
+                &self.theme,
+            ))
+            .size(self.effective_font_size())
+            .font(iced::Font::MONOSPACE)
+            .wrapping(text::Wrapping::Word)
+            .width(Length::Fill)
+            .into()
         } else {
             text(&review.body)
                 .size(self.effective_font_size())
@@ -28085,12 +28254,13 @@ impl Frost {
                 },
                 ..Default::default()
             });
-            let menu_divider = container(Space::new().height(1))
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(border_color.into()),
-                    ..Default::default()
-                });
+            let menu_divider =
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(border_color.into()),
+                        ..Default::default()
+                    });
             body = body
                 .push(row_btn("Open block details", BlockMenuAction::Details))
                 .push(
@@ -29313,14 +29483,19 @@ impl Frost {
             } else {
                 "Terminal view detached · session still running"
             };
-            return container(column![
-                text(state).size(self.effective_font_size()),
-                button("Reattach terminal view")
-                    .on_press(Message::ChangeTerminalView(sess.view_attachment.ticket(), true)),
-            ].spacing(12))
-                .padding(20)
-                .center(Length::Fill)
-                .into();
+            return container(
+                column![
+                    text(state).size(self.effective_font_size()),
+                    button("Reattach terminal view").on_press(Message::ChangeTerminalView(
+                        sess.view_attachment.ticket(),
+                        true
+                    )),
+                ]
+                .spacing(12),
+            )
+            .padding(20)
+            .center(Length::Fill)
+            .into();
         }
         if let Some(editor) = self.vim9_tabs.get(&sess.id) {
             let id = sess.id;
@@ -29574,7 +29749,12 @@ impl Frost {
             } else {
                 pixel_mouse::ReportCoordinates::Cell
             };
-            Message::ProjectedMousePane(session_id, mouse_projection_key.clone(), input, coordinates)
+            Message::ProjectedMousePane(
+                session_id,
+                mouse_projection_key.clone(),
+                input,
+                coordinates,
+            )
         })
         .on_summary(sess.projection.key(), move |activation| {
             Message::ProjectedAction(
@@ -30536,9 +30716,12 @@ impl Frost {
             },
             ..Default::default()
         });
-        let mut line = row![index_chip, text(sess.pane_title()).size(self.effective_font_size())]
-            .spacing(6)
-            .align_y(iced::Alignment::Center);
+        let mut line = row![
+            index_chip,
+            text(sess.pane_title()).size(self.effective_font_size())
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
 
         // The title is usually the directory's leaf; the full path only earns
         // its space when it says something the title does not.
@@ -30612,9 +30795,12 @@ impl Frost {
                         ..Default::default()
                     }
                 });
-            row![accent_bar, container(line).padding([0, 6]).width(Length::Fill)]
-                .align_y(iced::Alignment::Center)
-                .into()
+            row![
+                accent_bar,
+                container(line).padding([0, 6]).width(Length::Fill)
+            ]
+            .align_y(iced::Alignment::Center)
+            .into()
         } else {
             container(line).padding([0, 6]).width(Length::Fill).into()
         };
@@ -31382,10 +31568,13 @@ impl Frost {
         let filtered = self.palette.filtered();
         if filtered.is_empty() {
             list = list.push(
-                container(self.popup_text("No commands match").color(self.c_text_dim()))
-                    .width(Length::Fill)
-                    .padding([20, 8])
-                    .center_x(Length::Fill),
+                container(
+                    self.popup_text("No commands match")
+                        .color(self.c_text_dim()),
+                )
+                .width(Length::Fill)
+                .padding([20, 8])
+                .center_x(Length::Fill),
             );
         } else {
             for (pos, (idx, item)) in filtered.iter().enumerate() {
@@ -31405,25 +31594,24 @@ impl Frost {
                 // default: a user who rebound or unbound this command must be
                 // shown what they actually have.
                 if let Some(shortcut) = item.shortcut_label(&self.keybindings) {
-                    let keycap = container(
-                        self.popup_text(shortcut)
-                            .font(iced::Font::MONOSPACE)
-                            .color(if selected {
+                    let keycap =
+                        container(self.popup_text(shortcut).font(iced::Font::MONOSPACE).color(
+                            if selected {
                                 Color::from_rgb8(196, 218, 255)
                             } else {
                                 Color::from_rgb8(168, 198, 248)
-                            }),
-                    )
-                    .padding([2, 6])
-                    .style(move |_| container::Style {
-                        background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
-                        border: iced::Border {
-                            color: border_color,
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..Default::default()
-                    });
+                            },
+                        ))
+                        .padding([2, 6])
+                        .style(move |_| container::Style {
+                            background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                            border: iced::Border {
+                                color: border_color,
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        });
                     info = info.push(keycap);
                 }
                 let row_btn = button(info)
@@ -32438,14 +32626,12 @@ impl Frost {
                 }),
             );
         }
-        panel_header = panel_header
-            .push(Space::new().width(Length::Fill))
-            .push(
-                button(text("✕").size(self.effective_font_size()))
-                    .padding([2, 6])
-                    .style(self.ghost_btn_style())
-                    .on_press(Message::ToggleConfigPanel),
-            );
+        panel_header = panel_header.push(Space::new().width(Length::Fill)).push(
+            button(text("✕").size(self.effective_font_size()))
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
+                .on_press(Message::ToggleConfigPanel),
+        );
 
         let content = column![
             panel_header,
@@ -32549,12 +32735,13 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        let divider_bottom = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
+        let divider_bottom =
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
 
         let name_row = row![
             text("Name")
@@ -32918,12 +33105,13 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        let divider_bottom = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
+        let divider_bottom =
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
         let footer = self
             .popup_text("Ctrl+Shift+P Command palette · Esc / Ctrl+Shift+/ close")
             .color(self.c_text_dim());
@@ -33096,7 +33284,9 @@ impl Frost {
                 .on_press(Message::DebugCopy(plain_summary))
         };
         let header = row![
-            text("●").size((self.effective_font_size() - 2.0).max(8.0)).color(accent),
+            text("●")
+                .size((self.effective_font_size() - 2.0).max(8.0))
+                .color(accent),
             text("Diagnostics").size(self.effective_font_size()),
             Space::new().width(Length::Fill),
             copy_btn,
@@ -33109,12 +33299,13 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        let divider_bottom = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
+        let divider_bottom =
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
 
         let mut lines = column![header, divider_top].spacing(4);
         for (idx, (label, value)) in rows_data.into_iter().enumerate() {
@@ -33128,10 +33319,9 @@ impl Frost {
                 );
             }
         }
-        lines = lines.push(divider_bottom).push(
-            self.popup_text("F12 / Esc close")
-                .color(dim),
-        );
+        lines = lines
+            .push(divider_bottom)
+            .push(self.popup_text("F12 / Esc close").color(dim));
 
         let panel_width = (self.win_size.width - 32.0).clamp(240.0, 320.0);
         let inner = container(lines)
@@ -34240,17 +34430,14 @@ impl Frost {
         }
         for result in self.agent_sessions.settle_cli_deletions() {
             match result {
-                Ok(_) => self.push_toast(
-                    "Session deleted from Agent Workspace.",
-                    ToastKind::Success,
-                ),
+                Ok(_) => {
+                    self.push_toast("Session deleted from Agent Workspace.", ToastKind::Success)
+                }
                 Err(error) => self.push_toast(error, ToastKind::Warning),
             }
         }
         self.finish_pending_agent_resume();
-        if !self.agent_sessions.open
-            && self.agent_sessions.store.error() != old_error.as_deref()
-        {
+        if !self.agent_sessions.open && self.agent_sessions.store.error() != old_error.as_deref() {
             if let Some(error) = self.agent_sessions.store.error().map(str::to_owned) {
                 self.push_toast(
                     format!("Saved session library: {error}"),
@@ -37132,9 +37319,7 @@ impl Frost {
             scrollable(list).height(Length::Fill).into()
         };
 
-        column![back_and_search, body]
-            .spacing(8)
-            .into()
+        column![back_and_search, body].spacing(8).into()
     }
 
     /// The review-only AI command-suggestion card (ported from anvil's
@@ -37191,12 +37376,13 @@ impl Frost {
         .wrapping(text::Wrapping::Word)
         .style(text::secondary);
 
-        let header_divider = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
+        let header_divider =
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
         let mut card = column![header, header_divider, request].spacing(8);
         if let Some(context) = session.block_context.as_ref() {
             card = card.push(
@@ -37293,12 +37479,13 @@ impl Frost {
             );
         }
         // The sources' invariant, shown verbatim on the card.
-        let footer_divider = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
+        let footer_divider =
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
         card = card.push(footer_divider).push(
             text("Enter uses the labelled action · generated commands never run automatically")
                 .size((self.effective_font_size() - 0.5).max(9.0))
@@ -37453,114 +37640,128 @@ impl Frost {
                     .map(|(id, message)| Message::EmbeddedVim(id, Box::new(message))),
             );
         }
-        let events = iced_winit::futures::event::listen_with_keyboard(|event, status, id, native_keyboard| {
-            let event = keypad_logical_event(
-                event, native_keyboard.and_then(KeyboardMetadata::keypad_num_lock),
-            );
-            let message = match event {
-                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Message::ModifiersChanged(m))
-                }
-                // When an overlay text input is focused it captures the keys it
-                // consumes (typing, Backspace, cursor movement). Dropping captured
-                // keyboard events here keeps them from also reaching the terminal,
-                // so editing the search/palette query never double-inputs.
-                // ...except Escape. A focused iced text_input consumes Escape to
-                // blur itself and captures the event, so the first press never
-                // reached the overlay that should have closed — every panel took
-                // two presses, with the query input silently dead in between. The
-                // handler re-delivers this only while an overlay owns Escape, so
-                // it can never become a stray byte to the foreground program.
-                iced::Event::Keyboard(event) if status == iced::event::Status::Captured => {
-                    if captured_key_is_overlay_escape(&event) {
-                        Some(Message::OverlayEscape(event))
-                    } else if let keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                        ..
-                    } = &event
-                    {
-                        Some(Message::CapturedEnterPress(id, event))
-                    } else if matches!(
-                        &event,
-                        keyboard::Event::KeyPressed {
-                            key: keyboard::Key::Named(
-                                keyboard::key::Named::Home | keyboard::key::Named::End
-                            ),
+        let events = iced_winit::futures::event::listen_with_keyboard(
+            |event, status, id, native_keyboard| {
+                let event = keypad_logical_event(
+                    event,
+                    native_keyboard.and_then(KeyboardMetadata::keypad_num_lock),
+                );
+                let message = match event {
+                    iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                        Some(Message::ModifiersChanged(m))
+                    }
+                    // When an overlay text input is focused it captures the keys it
+                    // consumes (typing, Backspace, cursor movement). Dropping captured
+                    // keyboard events here keeps them from also reaching the terminal,
+                    // so editing the search/palette query never double-inputs.
+                    // ...except Escape. A focused iced text_input consumes Escape to
+                    // blur itself and captures the event, so the first press never
+                    // reached the overlay that should have closed — every panel took
+                    // two presses, with the query input silently dead in between. The
+                    // handler re-delivers this only while an overlay owns Escape, so
+                    // it can never become a stray byte to the foreground program.
+                    iced::Event::Keyboard(event) if status == iced::event::Status::Captured => {
+                        if captured_key_is_overlay_escape(&event) {
+                            Some(Message::OverlayEscape(event))
+                        } else if let keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Named(keyboard::key::Named::Enter),
                             ..
-                        }
-                    ) || matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Character(value), modifiers, .. } if modifiers.control() && value.eq_ignore_ascii_case("l"))
-                    {
-                        // A session picker owns list-edge navigation even when its
-                        // search field also handles the caret key. Other surfaces
-                        // retain the widget's captured behavior without redispatch.
-                        Some(Message::AgentSessionsCapturedNavigation(event))
-                    } else if captured_key_is_enter_release(&event)
-                        || matches!(
+                        } = &event
+                        {
+                            Some(Message::CapturedEnterPress(id, event))
+                        } else if matches!(
                             &event,
-                            keyboard::Event::KeyReleased {
-                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(
+                                    keyboard::key::Named::Home | keyboard::key::Named::End
+                                ),
                                 ..
                             }
-                        )
-                        || matches!(
-                            &event,
-                            keyboard::Event::KeyReleased { key, .. }
-                                if block_search_is_bookmark_key(key)
-                        )
-                    {
-                        // A focused widget may capture a release owned by history
-                        // confirmation or block search. Let the corresponding latch
-                        // see it; this does not redispatch captured key presses.
-                        Some(Message::WindowKey(id, event, None))
-                    } else if let (Some(_), keyboard::Event::KeyReleased { physical_key, .. }) =
-                        (native_keyboard, event)
-                    {
-                        Some(Message::CapturedKeyRelease(id, physical_key))
-                    } else {
-                        None
+                        ) || matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Character(value), modifiers, .. } if modifiers.control() && value.eq_ignore_ascii_case("l"))
+                        {
+                            // A session picker owns list-edge navigation even when its
+                            // search field also handles the caret key. Other surfaces
+                            // retain the widget's captured behavior without redispatch.
+                            Some(Message::AgentSessionsCapturedNavigation(event))
+                        } else if captured_key_is_enter_release(&event)
+                            || matches!(
+                                &event,
+                                keyboard::Event::KeyReleased {
+                                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                    ..
+                                }
+                            )
+                            || matches!(
+                                &event,
+                                keyboard::Event::KeyReleased { key, .. }
+                                    if block_search_is_bookmark_key(key)
+                            )
+                        {
+                            // A focused widget may capture a release owned by history
+                            // confirmation or block search. Let the corresponding latch
+                            // see it; this does not redispatch captured key presses.
+                            Some(Message::WindowKey(id, event, None))
+                        } else if let (Some(_), keyboard::Event::KeyReleased { physical_key, .. }) =
+                            (native_keyboard, event)
+                        {
+                            Some(Message::CapturedKeyRelease(id, physical_key))
+                        } else {
+                            None
+                        }
                     }
-                }
-                iced::Event::Keyboard(k) => Some(Message::WindowKey(id, k, native_keyboard)),
-                iced::Event::InputMethod(iced::advanced::input_method::Event::Commit(_))
-                    if status == iced::event::Status::Captured =>
-                {
-                    Some(Message::ImeCancelledCommit)
-                }
-                iced::Event::InputMethod(_) if status == iced::event::Status::Captured => None,
-                iced::Event::InputMethod(ime) => Some(Message::Ime(ime)),
-                iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::Resized(size)),
-                iced::Event::Window(iced::window::Event::Rescaled(scale)) => Some(Message::WindowRescaled(scale)),
-                // Drop routing lives in the handler: listen_with takes a plain fn
-                // pointer, so no state can be captured here.
-                iced::Event::Window(iced::window::Event::FileDropped(path)) => {
-                    Some(Message::FileDropped(path))
-                }
-                // Hovered files drive the import hint; the position the drop lands
-                // at comes from the row-hover tracking, these events carry none.
-                iced::Event::Window(iced::window::Event::FileHovered(_)) => {
-                    Some(Message::SidebarDropHover(true))
-                }
-                iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
-                    Some(Message::SidebarDropHover(false))
-                }
-                iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
-                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focus(false)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::WindowClose),
-                iced::Event::Window(iced::window::Event::Closed) => Some(Message::NativeWindowClosed),
-                // Catch every left-button release so a tab drag that ends outside
-                // any tab still clears `dragging_tab`. When the release lands on a
-                // tab, mouse_area's on_release fires Message::TabDragEnd first
-                // (which already consumes `dragging_tab`), so this becomes a no-op.
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
-                    Some(Message::TabDragCancel)
-                }
-                iced::Event::Touch(
-                    iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
-                ) => Some(Message::TabDragCancel),
-                _ => None,
-            };
-            message.map(|message| Message::NativeWindowEvent(id, Box::new(message)))
-        });
+                    iced::Event::Keyboard(k) => Some(Message::WindowKey(id, k, native_keyboard)),
+                    iced::Event::InputMethod(iced::advanced::input_method::Event::Commit(_))
+                        if status == iced::event::Status::Captured =>
+                    {
+                        Some(Message::ImeCancelledCommit)
+                    }
+                    iced::Event::InputMethod(_) if status == iced::event::Status::Captured => None,
+                    iced::Event::InputMethod(ime) => Some(Message::Ime(ime)),
+                    iced::Event::Window(iced::window::Event::Resized(size)) => {
+                        Some(Message::Resized(size))
+                    }
+                    iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
+                        Some(Message::WindowRescaled(scale))
+                    }
+                    // Drop routing lives in the handler: listen_with takes a plain fn
+                    // pointer, so no state can be captured here.
+                    iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+                        Some(Message::FileDropped(path))
+                    }
+                    // Hovered files drive the import hint; the position the drop lands
+                    // at comes from the row-hover tracking, these events carry none.
+                    iced::Event::Window(iced::window::Event::FileHovered(_)) => {
+                        Some(Message::SidebarDropHover(true))
+                    }
+                    iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
+                        Some(Message::SidebarDropHover(false))
+                    }
+                    iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
+                    iced::Event::Window(iced::window::Event::Unfocused) => {
+                        Some(Message::Focus(false))
+                    }
+                    iced::Event::Window(iced::window::Event::CloseRequested) => {
+                        Some(Message::WindowClose)
+                    }
+                    iced::Event::Window(iced::window::Event::Closed) => {
+                        Some(Message::NativeWindowClosed)
+                    }
+                    // Catch every left-button release so a tab drag that ends outside
+                    // any tab still clears `dragging_tab`. When the release lands on a
+                    // tab, mouse_area's on_release fires Message::TabDragEnd first
+                    // (which already consumes `dragging_tab`), so this becomes a no-op.
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    )) => Some(Message::TabDragCancel),
+                    iced::Event::Touch(
+                        iced::touch::Event::FingerLifted { .. }
+                        | iced::touch::Event::FingerLost { .. },
+                    ) => Some(Message::TabDragCancel),
+                    _ => None,
+                };
+                message.map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+            },
+        );
         subs.push(events);
         // Native presented-frame notifications avoid synchronous layout recursion
         // in Widget::update. Invisible or settled panes own no frame stream.
@@ -37571,9 +37772,19 @@ impl Frost {
             {
                 subs.push(
                     iced::event::listen_raw(|event, _status, window| {
-                        matches!(event, iced::Event::Window(iced::window::Event::RedrawRequested(_))).then_some(window)
-                    }).with((session.id, self.terminal_interaction_epoch))
-                        .map(|((id, epoch), window)| Message::NativeWindowEvent(window, Box::new(Message::TranscriptFrame(id, epoch)))) ,
+                        matches!(
+                            event,
+                            iced::Event::Window(iced::window::Event::RedrawRequested(_))
+                        )
+                        .then_some(window)
+                    })
+                    .with((session.id, self.terminal_interaction_epoch))
+                    .map(|((id, epoch), window)| {
+                        Message::NativeWindowEvent(
+                            window,
+                            Box::new(Message::TranscriptFrame(id, epoch)),
+                        )
+                    }),
                 );
             }
         }
@@ -37653,9 +37864,15 @@ impl Frost {
             // Iced supplies no native snapshot of buttons pressed outside this
             // window; only observed button-down/drag state is claimed here.
             subs.push(iced::event::listen_with(if live_visible {
-                |event, _status, id| organism_pointer_event(event, true).map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+                |event, _status, id| {
+                    organism_pointer_event(event, true)
+                        .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+                }
             } else {
-                |event, _status, id| organism_pointer_event(event, false).map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+                |event, _status, id| {
+                    organism_pointer_event(event, false)
+                        .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+                }
             }));
         }
         if self.organism_interaction_eligible() {
@@ -37676,27 +37893,29 @@ impl Frost {
         // rebuild the view (grid included) on every mouse move, which is why
         // the terminal itself only reports motion while dragging.
         if self.hovered_tab.is_some() {
-            subs.push(iced::event::listen_with(
-                |event, _status, id| (match event {
+            subs.push(iced::event::listen_with(|event, _status, id| {
+                (match event {
                     iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                         Some(Message::TabPointerMoved(position))
                     }
                     _ => None,
-                }).map(|message| Message::NativeWindowEvent(id, Box::new(message))),
-            ));
+                })
+                .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+            }));
         }
         // Same trick for the file-ops menu anchor: track the window-space
         // pointer only while it is over the dock with the file tree showing,
         // so motion elsewhere never rebuilds the view.
         if self.sidebar_hovered && self.files_surface_visible() {
-            subs.push(iced::event::listen_with(
-                |event, _status, id| (match event {
+            subs.push(iced::event::listen_with(|event, _status, id| {
+                (match event {
                     iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                         Some(Message::SidebarPointerMoved(position))
                     }
                     _ => None,
-                }).map(|message| Message::NativeWindowEvent(id, Box::new(message))),
-            ));
+                })
+                .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
+            }));
         }
         // Transfer progress poll: four updates a second while one runs, which
         // is also the sink's own throttle quantum.
@@ -37878,7 +38097,9 @@ fn agent_sessions_idle_poll_due(
     last_poll: Option<std::time::Instant>,
     scheduled_at: std::time::Instant,
 ) -> bool {
-    last_poll.is_none_or(|last| scheduled_at.saturating_duration_since(last) >= AGENT_SESSIONS_IDLE_INTERVAL)
+    last_poll.is_none_or(|last| {
+        scheduled_at.saturating_duration_since(last) >= AGENT_SESSIONS_IDLE_INTERVAL
+    })
 }
 
 /// A labeled settings row: fixed-width label, the control, then its value.
@@ -38746,21 +38967,24 @@ fn organism_deadline_subscription(
 fn shell_vim_events() -> impl iced::futures::Stream<Item = Message> {
     use iced::futures::SinkExt;
 
-    iced::stream::channel(1, |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
-        let wake = ready.clone();
-        let wake = jterm_core::runtime_wake::WakeSink::new(move || wake.notify_one());
-        if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
-            log::warn!("Could not register the Vim9 shell host wake: {error}");
-            return;
-        }
-        loop {
-            ready.notified().await;
-            if output.send(Message::ShellVimReady).await.is_err() {
-                break;
+    iced::stream::channel(
+        1,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+            let wake = ready.clone();
+            let wake = jterm_core::runtime_wake::WakeSink::new(move || wake.notify_one());
+            if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
+                log::warn!("Could not register the Vim9 shell host wake: {error}");
+                return;
             }
-        }
-    })
+            loop {
+                ready.notified().await;
+                if output.send(Message::ShellVimReady).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 fn pty_subscription(key: PtySubscriptionKey) -> Subscription<Message> {
@@ -39151,10 +39375,7 @@ fn encode_key_input(
 
     let application_keypad = enh.application_keypad && !kitty_key_reports;
     if let Some((keypad, num_locked)) = keypad {
-        if application_keypad
-            && !num_locked
-            && mods == keyboard::Modifiers::default()
-        {
+        if application_keypad && !num_locked && mods == keyboard::Modifiers::default() {
             if let Some(bytes) = keypad.application_sequence() {
                 return Some(bytes.to_vec());
             }
@@ -39164,7 +39385,9 @@ fn encode_key_input(
                 || (matches!(key, Key::Unidentified) && text.is_none()))
         {
             return Some(
-                keypad_begin_sequence(wire_modifiers).into_owned().into_bytes(),
+                keypad_begin_sequence(wire_modifiers)
+                    .into_owned()
+                    .into_bytes(),
             );
         }
     }
@@ -40189,7 +40412,14 @@ mod tests {
         let selected = session.terminal.copy_selection();
         assert!(selected.is_some());
         let before = session.transcript_canvas.position_rows();
-        let page = session.terminal.vt.screen.grid.rows().saturating_sub(2).max(1) as f64;
+        let page = session
+            .terminal
+            .vt
+            .screen
+            .grid
+            .rows()
+            .saturating_sub(2)
+            .max(1) as f64;
         let start = std::time::Instant::now();
         session.scroll_transcript(page, false, start);
         for frame in 1..=120 {
@@ -40324,8 +40554,6 @@ mod tests {
             );
         }
     }
-
-
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -40475,7 +40703,11 @@ os.read(0,1)
             wait(&mut session, marker);
             for (alt, up) in [(false, true), (true, true), (true, false), (false, false)] {
                 let wheel = input(&session, alt, up);
-                assert!(session.dispatch_app_wheel(wheel, true, pixel_mouse::ReportCoordinates::Cell));
+                assert!(session.dispatch_app_wheel(
+                    wheel,
+                    true,
+                    pixel_mouse::ReportCoordinates::Cell
+                ));
             }
         }
         wait(&mut session, "ARROW");
@@ -40575,7 +40807,10 @@ expect(b'.')
                 app_eligible: eligible,
                 alternate_generation: session.alternate_scroll_generation(),
             };
-            assert_eq!(session.dispatch_app_wheel(input, false, pixel_mouse::ReportCoordinates::Cell), ctrl);
+            assert_eq!(
+                session.dispatch_app_wheel(input, false, pixel_mouse::ReportCoordinates::Cell),
+                ctrl
+            );
         }
         let input = wheel(&session, true, 1);
         session.hold_after_exit = true;
@@ -45322,7 +45557,7 @@ expect(b'.')
             tracker.update(caret_test_press(0, 7), 7, view.key(), false);
             tracker.update(
                 MouseInput::Wheel {
-                alt: false,
+                    alt: false,
                     row: 0,
                     col: 7,
                     up: true,
@@ -47878,17 +48113,53 @@ expect(b'.')
             .unwrap()
         };
         let named = keyboard::Key::Named;
-        assert_eq!(encode(&terminal, named(Named::Home), Code::Numpad7), b"\x1b[H");
+        assert_eq!(
+            encode(&terminal, named(Named::Home), Code::Numpad7),
+            b"\x1b[H"
+        );
         terminal.process_input(b"\x1b=");
-        assert_eq!(encode(&terminal, named(Named::Home), Code::Numpad7), b"\x1bOw");
-        assert_eq!(encode(&terminal, named(Named::Clear), Code::Numpad5), b"\x1bOu");
-        assert_eq!(encode(&terminal, named(Named::Delete), Code::NumpadDecimal), b"\x1bOn");
-        assert_eq!(encode(&terminal, keyboard::Key::Character("+".into()), Code::NumpadAdd), b"\x1bOk");
-        assert_eq!(encode(&terminal, keyboard::Key::Character("7".into()), Code::Numpad7), b"7");
-        assert_eq!(encode(&terminal, keyboard::Key::Character(",".into()), Code::NumpadDecimal), b",");
+        assert_eq!(
+            encode(&terminal, named(Named::Home), Code::Numpad7),
+            b"\x1bOw"
+        );
+        assert_eq!(
+            encode(&terminal, named(Named::Clear), Code::Numpad5),
+            b"\x1bOu"
+        );
+        assert_eq!(
+            encode(&terminal, named(Named::Delete), Code::NumpadDecimal),
+            b"\x1bOn"
+        );
+        assert_eq!(
+            encode(
+                &terminal,
+                keyboard::Key::Character("+".into()),
+                Code::NumpadAdd
+            ),
+            b"\x1bOk"
+        );
+        assert_eq!(
+            encode(
+                &terminal,
+                keyboard::Key::Character("7".into()),
+                Code::Numpad7
+            ),
+            b"7"
+        );
+        assert_eq!(
+            encode(
+                &terminal,
+                keyboard::Key::Character(",".into()),
+                Code::NumpadDecimal
+            ),
+            b","
+        );
         assert_eq!(encode(&terminal, named(Named::Enter), Code::Enter), b"\r");
         terminal.process_input(b"\x1b>");
-        assert_eq!(encode(&terminal, named(Named::Clear), Code::Numpad5), b"\x1b[E");
+        assert_eq!(
+            encode(&terminal, named(Named::Clear), Code::Numpad5),
+            b"\x1b[E"
+        );
     }
 
     #[test]
@@ -47948,9 +48219,27 @@ expect(b'.')
             b"7"
         );
         let keys: [(Code, Key, &str, &[u8], &[u8]); 3] = [
-            (Code::NumpadComma, Key::Character(".".into()), ".", b".", b"\x1bOl"),
-            (Code::NumpadAdd, Key::Character("+".into()), "+", b"+", b"\x1bOk"),
-            (Code::NumpadEnter, Key::Named(Named::Enter), "\r", b"\r", b"\x1bOM"),
+            (
+                Code::NumpadComma,
+                Key::Character(".".into()),
+                ".",
+                b".",
+                b"\x1bOl",
+            ),
+            (
+                Code::NumpadAdd,
+                Key::Character("+".into()),
+                "+",
+                b"+",
+                b"\x1bOk",
+            ),
+            (
+                Code::NumpadEnter,
+                Key::Named(Named::Enter),
+                "\r",
+                b"\r",
+                b"\x1bOM",
+            ),
         ];
         for (code, key, text, locked, unlocked) in keys {
             for (num_lock, expected) in [(true, locked), (false, unlocked)] {
@@ -52357,12 +52646,7 @@ mod layout_reference_recovery_tests {
     }
 
     fn snapshot(tabs: Vec<TabSnapshot>) -> SessionsSnapshot {
-        SessionsSnapshot::new(
-            vec![SessionSnapshot::default(); 3],
-            Some(2),
-            tabs,
-            Some(0),
-        )
+        SessionsSnapshot::new(vec![SessionSnapshot::default(); 3], Some(2), tabs, Some(0))
     }
 
     #[test]

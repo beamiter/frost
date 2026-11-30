@@ -4,8 +4,8 @@
 //! shell tabs, or persists editor argv. Managed shell entry embeds the same
 //! editor in its source pane. Bridge disconnection is not a child exit.
 
-use iced_winit::futures::event::KeyboardMetadata;
 use super::mouse_report_code;
+use iced_winit::futures::event::KeyboardMetadata;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,9 +25,7 @@ use jterm_core::vim9::{
 };
 
 use super::{config, native_enter, terminal, terminal_ime, terminal_view};
-use super::{
-    Config, Metrics, MouseButton, MouseInput, Session, TermWidget, Theme,
-};
+use super::{Config, Metrics, MouseButton, MouseInput, Session, TermWidget, Theme};
 
 const HEADER: f32 = 38.0;
 const TOOLS: f32 = 36.0;
@@ -330,7 +328,12 @@ pub(super) enum Message {
         entry_id: uuid::Uuid,
         frame: Option<std::sync::Arc<vim9::Vim9RenderFrame>>,
     },
-    Keyboard(iced::window::Id, keyboard::Event, bool, Option<KeyboardMetadata>),
+    Keyboard(
+        iced::window::Id,
+        keyboard::Event,
+        bool,
+        Option<KeyboardMetadata>,
+    ),
     Modifiers(keyboard::Modifiers),
     Ime(input_method::Event),
     CancelledCommit,
@@ -2027,9 +2030,10 @@ impl Ide {
         if let keyboard::Event::KeyReleased { physical_key, .. } = &event {
             if self.input_active() {
                 if let (Some(metadata), Some(session)) = (native_keyboard, &mut self.session) {
-                    if let Some(bytes) = self.keyboard_reports.release(
-                        &session.terminal, *physical_key, metadata,
-                    ) {
+                    if let Some(bytes) =
+                        self.keyboard_reports
+                            .release(&session.terminal, *physical_key, metadata)
+                    {
                         session.write_pty(&bytes);
                     }
                     return Task::none();
@@ -2162,7 +2166,8 @@ impl Ide {
                             y,
                         ) {
                             if s.write_pty(&bytes) {
-                                gesture.last_app_position = Some(crate::pixel_mouse::ReportPosition::Cell(x, y));
+                                gesture.last_app_position =
+                                    Some(crate::pixel_mouse::ReportPosition::Cell(x, y));
                             }
                         }
                     }
@@ -2213,7 +2218,8 @@ impl Ide {
                                 y,
                             ) {
                                 if s.write_pty(&bytes) {
-                                    gesture.last_app_position = Some(crate::pixel_mouse::ReportPosition::Cell(x, y));
+                                    gesture.last_app_position =
+                                        Some(crate::pixel_mouse::ReportPosition::Cell(x, y));
                                 }
                             }
                         }
@@ -2303,36 +2309,43 @@ impl Ide {
     }
 
     pub(super) fn subscription(&self) -> Subscription<Message> {
-        let events = iced_winit::futures::event::listen_with_keyboard(|event, status, id, native_keyboard| {
-            let event = super::keypad_logical_event(
-                event, native_keyboard.and_then(KeyboardMetadata::keypad_num_lock),
-            );
-            match event {
-                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(value)) => {
-                    Some(Message::Modifiers(value))
-                }
-                iced::Event::Keyboard(event) => Some(Message::Keyboard(
-                    id,
+        let events = iced_winit::futures::event::listen_with_keyboard(
+            |event, status, id, native_keyboard| {
+                let event = super::keypad_logical_event(
                     event,
-                    status == iced::event::Status::Captured,
-                    native_keyboard,
-                )),
-                iced::Event::InputMethod(input_method::Event::Commit(_))
-                    if status == iced::event::Status::Captured =>
-                {
-                    Some(Message::CancelledCommit)
+                    native_keyboard.and_then(KeyboardMetadata::keypad_num_lock),
+                );
+                match event {
+                    iced::Event::Keyboard(keyboard::Event::ModifiersChanged(value)) => {
+                        Some(Message::Modifiers(value))
+                    }
+                    iced::Event::Keyboard(event) => Some(Message::Keyboard(
+                        id,
+                        event,
+                        status == iced::event::Status::Captured,
+                        native_keyboard,
+                    )),
+                    iced::Event::InputMethod(input_method::Event::Commit(_))
+                        if status == iced::event::Status::Captured =>
+                    {
+                        Some(Message::CancelledCommit)
+                    }
+                    iced::Event::InputMethod(_) if status == iced::event::Status::Captured => None,
+                    iced::Event::InputMethod(event) => Some(Message::Ime(event)),
+                    iced::Event::Window(iced::window::Event::Resized(size)) => {
+                        Some(Message::WindowResize(size))
+                    }
+                    iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
+                    iced::Event::Window(iced::window::Event::Unfocused) => {
+                        Some(Message::Focus(false))
+                    }
+                    iced::Event::Window(iced::window::Event::CloseRequested) => {
+                        Some(Message::Close)
+                    }
+                    _ => None,
                 }
-                iced::Event::InputMethod(_) if status == iced::event::Status::Captured => None,
-                iced::Event::InputMethod(event) => Some(Message::Ime(event)),
-                iced::Event::Window(iced::window::Event::Resized(size)) => {
-                    Some(Message::WindowResize(size))
-                }
-                iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
-                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focus(false)),
-                iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::Close),
-                _ => None,
-            }
-        });
+            },
+        );
         let mut subscriptions =
             vec![
                 iced::time::every(Duration::from_millis(if self.focused { 80 } else { 250 }))

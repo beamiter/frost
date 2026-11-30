@@ -12,9 +12,9 @@ pub use visible_rows::RowView;
 use visible_rows::VisibleRows;
 mod chat_projection;
 mod completed_history;
-mod native_alternate;
 #[cfg(test)]
 mod composition_oracles;
+mod native_alternate;
 mod projection_budget;
 #[cfg(test)]
 mod selection_copy_oracles;
@@ -35,8 +35,6 @@ mod cli_scope_tests;
 #[cfg(test)]
 mod color_oracles;
 #[cfg(test)]
-mod native_alternate_oracles;
-#[cfg(test)]
 mod display_erase_dispatch_oracles;
 #[cfg(test)]
 mod display_erase_oracles;
@@ -48,6 +46,8 @@ mod line_selection_tests;
 mod mode_command_oracles;
 #[cfg(test)]
 mod mouse_reporting_tests;
+#[cfg(test)]
+mod native_alternate_oracles;
 #[cfg(test)]
 mod parser_oracle_tests;
 #[cfg(test)]
@@ -66,11 +66,10 @@ mod replay_state;
 mod title_oracles;
 
 pub(crate) use jterm_engine::grid::SearchLine;
-use jterm_engine::WrapMargin;
 use jterm_engine::parser::{
-    Parser, ParserLimits, ParserProfile, PendingKind,
-    RejectReason, StringKind,
+    Parser, ParserLimits, ParserProfile, PendingKind, RejectReason, StringKind,
 };
+use jterm_engine::WrapMargin;
 pub use jterm_engine::{
     Color, CursorShape, HyperlinkId, RawRowId, ScrollbackLine, TerminalCell, TerminalGrid,
     UnderlineStyle,
@@ -637,12 +636,13 @@ impl ProjectionPlan {
         let first = &group[0];
         let incomplete = group.last().is_some_and(|line| line.wrapped);
         let uncertain = group.iter().any(|line| line.uncertain_file_boundary);
-        let archived = (first.wrapped || logical_len > cols || uncertain).then_some(ArchivedFileRow {
-            group: first.raw_row,
-            part: 0,
-            synthetic_gap: false,
-            blocked: incomplete || uncertain || !first.raw_row.is_tracked(),
-        });
+        let archived =
+            (first.wrapped || logical_len > cols || uncertain).then_some(ArchivedFileRow {
+                group: first.raw_row,
+                part: 0,
+                synthetic_gap: false,
+                blocked: incomplete || uncertain || !first.raw_row.is_tracked(),
+            });
         let first_part = output.len();
         if logical_len == 0 {
             output.push(ProjectionPlanRow {
@@ -919,7 +919,10 @@ impl ProjectionPlan {
             row_source,
             wrapped,
             kind: ProjectedRowKind::Raw,
-            archived_file: archived_file.map(|row| ArchivedFileRow { blocked: true, ..row }),
+            archived_file: archived_file.map(|row| ArchivedFileRow {
+                blocked: true,
+                ..row
+            }),
         });
     }
 
@@ -2386,7 +2389,9 @@ impl ProjectedSelectionEndpoint {
     }
 }
 
-pub use jterm_engine::osc5522::{FrostReadKind as ClipboardReadKind, FrostReadRequest as ClipboardReadRequest};
+pub use jterm_engine::osc5522::{
+    FrostReadKind as ClipboardReadKind, FrostReadRequest as ClipboardReadRequest,
+};
 
 #[derive(Clone)]
 pub struct CommandZone {
@@ -2974,7 +2979,6 @@ pub struct TerminalState {
     /// selection, used to highlight it in the over-the-spot overlay.
     pub preedit_selection: Option<std::ops::Range<usize>>,
 
-
     // Output buffer for DSR/CPR responses to be sent back to PTY
     pub output_buffer: Vec<u8>,
 
@@ -2984,7 +2988,7 @@ pub struct TerminalState {
     pub kitty_graphics: KittyGraphicsState,
 
     // P4 优化：行版本化追踪
-    pub grid_version: u64,      // 全局网格版本号
+    pub grid_version: u64, // 全局网格版本号
     native_wheel_generation: Option<u64>,
     pub row_versions: Vec<u64>, // 每行的修改版本号
 
@@ -3354,7 +3358,6 @@ impl TerminalState {
     }
 
     /// Terminator for unsolicited OSC output (no query to echo).
-
 
     pub fn foreground_override(&self) -> Option<(u8, u8, u8)> {
         self.colors.foreground_override()
@@ -3871,7 +3874,10 @@ impl TerminalState {
         {
             return;
         }
-        let row = self.scrollback.len().saturating_add(self.vt.screen.cursor_row);
+        let row = self
+            .scrollback
+            .len()
+            .saturating_add(self.vt.screen.cursor_row);
         let row_id = self.vt.screen.grid.raw_row_id(self.vt.screen.cursor_row);
         let Some(pending) = self.idle_background_output.as_mut() else {
             return;
@@ -4790,7 +4796,10 @@ impl TerminalState {
         end_row: usize,
         end_col: usize,
     ) -> Option<FinishedOutputProvenance> {
-        let total_rows = self.scrollback.len().checked_add(self.vt.screen.grid.rows())?;
+        let total_rows = self
+            .scrollback
+            .len()
+            .checked_add(self.vt.screen.grid.rows())?;
         if start_row >= total_rows || end_row >= total_rows || start_row > end_row {
             return None;
         }
@@ -5244,10 +5253,20 @@ impl TerminalState {
     fn drop_orphaned_output_provenance(&mut self) {
         #[cfg(test)]
         PROVENANCE_ORPHAN_SCAN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
-        let orphaned: Vec<_> = self.finished_output_provenance.keys().copied().filter(|zone_id| {
-            !self.command_zones.iter().any(|zone| zone.id == *zone_id && !zone.rows_evicted)
-        }).collect();
-        for zone_id in orphaned { self.unregister_finished_output_provenance(zone_id); }
+        let orphaned: Vec<_> = self
+            .finished_output_provenance
+            .keys()
+            .copied()
+            .filter(|zone_id| {
+                !self
+                    .command_zones
+                    .iter()
+                    .any(|zone| zone.id == *zone_id && !zone.rows_evicted)
+            })
+            .collect();
+        for zone_id in orphaned {
+            self.unregister_finished_output_provenance(zone_id);
+        }
     }
 
     /// Rebase every retained command zone for the rows trimmed since the last
@@ -5504,7 +5523,8 @@ impl TerminalState {
         }
         let grid_row = absolute_row.checked_sub(self.scrollback.len())?;
         (col < self.vt.screen.grid.row_len()).then(|| {
-            self.vt.screen
+            self.vt
+                .screen
                 .grid
                 .get(grid_row, col)
                 .flags
@@ -5524,7 +5544,10 @@ impl TerminalState {
             return None;
         }
         let provenance = self.finished_output_provenance.get(&zone_id)?;
-        let total_rows = self.scrollback.len().checked_add(self.vt.screen.grid.rows())?;
+        let total_rows = self
+            .scrollback
+            .len()
+            .checked_add(self.vt.screen.grid.rows())?;
         let start_absolute = zone.output_start?;
         let end_absolute = zone.output_end?;
         if start_absolute >= end_absolute
@@ -5623,7 +5646,9 @@ impl TerminalState {
         // the grid get fresh identities below, since a dead row's id must not
         // alias when the row is reused (the scroll/erase rule).
         self.cleared_blocks = Some(ClearedBlocksSnapshot {
-            scrollback: self.scrollback.take_charged_prefix(retained_scrollback_start),
+            scrollback: self
+                .scrollback
+                .take_charged_prefix(retained_scrollback_start),
             grid_rows: stashed_grid_rows,
             zones: std::mem::take(&mut self.command_zones),
             provenance: std::mem::take(&mut self.finished_output_provenance),
@@ -5693,7 +5718,9 @@ impl TerminalState {
         self.captured_output_bytes = self
             .captured_output_bytes
             .saturating_add(snapshot.captured_output_bytes);
-        for (id, provenance) in snapshot.provenance { self.register_finished_output_provenance(id, provenance); }
+        for (id, provenance) in snapshot.provenance {
+            self.register_finished_output_provenance(id, provenance);
+        }
         let mut restored = snapshot.zones.len();
         for zone in snapshot.zones.into_iter().rev() {
             self.command_zones.push_front(zone);
@@ -5812,7 +5839,8 @@ impl TerminalState {
             let wrapped = if row < self.scrollback.len() {
                 self.scrollback[row].is_wrapped
             } else {
-                self.vt.screen
+                self.vt
+                    .screen
                     .grid
                     .row_wrapped
                     .get(row - self.scrollback.len())
@@ -5968,7 +5996,10 @@ impl TerminalState {
             | ZoneState::OutputStarted(prompt_start, _, _) => prompt_start,
             ZoneState::Idle => return None,
         };
-        let cursor = self.scrollback.len().saturating_add(self.vt.screen.cursor_row);
+        let cursor = self
+            .scrollback
+            .len()
+            .saturating_add(self.vt.screen.cursor_row);
         let written = match self.current_zone_state {
             ZoneState::CommandStarted(_, _) => self.current_command_extent_row,
             ZoneState::OutputStarted(_, _, _) => self.current_output_extent_row,
@@ -6328,8 +6359,6 @@ impl TerminalState {
             self.append_osc_5522_status(status, None);
         }
     }
-
-
 
     /// The cwd the child last reported through OSC 7, if any.
     pub fn current_working_dir(&self) -> Option<&str> {
@@ -6764,9 +6793,12 @@ impl TerminalState {
         }
         let old_history = self.scrollback.len();
         let mut trimmed = 0;
-        let retained = self.scrollback.retain_latest(line, self.max_scrollback, |_| trimmed += 1);
+        let retained = self
+            .scrollback
+            .retain_latest(line, self.max_scrollback, |_| trimmed += 1);
         if retained && self.vt.screen.use_alt_buffer {
-            self.kitty_graphics.on_alternate_history_appended(old_history);
+            self.kitty_graphics
+                .on_alternate_history_appended(old_history);
         }
         self.on_scrollback_rows_trimmed(trimmed);
         self.scrollback_pushes = self.scrollback_pushes.wrapping_add(1);
@@ -6775,7 +6807,8 @@ impl TerminalState {
         // start_idx = scrollback.len() - scroll_offset - rows drifts by +1
         // for every new line, sliding the visible region toward the bottom.
         if self.scroll_offset > 0 {
-            self.scroll_offset = (self.scroll_offset + usize::from(retained)).min(self.scrollback.len());
+            self.scroll_offset =
+                (self.scroll_offset + usize::from(retained)).min(self.scrollback.len());
             self.visible_cells_cache = None;
         }
     }
@@ -6891,7 +6924,11 @@ impl TerminalState {
             row: screen.cursor_row as u32,
             buffer_row: self.scrollback.len().saturating_add(screen.cursor_row),
             alternate_rows: screen.use_alt_buffer.then(|| {
-                screen.grid.row_ids().get(screen.cursor_row..).unwrap_or_default()
+                screen
+                    .grid
+                    .row_ids()
+                    .get(screen.cursor_row..)
+                    .unwrap_or_default()
             }),
         };
         if let Err(_error) = self
@@ -7061,7 +7098,10 @@ impl TerminalState {
             self.apply_alternate_mode(1049, false);
         }
         self.record_reset_interrupted_agent_command();
-        jterm_engine::native_reset::reset_frost_attributes(&mut self.vt.screen, &mut self.vt.protocol);
+        jterm_engine::native_reset::reset_frost_attributes(
+            &mut self.vt.screen,
+            &mut self.vt.protocol,
+        );
         self.global_bg = Color::Default;
         self.scroll_offset = 0;
         // xterm RIS also discards saved lines and resets cursor style, dynamic
@@ -7174,7 +7214,7 @@ impl TerminalState {
             NativeModeEffect::MouseReportingChanged => {
                 self.projection_scroll_guard.revoke();
                 self.retire_native_wheel();
-            },
+            }
             NativeModeEffect::AlternateScreen { mode, enabled } => {
                 if self.apply_alternate_mode(mode, enabled) {
                     self.retire_native_wheel();
@@ -7182,7 +7222,8 @@ impl TerminalState {
             }
             NativeModeEffect::SynchronizedOutput { enabled } => {
                 if enabled {
-                    self.vt.sync_output
+                    self.vt
+                        .sync_output
                         .begin_native(&mut self.vt.protocol, std::time::Instant::now);
                 } else {
                     self.finish_synchronized_output();
@@ -7227,7 +7268,8 @@ impl TerminalState {
     /// borrowed — a full-buffer search no longer rebuilds every row.
     pub fn search_lines(&self) -> impl Iterator<Item = SearchLine<'_>> + '_ {
         self.scrollback.iter().map(search_history_row).chain(
-            self.vt.screen
+            self.vt
+                .screen
                 .grid
                 .iter()
                 .map(|row| SearchLine::Cells(Cow::Borrowed(row))),
@@ -7247,7 +7289,8 @@ impl TerminalState {
                 .map(ScrollbackLine::raw_row_id)
                 .filter(|row| row.is_tracked())
         } else {
-            self.vt.screen
+            self.vt
+                .screen
                 .grid
                 .raw_row_id(absolute_row - self.scrollback.len())
                 .filter(|row| row.is_tracked())
@@ -7463,7 +7506,8 @@ impl TerminalState {
     }
 
     pub fn get_mouse_release_report(&self, button: u8, col: usize, row: usize) -> Option<Vec<u8>> {
-        self.vt.protocol
+        self.vt
+            .protocol
             .modes()
             .get_mouse_release_report(button, col, row)
     }
@@ -7677,8 +7721,10 @@ impl TerminalState {
         }
 
         let columns = self.vt.screen.grid.cols() as i64;
-        let cursor =
-            click_cursor::Cell::new(self.vt.screen.cursor_row as i64, self.vt.screen.cursor_col as i64);
+        let cursor = click_cursor::Cell::new(
+            self.vt.screen.cursor_row as i64,
+            self.vt.screen.cursor_col as i64,
+        );
         let click = click_cursor::Cell::new(click_row as i64, click_col as i64);
         let Some(span) = self.editable_span() else {
             return Vec::new();
@@ -7701,7 +7747,8 @@ impl TerminalState {
                 && (row as usize) < self.vt.screen.grid.rows()
                 && (col as usize) < self.vt.screen.grid.cols()
                 && self
-                    .vt.screen
+                    .vt
+                    .screen
                     .grid
                     .get(row as usize, col as usize)
                     .flags
@@ -7770,7 +7817,8 @@ impl TerminalState {
             .map(|(absolute_row, line)| history_row_layout(line, absolute_row));
         let history_len = self.scrollback.len();
         let grid_layouts = self
-            .vt.screen
+            .vt
+            .screen
             .grid
             .iter()
             .enumerate()
@@ -7911,7 +7959,8 @@ impl TerminalState {
                     self.scrollback[previous].is_wrapped
                 } else {
                     *self
-                        .vt.screen
+                        .vt
+                        .screen
                         .grid
                         .row_wrapped
                         .get(previous - self.scrollback.len())?
@@ -7926,8 +7975,7 @@ impl TerminalState {
     fn native_chrome_tail_rows(&self, policy: &ProjectionPolicy) -> usize {
         // Kitty placements are independent of cell contents. Until their exact
         // footprint is proven clear, retain the entire live grid conservatively.
-        if policy.chat || !policy.native_chrome || self.has_active_kitty_placements()
-        {
+        if policy.chat || !policy.native_chrome || self.has_active_kitty_placements() {
             return 0;
         }
         let Some(start) = self.running_zone_start().or_else(|| self.live_prompt_row()) else {
@@ -7964,7 +8012,8 @@ impl TerminalState {
                 if previous < self.scrollback.len() {
                     self.scrollback[previous].is_wrapped
                 } else {
-                    self.vt.screen
+                    self.vt
+                        .screen
                         .grid
                         .row_wrapped
                         .get(previous - self.scrollback.len())
@@ -8266,14 +8315,20 @@ impl TerminalState {
             .skip(retained_history)
             .enumerate()
             .map(|(index, line)| history_row_layout(line, index));
-        let grid_layouts = self.vt.screen.grid.iter().enumerate().map(|(index, cells)| {
-            RawRowLayout::from_cells(
-                cells,
-                self.vt.screen.grid.row_wrapped[index],
-                scrolled + index,
-                self.vt.screen.grid.row_ids()[index],
-            )
-        });
+        let grid_layouts = self
+            .vt
+            .screen
+            .grid
+            .iter()
+            .enumerate()
+            .map(|(index, cells)| {
+                RawRowLayout::from_cells(
+                    cells,
+                    self.vt.screen.grid.row_wrapped[index],
+                    scrolled + index,
+                    self.vt.screen.grid.row_ids()[index],
+                )
+            });
         let mut suffix = ProjectionPlan::identity(history_layouts, grid_layouts, key.cols)
             .splice_block_spacing_after(&key.spacing_boundaries, view_base > 0)
             .splice_native_chrome(&key.chrome_boundaries, key.chrome_tail_rows, key.rows);
@@ -8432,7 +8487,8 @@ impl TerminalState {
             let mut append_line = |line: &ScrollbackLine, raw_absolute_row: usize| {
                 let decompressed = decompress_history_row(line);
                 unknown_margin |= line.has_uncertain_reference_boundary();
-                let retained = &decompressed[..line.reference_content_len().min(decompressed.len())];
+                let retained =
+                    &decompressed[..line.reference_content_len().min(decompressed.len())];
                 let view_col_start = logical_cells.len();
                 logical_cells.extend_from_slice(retained);
                 if !retained.is_empty() && line.raw_row_id().is_tracked() {
@@ -8570,7 +8626,8 @@ impl TerminalState {
         let mut origin_spans = Vec::with_capacity(rows);
         let mut row_sources = Vec::with_capacity(rows);
         for (view_row, raw_row) in self
-            .vt.screen
+            .vt
+            .screen
             .grid
             .row_ids()
             .iter()
@@ -8720,9 +8777,10 @@ impl TerminalState {
         if let Some(reason) = self.projection_failure {
             return self.unavailable_viewport(reason);
         }
-        if let Err(reason) =
-            self.cached_raw_preflight(self.vt.screen.grid.rows(), self.vt.screen.grid.cols().max(1))
-        {
+        if let Err(reason) = self.cached_raw_preflight(
+            self.vt.screen.grid.rows(),
+            self.vt.screen.grid.cols().max(1),
+        ) {
             return self.unavailable_viewport(reason);
         }
 
@@ -9395,9 +9453,9 @@ impl TerminalState {
             };
             let mut wrapped = vec![predecessor.as_ref().is_some_and(|p| p.row_wrapped[0])];
             wrapped.extend(viewport.row_wrapped.iter().copied());
-            let mut blocked = vec![predecessor.as_ref().is_some_and(|snapshot| {
-                snapshot.blocked_file_rows().first() == Some(&true)
-            })];
+            let mut blocked = vec![predecessor
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.blocked_file_rows().first() == Some(&true))];
             blocked.extend(
                 (0..viewport.cells.len())
                     .map(|row| viewport.blocked_file_rows().get(row) == Some(&true)),
@@ -9524,7 +9582,8 @@ impl TerminalState {
             .iter()
             .position(|line| line.raw_row_id() == raw_row)
             .or_else(|| {
-                self.vt.screen
+                self.vt
+                    .screen
                     .grid
                     .row_ids()
                     .iter()
@@ -9904,8 +9963,16 @@ impl TerminalState {
         let in_bounds = self.vt.screen.cursor_row < self.vt.screen.grid.rows()
             && self.vt.screen.cursor_col < self.vt.screen.grid.cols();
         jterm_engine::frame::Cursor {
-            row: self.vt.screen.cursor_row.min(self.vt.screen.grid.rows() - 1),
-            col: self.vt.screen.cursor_col.min(self.vt.screen.grid.cols() - 1),
+            row: self
+                .vt
+                .screen
+                .cursor_row
+                .min(self.vt.screen.grid.rows() - 1),
+            col: self
+                .vt
+                .screen
+                .cursor_col
+                .min(self.vt.screen.grid.cols() - 1),
             pending_wrap: self.vt.screen.pending_wrap,
             visible: self.cursor_enabled() && in_bounds,
             shape: self.vt.screen.cursor_shape,
@@ -9919,9 +9986,10 @@ impl TerminalState {
         if let Some(reason) = self.projection_failure {
             return self.unavailable_viewport(reason).cells.clone();
         }
-        if let Err(reason) =
-            self.cached_raw_preflight(self.vt.screen.grid.rows(), self.vt.screen.grid.cols().max(1))
-        {
+        if let Err(reason) = self.cached_raw_preflight(
+            self.vt.screen.grid.rows(),
+            self.vt.screen.grid.cols().max(1),
+        ) {
             return self.unavailable_viewport(reason).cells.clone();
         }
 
@@ -9964,7 +10032,8 @@ impl TerminalState {
                     .expect("frame layout exhausted");
             }
             let shared_rows = self
-                .vt.screen
+                .vt
+                .screen
                 .grid
                 .iter()
                 .enumerate()
@@ -11304,11 +11373,19 @@ impl TerminalState {
             }
         }
         if cols != self.vt.screen.grid.row_len() {
-            let primary = if self.vt.screen.use_alt_buffer { &self.vt.screen.alt_grid } else { &self.vt.screen.grid };
+            let primary = if self.vt.screen.use_alt_buffer {
+                &self.vt.screen.alt_grid
+            } else {
+                &self.vt.screen.grid
+            };
             let row_ids = primary.row_ids().to_vec();
-            for row_id in row_ids { self.invalidate_finished_output_span(row_id, 0, usize::MAX); }
+            for row_id in row_ids {
+                self.invalidate_finished_output_span(row_id, 0, usize::MAX);
+            }
         }
-        if rows != self.vt.screen.grid.rows() || cols != self.vt.screen.grid.row_len() { self.retire_native_wheel(); }
+        if rows != self.vt.screen.grid.rows() || cols != self.vt.screen.grid.row_len() {
+            self.retire_native_wheel();
+        }
         let geometry = self
             .vt
             .screen
@@ -11320,7 +11397,8 @@ impl TerminalState {
             } else {
                 &self.vt.screen.alt_grid
             };
-            self.kitty_graphics.retain_alternate_anchors(alternate.row_ids());
+            self.kitty_graphics
+                .retain_alternate_anchors(alternate.row_ids());
         }
         for line in geometry.transferred {
             self.push_scrollback_compressed(line);
@@ -11667,7 +11745,8 @@ mod tests {
                 assert!(
                     col + 1 < terminal.vt.screen.grid.row_len()
                         && terminal
-                            .vt.screen
+                            .vt
+                            .screen
                             .grid
                             .get(0, col + 1)
                             .flags
@@ -11698,7 +11777,8 @@ mod tests {
                 assert!(
                     col + 1 < terminal.vt.screen.grid.row_len()
                         && terminal
-                            .vt.screen
+                            .vt
+                            .screen
                             .grid
                             .get(0, col + 1)
                             .flags
@@ -13756,7 +13836,8 @@ mod tests {
         let row_ids: Vec<_> = (0..terminal.vt.screen.grid.rows())
             .map(|row| {
                 terminal
-                    .vt.screen
+                    .vt
+                    .screen
                     .grid
                     .raw_row_id(row)
                     .expect("retained row id")
@@ -13805,7 +13886,8 @@ mod tests {
         );
         let zone_id = terminal.command_zones.back().expect("finished zone").id;
         let row_id = terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .raw_row_id(0)
             .expect("tracked output row");
@@ -13866,7 +13948,8 @@ mod tests {
         assert_eq!(
             range.end.row,
             terminal
-                .vt.screen
+                .vt
+                .screen
                 .grid
                 .raw_row_id(2)
                 .expect("last blank output row")
@@ -13883,7 +13966,9 @@ mod tests {
         let mut terminal = TerminalState::new(8, 3);
         terminal.vt.screen.grid[0][2].character = '中';
         terminal.vt.screen.grid[0][2].flags.set_wide(true);
-        terminal.vt.screen.grid[0][3].flags.set_wide_continuation(true);
+        terminal.vt.screen.grid[0][3]
+            .flags
+            .set_wide_continuation(true);
         let provenance = terminal
             .bind_finished_output_provenance(0, 3, 0, 3)
             .expect("wide boundaries become nonempty");
@@ -13902,7 +13987,8 @@ mod tests {
             .finished_output_range(zone_id)
             .expect("bound provenance");
         let row = terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .row_ids()
             .iter()
@@ -14004,7 +14090,8 @@ mod tests {
         let mut terminal = TerminalState::new(12, 2);
         terminal.process_input(b"abcdefghijkl");
         let raw_row = terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .raw_row_id(0)
             .expect("tracked grid row");
@@ -14575,7 +14662,10 @@ mod tests {
             .iter()
             .position(|row| matches!(row.kind, super::ProjectedRowKind::CollapsedSummary { .. }))
             .expect("summary in full plan");
-        let max_start = plan.rows.len().saturating_sub(terminal.vt.screen.grid.rows());
+        let max_start = plan
+            .rows
+            .len()
+            .saturating_sub(terminal.vt.screen.grid.rows());
         let offset = max_start.saturating_sub(summary_row.min(max_start));
 
         super::PROJECTED_HISTORY_DECOMPRESS_COUNT.with(|count| count.set(0));
@@ -15282,13 +15372,23 @@ mod tests {
         terminal.vt.screen.grid[0][0].character = 'A';
         terminal.vt.screen.grid[1][0].character = 'B';
         let first = terminal.vt.screen.grid.raw_row_id(0).expect("first row id");
-        let second = terminal.vt.screen.grid.raw_row_id(1).expect("second row id");
+        let second = terminal
+            .vt
+            .screen
+            .grid
+            .raw_row_id(1)
+            .expect("second row id");
         terminal.vt.screen.cursor_row = 1;
 
         terminal.process_batch(b"\n");
         assert_eq!(terminal.scrollback[0].raw_row_id(), first);
         assert_eq!(terminal.vt.screen.grid.raw_row_id(0), Some(second));
-        let fresh_bottom = terminal.vt.screen.grid.raw_row_id(1).expect("fresh blank row");
+        let fresh_bottom = terminal
+            .vt
+            .screen
+            .grid
+            .raw_row_id(1)
+            .expect("fresh blank row");
         assert_ne!(fresh_bottom, first);
         assert_ne!(fresh_bottom, second);
 
@@ -15342,9 +15442,18 @@ mod tests {
             .collect();
         reverse_indexed.process_batch(b"\x1b[1;1H\x1bM");
         assert!(!before.contains(&reverse_indexed.vt.screen.grid.raw_row_id(0).unwrap()));
-        assert_eq!(reverse_indexed.vt.screen.grid.raw_row_id(1), Some(before[0]));
-        assert_eq!(reverse_indexed.vt.screen.grid.raw_row_id(2), Some(before[1]));
-        assert_eq!(reverse_indexed.vt.screen.grid.raw_row_id(3), Some(before[2]));
+        assert_eq!(
+            reverse_indexed.vt.screen.grid.raw_row_id(1),
+            Some(before[0])
+        );
+        assert_eq!(
+            reverse_indexed.vt.screen.grid.raw_row_id(2),
+            Some(before[1])
+        );
+        assert_eq!(
+            reverse_indexed.vt.screen.grid.raw_row_id(3),
+            Some(before[2])
+        );
     }
 
     #[test]
@@ -17112,16 +17221,22 @@ mod tests {
     fn kitty_alternate_resize_keeps_images_on_their_rows_and_screen() {
         let mut terminal = TerminalState::new(12, 8);
         terminal.process_input(b"\x1b[2;4H\x1b_Gf=32,s=1,v=1,a=T,i=41,p=7;AQIDBA==\x1b\\");
-        terminal.process_input(b"\x1b[?1049h\x1b[7;4H\x1b_Gf=32,s=1,v=1,a=T,i=41,p=7;BQYHCA==\x1b\\");
+        terminal
+            .process_input(b"\x1b[?1049h\x1b[7;4H\x1b_Gf=32,s=1,v=1,a=T,i=41,p=7;BQYHCA==\x1b\\");
         let row = terminal.vt.screen.grid.row_ids()[6];
         let find = |terminal: &TerminalState, id, alternate| {
-            terminal.kitty_graphics.placements_on(alternate)
+            terminal
+                .kitty_graphics
+                .placements_on(alternate)
                 .find(|placement| placement.image_id == id)
                 .and_then(|placement| terminal.kitty_placement_row(placement))
         };
         assert_eq!(find(&terminal, 41, false), None);
         assert_eq!(find(&terminal, 41, true), Some(6));
-        assert_eq!(terminal.kitty_graphics.get_image_on(41, true).unwrap().data, [5, 6, 7, 8]);
+        assert_eq!(
+            terminal.kitty_graphics.get_image_on(41, true).unwrap().data,
+            [5, 6, 7, 8]
+        );
 
         terminal.on_resize(12, 5);
         assert_eq!(terminal.vt.screen.grid.row_ids()[4], row);
@@ -17134,31 +17249,45 @@ mod tests {
         terminal.process_input(b"\x1b_Ga=d,d=I,i=41;\x1b\\\x1b[?1049l");
         assert_eq!(find(&terminal, 41, false), Some(2));
         assert_eq!(find(&terminal, 41, true), None);
-        assert_eq!(terminal.kitty_graphics.get_image(41).unwrap().data, [1, 2, 3, 4]);
+        assert_eq!(
+            terminal.kitty_graphics.get_image(41).unwrap().data,
+            [1, 2, 3, 4]
+        );
     }
 
     #[test]
     fn kitty_alt_resize_keeps_the_first_chunk_anchor_only_if_its_rows_survive() {
         for (first_row, expected_row) in [(1, None), (6, Some(3))] {
             let mut terminal = TerminalState::new(12, 8);
-            let head = format!("\x1b[?1049h\x1b[{first_row};1H\x1b_Gf=32,s=1,v=1,a=T,i=43,m=1;AQID\x1b\\");
+            let head =
+                format!("\x1b[?1049h\x1b[{first_row};1H\x1b_Gf=32,s=1,v=1,a=T,i=43,m=1;AQID\x1b\\");
             terminal.process_input(head.as_bytes());
             terminal.process_input(b"\x1b[7;1H");
             terminal.on_resize(12, 5);
             terminal.process_input(b"\x1b_Gm=0;BA==\x1b\\");
 
-            assert_eq!(terminal.kitty_graphics.get_image_on(43, true).unwrap().data, [1, 2, 3, 4]);
-            let row = terminal.kitty_graphics.placements_on(true).next()
+            assert_eq!(
+                terminal.kitty_graphics.get_image_on(43, true).unwrap().data,
+                [1, 2, 3, 4]
+            );
+            let row = terminal
+                .kitty_graphics
+                .placements_on(true)
+                .next()
                 .and_then(|placement| terminal.kitty_placement_row(placement));
             assert_eq!(row, expected_row);
             terminal.on_resize(12, 8);
-            let row = terminal.kitty_graphics.placements_on(true).next()
+            let row = terminal
+                .kitty_graphics
+                .placements_on(true)
+                .next()
                 .and_then(|placement| terminal.kitty_placement_row(placement));
             assert_eq!(row, expected_row);
         }
 
         let mut terminal = TerminalState::new(12, 5);
-        terminal.process_input(b"\x1b[?1049h\x1b[5;1H\x1b_Gf=32,s=1,v=1,a=T,i=44,r=2;AQIDBA==\x1b\\");
+        terminal
+            .process_input(b"\x1b[?1049h\x1b[5;1H\x1b_Gf=32,s=1,v=1,a=T,i=44,r=2;AQIDBA==\x1b\\");
         terminal.on_resize(12, 8);
         assert!(!terminal.has_active_kitty_placements());
         assert!(terminal.kitty_graphics.get_image_on(44, true).is_some());
@@ -17185,7 +17314,8 @@ mod tests {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_apc_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_apc
                 .len()
@@ -17207,7 +17337,8 @@ mod tests {
             assert_eq!(
                 terminal.vt.parser.snapshot().pending_apc_scan_from,
                 terminal
-                    .vt.parser
+                    .vt
+                    .parser
                     .snapshot()
                     .pending_apc
                     .len()
@@ -17285,7 +17416,8 @@ mod tests {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_osc_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_osc
                 .len()
@@ -17302,7 +17434,8 @@ mod tests {
             assert_eq!(
                 terminal.vt.parser.snapshot().pending_osc_scan_from,
                 terminal
-                    .vt.parser
+                    .vt
+                    .parser
                     .snapshot()
                     .pending_osc
                     .len()
@@ -17326,7 +17459,8 @@ mod tests {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_osc_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_osc
                 .len()
@@ -17398,7 +17532,8 @@ mod tests {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_string_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_string
                 .len()
@@ -17788,7 +17923,10 @@ mod tests {
         for unsupported in [12, 1034, 1036] {
             assert!(!terminal.vt.protocol.modes().contains(&unsupported));
         }
-        assert!(!terminal.is_alternate_scroll(), "DECSTR restores explicit1007 default-off");
+        assert!(
+            !terminal.is_alternate_scroll(),
+            "DECSTR restores explicit1007 default-off"
+        );
         assert_eq!(terminal.get_mouse_report(0, 0, 0).unwrap(), b"\x1b[<0;1;1M");
 
         terminal.process_input(b"\x1b[?1049l\x1b[?u\x1b[<0u\x1b[?u\x1b[?1049h\x1b[?u");
@@ -18166,7 +18304,8 @@ mod tests {
         assert_eq!(terminal.scrollback[1].decompress()[0].character, 't');
         assert_eq!(terminal.scrollback[2].decompress()[0].character, 't');
         assert!(terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .iter()
             .flatten()
@@ -18229,10 +18368,18 @@ mod tests {
             let mut terminal = TerminalState::new(12, 6);
             let check = |terminal: &mut TerminalState, (row, col)| {
                 terminal.process_input(b"\x1b[6n");
-                assert_eq!(terminal.get_output(), format!("\x1b[{row};{col}R").as_bytes());
+                assert_eq!(
+                    terminal.get_output(),
+                    format!("\x1b[{row};{col}R").as_bytes()
+                );
             };
             terminal.process_input(b"\x1b[2;5H\x1b7\x1b[31;44m\x1b[3;12HX");
-            let primary_id = terminal.vt.screen.grid.raw_row_id(2).expect("tracked primary row");
+            let primary_id = terminal
+                .vt
+                .screen
+                .grid
+                .raw_row_id(2)
+                .expect("tracked primary row");
             terminal.process_input(format!("\x1b[?{mode}h").as_bytes());
             assert_ne!(terminal.vt.screen.grid.raw_row_id(2), Some(primary_id));
             check(&mut terminal, (3, 12));
@@ -18754,7 +18901,9 @@ mod tests {
         seed(&mut calibration);
         assert_eq!(calibration.clear_completed_blocks(), 2);
         let stash = calibration.cleared_blocks.as_ref().unwrap();
-        let capacity = calibration.scrollback.retained_bytes() + stash.scrollback.retained_bytes() + stash.grid_rows.retained_bytes();
+        let capacity = calibration.scrollback.retained_bytes()
+            + stash.scrollback.retained_bytes()
+            + stash.grid_rows.retained_bytes();
         assert!(stash.grid_rows.retained_bytes() > 0);
 
         let budget = Arc::new(HistoryBudget::new(capacity));
@@ -18763,7 +18912,9 @@ mod tests {
         seed(&mut terminal);
         struct PeerCharge(usize);
         impl RetainedRow for PeerCharge {
-            fn retained_bytes(&self) -> usize { self.0 }
+            fn retained_bytes(&self) -> usize {
+                self.0
+            }
         }
         let mut peer = RetainedHistory::with_process_budget(capacity, Arc::clone(&budget));
         assert!(peer.push_back(PeerCharge(capacity - terminal.scrollback.retained_bytes())));
@@ -18771,15 +18922,26 @@ mod tests {
         assert_eq!(terminal.clear_completed_blocks(), 0);
         assert!(terminal.cleared_blocks.is_none());
         assert_eq!(terminal.command_zones.len(), 2);
-        assert_eq!(terminal.search_lines().map(search_line_text).collect::<String>(), prior);
+        assert_eq!(
+            terminal
+                .search_lines()
+                .map(search_line_text)
+                .collect::<String>(),
+            prior
+        );
 
         drop(peer);
         assert_eq!(terminal.clear_completed_blocks(), 2);
         assert_eq!(budget.usage().retained_bytes, capacity);
         assert_eq!(terminal.undo_clear_completed_blocks(), 2);
         assert_eq!(budget.usage().retained_bytes, capacity);
-        assert!(terminal.command_zones.iter().all(|zone| terminal.finished_output_range(zone.id).is_some()));
-        assert!(buffer_row_text(&terminal, terminal.live_prompt_row().unwrap()).contains("$ draft"));
+        assert!(terminal
+            .command_zones
+            .iter()
+            .all(|zone| terminal.finished_output_range(zone.id).is_some()));
+        assert!(
+            buffer_row_text(&terminal, terminal.live_prompt_row().unwrap()).contains("$ draft")
+        );
     }
 
     #[test]
@@ -19668,10 +19830,18 @@ mod tests {
                                 let before_version = actual.grid_version;
                                 let n = count.max(1).min(cols - column);
                                 let blank = expected.create_blank_cell();
-                                blank_reference_pair(&mut expected.vt.screen.grid[row], column, blank);
+                                blank_reference_pair(
+                                    &mut expected.vt.screen.grid[row],
+                                    column,
+                                    blank,
+                                );
                                 if command == '@' {
                                     for _ in 0..n {
-                                        expected.vt.screen.grid.insert_cell_in_row(row, column, blank);
+                                        expected
+                                            .vt
+                                            .screen
+                                            .grid
+                                            .insert_cell_in_row(row, column, blank);
                                     }
                                     if expected.vt.screen.grid[row][cols - 1].flags.wide() {
                                         expected.vt.screen.grid[row][cols - 1] = blank;
@@ -20377,7 +20547,8 @@ mod tests {
                 assert!(
                     col + 1 < cols
                         && terminal
-                            .vt.screen
+                            .vt
+                            .screen
                             .grid
                             .get(row, col + 1)
                             .flags
@@ -21922,7 +22093,13 @@ impl jterm_engine::frost_csi::FrostCsiHost for TerminalState {
     fn track_legacy_erase_mutations(&self) -> bool {
         !self.vt.screen.use_alt_buffer
             && !self.finished_output_owners.is_empty()
-            && self.vt.screen.grid.row_ids().iter().any(|id| self.finished_output_owners.contains_key(id))
+            && self
+                .vt
+                .screen
+                .grid
+                .row_ids()
+                .iter()
+                .any(|id| self.finished_output_owners.contains_key(id))
     }
 
     fn csi_state(&mut self) -> (&mut ScreenState, &mut ProtocolState) {
@@ -22231,7 +22408,6 @@ mod retained_output_content_tests {
         coherent(&changed);
     }
 }
-
 
 #[cfg(test)]
 mod native_focus_owner_tests {

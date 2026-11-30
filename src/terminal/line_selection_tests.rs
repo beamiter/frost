@@ -105,7 +105,14 @@ fn install(terminal: &mut TerminalState, plan: ProjectionPlan) {
         row_identity_revision: terminal.vt.screen.grid.identity_revision(),
         rows: terminal.vt.screen.grid.rows(),
         cols: WIDTH,
-        row_wrapped: terminal.vt.screen.grid.row_wrapped.iter().copied().collect(),
+        row_wrapped: terminal
+            .vt
+            .screen
+            .grid
+            .row_wrapped
+            .iter()
+            .copied()
+            .collect(),
         policy_revision: plan.policy_revision,
         policy_ids: Default::default(),
         block_spacing: false,
@@ -124,7 +131,8 @@ fn install(terminal: &mut TerminalState, plan: ProjectionPlan) {
 
 fn viewport(terminal: &mut TerminalState, offset: usize) -> ProjectedViewport {
     let plan = &terminal.projection_plan_cache.as_ref().unwrap().1;
-    let m = terminal.materialize_projection_plan(plan, offset, terminal.vt.screen.grid.rows(), WIDTH);
+    let m =
+        terminal.materialize_projection_plan(plan, offset, terminal.vt.screen.grid.rows(), WIDTH);
     let (raw_span_index, raw_row_index) = TerminalState::projection_indexes(&m.provenance);
     let mut view = ProjectedViewport {
         unavailable: None,

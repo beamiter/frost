@@ -461,7 +461,10 @@ impl<'de> serde::de::Visitor<'de> for SessionSeed<'_> {
                 None
             }
         };
-        Ok(SessionSnapshot { cwd: cwd.unwrap_or(None), pane_history_id })
+        Ok(SessionSnapshot {
+            cwd: cwd.unwrap_or(None),
+            pane_history_id,
+        })
     }
 }
 
@@ -1750,13 +1753,18 @@ impl SessionsSnapshot {
             self.sessions.truncate(MAX_RESTORED_SESSIONS);
         }
         let mut seen_history_ids = std::collections::HashSet::new();
-        let duplicate_history_ids: std::collections::HashSet<_> = self.sessions.iter()
+        let duplicate_history_ids: std::collections::HashSet<_> = self
+            .sessions
+            .iter()
             .filter_map(|session| session.pane_history_id)
             .filter(|&id| !seen_history_ids.insert(id))
             .collect();
         let mut invalid_cwds = 0usize;
         for session in &mut self.sessions {
-            if session.pane_history_id.is_some_and(|id| id.is_nil() || duplicate_history_ids.contains(&id)) {
+            if session
+                .pane_history_id
+                .is_some_and(|id| id.is_nil() || duplicate_history_ids.contains(&id))
+            {
                 session.pane_history_id = None;
                 warnings.add(RepairKind::InvalidPaneHistory, 1);
             }
@@ -2149,7 +2157,11 @@ mod tests {
         assert_eq!(snapshot.sessions.len(), 5);
         assert_eq!(snapshot.sessions[0].cwd.as_deref(), Some("/legacy"));
         assert_eq!(
-            snapshot.sessions.iter().map(|session| session.pane_history_id).collect::<Vec<_>>(),
+            snapshot
+                .sessions
+                .iter()
+                .map(|session| session.pane_history_id)
+                .collect::<Vec<_>>(),
             vec![None, None, None, Some(unique), None]
         );
         let encoded = snapshot.to_json().unwrap();

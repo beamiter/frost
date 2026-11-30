@@ -449,7 +449,10 @@ mod tests {
                 assert_eq!(navigation.x, current.rail.right());
                 assert_eq!(current.center.x, navigation.right());
             } else {
-                assert_eq!(current.center.x, current.rail.right() + token::RAIL_CENTER_GAP);
+                assert_eq!(
+                    current.center.x,
+                    current.rail.right() + token::RAIL_CENTER_GAP
+                );
             }
             if let Some(inspector) = current.inspector {
                 assert_eq!(current.center.right() + token::INSPECTOR_GAP, inspector.x);

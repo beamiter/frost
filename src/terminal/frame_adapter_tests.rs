@@ -103,7 +103,8 @@ impl TerminalState {
                     && buf.iter().all(|r| r.len() == cols);
                 if can_incremental {
                     let base = prev_version.unwrap_or(0);
-                    for (r, (dst, chunk)) in buf.iter_mut().zip(self.vt.screen.grid.iter()).enumerate()
+                    for (r, (dst, chunk)) in
+                        buf.iter_mut().zip(self.vt.screen.grid.iter()).enumerate()
                     {
                         if self.row_versions[r] > base {
                             dst.clear();

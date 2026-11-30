@@ -1248,7 +1248,8 @@ fn selected_text_covers_live_wide_partial_reverse_block_and_chrome() {
     }
     terminal.vt.screen.grid.get_mut(0, 1).flags.set_wide(true);
     terminal
-        .vt.screen
+        .vt
+        .screen
         .grid
         .get_mut(0, 2)
         .flags

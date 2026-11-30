@@ -695,7 +695,12 @@ impl Frost {
                             .font(iced::Font::MONOSPACE)
                     )
                     .padding([2, 5])
-                    .style(|theme| panel(theme, color::TITLEBAR, color::DARK_BORDER, 4.0))
+                    .style(|theme| panel(
+                        theme,
+                        color::TITLEBAR,
+                        color::DARK_BORDER,
+                        4.0
+                    ))
                 ]
                 .spacing(6)
                 .align_y(iced::Alignment::Center),
@@ -2019,37 +2024,42 @@ impl Frost {
                     ),
                 };
                 content = content.push(
-                    container(self.chrome_label(exit_text, 9.5, false, false).color(exit_fg))
-                        .padding([3, 8])
-                        .style(move |_| container::Style {
-                            background: Some(exit_bg.into()),
-                            border: iced::Border {
-                                color: exit_border,
-                                width: 1.0,
-                                radius: 999.0.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    container(
+                        self.chrome_label(exit_text, 9.5, false, false)
+                            .color(exit_fg),
+                    )
+                    .padding([3, 8])
+                    .style(move |_| container::Style {
+                        background: Some(exit_bg.into()),
+                        border: iced::Border {
+                            color: exit_border,
+                            width: 1.0,
+                            radius: 999.0.into(),
+                        },
+                        ..Default::default()
+                    }),
                 );
                 if let Some(zone) = latest.filter(|zone| !zone.output_preview.is_empty()) {
-                    content = content.push(self.chrome_section("LATEST OUTPUT PREVIEW")).push(
-                        container(
-                            self.chrome_label(
-                                jterm_core::review_input::safe_multiline_display(
-                                    &zone.output_preview,
-                                    4096,
-                                ),
-                                9.5,
-                                true,
-                                false,
+                    content = content
+                        .push(self.chrome_section("LATEST OUTPUT PREVIEW"))
+                        .push(
+                            container(
+                                self.chrome_label(
+                                    jterm_core::review_input::safe_multiline_display(
+                                        &zone.output_preview,
+                                        4096,
+                                    ),
+                                    9.5,
+                                    true,
+                                    false,
+                                )
+                                .font(iced::Font::MONOSPACE)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                             )
-                            .font(iced::Font::MONOSPACE)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        )
-                        .width(Length::Fill)
-                        .padding([6, 8])
-                        .style(|theme| panel(theme, color::TERMINAL, color::DARK_BORDER, 6.0)),
-                    );
+                            .width(Length::Fill)
+                            .padding([6, 8])
+                            .style(|theme| panel(theme, color::TERMINAL, color::DARK_BORDER, 6.0)),
+                        );
                 }
             }
         }
@@ -2708,15 +2718,27 @@ impl Frost {
         let mut extra_rows = 0;
         if let Some(session) = self.sessions.get(self.active) {
             if session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id) {
-                rows = rows.push(button("Detach terminal view")
-                    .on_press(Message::ChangeTerminalView(session.view_attachment.ticket(), false))
-                    .width(Length::Fill).height(popup::ROW_HEIGHT));
+                rows = rows.push(
+                    button("Detach terminal view")
+                        .on_press(Message::ChangeTerminalView(
+                            session.view_attachment.ticket(),
+                            false,
+                        ))
+                        .width(Length::Fill)
+                        .height(popup::ROW_HEIGHT),
+                );
                 extra_rows += 1;
             }
             let target = crate::observer::Target::capture(session.id, &session.ime_identity);
-            rows = rows.push(button(text(format!("Open read-only observer · pane {}", session.id + 1)).size(12))
-                .on_press_maybe((self.observers.len() < crate::observer::MAX_VIEWS).then_some(Message::OpenObserver(target)))
-                .width(Length::Fill).height(popup::ROW_HEIGHT));
+            rows = rows.push(
+                button(text(format!("Open read-only observer · pane {}", session.id + 1)).size(12))
+                    .on_press_maybe(
+                        (self.observers.len() < crate::observer::MAX_VIEWS)
+                            .then_some(Message::OpenObserver(target)),
+                    )
+                    .width(Length::Fill)
+                    .height(popup::ROW_HEIGHT),
+            );
             extra_rows += 1;
         }
         let menu = container(rows)
@@ -2726,7 +2748,9 @@ impl Frost {
         let layout = self.reference_layout();
         let left = (layout.center.x + shell::COMPOSER_INSET + 270.0)
             .min((self.win_size.width - popup::WIDTH - 8.0).max(0.0));
-        let height = (popup::COMMANDS.len() + extra_rows) as f32 * popup::ROW_HEIGHT + 2.0 * popup::PADDING + 1.0;
+        let height = (popup::COMMANDS.len() + extra_rows) as f32 * popup::ROW_HEIGHT
+            + 2.0 * popup::PADDING
+            + 1.0;
         let top = (layout.composer.y + shell::COMPOSER_CONTROL_BOTTOM - 8.0 - height)
             .max(shell::TITLEBAR_HEIGHT);
         container(opaque(menu))

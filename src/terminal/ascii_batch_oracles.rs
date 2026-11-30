@@ -29,7 +29,8 @@ impl TerminalState {
                 chunk.iter().any(|byte| !byte.is_ascii_whitespace()),
             );
             let (consumed, _) = self
-                .vt.screen
+                .vt
+                .screen
                 .write_frost_legacy_ascii_in_row(chunk, autowrap)
                 .expect("nonempty ASCII chunk within the current row");
             pos += consumed;

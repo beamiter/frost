@@ -7,7 +7,8 @@ impl TerminalState {
         if enabled {
             self.vt.protocol.modes_mut().insert(2026);
             self.vt.sync_output.active = true;
-            self.vt.sync_output
+            self.vt
+                .sync_output
                 .started
                 .get_or_insert_with(std::time::Instant::now);
         } else {

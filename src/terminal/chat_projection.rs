@@ -114,7 +114,8 @@ impl TerminalState {
             .or(completed_start)
         {
             let occupied = self
-                .vt.screen
+                .vt
+                .screen
                 .grid
                 .iter()
                 .enumerate()
@@ -136,13 +137,15 @@ impl TerminalState {
         };
         // A prompt taller than the viewport must retain the native viewport
         // and cursor scrolling rather than hiding rows in a tiny composer.
-        if prompt.is_some_and(|start| keep_end.saturating_sub(start) + 2 >= self.vt.screen.grid.rows())
+        if prompt
+            .is_some_and(|start| keep_end.saturating_sub(start) + 2 >= self.vt.screen.grid.rows())
         {
             return None;
         }
         let companion_rows = if let Some(start) = prompt {
             policy.organism_rows.min(
-                self.vt.screen
+                self.vt
+                    .screen
                     .grid
                     .rows()
                     .saturating_sub(keep_end.saturating_sub(start) + 3),
@@ -207,7 +210,8 @@ impl TerminalState {
         if absolute < self.scrollback.len() {
             content_end(&decompress_history_row(&self.scrollback[absolute]))
         } else {
-            self.vt.screen
+            self.vt
+                .screen
                 .grid
                 .iter()
                 .nth(absolute - self.scrollback.len())
@@ -356,7 +360,9 @@ impl TerminalState {
                 for row in &mut group {
                     for slice in &mut row.raw_slices {
                         let content = self.chat_row_content_end(slice.source.absolute_row);
-                        let len = slice.len.min(content.saturating_sub(slice.source.col_start));
+                        let len = slice
+                            .len
+                            .min(content.saturating_sub(slice.source.col_start));
                         if len < slice.len {
                             if let Some(source) = &mut row.archived_file {
                                 source.blocked = true;
@@ -744,7 +750,10 @@ mod tests {
         let mut state = ProjectionViewState::new();
         let live = snapshot(&mut terminal, &mut state);
         let raw = terminal
-            .raw_cell_origin_at_absolute(terminal.scrollback.len() + terminal.vt.screen.cursor_row, 2)
+            .raw_cell_origin_at_absolute(
+                terminal.scrollback.len() + terminal.vt.screen.cursor_row,
+                2,
+            )
             .unwrap();
         let live_cell = live.raw_to_view(raw).unwrap();
         state.scroll(5, &live);
@@ -850,7 +859,10 @@ mod tests {
         terminal.process_input(
             b"for x in one two; do\r\n> echo $x\r\ncompletion-a completion-b\x1b[1A\r",
         );
-        let dimensions = (terminal.vt.screen.grid.cols(), terminal.vt.screen.grid.rows());
+        let dimensions = (
+            terminal.vt.screen.grid.cols(),
+            terminal.vt.screen.grid.rows(),
+        );
         let mut state = ProjectionViewState::new();
         for _ in 0..4 {
             let view = snapshot(&mut terminal, &mut state);
@@ -864,7 +876,10 @@ mod tests {
             assert!(text.contains("echo $x"));
             assert_eq!(
                 dimensions,
-                (terminal.vt.screen.grid.cols(), terminal.vt.screen.grid.rows())
+                (
+                    terminal.vt.screen.grid.cols(),
+                    terminal.vt.screen.grid.rows()
+                )
             );
         }
         terminal.process_input(b"\x1b[15;1H\x1b[41m \x1b[0m\x1b[2;1H");
@@ -1515,7 +1530,8 @@ mod tests {
                         }
                     }
                     let draft_text = step.expected.draft_text.as_ref().map(|draft| {
-                        let row: String = terminal.vt.screen.grid.to_vec()[terminal.vt.screen.cursor_row]
+                        let row: String = terminal.vt.screen.grid.to_vec()
+                            [terminal.vt.screen.cursor_row]
                             .iter()
                             .filter(|cell| !cell.flags.wide_continuation())
                             .map(|cell| cell.character)

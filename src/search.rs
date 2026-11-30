@@ -147,7 +147,11 @@ impl SearchState {
                     && found.col_end == selected.col_end
                     && terminal.raw_row_id_at_absolute(found.line) == Some(row)
             };
-            if self.matches.get(self.current_match_index).is_some_and(same_hit) {
+            if self
+                .matches
+                .get(self.current_match_index)
+                .is_some_and(same_hit)
+            {
                 Some(self.current_match_index)
             } else {
                 self.matches.iter().position(same_hit)
@@ -1039,7 +1043,9 @@ mod tests {
         for refresh_before_navigation in [false, true] {
             let mut terminal = TerminalState::new(24, 4);
             terminal.set_max_scrollback(3);
-            terminal.process_input(b"needle A\r\nneedle B\r\nneedle C\r\nfiller\r\nfiller\r\nfiller\r\n");
+            terminal.process_input(
+                b"needle A\r\nneedle B\r\nneedle C\r\nfiller\r\nfiller\r\nfiller\r\n",
+            );
             let mut state = SearchState::new();
             state.set_query("needle");
             state.refresh_matches(&terminal, 1, false);
