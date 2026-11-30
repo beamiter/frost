@@ -18,10 +18,25 @@ pub(crate) enum InspectorTab {
     Run,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextCopyKind {
+    Directory,
+    Command,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ContextCopy {
     Directory { session_id: usize, expected: String },
     Command { session_id: usize, expected: String },
+}
+
+impl ContextCopy {
+    pub(crate) fn kind(&self) -> ContextCopyKind {
+        match self {
+            ContextCopy::Directory { .. } => ContextCopyKind::Directory,
+            ContextCopy::Command { .. } => ContextCopyKind::Command,
+        }
+    }
 }
 
 fn context_copy_value(
@@ -73,22 +88,29 @@ pub(crate) fn header_pill_style(
     reading: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
     move |theme, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
         button::Style {
             background: Some(
-                shell::rgba(
-                    if hovered {
-                        color::ACCENT_PALE
-                    } else {
-                        color::CONTROL_SURFACE
-                    },
-                    theme.palette().background.a,
-                )
+                if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.24)
+                } else {
+                    shell::rgba(
+                        if hovered {
+                            color::ACCENT_PALE
+                        } else {
+                            color::CONTROL_SURFACE
+                        },
+                        theme.palette().background.a,
+                    )
+                }
                 .into(),
             ),
             text_color: rgb(color::CHROME_TEXT),
             border: iced::Border {
-                color: if reading {
+                color: if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.8)
+                } else if reading || hovered {
                     rgb(color::ACCENT).scale_alpha(0.55)
                 } else {
                     rgb(color::CONTROL_BORDER)
@@ -105,18 +127,23 @@ pub(crate) fn header_pill_style(
 pub(crate) fn header_outlined_style(
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
     move |theme, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
         let disabled = matches!(status, button::Status::Disabled);
         button::Style {
             background: Some(
-                shell::rgba(
-                    if hovered {
-                        color::ACCENT_PALE
-                    } else {
-                        color::CONTROL_SURFACE
-                    },
-                    theme.palette().background.a,
-                )
+                if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.22)
+                } else {
+                    shell::rgba(
+                        if hovered {
+                            color::ACCENT_PALE
+                        } else {
+                            color::CONTROL_SURFACE
+                        },
+                        theme.palette().background.a,
+                    )
+                }
                 .into(),
             ),
             text_color: rgb(if disabled {
@@ -125,7 +152,9 @@ pub(crate) fn header_outlined_style(
                 color::CHROME_TEXT
             }),
             border: iced::Border {
-                color: if hovered {
+                color: if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.8)
+                } else if hovered {
                     rgb(color::ACCENT).scale_alpha(0.55)
                 } else {
                     rgb(color::CONTROL_BORDER)
@@ -197,24 +226,29 @@ fn control(
     light: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
     move |theme, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
         let disabled = matches!(status, button::Status::Disabled);
         button::Style {
-            background: (selected || hovered || light).then(|| {
-                shell::rgba(
-                    if selected {
-                        if light {
+            background: (selected || hovered || pressed || light).then(|| {
+                if pressed {
+                    rgb(color::ACCENT).scale_alpha(if light { 0.24 } else { 0.28 })
+                } else {
+                    shell::rgba(
+                        if selected {
+                            if light {
+                                color::ACCENT_PALE
+                            } else {
+                                color::NAVIGATION_SELECTED
+                            }
+                        } else if hovered {
                             color::ACCENT_PALE
                         } else {
-                            color::NAVIGATION_SELECTED
-                        }
-                    } else if hovered {
-                        color::ACCENT_PALE
-                    } else {
-                        color::CONTROL_SURFACE
-                    },
-                    theme.palette().background.a,
-                )
+                            color::CONTROL_SURFACE
+                        },
+                        theme.palette().background.a,
+                    )
+                }
                 .into()
             }),
             text_color: rgb(if disabled {
@@ -229,12 +263,16 @@ fn control(
                 color::CHROME_TEXT
             }),
             border: iced::Border {
-                color: if light && (selected || hovered) {
+                color: if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.75)
+                } else if selected && !light {
+                    rgb(color::ACCENT).scale_alpha(0.42)
+                } else if light && (selected || hovered) {
                     rgb(color::CONTROL_BORDER)
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if light && (selected || hovered) {
+                width: if pressed || (selected && !light) || (light && (selected || hovered)) {
                     1.0
                 } else {
                     0.0
@@ -248,19 +286,35 @@ fn control(
 
 fn mode_control(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
         let mut style = control(selected, false)(theme, status);
         style.border = iced::Border {
-            color: rgb(color::CONTROL_BORDER),
+            color: if pressed {
+                rgb(color::ACCENT).scale_alpha(0.8)
+            } else if hovered {
+                rgb(color::ACCENT).scale_alpha(0.5)
+            } else {
+                rgb(color::CONTROL_BORDER)
+            },
             width: 1.0,
             radius: shell::CONTROL_RADIUS.into(),
         };
         if !selected {
-            style.background =
-                Some(shell::rgba(color::CONTROL_SURFACE, theme.palette().background.a).into());
+            style.background = Some(
+                if pressed {
+                    rgb(color::ACCENT).scale_alpha(0.22)
+                } else if hovered {
+                    shell::rgba(color::ACCENT_PALE, theme.palette().background.a)
+                } else {
+                    shell::rgba(color::CONTROL_SURFACE, theme.palette().background.a)
+                }
+                .into(),
+            );
         }
         if selected {
             style.background = Some(accent_pill_background());
-            style.border.color = rgb(color::ACCENT).scale_alpha(0.5);
+            style.border.color = rgb(color::ACCENT).scale_alpha(if pressed { 0.85 } else { 0.55 });
             style.border.width = 1.0;
         }
         style
@@ -497,22 +551,29 @@ impl Frost {
         .height(crate::glass_layout::chrome_control_height(self.chrome_font_size()) + 8.0)
         .padding([4, 12])
         .style(|theme, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let hovered = matches!(status, button::Status::Hovered);
+            let pressed = matches!(status, button::Status::Pressed);
             button::Style {
                 background: Some(
-                    shell::rgba(
-                        if hovered {
-                            color::ACCENT_PALE
-                        } else {
-                            color::CONTROL_SURFACE
-                        },
-                        theme.palette().background.a,
-                    )
+                    if pressed {
+                        rgb(color::ACCENT).scale_alpha(0.22)
+                    } else {
+                        shell::rgba(
+                            if hovered {
+                                color::ACCENT_PALE
+                            } else {
+                                color::CONTROL_SURFACE
+                            },
+                            theme.palette().background.a,
+                        )
+                    }
                     .into(),
                 ),
                 text_color: rgb(color::CHROME_TEXT),
                 border: iced::Border {
-                    color: if hovered {
+                    color: if pressed {
+                        rgb(color::ACCENT).scale_alpha(0.8)
+                    } else if hovered {
                         rgb(color::ACCENT).scale_alpha(0.55)
                     } else {
                         rgb(color::CONTROL_BORDER)
@@ -542,18 +603,46 @@ impl Frost {
 
     pub(crate) fn reference_topbar(&self) -> Element<'_, Message> {
         let compact = self.win_size.width < 560.0 || self.chrome_font_size() > 24.0;
-        let window_control = |glyph: &'static str, action: Message| {
-            button(container(label(glyph, 16.0, false, false)).center(28))
+        let window_control = |glyph: &'static str, action: Message, close_btn: bool| {
+            let btn = button(container(label(glyph, 16.0, false, false)).center(28))
                 .on_press(action)
                 .width(28)
                 .height(28)
-                .padding(0)
-                .style(control(false, false))
+                .padding(0);
+            if close_btn {
+                btn.style(|_theme, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    let pressed = matches!(status, button::Status::Pressed);
+                    button::Style {
+                        background: (hovered || pressed).then(|| {
+                            Color::from_rgba8(
+                                if pressed { 196 } else { 220 },
+                                if pressed { 48 } else { 68 },
+                                if pressed { 48 } else { 68 },
+                                if pressed { 0.96 } else { 0.85 },
+                            )
+                            .into()
+                        }),
+                        text_color: if hovered || pressed {
+                            Color::WHITE
+                        } else {
+                            rgb(color::CHROME_TEXT)
+                        },
+                        border: iced::Border {
+                            radius: shell::CONTROL_RADIUS.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+            } else {
+                btn.style(control(false, false))
+            }
         };
         let controls = row![
-            window_control("×", Message::WindowClose),
-            window_control("−", Message::WindowMinimize),
-            window_control("□", Message::WindowToggleMaximize),
+            window_control("×", Message::WindowClose, true),
+            window_control("−", Message::WindowMinimize, false),
+            window_control("□", Message::WindowToggleMaximize, false),
         ]
         .spacing(0)
         .width(84.0)
@@ -601,10 +690,14 @@ impl Frost {
                     vector_icon(Icon::Search, rgb(color::CHROME_MUTED), 16.0),
                     self.chrome_label("Search or run a command…", 10.0, true, false),
                     Space::new().width(Length::Fill),
-                    container(self.chrome_label("Ctrl ⇧ P", 9.0, true, false))
-                        .padding([2, 4])
-                        .style(|theme| panel(theme, color::TITLEBAR, color::DARK_BORDER, 4.0))
+                    container(
+                        self.chrome_label("Ctrl ⇧ P", 9.0, true, false)
+                            .font(iced::Font::MONOSPACE)
+                    )
+                    .padding([2, 5])
+                    .style(|theme| panel(theme, color::TITLEBAR, color::DARK_BORDER, 4.0))
                 ]
+                .spacing(6)
                 .align_y(iced::Alignment::Center),
             )
             .on_press(Message::ReferencePalette)
@@ -620,9 +713,11 @@ impl Frost {
             ))
             .padding([3, 9])
             .style(|theme, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                let pressed = matches!(status, button::Status::Pressed);
                 let mut style = control(false, false)(theme, status);
                 style.background = Some(
-                    rgb(if matches!(status, button::Status::Hovered) {
+                    rgb(if hovered || pressed {
                         color::INSPECTOR_CARD
                     } else {
                         color::NAVIGATION
@@ -630,7 +725,13 @@ impl Frost {
                     .into(),
                 );
                 style.border = iced::Border {
-                    color: rgb(color::DARK_BORDER),
+                    color: if pressed {
+                        rgb(color::ACCENT).scale_alpha(0.75)
+                    } else if hovered {
+                        rgb(color::ACCENT).scale_alpha(0.45)
+                    } else {
+                        rgb(color::DARK_BORDER)
+                    },
                     width: 1.0,
                     radius: shell::CONTROL_RADIUS.into(),
                 };
@@ -835,7 +936,7 @@ impl Frost {
                     Icon::Settings,
                     "Settings",
                     Message::ToggleConfigPanel,
-                    false,
+                    self.config_panel_open,
                 ))
                 .push(
                     container(label(initial, 14.0, false, false).center())
@@ -1795,6 +1896,44 @@ impl Frost {
                         false,
                     ));
                 }
+                let copy_button = |kind: ContextCopyKind, idle: &'static str, action: Message| {
+                    let copied = self
+                        .reference_context_copied
+                        .is_some_and(|(active_kind, _)| active_kind == kind);
+                    let mut btn = button(
+                        self.chrome_label(
+                            if copied { "Copied ✓" } else { idle },
+                            11.0,
+                            false,
+                            false,
+                        )
+                        .color(if copied {
+                            Color::from_rgb8(132, 232, 168)
+                        } else {
+                            rgb(color::CHROME_TEXT)
+                        }),
+                    )
+                    .on_press(action)
+                    .height(crate::glass_layout::chrome_control_height(
+                        self.chrome_font_size(),
+                    ))
+                    .padding([4, 8]);
+                    if copied {
+                        btn = btn.style(|_theme, _status| button::Style {
+                            background: Some(Color::from_rgba8(46, 160, 96, 0.2).into()),
+                            text_color: Color::from_rgb8(132, 232, 168),
+                            border: iced::Border {
+                                color: Color::from_rgba8(88, 210, 134, 0.55),
+                                width: 1.0,
+                                radius: shell::CONTROL_RADIUS.into(),
+                            },
+                            ..Default::default()
+                        });
+                    } else {
+                        btn = btn.style(control(false, false));
+                    }
+                    btn
+                };
                 let mut directory_actions = row![self.shell_button(
                     "Browse files",
                     Message::ReferenceInspector(InspectorTab::Files),
@@ -1803,14 +1942,13 @@ impl Frost {
                 )]
                 .spacing(6);
                 if let Some(cwd) = session.cwd_cache.as_ref() {
-                    directory_actions = directory_actions.push(self.shell_button(
+                    directory_actions = directory_actions.push(copy_button(
+                        ContextCopyKind::Directory,
                         "Copy path",
                         Message::ReferenceContextCopy(ContextCopy::Directory {
                             session_id: session.id,
                             expected: cwd.clone(),
                         }),
-                        false,
-                        false,
                     ));
                 }
                 content = content.push(directory_actions.wrap());
@@ -1838,17 +1976,22 @@ impl Frost {
                     "LATEST COMMAND"
                 }));
                 if let Some(command) = command {
-                    content = content
-                        .push(self.chrome_label(&command, 10.0, false, false))
-                        .push(self.shell_button(
-                            "Copy shown command",
-                            Message::ReferenceContextCopy(ContextCopy::Command {
-                                session_id: session.id,
-                                expected: command,
-                            }),
-                            false,
-                            false,
-                        ));
+                    let cmd_card = container(
+                        self.chrome_label(&command, 10.0, false, false)
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(|theme| panel(theme, color::TERMINAL, color::DARK_BORDER, 6.0));
+                    content = content.push(cmd_card).push(copy_button(
+                        ContextCopyKind::Command,
+                        "Copy shown command",
+                        Message::ReferenceContextCopy(ContextCopy::Command {
+                            session_id: session.id,
+                            expected: command,
+                        }),
+                    ));
                 } else {
                     content = content.push(self.chrome_label(
                         "No command reported by shell integration yet.",
@@ -1857,24 +2000,56 @@ impl Frost {
                         false,
                     ));
                 }
-                content = content.push(self.chrome_label(
-                    context_exit_label(session.last_exit, session.last_duration_ms),
-                    10.0,
-                    true,
-                    false,
-                ));
+                let exit_text = context_exit_label(session.last_exit, session.last_duration_ms);
+                let (exit_bg, exit_border, exit_fg) = match session.last_exit {
+                    Some(0) => (
+                        Color::from_rgba8(46, 160, 96, 0.18),
+                        Color::from_rgba8(88, 210, 134, 0.45),
+                        Color::from_rgb8(132, 232, 168),
+                    ),
+                    Some(_) => (
+                        Color::from_rgba8(220, 82, 82, 0.2),
+                        Color::from_rgba8(245, 118, 118, 0.48),
+                        Color::from_rgb8(252, 148, 148),
+                    ),
+                    None => (
+                        Color::from_rgba8(255, 255, 255, 0.05),
+                        rgb(color::DARK_BORDER),
+                        rgb(color::CHROME_MUTED),
+                    ),
+                };
+                content = content.push(
+                    container(self.chrome_label(exit_text, 9.5, false, false).color(exit_fg))
+                        .padding([3, 8])
+                        .style(move |_| container::Style {
+                            background: Some(exit_bg.into()),
+                            border: iced::Border {
+                                color: exit_border,
+                                width: 1.0,
+                                radius: 999.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
                 if let Some(zone) = latest.filter(|zone| !zone.output_preview.is_empty()) {
-                    content = content
-                        .push(self.chrome_section("LATEST OUTPUT PREVIEW"))
-                        .push(self.chrome_label(
-                            jterm_core::review_input::safe_multiline_display(
-                                &zone.output_preview,
-                                4096,
-                            ),
-                            10.0,
-                            true,
-                            false,
-                        ));
+                    content = content.push(self.chrome_section("LATEST OUTPUT PREVIEW")).push(
+                        container(
+                            self.chrome_label(
+                                jterm_core::review_input::safe_multiline_display(
+                                    &zone.output_preview,
+                                    4096,
+                                ),
+                                9.5,
+                                true,
+                                false,
+                            )
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 8])
+                        .style(|theme| panel(theme, color::TERMINAL, color::DARK_BORDER, 6.0)),
+                    );
                 }
             }
         }

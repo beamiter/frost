@@ -4727,6 +4727,8 @@ enum Message {
     ReferenceToolsChoose(usize),
     ReferenceCopy(String),
     ReferenceContextCopy(native_shell::ContextCopy),
+    ReferenceContextCopyExpired(u64),
+    PaletteClose(std::sync::Arc<()>),
     ReferenceWorkspaceToggle,
     ReferenceFocusTerminal,
     TranscriptPause(usize, u64),
@@ -5166,8 +5168,14 @@ enum Message {
     SearchToggleRegex,
     SearchToggleCase,
     SearchInput(String),
+    SearchPrevMatch,
+    SearchNextMatch,
+    SearchDismiss,
     SearchRevealMatch(Box<SearchRevealTarget>),
     SearchRevealKey(Box<SearchRevealTarget>, keyboard::Event),
+    HelpClose,
+    DebugCopy(String),
+    DebugCopyExpired(u64),
     SearchReplaceFindInput(String),
     SearchReplaceReplaceInput(String),
     SearchReplaceToggleRegex,
@@ -7642,6 +7650,10 @@ struct Frost {
     reference_inspector_drawer: bool,
     reference_navigation_drawer: bool,
     reference_tools_selection: Option<usize>,
+    reference_context_copied: Option<(native_shell::ContextCopyKind, u64)>,
+    reference_context_copy_gen: u64,
+    debug_copied_gen: Option<u64>,
+    debug_copy_seq: u64,
     vim9_tabs: std::collections::HashMap<usize, vim9_ide::Ide>,
     input_dock_hold: Option<native_shell::InputDockHold>,
     input_dock_hold_generation: u64,
@@ -8066,6 +8078,10 @@ impl Frost {
             reference_inspector_drawer: false,
             reference_navigation_drawer: false,
             reference_tools_selection: None,
+            reference_context_copied: None,
+            reference_context_copy_gen: 0,
+            debug_copied_gen: None,
+            debug_copy_seq: 0,
             vim9_tabs: Default::default(),
             input_dock_hold: None,
             input_dock_hold_generation: 0,
@@ -12970,6 +12986,66 @@ impl Frost {
                 }
                 Some(Task::none())
             }
+            Key::Named(Named::PageDown) if count > 0 => {
+                for _ in 0..6 {
+                    if let Some(next) =
+                        next_runnable_remote_index(&state.hosts, state.selected, true)
+                    {
+                        if next <= state.selected {
+                            break;
+                        }
+                        state.selected = next;
+                    } else {
+                        break;
+                    }
+                }
+                Some(Task::none())
+            }
+            Key::Named(Named::PageUp) if count > 0 => {
+                for _ in 0..6 {
+                    if let Some(prev) =
+                        next_runnable_remote_index(&state.hosts, state.selected, false)
+                    {
+                        if prev >= state.selected {
+                            break;
+                        }
+                        state.selected = prev;
+                    } else {
+                        break;
+                    }
+                }
+                Some(Task::none())
+            }
+            Key::Named(Named::Home) if count > 0 => {
+                if let Some(first) = first_runnable_remote_index(&state.hosts) {
+                    state.selected = first;
+                }
+                Some(Task::none())
+            }
+            Key::Named(Named::End) if count > 0 => {
+                if let Some(last) = (0..count)
+                    .rev()
+                    .find(|&idx| config::validate_remote_host_at(&state.hosts, idx).is_ok())
+                {
+                    state.selected = last;
+                }
+                Some(Task::none())
+            }
+            Key::Character(c) if count > 0 && mods == keyboard::Modifiers::CTRL => {
+                let dir = match c.to_ascii_lowercase().as_str() {
+                    "n" => Some(true),
+                    "p" => Some(false),
+                    _ => None,
+                };
+                if let Some(forward) = dir {
+                    if let Some(next) =
+                        next_runnable_remote_index(&state.hosts, state.selected, forward)
+                    {
+                        state.selected = next;
+                    }
+                }
+                Some(Task::none())
+            }
             _ => Some(Task::none()),
         }
     }
@@ -13101,6 +13177,49 @@ impl Frost {
                     };
                 }
                 return Some(Task::none());
+            }
+            Key::Named(Named::PageDown) => {
+                if !filtered.is_empty() {
+                    state.selected = state.selected.saturating_add(6).min(filtered.len() - 1);
+                }
+                return Some(Task::none());
+            }
+            Key::Named(Named::PageUp) => {
+                if !filtered.is_empty() {
+                    state.selected = state.selected.saturating_sub(6);
+                }
+                return Some(Task::none());
+            }
+            Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
+                if !filtered.is_empty() {
+                    state.selected = 0;
+                }
+                return Some(Task::none());
+            }
+            Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => {
+                if !filtered.is_empty() {
+                    state.selected = filtered.len() - 1;
+                }
+                return Some(Task::none());
+            }
+            Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
+                if !filtered.is_empty() {
+                    match c.to_ascii_lowercase().as_str() {
+                        "n" => {
+                            state.selected = (state.selected + 1) % filtered.len();
+                            return Some(Task::none());
+                        }
+                        "p" => {
+                            state.selected = if state.selected == 0 {
+                                filtered.len() - 1
+                            } else {
+                                state.selected - 1
+                            };
+                            return Some(Task::none());
+                        }
+                        _ => {}
+                    }
+                }
             }
             Key::Named(Named::Backspace) => {
                 state.backspace();
@@ -14845,17 +14964,29 @@ impl Frost {
         let state = self.history_picker.as_mut()?;
         if mods == keyboard::Modifiers::CTRL {
             if let Key::Character(character) = key {
-                let action = match character.to_ascii_lowercase().as_str() {
-                    "d" => Some(history_picker::HistoryFilterAction::ToggleDirectory),
-                    "o" => Some(history_picker::HistoryFilterAction::SetStatus(
-                        state.status().next(),
-                    )),
-                    "u" => Some(history_picker::HistoryFilterAction::ToggleUnique),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    state.apply_filter(action);
-                    return Some(self.history_picker_snap_task());
+                match character.to_ascii_lowercase().as_str() {
+                    "n" => {
+                        state.select_next();
+                        return Some(self.history_picker_snap_task());
+                    }
+                    "p" => {
+                        state.select_prev();
+                        return Some(self.history_picker_snap_task());
+                    }
+                    other => {
+                        let action = match other {
+                            "d" => Some(history_picker::HistoryFilterAction::ToggleDirectory),
+                            "o" => Some(history_picker::HistoryFilterAction::SetStatus(
+                                state.status().next(),
+                            )),
+                            "u" => Some(history_picker::HistoryFilterAction::ToggleUnique),
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            state.apply_filter(action);
+                            return Some(self.history_picker_snap_task());
+                        }
+                    }
                 }
             }
         }
@@ -14881,6 +15012,22 @@ impl Frost {
             }
             Key::Named(Named::ArrowUp) => {
                 state.select_prev();
+                return Some(self.history_picker_snap_task());
+            }
+            Key::Named(Named::PageDown) => {
+                state.select_page(6);
+                return Some(self.history_picker_snap_task());
+            }
+            Key::Named(Named::PageUp) => {
+                state.select_page(-6);
+                return Some(self.history_picker_snap_task());
+            }
+            Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
+                state.select_first();
+                return Some(self.history_picker_snap_task());
+            }
+            Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => {
+                state.select_last();
                 return Some(self.history_picker_snap_task());
             }
             Key::Named(Named::Backspace) => {
@@ -15167,6 +15314,35 @@ impl Frost {
                     Key::Named(Named::ArrowUp) => {
                         state.select_prev();
                         return Some(workflow_focus::reveal_picker());
+                    }
+                    Key::Named(Named::PageDown) => {
+                        state.select_page(6);
+                        return Some(workflow_focus::reveal_picker());
+                    }
+                    Key::Named(Named::PageUp) => {
+                        state.select_page(-6);
+                        return Some(workflow_focus::reveal_picker());
+                    }
+                    Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
+                        state.select_first();
+                        return Some(workflow_focus::reveal_picker());
+                    }
+                    Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => {
+                        state.select_last();
+                        return Some(workflow_focus::reveal_picker());
+                    }
+                    Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
+                        match c.to_ascii_lowercase().as_str() {
+                            "n" => {
+                                state.select_next();
+                                return Some(workflow_focus::reveal_picker());
+                            }
+                            "p" => {
+                                state.select_prev();
+                                return Some(workflow_focus::reveal_picker());
+                            }
+                            _ => {}
+                        }
                     }
                     Key::Named(Named::Backspace) => {
                         state.backspace();
@@ -16396,6 +16572,19 @@ impl Frost {
             Key::Named(Named::End) => {
                 self.palette.selected = self.palette.filtered().len().saturating_sub(1);
                 return Some(self.palette_snap_task());
+            }
+            Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
+                match c.to_ascii_lowercase().as_str() {
+                    "n" => {
+                        self.palette.select_next();
+                        return Some(self.palette_snap_task());
+                    }
+                    "p" => {
+                        self.palette.select_prev();
+                        return Some(self.palette_snap_task());
+                    }
+                    _ => {}
+                }
             }
             Key::Named(Named::Backspace) => {
                 self.palette.backspace();
@@ -18605,8 +18794,35 @@ impl Frost {
             }
             Message::ReferenceCopy(value) => return iced::clipboard::write(value),
             Message::ReferenceContextCopy(request) => {
+                let kind = request.kind();
                 if let Some(value) = self.reference_context_copy(request) {
-                    return iced::clipboard::write(value);
+                    self.reference_context_copy_gen =
+                        self.reference_context_copy_gen.wrapping_add(1);
+                    let generation = self.reference_context_copy_gen;
+                    self.reference_context_copied = Some((kind, generation));
+                    return Task::batch([
+                        iced::clipboard::write(value),
+                        Task::perform(
+                            async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                                generation
+                            },
+                            Message::ReferenceContextCopyExpired,
+                        ),
+                    ]);
+                }
+            }
+            Message::ReferenceContextCopyExpired(generation) => {
+                if self
+                    .reference_context_copied
+                    .is_some_and(|(_, current)| current == generation)
+                {
+                    self.reference_context_copied = None;
+                }
+            }
+            Message::PaletteClose(epoch) => {
+                if self.palette.accepts_epoch(&epoch) {
+                    self.palette.close();
                 }
             }
             Message::ReferenceWorkspaceToggle => {
@@ -23084,6 +23300,44 @@ impl Frost {
                 self.recompute_search();
                 self.reveal_current_search_match();
             }
+            Message::SearchPrevMatch => {
+                if self.search.is_open {
+                    self.navigate_search(true);
+                    post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
+                }
+            }
+            Message::SearchNextMatch => {
+                if self.search.is_open {
+                    self.navigate_search(false);
+                    post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
+                }
+            }
+            Message::SearchDismiss => {
+                self.search.close();
+            }
+            Message::HelpClose => {
+                self.help_open = false;
+            }
+            Message::DebugCopy(text) => {
+                self.debug_copy_seq = self.debug_copy_seq.wrapping_add(1);
+                let generation = self.debug_copy_seq;
+                self.debug_copied_gen = Some(generation);
+                return Task::batch([
+                    iced::clipboard::write(text),
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                            generation
+                        },
+                        Message::DebugCopyExpired,
+                    ),
+                ]);
+            }
+            Message::DebugCopyExpired(generation) => {
+                if self.debug_copied_gen == Some(generation) {
+                    self.debug_copied_gen = None;
+                }
+            }
             Message::SearchReplaceFindInput(value) => {
                 self.search_replace.set_search_input(value);
             }
@@ -24969,7 +25223,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::SidebarDialogCancel);
         let centered = container(panel)
@@ -25037,7 +25292,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::SidebarDeleteCancel);
         let centered = container(panel)
@@ -25110,7 +25366,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::TabCloseConfirmNo);
         let centered = container(panel)
@@ -25158,7 +25415,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::BlockClearConfirmNo);
         let centered = container(panel)
@@ -25170,30 +25428,52 @@ impl Frost {
     /// Bottom-right toast stack. Each toast is click-dismissable.
     fn toast_overlay(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(6);
+        let border_color = self.c_border();
+        let text_color = Theme::rgb_to_color32(self.theme.ui.text);
         for (idx, t) in self.toasts.iter().enumerate() {
-            let accent = match t.kind {
-                ToastKind::Info => self.c_accent(),
-                ToastKind::Success => self.theme.ansi_color(2),
-                ToastKind::Warning => self.theme.ansi_color(3),
+            let (glyph, accent) = match t.kind {
+                ToastKind::Info => ("ℹ", self.c_accent()),
+                ToastKind::Success => ("✓", Color::from_rgb8(88, 214, 152)),
+                ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
             };
-            let style_accent = accent;
+            let stripe = container(Space::new().width(3).height(Length::Fill)).style(move |_| {
+                container::Style {
+                    background: Some(accent.into()),
+                    border: iced::Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            });
             let style = move |_t: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(Color {
-                    a: 0.96,
-                    ..Color::BLACK
-                })),
-                text_color: Some(Color::WHITE),
+                background: Some(iced::Background::Color(Color::from_rgba8(15, 23, 38, 0.96))),
+                text_color: Some(text_color),
                 border: iced::Border {
-                    color: style_accent,
+                    color: border_color,
                     width: 1.0,
-                    radius: 6.0.into(),
+                    radius: 8.0.into(),
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba8(3, 8, 18, 0.45),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
                 },
                 ..Default::default()
             };
-            let body = container(text(t.text.clone()).size(self.effective_font_size()))
-                .padding([6, 12])
-                .style(style);
-            let clickable = mouse_area(body).on_press(Message::ToastDismiss(idx));
+            let inner = row![
+                stripe,
+                text(glyph).size(self.effective_font_size()).color(accent),
+                text(t.text.clone())
+                    .size(self.effective_font_size())
+                    .color(text_color),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+            let body = container(inner).padding([7, 12]).style(style);
+            let clickable = mouse_area(body)
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(Message::ToastDismiss(idx));
             col = col.push(clickable);
         }
         // Sit just above the bottom bar — or the window edge when it's off.
@@ -25313,10 +25593,61 @@ impl Frost {
             .into()
     }
 
+    /// Subtle dimmed modal scrim shared by centered overlay dialogs.
+    fn modal_scrim_style(&self) -> impl Fn(&iced::Theme) -> container::Style {
+        move |_| container::Style {
+            background: Some(Color::from_rgba8(4, 10, 20, 0.44).into()),
+            ..Default::default()
+        }
+    }
+
+    /// Interactive row button style for modal pickers: accent-tinted when
+    /// selected, subtle hover/press highlight otherwise.
+    fn overlay_row_button_style(
+        &self,
+        selected: bool,
+    ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+        let accent = self.c_accent();
+        let text_color = Theme::rgb_to_color32(self.theme.ui.text);
+        move |_theme, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            let pressed = matches!(status, button::Status::Pressed);
+            let background = if selected {
+                Some(iced::Background::Color(Color {
+                    a: if pressed { 0.36 } else { 0.28 },
+                    ..accent
+                }))
+            } else if pressed {
+                Some(iced::Background::Color(Color { a: 0.20, ..accent }))
+            } else if hovered {
+                Some(iced::Background::Color(Color { a: 0.13, ..accent }))
+            } else {
+                None
+            };
+            button::Style {
+                background,
+                text_color,
+                border: iced::Border {
+                    color: if selected {
+                        Color { a: 0.55, ..accent }
+                    } else if hovered {
+                        Color { a: 0.28, ..accent }
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if selected || hovered { 1.0 } else { 0.0 },
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        }
+    }
+
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
         let labels = self.tab_labels();
         let filtered = tab_switcher_filtered(&labels, &state.query);
+        let accent = self.c_accent();
 
         let query: Element<'_, Message> = text_input("Jump to tab…", &state.query)
             .style(self.popup_input_style())
@@ -25325,13 +25656,18 @@ impl Frost {
             .on_input(Message::TabSwitcherInput)
             .size(self.effective_font_size())
             .into();
-        let query_line = row![self.popup_text("↦"), query]
+        let query_line = row![self.popup_text("↦").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
-        let mut list = column![].spacing(2);
+        let mut list = column![].spacing(3);
         if filtered.is_empty() {
-            list = list.push(self.popup_text("No tabs match").color(self.c_text_dim()));
+            list = list.push(
+                container(self.popup_text("No tabs match").color(self.c_text_dim()))
+                    .width(Length::Fill)
+                    .padding([20, 8])
+                    .center_x(Length::Fill),
+            );
         } else {
             for &(pos, idx) in filtered.iter() {
                 let selected = pos == state.selected;
@@ -25340,35 +25676,54 @@ impl Frost {
                 };
                 let label = self.tab_label(idx);
                 let id = tab.id;
-                let info = row![
-                    self.popup_text(format!("{:>2}", idx + 1))
-                        .color(self.c_text_dim()),
-                    self.popup_text(label),
-                    Space::new().width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center);
-                let accent = self.c_accent();
-                let body = container(info).width(Length::Fill).padding([3, 8]).style(
-                    move |_t: &iced::Theme| container::Style {
-                        background: if selected {
-                            Some(iced::Background::Color(Color { a: 0.28, ..accent }))
+                let index_chip = container(
+                    self.popup_text(format!("{}", idx + 1))
+                        .font(iced::Font::MONOSPACE)
+                        .color(if selected { accent } else { self.c_text_dim() }),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(
+                        if selected {
+                            Color { a: 0.26, ..accent }
                         } else {
-                            None
-                        },
-                        border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
+                            Color::from_rgba8(255, 255, 255, 0.07)
+                        }
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        radius: 4.0.into(),
                         ..Default::default()
                     },
-                );
-                let row_btn = mouse_area(body).on_press(Message::TabSwitcherJump(id));
+                    ..Default::default()
+                });
+                let info = row![index_chip, self.popup_text(label), Space::new().width(Length::Fill),]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
+                let row_btn = button(info)
+                    .width(Length::Fill)
+                    .padding([5, 9])
+                    .style(self.overlay_row_button_style(selected))
+                    .on_press(Message::TabSwitcherJump(id));
                 list = list.push(row_btn);
             }
         }
 
-        let body = column![query_line, scrollable(list).height(Length::Fill)].spacing(8);
+        let count_text = if filtered.len() == 1 {
+            "1 tab".to_owned()
+        } else {
+            format!("{} tabs", filtered.len())
+        };
+        let footer = row![
+            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter switch · Esc close")
+                .color(self.c_text_dim()),
+            Space::new().width(Length::Fill),
+            self.popup_text(count_text).color(self.c_text_dim()),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
+        let body = column![query_line, scrollable(list).height(Length::Fill), footer].spacing(8);
         let size = tab_switcher_panel_size(self.win_size);
         let panel = container(body)
             .width(size.width)
@@ -25378,7 +25733,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::TabSwitcherClose);
         let centered = container(panel)
@@ -25392,14 +25748,36 @@ impl Frost {
     /// reason rather than hidden, so a config typo is discovered here and not
     /// by its absence.
     fn remote_picker_view(&self, state: &RemotePickerState) -> Element<'_, Message> {
-        let mut list = column![].spacing(2);
+        let accent = self.c_accent();
+        let border_color = self.c_border();
+        let bounded_total = state.hosts.len().min(config::MAX_REMOTE_HOST_UI_ROWS);
+        let mut list = column![].spacing(4);
         if state.hosts.is_empty() {
-            list = list.push(
+            let example = container(
                 self.popup_text(
-                    "No [[remote_hosts]] configured. Add one in Settings (Ctrl+Shift+O, Remote hosts) or in config.toml:\n\n[[remote_hosts]]  # ssh\nname = \"dev\"\nhost = \"dev.example.com\"\nuser = \"yj\"\ndeploy = \"persist\"\nssh_args = [\"-p\", \"22\"]\n\n[[remote_hosts]]  # running container\nname = \"myubuntu\"\nhost = \"myubuntu\"\ndocker = true\ndeploy = \"persist\"",
+                    "[[remote_hosts]]  # ssh\nname = \"dev\"\nhost = \"dev.example.com\"\nuser = \"yj\"\ndeploy = \"persist\"\nssh_args = [\"-p\", \"22\"]\n\n[[remote_hosts]]  # running container\nname = \"myubuntu\"\nhost = \"myubuntu\"\ndocker = true\ndeploy = \"persist\"",
                 )
-                .color(self.c_text_dim()),
-            );
+                .font(iced::Font::MONOSPACE),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgb8(10, 15, 26).into()),
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+            list = list
+                .push(
+                    self.popup_text(
+                        "No [[remote_hosts]] configured. Add one in Settings (Ctrl+Shift+O, Remote hosts) or in config.toml:",
+                    )
+                    .color(self.c_text_dim()),
+                )
+                .push(example);
         }
         for (index, host) in state
             .hosts
@@ -25408,7 +25786,7 @@ impl Frost {
             .enumerate()
         {
             let validation = config::validate_remote_host_at(&state.hosts, index);
-            let transport = if host.docker { "docker" } else { "ssh" };
+            let transport = if host.docker { "Docker" } else { "SSH" };
             let deploy = if host.deploy.is_empty() {
                 "off"
             } else {
@@ -25418,46 +25796,136 @@ impl Frost {
             let display_name = config::remote_host_display_name(host, index);
             match validation {
                 Ok(_) => {
-                    let info = row![
-                        self.popup_text(format!("{:>2}", index + 1))
-                            .color(self.c_text_dim()),
-                        self.popup_text(display_name),
-                        Space::new().width(Length::Fill),
-                        self.popup_text(format!("{transport} · deploy {deploy}"))
-                            .color(self.c_text_dim()),
-                    ]
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center);
-                    let accent = self.c_accent();
                     let highlighted = index == state.selected;
-                    let body = container(info).width(Length::Fill).padding([3, 8]).style(
-                        move |_t: &iced::Theme| container::Style {
-                            background: if highlighted {
-                                Some(iced::Background::Color(Color { a: 0.28, ..accent }))
+                    let index_chip = container(
+                        self.popup_text(format!("{}", index + 1))
+                            .font(iced::Font::MONOSPACE)
+                            .color(if highlighted { accent } else { self.c_text_dim() }),
+                    )
+                    .padding([1, 6])
+                    .style(move |_| container::Style {
+                        background: Some(
+                            if highlighted {
+                                Color { a: 0.26, ..accent }
                             } else {
-                                None
-                            },
-                            border: iced::Border {
-                                radius: 4.0.into(),
-                                ..Default::default()
-                            },
+                                Color::from_rgba8(255, 255, 255, 0.07)
+                            }
+                            .into(),
+                        ),
+                        border: iced::Border {
+                            radius: 4.0.into(),
                             ..Default::default()
                         },
-                    );
-                    list = list.push(mouse_area(body).on_press(Message::RemotePickerConnect(
-                        state.identity.clone(),
-                        Box::new(host.clone()),
-                    )));
+                        ..Default::default()
+                    });
+                    let (tr_bg, tr_border, tr_fg) = if host.docker {
+                        (
+                            Color::from_rgba8(42, 168, 190, 0.20),
+                            Color::from_rgba8(72, 198, 218, 0.45),
+                            Color::from_rgb8(138, 224, 238),
+                        )
+                    } else {
+                        (
+                            Color::from_rgba8(92, 126, 240, 0.20),
+                            Color::from_rgba8(120, 152, 255, 0.45),
+                            Color::from_rgb8(176, 198, 255),
+                        )
+                    };
+                    let transport_pill = container(self.popup_text(transport).color(tr_fg))
+                        .padding([1, 7])
+                        .style(move |_| container::Style {
+                            background: Some(tr_bg.into()),
+                            border: iced::Border {
+                                color: tr_border,
+                                width: 1.0,
+                                radius: 999.0.into(),
+                            },
+                            ..Default::default()
+                        });
+                    let deploy_active = deploy != "off";
+                    let deploy_pill = container(
+                        self.popup_text(format!("deploy {deploy}")).color(if deploy_active {
+                            Color::from_rgb8(165, 200, 255)
+                        } else {
+                            self.c_text_dim()
+                        }),
+                    )
+                    .padding([1, 7])
+                    .style(move |_| container::Style {
+                        background: Some(
+                            if deploy_active {
+                                Color::from_rgba8(88, 138, 255, 0.16)
+                            } else {
+                                Color::from_rgba8(255, 255, 255, 0.05)
+                            }
+                            .into(),
+                        ),
+                        border: iced::Border {
+                            color: if deploy_active {
+                                Color::from_rgba8(110, 160, 255, 0.38)
+                            } else {
+                                border_color
+                            },
+                            width: 1.0,
+                            radius: 999.0.into(),
+                        },
+                        ..Default::default()
+                    });
+                    let info = row![
+                        index_chip,
+                        self.popup_text(display_name),
+                        Space::new().width(Length::Fill),
+                        transport_pill,
+                        deploy_pill,
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center);
+                    let row_btn = button(info)
+                        .width(Length::Fill)
+                        .padding([5, 9])
+                        .style(self.overlay_row_button_style(highlighted))
+                        .on_press(Message::RemotePickerConnect(
+                            state.identity.clone(),
+                            Box::new(host.clone()),
+                        ));
+                    list = list.push(row_btn);
                 }
                 Err(problem) => {
+                    let invalid_badge = container(
+                        self.popup_text("Invalid")
+                            .color(Color::from_rgb8(245, 138, 138)),
+                    )
+                    .padding([1, 6])
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba8(220, 82, 82, 0.22).into()),
+                        border: iced::Border {
+                            radius: 999.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
                     list = list.push(
-                        row![
-                            self.popup_text(display_name).color(self.c_text_dim()),
-                            Space::new().width(Length::Fill),
-                            self.popup_text(problem).color(self.c_text_dim()),
-                        ]
-                        .spacing(10)
-                        .align_y(iced::Alignment::Center),
+                        container(
+                            row![
+                                self.popup_text(display_name).color(self.c_text_dim()),
+                                invalid_badge,
+                                Space::new().width(Length::Fill),
+                                self.popup_text(problem).color(self.c_text_dim()),
+                            ]
+                            .spacing(8)
+                            .align_y(iced::Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([5, 9])
+                        .style(|_| container::Style {
+                            background: Some(Color::from_rgba8(220, 92, 92, 0.09).into()),
+                            border: iced::Border {
+                                color: Color::from_rgba8(220, 108, 108, 0.30),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }),
                     );
                 }
             }
@@ -25471,27 +25939,50 @@ impl Frost {
                 .color(self.c_text_dim()),
             );
         }
-        list = list.push(
-            self.popup_text("deploy off connects plainly; persist/incognito bring jsh along.")
-                .color(self.c_text_dim()),
-        );
 
-        let body = column![
-            row![self.popup_text("🖧"), self.popup_text("Remote hosts")]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            list
+        let count_text = if bounded_total == 1 {
+            "1 host".to_owned()
+        } else {
+            format!("{bounded_total} hosts")
+        };
+        let header = row![
+            self.popup_text("🖧").color(accent),
+            self.popup_text("Remote hosts"),
+            Space::new().width(Length::Fill),
+            container(self.popup_text(count_text).color(self.c_text_dim()))
+                .padding([1, 8])
+                .style(move |_| container::Style {
+                    background: Some(Color::from_rgba8(255, 255, 255, 0.06).into()),
+                    border: iced::Border {
+                        color: border_color,
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..Default::default()
+                }),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let footer = self
+            .popup_text(if state.hosts.is_empty() {
+                "Esc close · deploy off connects plainly; persist/incognito bring jsh"
+            } else {
+                "↑↓ navigate · PgUp/PgDn jump · Enter connect · Esc close"
+            })
+            .color(self.c_text_dim());
+
+        let body = column![header, scrollable(list).height(Length::Shrink), footer].spacing(8);
+        let panel_width = (self.win_size.width - 32.0).clamp(360.0, 540.0);
         let panel = container(body)
-            .width(Length::Fixed(460.0))
-            .max_height(420.0)
+            .width(Length::Fixed(panel_width))
+            .max_height((self.win_size.height - 64.0).clamp(240.0, 440.0))
             .padding(12)
             .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::RemotePickerClose);
         let centered = container(panel)
@@ -25523,6 +26014,8 @@ impl Frost {
     ) -> Element<'_, Message> {
         let filtered = state.filtered();
         let snapshot = state.snapshot_identity();
+        let accent = self.c_accent();
+        let border_color = self.c_border();
 
         let query: Element<'_, Message> = text_input("Run a workflow…", state.query())
             .style(self.popup_input_style())
@@ -25531,11 +26024,11 @@ impl Frost {
             .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
             .size(self.effective_font_size())
             .into();
-        let query_line = row![self.popup_text("⚙"), query]
+        let query_line = row![self.popup_text("⚙").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
-        let mut list = column![].spacing(2);
+        let mut list = column![].spacing(3);
         if filtered.is_empty() {
             let hint = if state.is_loading() {
                 "Loading workflows… You can type to filter"
@@ -25546,7 +26039,12 @@ impl Frost {
             } else {
                 "No workflows match"
             };
-            list = list.push(self.popup_text(hint).color(self.c_text_dim()));
+            list = list.push(
+                container(self.popup_text(hint).color(self.c_text_dim()))
+                    .width(Length::Fill)
+                    .padding([20, 8])
+                    .center_x(Length::Fill),
+            );
         } else {
             if state.is_loading() {
                 list = list.push(
@@ -25566,19 +26064,48 @@ impl Frost {
                         &workflow.name
                     ))
                     .size(self.effective_font_size())]
-                .spacing(10)
+                .spacing(8)
                 .align_y(iced::Alignment::Center);
                 if !workflow.args.is_empty() {
+                    let label = if workflow.args.len() == 1 {
+                        "1 arg".to_owned()
+                    } else {
+                        format!("{} args", workflow.args.len())
+                    };
                     info = info.push(
-                        self.popup_text(format!("{} args", workflow.args.len()))
-                            .color(self.c_text_dim()),
+                        container(
+                            self.popup_text(label)
+                                .color(Color::from_rgb8(176, 198, 255)),
+                        )
+                        .padding([1, 6])
+                        .style(|_| container::Style {
+                            background: Some(Color::from_rgba8(92, 126, 240, 0.20).into()),
+                            border: iced::Border {
+                                color: Color::from_rgba8(120, 152, 255, 0.42),
+                                width: 1.0,
+                                radius: 999.0.into(),
+                            },
+                            ..Default::default()
+                        }),
                     );
                 }
                 info = info.push(Space::new().width(Length::Fill));
                 for tag in workflow.tags.iter().take(3) {
                     info = info.push(
-                        self.popup_text(crate::workflow_picker::bound_workflow_feedback(tag))
-                            .color(self.c_text_dim()),
+                        container(
+                            self.popup_text(crate::workflow_picker::bound_workflow_feedback(tag))
+                                .color(self.c_text_dim()),
+                        )
+                        .padding([1, 6])
+                        .style(move |_| container::Style {
+                            background: Some(Color::from_rgba8(255, 255, 255, 0.06).into()),
+                            border: iced::Border {
+                                color: border_color,
+                                width: 1.0,
+                                radius: 999.0.into(),
+                            },
+                            ..Default::default()
+                        }),
                     );
                 }
                 let mut rows = column![info].spacing(2);
@@ -25590,8 +26117,7 @@ impl Frost {
                         .color(self.c_text_dim()),
                     );
                 }
-                let accent = self.c_accent();
-                let body = container(rows).width(Length::Fill).padding([3, 8]).style(
+                let body = container(rows).width(Length::Fill).padding([5, 9]).style(
                     move |_t: &iced::Theme| container::Style {
                         background: if selected {
                             Some(iced::Background::Color(Color { a: 0.28, ..accent }))
@@ -25599,8 +26125,13 @@ impl Frost {
                             None
                         },
                         border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
+                            color: if selected {
+                                Color { a: 0.55, ..accent }
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: if selected { 1.0 } else { 0.0 },
+                            radius: 6.0.into(),
                         },
                         ..Default::default()
                     },
@@ -25610,7 +26141,7 @@ impl Frost {
                 } else {
                     body
                 };
-                let mut row_btn = mouse_area(body);
+                let mut row_btn = mouse_area(body).interaction(iced::mouse::Interaction::Pointer);
                 if let Some(choice) = state.choice_for(workflow) {
                     row_btn = row_btn.on_press(Message::WorkflowPickerAccept(choice));
                 }
@@ -25618,14 +26149,29 @@ impl Frost {
             }
         }
 
+        let count_text = if filtered.len() == 1 {
+            "1 workflow".to_owned()
+        } else {
+            format!("{} workflows", filtered.len())
+        };
+        let footer = row![
+            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter select · Esc close")
+                .color(self.c_text_dim()),
+            Space::new().width(Length::Fill),
+            self.popup_text(count_text).color(self.c_text_dim()),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
         let panel_size =
-            workflow_panel_size(self.win_size, 64.0 + filtered.len().max(1) as f32 * 72.0);
+            workflow_panel_size(self.win_size, 84.0 + filtered.len().max(1) as f32 * 72.0);
         let body = column![
             query_line,
             scrollable(list)
                 .id(workflow_focus::PICKER_SCROLL_ID)
                 .spacing(6)
-                .height(Length::Fill)
+                .height(Length::Fill),
+            footer
         ]
         .spacing(8);
         let panel = container(body)
@@ -25637,7 +26183,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::WorkflowPickerClose(state.snapshot_identity()));
         let centered = container(panel)
@@ -25650,12 +26197,13 @@ impl Frost {
     }
 
     /// One workflow's argument form (anvil's parameter dialog): description,
-    /// the command template for review, one input per declared argument
+    /// the live command preview for review, one input per declared argument
     /// prefilled with its default, and explicit Insert/Cancel actions.
     fn workflow_args_view(
         &self,
         form: &workflow_picker::WorkflowArgsState,
     ) -> Element<'_, Message> {
+        let border_color = self.c_border();
         let header = row![
             self.popup_text(format!(
                 "Workflow: {}",
@@ -25681,27 +26229,49 @@ impl Frost {
                 .color(self.c_text_dim()),
             );
         }
+        let preview_text =
+            crate::review_text::visible_bounded(&form.live_command_preview(), 4 * 1024);
         card = card.push(
-            self.popup_text(crate::review_text::visible_bounded(
-                &form.workflow().command,
-                4 * 1024,
-            ))
-            .size(self.effective_font_size())
-            .font(iced::Font::MONOSPACE)
-            .wrapping(text::Wrapping::Word),
+            container(
+                self.popup_text(preview_text)
+                    .size(self.effective_font_size())
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::Word)
+                    .color(Color::from_rgb8(220, 232, 255)),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgb8(10, 15, 26).into()),
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
         );
 
         let missing = form.missing();
+        if !missing.is_empty() {
+            let missing_summary = crate::workflow_picker::bound_workflow_feedback(
+                format!("Still needs a value: {}", missing.join(", ")),
+            );
+            card = card.push(
+                self.popup_text(missing_summary)
+                    .size(self.effective_font_size())
+                    .color(Color::from_rgb8(245, 188, 108)),
+            );
+        }
+
         for (index, arg) in form.workflow().args.iter().enumerate() {
             let name = crate::workflow_picker::bound_workflow_feedback(&arg.name);
+            let is_missing = missing.contains(&arg.name.as_str());
             // The first field has a stable focus id; Tab traverses the rest.
             let input = workflow_argument_input(form.identity(), index, &name, form.value(index))
                 .size(self.effective_font_size());
-            let label = crate::workflow_picker::bound_workflow_arg_label(
-                &arg.name,
-                &arg.description,
-                missing.contains(&arg.name.as_str()),
-            );
+            let label =
+                crate::workflow_picker::bound_workflow_arg_label(&arg.name, &arg.description, is_missing);
             let field = row![
                 input,
                 button(self.popup_text("Reset").size(self.effective_font_size()))
@@ -25715,10 +26285,14 @@ impl Frost {
                     column![
                         self.popup_text(label)
                             .size(self.effective_font_size())
-                            .color(self.c_text_dim()),
+                            .color(if is_missing {
+                                Color::from_rgb8(245, 188, 108)
+                            } else {
+                                self.c_text_dim()
+                            }),
                         field
                     ]
-                    .spacing(2),
+                    .spacing(3),
                 )
                 .id(workflow_focus::row_id(index)),
             );
@@ -25747,11 +26321,15 @@ impl Frost {
             button(self.popup_text("Cancel").size(self.effective_font_size()))
                 .style(button::secondary)
                 .on_press(Message::WorkflowArgClose(form.identity())),
+            Space::new().width(Length::Fill),
+            self.popup_text("Tab next · Enter insert · Esc cancel")
+                .color(self.c_text_dim()),
         ]
-        .spacing(6);
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let panel_size = workflow_panel_size(
             self.win_size,
-            160.0 + form.workflow().args.len() as f32 * 64.0,
+            180.0 + form.workflow().args.len() as f32 * 64.0,
         );
         // The legal 64-argument form must never squeeze its fields and actions
         // into zero-height rows. Reading content scrolls; actions stay visible.
@@ -25772,7 +26350,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::WorkflowArgClose(form.identity()));
         let centered = container(panel)
@@ -25796,6 +26375,7 @@ impl Frost {
         let panel_height = panel_size.height;
         let compact = panel_width < 440.0;
         let scroll_panel = self.win_size.height < 244.0;
+        let accent = self.c_accent();
 
         let query: Element<'_, Message> = text_input("Recall a command…", state.query())
             .style(self.popup_input_style())
@@ -25804,7 +26384,7 @@ impl Frost {
             .on_input(Message::HistoryPickerInput)
             .size(self.effective_font_size())
             .into();
-        let query_line = row![self.popup_text("↺"), query]
+        let query_line = row![self.popup_text("↺").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
@@ -25885,7 +26465,7 @@ impl Frost {
             .size(self.effective_font_size())
             .color(self.c_text_dim());
 
-        let mut list = column![].spacing(2);
+        let mut list = column![].spacing(3);
         if filtered.is_empty() {
             let hint = if state.is_loading() {
                 "Loading command history… You can type to filter"
@@ -25894,23 +26474,52 @@ impl Frost {
             } else {
                 "No commands match — adjust the query or reset the filters"
             };
-            list = list.push(self.popup_text(hint).color(self.c_text_dim()));
+            list = list.push(
+                container(self.popup_text(hint).color(self.c_text_dim()))
+                    .width(Length::Fill)
+                    .padding([20, 8])
+                    .center_x(Length::Fill),
+            );
         } else {
             for (pos, record) in filtered.iter().enumerate() {
                 let selected = pos == state.selected;
-                let mut info = row![self
-                    .popup_text(history_picker::display_command(&record.command))
-                    .size(self.effective_font_size())
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)]
+                let (badge_label, badge_bg, badge_fg) = if record.exit_code == 0 {
+                    (
+                        "✓ 0".to_owned(),
+                        Color::from_rgba8(46, 160, 96, 0.18),
+                        Color::from_rgb8(132, 232, 168),
+                    )
+                } else {
+                    (
+                        format!("✗ {}", record.exit_code),
+                        Color::from_rgba8(220, 82, 82, 0.22),
+                        Color::from_rgb8(252, 148, 148),
+                    )
+                };
+                let exit_pill = container(
+                    self.popup_text(badge_label)
+                        .font(iced::Font::MONOSPACE)
+                        .color(badge_fg),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(badge_bg.into()),
+                    border: iced::Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                let info = row![
+                    self.popup_text(history_picker::display_command(&record.command))
+                        .size(self.effective_font_size())
+                        .font(iced::Font::MONOSPACE)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                    exit_pill,
+                ]
                 .spacing(10)
                 .align_y(iced::Alignment::Center);
-                if record.exit_code != 0 {
-                    info = info.push(
-                        self.popup_text(format!("✗ {}", record.exit_code))
-                            .style(text::danger),
-                    );
-                }
                 let content: Element<'_, Message> = if let Some(cwd) = record.cwd.as_deref() {
                     column![
                         info,
@@ -25925,24 +26534,11 @@ impl Frost {
                 } else {
                     info.into()
                 };
-                let accent = self.c_accent();
-                let body = container(content)
+                let row_btn = button(content)
                     .width(Length::Fill)
-                    .padding([3, 8])
-                    .style(move |_t: &iced::Theme| container::Style {
-                        background: if selected {
-                            Some(iced::Background::Color(Color { a: 0.28, ..accent }))
-                        } else {
-                            None
-                        },
-                        border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
-                let row_btn =
-                    mouse_area(body).on_press(Message::HistoryPickerAccept(Arc::clone(record)));
+                    .padding([4, 9])
+                    .style(self.overlay_row_button_style(selected))
+                    .on_press(Message::HistoryPickerAccept(Arc::clone(record)));
                 list = list.push(row_btn);
             }
         }
@@ -25950,7 +26546,7 @@ impl Frost {
         let keys = self.popup_text(if compact {
             "↑/↓ select · Enter insert · Esc close"
         } else {
-            "↑/↓ select · Enter insert · Esc close · Ctrl+D directory · Ctrl+O status · Ctrl+U unique"
+            "↑/↓ select · PgUp/PgDn jump · Enter insert · Esc close · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
@@ -25986,7 +26582,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::HistoryPickerClose);
         let centered = container(panel)
@@ -26065,9 +26662,11 @@ impl Frost {
         // results and help together. Wrapping keeps the controls reachable
         // below the former 280 px panel minimum, without shrinking the input.
         let query_line = || {
+            let accent = self.c_accent();
             row![
-                text("⌕").size(self.effective_font_size()),
+                text("⌕").size(self.effective_font_size()).color(accent),
                 text_input("Search or browse completed blocks…", &state.query)
+                    .style(self.popup_input_style())
                     .id(BLOCK_SEARCH_INPUT_ID.clone())
                     .on_input(Message::BlockSearchInput)
                     .size(self.effective_font_size())
@@ -26393,8 +26992,13 @@ impl Frost {
                         None
                     },
                     border: iced::Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
+                        color: if selected {
+                            Color { a: 0.55, ..accent }
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: if selected { 1.0 } else { 0.0 },
+                        radius: 6.0.into(),
                     },
                     ..Default::default()
                 });
@@ -26455,7 +27059,8 @@ impl Frost {
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::BlockSearchClose);
         let centered = container(panel)
@@ -29804,14 +30409,31 @@ impl Frost {
             .as_ref()
             .is_some_and(|drag| drag.target == Some(sess.id));
 
-        let mut line = row![
+        let accent = self.c_accent();
+        let index_chip = container(
             text(format!("{}", position + 1))
-                .size(self.effective_font_size())
-                .color(self.c_accent()),
-            text(sess.pane_title()).size(self.effective_font_size()),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+                .size((self.effective_font_size() - 1.0).max(9.0))
+                .font(iced::Font::MONOSPACE)
+                .color(accent),
+        )
+        .padding([1, 6])
+        .style(move |_| container::Style {
+            background: Some(
+                Color {
+                    a: if focused { 0.30 } else { 0.14 },
+                    ..accent
+                }
+                .into(),
+            ),
+            border: iced::Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut line = row![index_chip, text(sess.pane_title()).size(self.effective_font_size())]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
 
         // The title is usually the directory's leaf; the full path only earns
         // its space when it says something the title does not.
@@ -29838,13 +30460,25 @@ impl Frost {
             }
         }
         if let Some(command) = sess.fg_proc_cache.as_deref() {
+            let cmd_fg = blend(self.c_text_dim(), accent, 0.65);
             line = line.push(
-                text(format!(
-                    "▶ {}",
-                    session_persistence::bound_tab_title_draft(command)
-                ))
-                .size(self.effective_font_size())
-                .color(blend(self.c_text_dim(), self.c_accent(), 0.6)),
+                container(
+                    text(format!(
+                        "▶ {}",
+                        session_persistence::bound_tab_title_draft(command)
+                    ))
+                    .size((self.effective_font_size() - 0.5).max(9.0))
+                    .color(cmd_fg),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.16, ..accent }.into()),
+                    border: iced::Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
             );
         }
         // Held-open task transcript: the child exited, so the pane is
@@ -29865,10 +30499,23 @@ impl Frost {
             );
         }
 
-        let strip = container(line)
+        let strip_content: Element<'_, Message> = if focused || drop_target {
+            let accent_bar =
+                container(Space::new().width(3).height(Length::Fill)).style(move |_| {
+                    container::Style {
+                        background: Some(accent.into()),
+                        ..Default::default()
+                    }
+                });
+            row![accent_bar, container(line).padding([0, 6]).width(Length::Fill)]
+                .align_y(iced::Alignment::Center)
+                .into()
+        } else {
+            container(line).padding([0, 6]).width(Length::Fill).into()
+        };
+        let strip = container(strip_content)
             .width(Length::Fill)
             .height(Length::Fixed(self.pane_header_height()))
-            .padding([0, 6])
             .clip(true)
             .style(self.pane_header_style(focused, drag_source, drop_target));
 
@@ -30342,6 +30989,9 @@ impl Frost {
                 &session.projection_policy,
             )
         });
+        let accent = self.c_accent();
+        let has_error = self.search.error_message.is_some();
+        let has_matches = reveal.is_some() || !self.search.matches.is_empty();
         let status = if reveal.is_some() {
             format!(
                 "{}/{}",
@@ -30365,7 +31015,7 @@ impl Frost {
         // Clickable mode toggles (also bound to Ctrl+R / Ctrl+I).
         let regex_btn = button(text(".*").size(self.effective_font_size()))
             .on_press(Message::SearchToggleRegex)
-            .padding([2, 6])
+            .padding([3, 7])
             .style(if self.search.use_regex {
                 button::primary
             } else {
@@ -30373,12 +31023,24 @@ impl Frost {
             });
         let case_btn = button(text("Aa").size(self.effective_font_size()))
             .on_press(Message::SearchToggleCase)
-            .padding([2, 6])
+            .padding([3, 7])
             .style(if self.search.case_sensitive {
                 button::primary
             } else {
                 button::secondary
             });
+        let prev_btn = button(text("↑").size(self.effective_font_size()))
+            .on_press_maybe(has_matches.then_some(Message::SearchPrevMatch))
+            .padding([3, 7])
+            .style(button::secondary);
+        let next_btn = button(text("↓").size(self.effective_font_size()))
+            .on_press_maybe(has_matches.then_some(Message::SearchNextMatch))
+            .padding([3, 7])
+            .style(button::secondary);
+        let close_btn = button(text("✕").size(self.effective_font_size()))
+            .on_press(Message::SearchDismiss)
+            .padding([3, 7])
+            .style(self.ghost_btn_style());
 
         // The same higher-priority modals that block pane interaction also
         // shadow Find. Its input may still retain widget focus underneath.
@@ -30393,20 +31055,65 @@ impl Frost {
         let input = find_focus::input(
             SEARCH_INPUT_ID.clone(),
             &self.search.query,
-            text_input("search…", &self.search.query)
+            text_input("Find in terminal…", &self.search.query)
+                .style(self.popup_input_style())
                 .on_input(Message::SearchInput)
                 .size(self.effective_font_size())
                 .width(Length::Fixed(220.0)),
             reveal_key,
             self.terminal_mouse_active(),
         );
-        let mut bar = row![text("Find:").size(self.effective_font_size()), input]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
+        let mut bar = row![
+            text("⌕").size(self.effective_font_size()).color(accent),
+            input
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
         if !status.is_empty() {
-            bar = bar.push(text(status).size(self.effective_font_size()));
+            let (pill_bg, pill_border, pill_fg) = if has_error {
+                (
+                    Color::from_rgba8(220, 82, 82, 0.22),
+                    Color::from_rgba8(245, 118, 118, 0.48),
+                    Color::from_rgb8(252, 148, 148),
+                )
+            } else if has_matches {
+                (
+                    Color { a: 0.20, ..accent },
+                    Color { a: 0.45, ..accent },
+                    Color::from_rgb8(192, 214, 255),
+                )
+            } else {
+                (
+                    Color::from_rgba8(245, 188, 108, 0.16),
+                    Color::from_rgba8(245, 188, 108, 0.42),
+                    Color::from_rgb8(245, 198, 118),
+                )
+            };
+            bar = bar.push(
+                container(
+                    text(status)
+                        .size((self.effective_font_size() - 0.5).max(9.0))
+                        .font(iced::Font::MONOSPACE)
+                        .color(pill_fg),
+                )
+                .padding([2, 7])
+                .style(move |_| container::Style {
+                    background: Some(pill_bg.into()),
+                    border: iced::Border {
+                        color: pill_border,
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
         }
-        bar = bar.push(regex_btn).push(case_btn);
+        bar = bar
+            .push(regex_btn)
+            .push(case_btn)
+            .push(prev_btn)
+            .push(next_btn)
+            .push(close_btn);
         let mut content = column![bar].spacing(6);
         if let Some(target) = reveal {
             content = content.push(
@@ -30435,15 +31142,22 @@ impl Frost {
     /// result goes to the clipboard or — without a trailing newline — to the
     /// active pane's prompt.
     fn search_replace_panel(&self) -> Element<'_, Message> {
+        let accent = self.c_accent();
         let label = |s: &str| {
-            container(text(s.to_string()).size(self.effective_font_size()))
-                .width(Length::Fixed(64.0))
+            container(
+                text(s.to_string())
+                    .size(self.effective_font_size())
+                    .color(self.c_text_dim()),
+            )
+            .width(Length::Fixed(64.0))
         };
         let find_input = text_input("find…", &self.search_replace.search_input)
+            .style(self.popup_input_style())
             .id(SEARCH_REPLACE_FIND_ID.clone())
             .on_input(Message::SearchReplaceFindInput)
             .size(self.effective_font_size());
         let replace_input = text_input("replace with…", &self.search_replace.replace_input)
+            .style(self.popup_input_style())
             .on_input(Message::SearchReplaceReplaceInput)
             .size(self.effective_font_size());
         let inputs = column![
@@ -30477,27 +31191,31 @@ impl Frost {
         .spacing(12);
 
         let actions = row![
-            button(text("Replace → Clipboard").size(self.effective_font_size())).on_press(
-                Message::SearchReplaceApply(
+            button(text("Replace → Clipboard").size(self.effective_font_size()))
+                .padding([5, 10])
+                .style(button::primary)
+                .on_press(Message::SearchReplaceApply(
                     search_replace_panel::SearchReplaceAction::ReplaceToClipboard
-                )
-            ),
-            button(text("Type into terminal").size(self.effective_font_size())).on_press(
-                Message::SearchReplaceApply(
+                )),
+            button(text("Type into terminal").size(self.effective_font_size()))
+                .padding([5, 10])
+                .style(button::secondary)
+                .on_press(Message::SearchReplaceApply(
                     search_replace_panel::SearchReplaceAction::TypeIntoTerminal
-                )
-            ),
+                )),
         ]
         .spacing(8);
 
         let title = row![
+            text("⇄").size(self.effective_font_size()).color(accent),
             text("Find & Replace").size(self.effective_font_size()),
             Space::new().width(Length::Fill),
             button(text("✕").size(self.effective_font_size()))
                 .padding([2, 6])
-                .style(button::text)
+                .style(self.ghost_btn_style())
                 .on_press(Message::SearchReplaceClose),
         ]
+        .spacing(6)
         .align_y(iced::Alignment::Center);
 
         let mut body = column![title, inputs, toggles, actions].spacing(10);
@@ -30517,15 +31235,16 @@ impl Frost {
         );
 
         // Stay inside the window like the settings modal does.
-        let panel_width = (self.win_size.width - 32.0).clamp(240.0, 380.0);
+        let panel_width = (self.win_size.width - 32.0).clamp(260.0, 400.0);
         let panel = container(body)
             .width(Length::Fixed(panel_width))
-            .padding(12)
+            .padding(14)
             .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::SearchReplaceClose);
         let centered = container(panel)
@@ -30539,6 +31258,9 @@ impl Frost {
     fn command_palette(&self) -> Element<'_, Message> {
         let epoch = self.palette.epoch();
         let input_epoch = std::sync::Arc::clone(&epoch);
+        let dismiss_epoch = std::sync::Arc::clone(&epoch);
+        let accent = self.c_accent();
+        let border_color = self.c_border();
         let query = text_input("Type to filter…", self.palette.query())
             .style(self.popup_input_style())
             .font(self.mono)
@@ -30547,16 +31269,22 @@ impl Frost {
                 Message::PaletteInput(std::sync::Arc::clone(&input_epoch), value)
             })
             .size(self.effective_font_size());
-        let query_line = row![self.popup_text("›"), query]
+        let query_line = row![self.popup_text("›").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
-        let mut list = column![].spacing(2);
+        let mut list = column![].spacing(3);
         let filtered = self.palette.filtered();
         if filtered.is_empty() {
-            list = list.push(self.popup_text("No commands").color(self.c_text_dim()));
+            list = list.push(
+                container(self.popup_text("No commands match").color(self.c_text_dim()))
+                    .width(Length::Fill)
+                    .padding([20, 8])
+                    .center_x(Length::Fill),
+            );
         } else {
             for (pos, (idx, item)) in filtered.iter().enumerate() {
+                let selected = pos == self.palette.selected;
                 let labels = column![
                     self.popup_text(item.name),
                     self.popup_text(item.description)
@@ -30572,27 +31300,60 @@ impl Frost {
                 // default: a user who rebound or unbound this command must be
                 // shown what they actually have.
                 if let Some(shortcut) = item.shortcut_label(&self.keybindings) {
-                    info = info.push(self.popup_text(shortcut).color(self.c_text_dim()));
+                    let keycap = container(
+                        self.popup_text(shortcut)
+                            .font(iced::Font::MONOSPACE)
+                            .color(if selected {
+                                Color::from_rgb8(196, 218, 255)
+                            } else {
+                                Color::from_rgb8(168, 198, 248)
+                            }),
+                    )
+                    .padding([2, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    });
+                    info = info.push(keycap);
                 }
                 let row_btn = button(info)
                     .on_press(Message::PaletteExecute(std::sync::Arc::clone(&epoch), *idx))
                     .width(Length::Fill)
-                    .padding([4, 8])
-                    .style(if pos == self.palette.selected {
-                        button::primary
-                    } else {
-                        button::text
-                    });
+                    .padding([5, 9])
+                    .style(self.overlay_row_button_style(selected));
                 if let Some(identity) = self.palette.row_identity(*idx) {
                     list = list.push(widget_identity_scope::scope(identity, row_btn));
                 }
             }
         }
 
-        let footer = self
-            .popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
-            .size(self.effective_font_size())
-            .color(self.c_text_dim());
+        let count_text = if filtered.len() == 1 {
+            "1 command".to_owned()
+        } else {
+            format!("{} commands", filtered.len())
+        };
+        let divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let footer = row![
+            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
+                .size(self.effective_font_size())
+                .color(self.c_text_dim()),
+            Space::new().width(Length::Fill),
+            self.popup_text(count_text)
+                .size(self.effective_font_size())
+                .color(self.c_text_dim()),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let panel_width = (self.win_size.width - 32.0).clamp(300.0, 640.0);
         let panel_height = (self.win_size.height - 48.0).clamp(220.0, 520.0);
         let inner = container(
@@ -30601,6 +31362,7 @@ impl Frost {
                 scrollable(list)
                     .id(PALETTE_LIST_ID.clone())
                     .height(Length::Shrink),
+                divider,
                 footer
             ]
             .spacing(8),
@@ -30609,11 +31371,19 @@ impl Frost {
         .max_height(panel_height)
         .padding(12)
         .style(self.popup_style());
+        let dismiss = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
+        )
+        .on_press(Message::PaletteClose(dismiss_epoch));
+        let centered = container(inner)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill);
         widget_identity_scope::scope(
             epoch,
-            container(inner)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
+            stack![Element::from(dismiss), Element::from(centered)],
         )
     }
 
@@ -31642,25 +32412,61 @@ impl Frost {
     /// Centered keybindings cheat-sheet (Ctrl+Shift+/). Pane direction chords
     /// combine Ctrl with Alt so JWM's bare-Alt shortcuts remain untouched.
     fn help_panel(&self) -> Element<'_, Message> {
+        let accent = self.c_accent();
+        let border_color = self.c_border();
         let section = |title: &str| -> Element<'_, Message> {
-            text(title.to_string())
-                .size(self.effective_font_size())
-                .style(text::primary)
-                .into()
+            container(
+                text(title.to_string())
+                    .size(self.effective_font_size())
+                    .color(accent),
+            )
+            .padding([3, 8])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.14, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.34, ..accent },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
         };
         let kb = |key: &str, desc: &str| -> Element<'_, Message> {
-            row![
+            let unbound = key == "(unbound)";
+            let key_widget: Element<'_, Message> = if unbound {
+                text(key.to_string())
+                    .size((self.effective_font_size() - 0.5).max(9.0))
+                    .font(iced::Font::MONOSPACE)
+                    .color(self.c_text_dim())
+                    .into()
+            } else {
                 container(
                     text(key.to_string())
-                        .size(self.effective_font_size())
+                        .size((self.effective_font_size() - 0.5).max(9.0))
                         .font(iced::Font::MONOSPACE)
+                        .color(Color::from_rgb8(184, 210, 255)),
                 )
-                .width(Length::Fixed(190.0)),
+                .padding([2, 6])
+                .style(move |_| container::Style {
+                    background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                    border: iced::Border {
+                        color: border_color,
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+            };
+            row![
+                container(key_widget).width(Length::Fixed(204.0)),
                 text(desc.to_string())
                     .size(self.effective_font_size())
                     .style(text::secondary),
             ]
             .spacing(8)
+            .align_y(iced::Alignment::Center)
             .into()
         };
         // Every row whose chord is configurable reads the live binding table.
@@ -31693,7 +32499,6 @@ impl Frost {
         };
 
         let body = column![
-            text("Keyboard Shortcuts").size(self.effective_font_size()),
             section("Tabs / Sessions"),
             bound("session:new", "New tab"),
             bound("session:close", "Close current tab"),
@@ -31860,50 +32665,118 @@ impl Frost {
         ]
         .spacing(6);
 
-        let panel_width = (self.win_size.width - 32.0).clamp(300.0, 560.0);
-        let panel_height = (self.win_size.height - 32.0).clamp(180.0, 620.0);
-        let inner = container(scrollable(body).height(Length::Shrink))
-            .width(Length::Fixed(panel_width))
-            .max_height(panel_height)
-            .padding(16)
-            .style(self.popup_style());
-        container(inner)
+        let header = row![
+            text("⌨").size(self.effective_font_size()).color(accent),
+            text("Keyboard Shortcuts").size(self.effective_font_size()),
+            Space::new().width(Length::Fill),
+            button(text("✕").size(self.effective_font_size()))
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
+                .on_press(Message::HelpClose),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let divider_top = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let divider_bottom = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let footer = self
+            .popup_text("Ctrl+Shift+P Command palette · Esc / Ctrl+Shift+/ close")
+            .color(self.c_text_dim());
+
+        let panel_width = (self.win_size.width - 32.0).clamp(320.0, 620.0);
+        let panel_height = (self.win_size.height - 32.0).clamp(200.0, 640.0);
+        let inner = container(
+            column![
+                header,
+                divider_top,
+                scrollable(body).height(Length::Shrink),
+                divider_bottom,
+                footer,
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fixed(panel_width))
+        .max_height(panel_height)
+        .padding(14)
+        .style(self.popup_style());
+        let dismiss = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
+        )
+        .on_press(Message::HelpClose);
+        let centered = container(inner)
             .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
+            .center_y(Length::Fill);
+        stack![Element::from(dismiss), Element::from(centered)].into()
     }
 
     /// Top-right diagnostics overlay (F12): live grid / session /
     /// scrollback / Kitty-image / process-memory stats for the active session.
     fn debug_panel(&self) -> Element<'_, Message> {
+        let accent = self.c_accent();
+        let border_color = self.c_border();
+        let dim = self.c_text_dim();
         let stat = |label: &str, value: String| -> Element<'_, Message> {
             row![
                 container(
                     text(label.to_string())
                         .size(self.effective_font_size())
-                        .style(text::primary)
+                        .color(dim)
                 )
-                .width(Length::Fixed(110.0)),
+                .width(Length::Fixed(108.0)),
                 text(value)
                     .size(self.effective_font_size())
-                    .font(iced::Font::MONOSPACE),
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::Word),
             ]
             .spacing(8)
             .into()
         };
 
-        let mut lines = column![text("Diagnostics").size(self.effective_font_size())].spacing(3);
         let wakes = self.organism_wake_counts.snapshot();
-        lines = lines
-            .push(stat("Motion", format!("{:?} / {:?}", self.organism_motion_control.resolution(), self.organism_motion_control.source())))
-            .push(stat("Organism wake", format!("live {} preview {} maintenance {}", wakes.live_animation, wakes.preview_animation, wakes.maintenance)))
-            .push(stat("Expiry wake", format!("preview {}/{}/{} retreat {} completion {} attention {}", wakes.preview_boundary, wakes.preview_greeting, wakes.preview_cooldown, wakes.retreat_expiry, wakes.completion_expiry, wakes.live_attention)))
-            .push(text("Delivered organism causes since launch; not frame or application-wide wake counts.").size(self.effective_font_size()));
-        lines = lines
-            .push(stat("Grid", format!("{}x{}", self.cols, self.rows)))
-            .push(stat("Sessions", format!("{}", self.sessions.len())))
-            .push(stat("Active", format!("#{}", self.active + 1)))
-            .push(stat(
+        let mut rows_data: Vec<(&'static str, String)> = vec![
+            (
+                "Motion",
+                format!(
+                    "{:?} / {:?}",
+                    self.organism_motion_control.resolution(),
+                    self.organism_motion_control.source()
+                ),
+            ),
+            (
+                "Organism wake",
+                format!(
+                    "live {} preview {} maintenance {}",
+                    wakes.live_animation, wakes.preview_animation, wakes.maintenance
+                ),
+            ),
+            (
+                "Expiry wake",
+                format!(
+                    "preview {}/{}/{} retreat {} completion {} attention {}",
+                    wakes.preview_boundary,
+                    wakes.preview_greeting,
+                    wakes.preview_cooldown,
+                    wakes.retreat_expiry,
+                    wakes.completion_expiry,
+                    wakes.live_attention
+                ),
+            ),
+            ("Grid", format!("{}x{}", self.cols, self.rows)),
+            ("Sessions", format!("{}", self.sessions.len())),
+            ("Active", format!("#{}", self.active + 1)),
+            (
                 "Split",
                 if self.is_split() {
                     format!(
@@ -31914,38 +32787,35 @@ impl Frost {
                 } else {
                     "Single".to_string()
                 },
-            ));
+            ),
+        ];
         if let Some(sess) = self.sessions.get(self.active) {
-            lines = lines
-                .push(stat(
-                    "Scrollback",
-                    format!(
-                        "{} / {}",
-                        sess.terminal.scrollback_len(),
-                        self.config.scrollback_lines
-                    ),
-                ))
-                .push(stat(
-                    "Scroll Off",
-                    format!("{}", sess.terminal.scroll_offset),
-                ))
-                .push(stat(
-                    "Kitty Imgs",
-                    format!("{}", sess.terminal.kitty_graphics.image_count()),
-                ))
-                .push(stat(
-                    "Kitty Mem",
-                    format!("{} MB", sess.terminal.kitty_graphics.image_memory_mb()),
-                ));
+            rows_data.push((
+                "Scrollback",
+                format!(
+                    "{} / {}",
+                    sess.terminal.scrollback_len(),
+                    self.config.scrollback_lines
+                ),
+            ));
+            rows_data.push(("Scroll Off", format!("{}", sess.terminal.scroll_offset)));
+            rows_data.push((
+                "Kitty Imgs",
+                format!("{}", sess.terminal.kitty_graphics.image_count()),
+            ));
+            rows_data.push((
+                "Kitty Mem",
+                format!("{} MB", sess.terminal.kitty_graphics.image_memory_mb()),
+            ));
         }
-        lines = lines.push(stat(
+        rows_data.push((
             "Memory",
             match read_rss_mb() {
                 Some(mb) => format!("{:.1} MB", mb),
                 None => "N/A".to_string(),
             },
         ));
-        lines = lines.push(stat("Links", format!("{}", self.links.len())));
+        rows_data.push(("Links", format!("{}", self.links.len())));
         // Ingest cost of the last PTY-output batch. bytes/µs is numerically equal
         // to MB/s, so the throughput needs no extra scaling.
         let ingest = if self.last_ingest_us > 0 {
@@ -31958,16 +32828,84 @@ impl Frost {
         } else {
             format!("{} B / <1 µs", self.last_ingest_bytes)
         };
-        lines = lines.push(stat("Ingest", ingest));
+        rows_data.push(("Ingest", ingest));
 
+        let plain_summary = rows_data
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let copied = self.debug_copied_gen.is_some();
+        let copy_btn = if copied {
+            button(
+                self.popup_text("Copied ✓")
+                    .color(Color::from_rgb8(132, 232, 168)),
+            )
+            .padding([2, 8])
+            .style(|_, _| button::Style {
+                background: Some(Color::from_rgba8(46, 160, 96, 0.22).into()),
+                text_color: Color::from_rgb8(132, 232, 168),
+                border: iced::Border {
+                    color: Color::from_rgba8(88, 210, 134, 0.55),
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            })
+            .on_press(Message::DebugCopy(plain_summary))
+        } else {
+            button(self.popup_text("Copy"))
+                .padding([2, 8])
+                .style(button::secondary)
+                .on_press(Message::DebugCopy(plain_summary))
+        };
+        let header = row![
+            text("●").size((self.effective_font_size() - 2.0).max(8.0)).color(accent),
+            text("Diagnostics").size(self.effective_font_size()),
+            Space::new().width(Length::Fill),
+            copy_btn,
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        let divider_top = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let divider_bottom = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+
+        let mut lines = column![header, divider_top].spacing(4);
+        for (idx, (label, value)) in rows_data.into_iter().enumerate() {
+            lines = lines.push(stat(label, value));
+            if idx == 2 {
+                lines = lines.push(
+                    text("Delivered organism causes since launch; not frame or application-wide wake counts.")
+                        .size((self.effective_font_size() - 1.0).max(9.0))
+                        .color(dim)
+                        .wrapping(text::Wrapping::Word),
+                );
+            }
+        }
+        lines = lines.push(divider_bottom).push(
+            self.popup_text("F12 / Esc close")
+                .color(dim),
+        );
+
+        let panel_width = (self.win_size.width - 32.0).clamp(240.0, 320.0);
         let inner = container(lines)
-            .width(Length::Fixed(240.0))
-            .padding(10)
+            .width(Length::Fixed(panel_width))
+            .padding(12)
             .style(self.popup_style());
         container(inner)
             .align_right(Length::Fill)
             .align_top(Length::Fill)
-            .padding(8)
+            .padding(10)
             .into()
     }
 

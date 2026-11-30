@@ -269,6 +269,41 @@ impl WorkflowPickerState {
         self.picker.select_prev();
     }
 
+    pub(crate) fn select_page(&mut self, delta: isize) {
+        if overlay_query_is_unsafe(self.query()) {
+            return;
+        }
+        let len = self.picker.filtered().len();
+        if len == 0 {
+            return;
+        }
+        let target = if delta >= 0 {
+            self.picker
+                .selected()
+                .saturating_add(delta as usize)
+                .min(len - 1)
+        } else {
+            self.picker.selected().saturating_sub(delta.unsigned_abs())
+        };
+        self.picker.select(target);
+    }
+
+    pub(crate) fn select_first(&mut self) {
+        if !overlay_query_is_unsafe(self.query()) && !self.picker.filtered().is_empty() {
+            self.picker.select(0);
+        }
+    }
+
+    pub(crate) fn select_last(&mut self) {
+        if overlay_query_is_unsafe(self.query()) {
+            return;
+        }
+        let len = self.picker.filtered().len();
+        if len > 0 {
+            self.picker.select(len - 1);
+        }
+    }
+
     /// 当前高亮的 workflow（按过滤结果中的位置）。
     pub(crate) fn selected_workflow(&self) -> Option<&Workflow> {
         if overlay_query_is_unsafe(self.query()) {
@@ -421,6 +456,25 @@ impl WorkflowArgsState {
     /// labels cannot drift from the renderer's rule.
     pub(crate) fn missing(&self) -> Vec<&str> {
         self.form.missing()
+    }
+
+    /// Live command preview: rendered output when valid, otherwise the command
+    /// template with currently set argument values substituted inline
+    /// (supporting `{name}`, `{ name }`, `{{name}}`, `{{ name }}`, and explicit
+    /// empty defaults).
+    pub(crate) fn live_command_preview(&self) -> String {
+        if let Ok(rendered) = self.form.render() {
+            return rendered;
+        }
+        let bindings: Vec<(&str, &str)> = self
+            .form
+            .args()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.form.is_set(*index))
+            .map(|(index, arg)| (arg.name.as_str(), self.form.value(index)))
+            .collect();
+        substitute_preview_placeholders(&self.form.workflow().command, &bindings)
     }
 
     pub(crate) fn set_value(&mut self, index: usize, value: String) {
@@ -1037,4 +1091,73 @@ mod tests {
         let overflow = bound_workflow_arg_label(&format!("host{}", "n".repeat(400)), "desc", true);
         assert!(overflow.len() <= MAX_WORKFLOW_FEEDBACK_BYTES);
     }
+
+    #[test]
+    fn live_command_preview_handles_trimmed_double_braces_and_explicit_empty_defaults() {
+        let mut wf = workflow("deploy", "", &[]);
+        wf.command = "deploy {{ service }} --env {env} --tag {tag}".to_string();
+        wf.args = vec![
+            crate::workflows::WorkflowArg {
+                name: "service".to_string(),
+                description: String::new(),
+                default: Some("api".to_string()),
+            },
+            crate::workflows::WorkflowArg {
+                name: "env".to_string(),
+                description: String::new(),
+                default: None,
+            },
+            crate::workflows::WorkflowArg {
+                name: "tag".to_string(),
+                description: String::new(),
+                default: Some(String::new()),
+            },
+        ];
+        let mut form = WorkflowArgsState::new(0, wf);
+        assert_eq!(
+            form.live_command_preview(),
+            "deploy api --env {env} --tag "
+        );
+        form.set_value(1, "prod".to_string());
+        assert_eq!(form.live_command_preview(), "deploy api --env prod --tag ");
+    }
+}
+
+fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = template[i + 2..].find("}}") {
+                    let end = i + 2 + rel_end;
+                    let name = template[i + 2..end].trim();
+                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                        out.push_str(value);
+                        i = end + 2;
+                        continue;
+                    }
+                    out.push_str(&template[i..end + 2]);
+                    i = end + 2;
+                    continue;
+                }
+            } else if let Some(rel_end) = template[i + 1..].find('}') {
+                let end = i + 1 + rel_end;
+                let name = template[i + 1..end].trim();
+                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                    out.push_str(value);
+                    i = end + 1;
+                    continue;
+                }
+                out.push_str(&template[i..=end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().expect("UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
