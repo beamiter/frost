@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 type DraftScope = (String, Option<String>, Option<String>);
 pub(crate) const REPLY_READER_ID: &str = "eva-reply-reader";
-const COMPOSER_ID: &str = "eva-composer";
-const CARD_SCROLL_ID: &str = "eva-card-scroll";
+pub(crate) const COMPOSER_ID: &str = "eva-composer";
+pub(crate) const CARD_SCROLL_ID: &str = "eva-card-scroll";
 
 fn draft_scope(context: &shared::ContextRef) -> DraftScope {
     (
@@ -1628,6 +1628,13 @@ impl Frost {
         self.eva.as_ref().is_some_and(|eva| eva.details_open)
     }
 
+    pub(crate) fn eva_palette_composer_revision(&self) -> Option<u64> {
+        self.eva
+            .as_ref()
+            .filter(|eva| eva.details_open && !self.config_panel_open)
+            .map(|eva| eva.context.as_ref().map_or(0, |context| context.revision))
+    }
+
     pub(crate) fn eva_trace_widget<'a>(
         &self,
         content: impl Into<Element<'a, Message>>,
@@ -2367,6 +2374,7 @@ impl Frost {
         }
         let enter_sends = self.config.ai_chat_send_on_enter;
         let preedit = self.native_enter_ownership.lock().ime_composing();
+        let palette_owns_keys = self.palette.is_open;
         card = card
             .push(self.eva_trace_widget(
                 text_editor(&eva.draft)
@@ -2380,7 +2388,7 @@ impl Frost {
                     .height(68.0)
                     .on_action(move |action| Message::Eva(Event::DraftAction(action, context_revision)))
                     .key_binding(move |key| {
-                        if preedit && matches!(
+                        if palette_owns_keys || preedit && matches!(
                             key.key,
                             iced::keyboard::Key::Named(
                                 iced::keyboard::key::Named::Enter | iced::keyboard::key::Named::Escape

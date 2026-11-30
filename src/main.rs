@@ -4742,6 +4742,7 @@ enum Message {
     ReferenceContextCopy(native_shell::ContextCopy),
     ReferenceContextCopyExpired(u64),
     PaletteClose(std::sync::Arc<()>),
+    PaletteComposerFocus(std::sync::Arc<()>, u64, bool),
     ReferenceWorkspaceToggle,
     ReferenceFocusTerminal,
     TranscriptPause(usize, u64),
@@ -7721,6 +7722,7 @@ struct Frost {
     /// the clipboard or the prompt — the scrollback itself is never mutated.
     search_replace: search_replace_panel::SearchReplacePanelState,
     palette: command_palette::PaletteState,
+    palette_composer_revision: Option<u64>,
     /// Whole-session exports can retain a bounded multi-megabyte snapshot and
     /// serialized buffer. Keep only one worker in flight across the window so
     /// a repeated shortcut cannot queue unbounded copies of terminal output.
@@ -8150,6 +8152,7 @@ impl Frost {
             search_dirty: false,
             search_replace: search_replace_panel::SearchReplacePanelState::new(),
             palette: command_palette::PaletteState::new(),
+            palette_composer_revision: None,
             block_export_in_flight: false,
             host_clipboard_read_owner: None,
             host_clipboard_read_generation: 0,
@@ -12940,17 +12943,12 @@ impl Frost {
     ) -> Option<Task<Message>> {
         match chrome_shortcut(key, mods)? {
             ChromeShortcut::CommandPalette => {
-                self.palette.toggle();
-                Some(if self.palette.is_open {
-                    self.organism
-                        .restore_retreat_after_app_action(retreat_before_key);
-                    self.palette.bind_greeting_target(
-                        self.sessions.get(self.active).map(|session| session.id),
-                    );
-                    iced::widget::operation::focus(PALETTE_INPUT_ID.clone())
-                } else {
-                    Task::none()
-                })
+                if self.palette.is_open {
+                    return Some(self.finish_command_palette(None));
+                }
+                self.organism
+                    .restore_retreat_after_app_action(retreat_before_key);
+                Some(self.open_command_palette())
             }
             ChromeShortcut::Help => {
                 self.help_open = !self.help_open;
@@ -16611,6 +16609,43 @@ impl Frost {
         Some(Task::none())
     }
 
+    fn open_command_palette(&mut self) -> Task<Message> {
+        self.palette.toggle();
+        self.palette.bind_greeting_target(
+            self.sessions.get(self.active).map(|session| session.id),
+        );
+        if let Some(revision) = self.eva_palette_composer_revision() {
+            // Sample the exact editor before focusing the query unfocuses it.
+            let epoch = self.palette.epoch();
+            iced::widget::operation::is_focused(iced::widget::Id::new(
+                eva_companion::COMPOSER_ID,
+            ))
+            .map(move |focused| Message::PaletteComposerFocus(epoch.clone(), revision, focused))
+        } else {
+            iced::widget::operation::focus(PALETTE_INPUT_ID.clone())
+        }
+    }
+
+    fn finish_command_palette(
+        &mut self,
+        action: Option<command_palette::PaletteAction>,
+    ) -> Task<Message> {
+        let greeting_target = self.palette.greeting_target();
+        self.palette.close();
+        let previous = self.palette_composer_revision.take();
+        let dispatch = action
+            .map(|action| self.execute_palette_action(action, greeting_target))
+            .unwrap_or_else(Task::none);
+        if previous.is_some() && previous == self.eva_palette_composer_revision() {
+            // Actions that deliberately focus another control run afterward.
+            return iced::widget::operation::focus(iced::widget::Id::new(
+                eva_companion::COMPOSER_ID,
+            ))
+            .chain(dispatch);
+        }
+        dispatch
+    }
+
     fn palette_snap_task(&self) -> Task<Message> {
         let len = self.palette.filtered().len();
         let y = match len {
@@ -16649,27 +16684,25 @@ impl Frost {
         if !self.palette.is_open {
             return None;
         }
+        if matches!(key, Key::Named(Named::Enter | Named::Escape))
+            && self.native_enter_ownership.lock().ime_composing()
+        {
+            return Some(Task::none());
+        }
         if mods.control() && mods.shift() {
             if let Key::Character(c) = key {
                 if c.eq_ignore_ascii_case("p") {
-                    self.palette.close();
-                    return Some(Task::none());
+                    return Some(self.finish_command_palette(None));
                 }
             }
         }
         match key {
             Key::Named(Named::Escape) => {
-                self.palette.close();
-                return Some(Task::none());
+                return Some(self.finish_command_palette(None));
             }
             Key::Named(Named::Enter) => {
                 let action = self.palette.selected_action();
-                let greeting_target = self.palette.greeting_target();
-                self.palette.close();
-                return Some(match action {
-                    Some(a) => self.execute_palette_action(a, greeting_target),
-                    None => Task::none(),
-                });
+                return Some(self.finish_command_palette(action));
             }
             Key::Named(Named::ArrowUp) => {
                 self.palette.select_prev();
@@ -18907,9 +18940,15 @@ impl Frost {
                 }
             }
             Message::Eva(eva_companion::Event::ReplyLatest) => {
-                return iced::widget::operation::snap_to(
-                    iced::widget::Id::new(eva_companion::REPLY_READER_ID),
-                    iced::widget::scrollable::RelativeOffset { x: 0.0, y: 1.0 },
+                // The card can clip the bottom of the nested reply reader.
+                // Expose that part of the card as well as scrolling the reply.
+                return Task::batch(
+                    [eva_companion::CARD_SCROLL_ID, eva_companion::REPLY_READER_ID].map(|id| {
+                        iced::widget::operation::snap_to(
+                            iced::widget::Id::new(id),
+                            iced::widget::scrollable::RelativeOffset { x: 0.0, y: 1.0 },
+                        )
+                    }),
                 );
             }
             Message::Eva(eva_companion::Event::ReplyCodeCopy(turn, index)) => {
@@ -18995,7 +19034,15 @@ impl Frost {
             }
             Message::PaletteClose(epoch) => {
                 if self.palette.accepts_epoch(&epoch) {
-                    self.palette.close();
+                    return self.finish_command_palette(None);
+                }
+            }
+            Message::PaletteComposerFocus(epoch, revision, focused) => {
+                if self.palette.accepts_epoch(&epoch) {
+                    self.palette_composer_revision = (focused
+                        && self.eva_palette_composer_revision() == Some(revision))
+                    .then_some(revision);
+                    return iced::widget::operation::focus(PALETTE_INPUT_ID.clone());
                 }
             }
             Message::ReferenceWorkspaceToggle => {
@@ -19018,13 +19065,10 @@ impl Frost {
             }
             Message::ReferencePalette => {
                 self.reference_tools_selection = None;
-                self.palette.toggle();
                 if self.palette.is_open {
-                    self.palette.bind_greeting_target(
-                        self.sessions.get(self.active).map(|session| session.id),
-                    );
-                    return iced::widget::operation::focus(PALETTE_INPUT_ID.clone());
+                    return self.finish_command_palette(None);
                 }
+                return self.open_command_palette();
             }
             Message::SidebarResize(side, action) => self.resize_sidebar(side, action),
             Message::ReferenceNavigationToggle => {
@@ -21504,7 +21548,26 @@ impl Frost {
                     }
                     return Task::none();
                 }
-                if !self.config_panel_open && self.reference_eva_full_width() {
+                // An open palette is above the full-width Eva card. Let
+                // the normal palette route own its keys before the terminal.
+                if !self.config_panel_open
+                    && !self.palette.is_open
+                    && self.reference_eva_full_width()
+                {
+                    if let keyboard::Event::KeyPressed {
+                        key,
+                        modifiers,
+                        repeat: false,
+                        ..
+                    } = &event
+                    {
+                        if chrome_shortcut(key, *modifiers) == Some(ChromeShortcut::CommandPalette)
+                            && resolve_keybinding_command(&self.keybindings, key, *modifiers)
+                                .is_none()
+                        {
+                            return self.update(Message::ReferencePalette);
+                        }
+                    }
                     if matches!(
                         &event,
                         keyboard::Event::KeyPressed {
@@ -23591,9 +23654,7 @@ impl Frost {
             }
             Message::PaletteExecute(epoch, i) => {
                 if let Some(action) = self.palette.action_at(&epoch, i) {
-                    let greeting_target = self.palette.greeting_target();
-                    self.palette.close();
-                    return self.execute_palette_action(action, greeting_target);
+                    return self.finish_command_palette(Some(action));
                 }
             }
             Message::ToggleConfigPanel => {
@@ -31153,6 +31214,9 @@ impl Frost {
         // Leaf terminal/editor widgets own their content font. A capturing
         // scope around the entire tree would resize the shell behind Vim.
         let body: Element<'_, Message> = body.into();
+        let palette_over_card = !self.config_panel_open
+            && self.palette.is_open
+            && self.reference_eva_full_width();
         let body: Element<'_, Message> = if self.config_panel_open {
             let overlay = if self.theme_editor.is_some() {
                 self.theme_editor_view()
@@ -31161,7 +31225,11 @@ impl Frost {
             };
             stack![body, overlay].into()
         } else if self.palette.is_open {
-            stack![body, self.command_palette()].into()
+            if palette_over_card {
+                body
+            } else {
+                stack![body, self.command_palette()].into()
+            }
         } else if self.search_replace.is_open {
             stack![body, self.search_replace_panel()].into()
         } else if self.search.is_open {
@@ -31225,6 +31293,12 @@ impl Frost {
         // Measured native workspace shell. Pane widgets and all of their
         // retained input/scroll state stay inside the central surface.
         let root: Element<'_, Message> = self.reference_workspace(body);
+        // The full-width work card covers the terminal and owns its input.
+        // Keep the palette above it while retaining the work card's editor state.
+        let root = crate::widget_identity_scope::transient_overlay(
+            root,
+            palette_over_card.then(|| self.command_palette()),
+        );
         let root: Element<'_, Message> = if self.agent_sessions.open {
             stack![root, self.agent_sessions_view()].into()
         } else {
@@ -31627,6 +31701,12 @@ impl Frost {
         let epoch = self.palette.epoch();
         let input_epoch = std::sync::Arc::clone(&epoch);
         let dismiss_epoch = std::sync::Arc::clone(&epoch);
+        let compact = self.win_size.width < 480.0;
+        let description_wrapping = if compact {
+            text::Wrapping::WordOrGlyph
+        } else {
+            text::Wrapping::None
+        };
         let accent = self.c_accent();
         let border_color = self.c_border();
         let query = text_input("Type to filter…", self.palette.query())
@@ -31659,7 +31739,7 @@ impl Frost {
                 let labels = column![
                     self.popup_text(item.name),
                     self.popup_text(item.description)
-                        .wrapping(text::Wrapping::None)
+                        .wrapping(description_wrapping)
                         .color(self.c_text_dim()),
                 ]
                 .spacing(1)
@@ -31713,17 +31793,24 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        let footer = row![
-            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
-                .size(self.effective_font_size())
-                .color(self.c_text_dim()),
-            Space::new().width(Length::Fill),
-            self.popup_text(count_text)
-                .size(self.effective_font_size())
-                .color(self.c_text_dim()),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
+        let hints = self
+            .popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
+            .size(self.effective_font_size())
+            .color(self.c_text_dim());
+        let count = self
+            .popup_text(count_text)
+            .size(self.effective_font_size())
+            .color(self.c_text_dim());
+        let footer: Element<'_, Message> = if compact {
+            column![hints.wrapping(text::Wrapping::Word), count]
+                .spacing(3)
+                .into()
+        } else {
+            row![hints, Space::new().width(Length::Fill), count]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into()
+        };
         let panel_width = (self.win_size.width - 32.0).clamp(300.0, 640.0);
         let panel_height = (self.win_size.height - 48.0).clamp(220.0, 520.0);
         let inner = container(
