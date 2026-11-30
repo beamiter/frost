@@ -24900,10 +24900,33 @@ impl Frost {
         let marked_count = self.tabs.iter().filter(|tab| tab.marked).count();
         let is_marked = self.tabs.get(i).is_some_and(|tab| tab.marked);
 
-        let mut menu = column![self
-            .popup_text(label)
-            .size(self.effective_font_size())
-            .color(self.c_text_dim())]
+        let border_color = self.c_border();
+        let make_divider = move || {
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                })
+        };
+        let danger_row_btn = |t: &str, msg: Message| -> Element<'_, Message> {
+            button(self.popup_text(t.to_string()).color(Color::from_rgb8(255, 134, 142)))
+                .on_press(msg)
+                .padding([4, 10])
+                .width(Length::Fill)
+                .style(self.ghost_btn_style())
+                .into()
+        };
+
+        let mut menu = column![
+            container(
+                self.popup_text(label)
+                    .size(self.effective_font_size())
+                    .color(self.c_text_dim()),
+            )
+            .padding([2, 6]),
+            make_divider(),
+        ]
         .spacing(2);
 
         // Renaming replaces the item list with an inline editor so the menu
@@ -24953,24 +24976,25 @@ impl Frost {
             if pinned { "Unpin Tab" } else { "Pin Tab" },
             Message::TabMenuAction(TabMenuAction::TogglePinned(id)),
         ));
-        menu = menu.push(row_btn(
+        menu = menu.push(make_divider());
+        menu = menu.push(danger_row_btn(
             "Close",
             Message::TabMenuAction(TabMenuAction::Close(id)),
         ));
         if !only_one {
-            menu = menu.push(row_btn(
+            menu = menu.push(danger_row_btn(
                 "Close Others",
                 Message::TabMenuAction(TabMenuAction::CloseOthers(id)),
             ));
         }
         if i < last_idx {
-            menu = menu.push(row_btn(
+            menu = menu.push(danger_row_btn(
                 "Close to Right",
                 Message::TabMenuAction(TabMenuAction::CloseToRight(id)),
             ));
         }
         if marked_count > 0 {
-            menu = menu.push(row_btn(
+            menu = menu.push(danger_row_btn(
                 &format!("Close Marked Tabs ({marked_count})"),
                 Message::TabMenuAction(TabMenuAction::CloseMarked),
             ));
@@ -27616,6 +27640,8 @@ impl Frost {
                 .sessions
                 .get(self.active)
                 .is_some_and(|sess| sess.terminal.is_bracketed_paste_enabled() == review.bracketed);
+        let accent = self.c_accent();
+        let border_color = self.c_border();
         let mut actions = row![button(text("Close · Esc").size(self.effective_font_size()))
             .on_press(Message::BlockReviewClose)
             .style(self.ghost_btn_style())]
@@ -27623,17 +27649,20 @@ impl Frost {
         let current_sources = self.block_review_sources_current(review);
         if review.comparison.is_some() {
             actions = actions.push(
-                button(text("Copy comparison").size(self.effective_font_size())).on_press_maybe(
-                    review
-                        .comparison
-                        .as_ref()
-                        .is_some_and(|state| state.ready)
-                        .then_some(Message::BlockComparisonCopy),
-                ),
+                button(text("Copy comparison").size(self.effective_font_size()))
+                    .style(button::secondary)
+                    .on_press_maybe(
+                        review
+                            .comparison
+                            .as_ref()
+                            .is_some_and(|state| state.ready)
+                            .then_some(Message::BlockComparisonCopy),
+                    ),
             );
         } else if review.ids.len() == 2 {
             actions = actions.push(
                 button(text("Compare output").size(self.effective_font_size()))
+                    .style(button::secondary)
                     .on_press_maybe(current_sources.then_some(Message::BlockReviewCompare)),
             );
         }
@@ -27648,24 +27677,33 @@ impl Frost {
             ),
         ] {
             actions = actions.push(
-                button(text(label).size(self.effective_font_size())).on_press_maybe(
-                    (current_sources && !self.block_export_in_flight)
-                        .then_some(Message::BlockReviewExport(format)),
-                ),
+                button(text(label).size(self.effective_font_size()))
+                    .style(self.ghost_btn_style())
+                    .on_press_maybe(
+                        (current_sources && !self.block_export_in_flight)
+                            .then_some(Message::BlockReviewExport(format)),
+                    ),
             );
         }
         if review.commands.is_some() || review.command_error.is_some() {
             actions = actions.push(
                 button(text("Copy commands").size(self.effective_font_size()))
+                    .style(button::secondary)
                     .on_press_maybe(valid_commands.then_some(Message::BlockReviewCopy)),
             );
             let blocker = self
                 .sessions
                 .get(self.active)
                 .and_then(|sess| block_prompt_replace_blocker(sess.terminal.agent_prompt_status()));
+            let can_insert = live && valid_insertion && blocker.is_none();
             let mut insert =
-                button(text("Insert into prompt · not run").size(self.effective_font_size()));
-            if live && valid_insertion && blocker.is_none() {
+                button(text("Insert into prompt · not run").size(self.effective_font_size()))
+                    .style(if can_insert {
+                        button::primary
+                    } else {
+                        button::secondary
+                    });
+            if can_insert {
                 insert = insert.on_press(Message::BlockReviewInsert);
             }
             actions = actions.push(insert);
@@ -27693,11 +27731,37 @@ impl Frost {
             "Read-only snapshot. Copy/export actions remain available from the block menu."
         };
         let panel_size = block_review_panel_size(self.win_size);
-        let title = text(&review.title).size(self.effective_font_size());
+        let title = row![
+            text("◫").size(self.effective_font_size()).color(accent),
+            text(&review.title).size(self.effective_font_size()),
+            Space::new().width(Length::Fill),
+            container(
+                text(format!(
+                    "{} block{}",
+                    review.ids.len(),
+                    if review.ids.len() == 1 { "" } else { "s" }
+                ))
+                .size((self.effective_font_size() - 1.0).max(9.0))
+                .color(Color::from_rgb8(184, 210, 255)),
+            )
+            .padding([2, 8])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.16, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.42, ..accent },
+                    width: 1.0,
+                    radius: 99.0.into(),
+                },
+                ..Default::default()
+            }),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let status = text(status)
             .size(self.effective_font_size())
+            .color(self.c_text_dim())
             .wrapping(text::Wrapping::Word);
-        let preview: Element<'_, Message> = if let Some(annotations) = &review.annotations {
+        let preview_content: Element<'_, Message> = if let Some(annotations) = &review.annotations {
             iced::widget::rich_text(block_review::styled_spans(&review.body, annotations, &self.theme))
                 .size(self.effective_font_size())
                 .font(iced::Font::MONOSPACE)
@@ -27712,29 +27776,49 @@ impl Frost {
                 .width(Length::Fill)
                 .into()
         };
+        let preview: Element<'_, Message> = container(preview_content)
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgb8(9, 14, 24).into()),
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            })
+            .into();
+        let divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
         // A short/narrow window cannot reserve a wrapped heading, status and
         // actions as well as a useful preview. Let the heading scroll in that
         // case; the action row still owns its measured height outside the
         // single reading scroll area, so no controls overlap or disappear.
         let reading: Element<'_, Message> = if block_review_scrolls_heading(panel_size) {
-            scrollable(column![title, status, preview].spacing(12))
+            scrollable(column![title, status, preview].spacing(10))
                 .height(Length::Fill)
                 .into()
         } else {
             column![title, status, scrollable(preview).height(Length::Fill)]
-                .spacing(12)
+                .spacing(10)
                 .height(Length::Fill)
                 .into()
         };
-        let panel = container(column![reading, actions.wrap()].spacing(12))
-            .padding(18)
+        let panel = container(column![reading, divider, actions.wrap()].spacing(10))
+            .padding(16)
             .width(Length::Fixed(panel_size.width))
             .height(Length::Fixed(panel_size.height))
             .style(self.popup_style());
         let backdrop = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::BlockReviewClose);
         stack![
@@ -27983,6 +28067,30 @@ impl Frost {
                 None
             };
 
+            let border_color = self.c_border();
+            let preview_box = container(
+                self.popup_text(preview)
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::Word)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([5, 8])
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgb8(9, 14, 24).into()),
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+            let menu_divider = container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                });
             body = body
                 .push(row_btn("Open block details", BlockMenuAction::Details))
                 .push(
@@ -27993,16 +28101,13 @@ impl Frost {
                     ]
                     .align_y(iced::Alignment::Center),
                 )
-                .push(
-                    self.popup_text(preview)
-                        .wrapping(text::Wrapping::Word)
-                        .width(Length::Fill),
-                )
+                .push(preview_box)
                 .push(
                     self.popup_text(block_mode::display_block_search_text(&meta))
                         .wrapping(text::Wrapping::Word)
                         .color(self.c_text_dim()),
-                );
+                )
+                .push(menu_divider);
             if let Some(retention) = retention {
                 body = body.push(self.popup_text(retention).style(text::warning));
             }
@@ -31904,8 +32009,37 @@ impl Frost {
                 .into(),
         );
 
+        let accent = self.c_accent();
+        let border_color = self.c_border();
+        let section_pill = |label: &'static str| -> Element<'_, Message> {
+            container(
+                text(label)
+                    .size((self.effective_font_size() - 0.5).max(9.0))
+                    .color(accent),
+            )
+            .padding([3, 8])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.14, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.34, ..accent },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        };
+        let make_divider = move || {
+            container(Space::new().height(1))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(border_color.into()),
+                    ..Default::default()
+                })
+        };
+
         // ── AI & Agent ────────────────────────────────────────────────────
-        let ai_header = text("AI & Agent").size(self.effective_font_size());
+        let ai_header = section_pill("AI & Agent");
         let ai_enable_row = responsive_control_row(
             compact,
             self.effective_font_size(),
@@ -31941,6 +32075,7 @@ impl Frost {
             self.effective_font_size(),
             "Model",
             text_input("claude-sonnet-4-6", &self.config.ai_model)
+                .style(self.popup_input_style())
                 .on_input(Message::SetAiModel)
                 .size(self.effective_font_size())
                 .into(),
@@ -31950,6 +32085,7 @@ impl Frost {
             self.effective_font_size(),
             "Base URL",
             text_input("https://api.anthropic.com", &self.config.ai_base_url)
+                .style(self.popup_input_style())
                 .on_input(Message::SetAiBaseUrl)
                 .size(self.effective_font_size())
                 .into(),
@@ -31971,6 +32107,7 @@ impl Frost {
             self.effective_font_size(),
             "Temperature",
             text_input("provider default (0.0-2.0)", &self.ai_temperature_draft)
+                .style(self.popup_input_style())
                 .on_input(Message::SetAiTemperature)
                 .size(self.effective_font_size())
                 .into(),
@@ -31983,6 +32120,7 @@ impl Frost {
                 "~/.config/frost/ai.key (chmod 600)",
                 self.config.ai_api_key_file.as_deref().unwrap_or(""),
             )
+            .style(self.popup_input_style())
             .on_input(Message::SetAiKeyFile)
             .size(self.effective_font_size())
             .into(),
@@ -31995,6 +32133,7 @@ impl Frost {
                 "paste key, Enter stores it as a 600 file",
                 &self.ai_key_draft,
             )
+            .style(self.popup_input_style())
             .secure(true)
             .on_input(Message::SetAiKeyDraft)
             .on_submit(Message::StoreAiKey)
@@ -32087,8 +32226,7 @@ impl Frost {
         // setting. Validation is live but advisory — editing and saving are
         // never blocked, and the Ctrl+Shift+S picker shows the same reason
         // for an entry it refuses to open.
-        let mut remote_hosts_section =
-            column![text("Remote hosts").size(self.effective_font_size())].spacing(8);
+        let mut remote_hosts_section = column![section_pill("Remote hosts")].spacing(8);
         if self.config.remote_hosts.is_empty() {
             remote_hosts_section = remote_hosts_section.push(
                 text("None configured. Ctrl+Shift+S opens the picker once a host is added.")
@@ -32128,6 +32266,7 @@ impl Frost {
 
             let name_target = target.clone();
             let name_input = text_input("display name", &host.name)
+                .style(self.popup_input_style())
                 .on_input(move |s| Message::RemoteHostName(name_target.clone(), s))
                 .size(self.effective_font_size());
             let host_placeholder = if host.docker {
@@ -32137,10 +32276,12 @@ impl Frost {
             };
             let host_target = target.clone();
             let host_input = text_input(host_placeholder, &host.host)
+                .style(self.popup_input_style())
                 .on_input(move |s| Message::RemoteHostHost(host_target.clone(), s))
                 .size(self.effective_font_size());
             let user_target = target.clone();
             let user_input = text_input("user (optional)", host.user.as_deref().unwrap_or(""))
+                .style(self.popup_input_style())
                 .on_input(move |s| Message::RemoteHostUser(user_target.clone(), s))
                 .size(self.effective_font_size());
             let docker_target = target.clone();
@@ -32232,7 +32373,13 @@ impl Frost {
         }
 
         let buttons = row![
-            button(text("Save").size(self.effective_font_size())).on_press(Message::ConfigSave),
+            button(text("Save").size(self.effective_font_size()))
+                .style(if self.config_dirty {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::ConfigSave),
             button(text("Reset").size(self.effective_font_size()))
                 .on_press(Message::ConfigReset)
                 .style(button::danger),
@@ -32244,17 +32391,66 @@ impl Frost {
 
         let buttons = buttons.wrap();
 
-        let footer = text(format!(
-            "{} · Ctrl+Shift+O toggles · Esc closes",
-            config_save_feedback(self.config_dirty, self.config_write_blocked)
-        ))
-        .size(self.effective_font_size())
-        .width(Length::Fill)
-        .wrapping(text::Wrapping::Word)
-        .style(text::secondary);
+        let save_status = config_save_feedback(self.config_dirty, self.config_write_blocked);
+        let footer = text(format!("{save_status} · Ctrl+Shift+O toggles · Esc closes"))
+            .size((self.effective_font_size() - 0.5).max(9.0))
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::Word)
+            .color(self.c_text_dim());
+
+        let mut panel_header = row![
+            text("⚙").size(self.effective_font_size()).color(accent),
+            text("Settings").size(self.effective_font_size()),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if self.config_dirty || self.config_write_blocked {
+            let badge_fg = if self.config_write_blocked {
+                Color::from_rgb8(255, 134, 142)
+            } else {
+                Color::from_rgb8(242, 197, 114)
+            };
+            let badge_bg = if self.config_write_blocked {
+                Color::from_rgba8(230, 82, 92, 0.16)
+            } else {
+                Color::from_rgba8(242, 197, 114, 0.14)
+            };
+            let badge_border = if self.config_write_blocked {
+                Color::from_rgba8(230, 82, 92, 0.45)
+            } else {
+                Color::from_rgba8(242, 197, 114, 0.42)
+            };
+            panel_header = panel_header.push(
+                container(
+                    text(save_status)
+                        .size((self.effective_font_size() - 1.5).max(9.0))
+                        .color(badge_fg),
+                )
+                .padding([2, 8])
+                .style(move |_| container::Style {
+                    background: Some(badge_bg.into()),
+                    border: iced::Border {
+                        color: badge_border,
+                        width: 1.0,
+                        radius: 99.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+        panel_header = panel_header
+            .push(Space::new().width(Length::Fill))
+            .push(
+                button(text("✕").size(self.effective_font_size()))
+                    .padding([2, 6])
+                    .style(self.ghost_btn_style())
+                    .on_press(Message::ToggleConfigPanel),
+            );
 
         let content = column![
-            text("Settings").size(self.effective_font_size()),
+            panel_header,
+            make_divider(),
+            section_pill("Appearance & Terminal"),
             theme_row,
             font_family_row,
             font_size,
@@ -32275,6 +32471,7 @@ impl Frost {
             organism_settings,
             block_mode_row,
             block_compact_row,
+            make_divider(),
             ai_header,
             ai_enable_row,
             ai_provider_row,
@@ -32291,11 +32488,13 @@ impl Frost {
             task_sidebar_row,
             preferred_agent_row,
             agent_turns_row,
+            make_divider(),
             widget_identity_scope::scope(self.remote_host_editor.identity(), remote_hosts_section),
+            make_divider(),
             buttons,
             footer,
         ]
-        .spacing(12)
+        .spacing(10)
         // Keep controls at readable size; tiny windows can pan horizontally as
         // well as scroll down instead of making the controls unreachable.
         .width(Length::Fixed(
@@ -32318,6 +32517,7 @@ impl Frost {
         container(inner)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
+            .style(self.modal_scrim_style())
             .into()
     }
 
@@ -32328,13 +32528,40 @@ impl Frost {
         let Some(ed) = &self.theme_editor else {
             return Space::new().into();
         };
+        let accent = self.c_accent();
+        let border_color = self.c_border();
         let labels = Theme::editable_color_labels();
+
+        let header = row![
+            text("◐").size(self.effective_font_size()).color(accent),
+            text("Theme Editor").size(self.effective_font_size()),
+            Space::new().width(Length::Fill),
+            button(text("✕").size(self.effective_font_size()))
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
+                .on_press(Message::ThemeEditClose),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let divider_top = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let divider_bottom = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
 
         let name_row = row![
             text("Name")
                 .size(self.effective_font_size())
                 .width(Length::Fixed(150.0)),
             text_input("theme name", &ed.name)
+                .style(self.popup_input_style())
                 .on_input(Message::ThemeEditName)
                 .size(self.effective_font_size()),
         ]
@@ -32354,9 +32581,9 @@ impl Frost {
                 .style(move |_| container::Style {
                     background: Some(swatch_color.into()),
                     border: iced::Border {
-                        color: iced::Color::from_rgb(0.5, 0.5, 0.5),
+                        color: border_color,
                         width: 1.0,
-                        radius: 3.0.into(),
+                        radius: 4.0.into(),
                     },
                     ..Default::default()
                 });
@@ -32366,9 +32593,11 @@ impl Frost {
                     .width(Length::Fixed(150.0)),
                 swatch,
                 text_input("#RRGGBB", &hex)
+                    .style(self.popup_input_style())
                     .on_input(move |s| Message::ThemeEditColor(i, s))
+                    .font(iced::Font::MONOSPACE)
                     .size(self.effective_font_size())
-                    .width(Length::Fixed(110.0)),
+                    .width(Length::Fixed(116.0)),
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center);
@@ -32376,19 +32605,25 @@ impl Frost {
         }
 
         let buttons = row![
-            button(text("Save").size(self.effective_font_size())).on_press(Message::ThemeEditSave),
+            button(text("Save").size(self.effective_font_size()))
+                .style(button::primary)
+                .on_press(Message::ThemeEditSave),
             button(text("Cancel").size(self.effective_font_size()))
                 .on_press(Message::ThemeEditClose)
                 .style(button::secondary),
+            Space::new().width(Length::Fill),
+            self.popup_text("Esc Cancel").color(self.c_text_dim()),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
 
         let mut content = column![
-            text("Theme Editor").size(self.effective_font_size()),
+            header,
+            divider_top,
             name_row,
             scrollable(list).height(Length::Fixed(300.0)),
         ]
-        .spacing(12);
+        .spacing(10);
         if let Some(err) = &ed.error {
             content = content.push(
                 text(crate::theme::bound_theme_editor_error(err))
@@ -32396,16 +32631,17 @@ impl Frost {
                     .style(text::danger),
             );
         }
-        content = content.push(buttons);
+        content = content.push(divider_bottom).push(buttons);
 
         let inner = container(content)
-            .width(Length::Fixed(420.0))
+            .width(Length::Fixed(430.0))
             .max_height(560.0)
             .padding(16)
             .style(self.popup_style());
         container(inner)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
+            .style(self.modal_scrim_style())
             .into()
     }
 
@@ -36357,22 +36593,37 @@ impl Frost {
         // answers this about exactly the string `accept()` would submit.
         let direct_run = proposal.run_allowed();
 
+        let accent = self.c_accent();
+        let border_color = self.c_border();
         let header = row![
             text(crate::command_correction::bound_correction_feedback(
                 candidate.display_title()
             ))
             .size(self.effective_font_size()),
             Space::new().width(Length::Fill),
-            text(crate::command_correction::bound_correction_feedback(
-                candidate.display_badge(session.exit_code)
-            ))
-            .size(self.effective_font_size())
-            .style(text::secondary),
+            container(
+                text(crate::command_correction::bound_correction_feedback(
+                    candidate.display_badge(session.exit_code)
+                ))
+                .size((self.effective_font_size() - 1.0).max(9.0))
+                .color(Color::from_rgb8(184, 210, 255)),
+            )
+            .padding([2, 8])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.16, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.42, ..accent },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
             button(text("✕").size(self.effective_font_size()))
-                .style(button::secondary)
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
                 .on_press(Message::CommandCorrectionDismiss(reference)),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(iced::Alignment::Center);
 
         // Both halves are pre-sanitised by the engine, which keeps no raw
@@ -36388,6 +36639,7 @@ impl Frost {
 
         let draft = text_input("corrected command", proposal.draft())
             .id(CORRECTION_INPUT_ID.clone())
+            .style(self.popup_input_style())
             .on_input(move |draft| Message::CommandCorrectionInput(reference, draft))
             .on_submit(Message::CommandCorrectionAccept(reference))
             .size(self.effective_font_size())
@@ -36411,10 +36663,20 @@ impl Frost {
             button(text("Dismiss").size(self.effective_font_size()))
                 .style(button::secondary)
                 .on_press(Message::CommandCorrectionDismiss(reference)),
+            Space::new().width(Length::Fill),
+            self.popup_text("Enter Accepts · Esc Dismiss")
+                .color(self.c_text_dim()),
         ]
-        .spacing(6);
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
 
-        let mut card = column![header, description].spacing(8);
+        let divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let mut card = column![header, divider, description].spacing(8);
         // The same destructive-risk label the Agent approval card carries, on
         // the live draft. `is_dangerous` never gates whether a candidate is
         // *offered* — it only gates the direct-run decision, which is already
@@ -36422,12 +36684,25 @@ impl Frost {
         // this card and used to arrive in exactly the chrome `git status` got.
         if let Some(reason) = proposal.risk() {
             card = card.push(
-                text(format!(
-                    "⚠ destructive: {}",
-                    crate::command_correction::bound_correction_feedback(reason)
-                ))
-                .size(self.effective_font_size())
-                .style(text::danger),
+                container(
+                    text(format!(
+                        "⚠ destructive: {}",
+                        crate::command_correction::bound_correction_feedback(reason)
+                    ))
+                    .size(self.effective_font_size())
+                    .color(Color::from_rgb8(255, 134, 142)),
+                )
+                .width(Length::Fill)
+                .padding([5, 8])
+                .style(|_| container::Style {
+                    background: Some(Color::from_rgba8(230, 82, 92, 0.14).into()),
+                    border: iced::Border {
+                        color: Color::from_rgba8(230, 82, 92, 0.42),
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
             );
         }
         card = card.push(draft).push(actions);
@@ -36796,50 +37071,68 @@ impl Frost {
         let chats = &self.ai_chats;
         let back_and_search = row![
             button(text("←").size(self.effective_font_size()))
-                .style(button::secondary)
+                .style(self.ghost_btn_style())
                 .on_press(Message::AiChatsShowChat),
             text_input("Search chats", &chats.search)
                 .id(AI_CHATS_SEARCH_ID.clone())
+                .style(self.popup_input_style())
                 .on_input(Message::AiChatsSearchInput)
                 .size(self.effective_font_size()),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        let mut list = column![].spacing(4);
-        for chat in chats
+        let matching: Vec<_> = chats
             .workspace
             .rows
             .iter()
             .filter(|chat| chat.matches(&chats.search))
-        {
-            let status = if chat.archived {
-                "Archived"
-            } else {
-                chat.runtime.label()
-            };
-            list = list.push(
-                button(
-                    column![
-                        text(crate::review_text::visible_bounded(&chat.title, 160))
-                            .size(self.effective_font_size()),
-                        text(format!(
-                            "{} · {}",
-                            status,
-                            crate::review_text::visible_bounded(&chat.preview, 180)
-                        ))
-                        .size(self.effective_font_size())
-                        .style(text::secondary),
-                    ]
-                    .spacing(3),
-                )
-                .on_press(Message::WorkspaceApi(chat.id.clone()))
-                .width(Length::Fill)
-                .style(button::text),
-            );
-        }
+            .collect();
 
-        column![back_and_search, scrollable(list).height(Length::Fill),]
+        let body: Element<'_, Message> = if matching.is_empty() {
+            let empty_msg = if chats.search.trim().is_empty() {
+                "No saved chats yet"
+            } else {
+                "No matching chats"
+            };
+            container(self.popup_text(empty_msg).color(self.c_text_dim()))
+                .width(Length::Fill)
+                .padding([24, 12])
+                .center_x(Length::Fill)
+                .into()
+        } else {
+            let mut list = column![].spacing(4);
+            for chat in matching {
+                let status = if chat.archived {
+                    "Archived"
+                } else {
+                    chat.runtime.label()
+                };
+                list = list.push(
+                    button(
+                        column![
+                            text(crate::review_text::visible_bounded(&chat.title, 160))
+                                .size(self.effective_font_size()),
+                            text(format!(
+                                "{} · {}",
+                                status,
+                                crate::review_text::visible_bounded(&chat.preview, 180)
+                            ))
+                            .size((self.effective_font_size() - 1.0).max(9.0))
+                            .color(self.c_text_dim()),
+                        ]
+                        .spacing(3),
+                    )
+                    .padding([6, 8])
+                    .on_press(Message::WorkspaceApi(chat.id.clone()))
+                    .width(Length::Fill)
+                    .style(self.overlay_row_button_style(false)),
+                );
+            }
+            scrollable(list).height(Length::Fill).into()
+        };
+
+        column![back_and_search, body]
             .spacing(8)
             .into()
     }
@@ -36854,21 +37147,37 @@ impl Frost {
         // describes work for one pane's prompt and inserts into it.
         let session = self.ai_suggestion_bound_session()?;
         let generation = session.generation();
+        let accent = self.c_accent();
+        let border_color = self.c_border();
 
         let header = row![
+            text("✦").size(self.effective_font_size()).color(accent),
             text("AI command suggestion").size(self.effective_font_size()),
             Space::new().width(Length::Fill),
-            text(format!(
-                "{} · review only",
-                crate::review_text::bound_provider_label(&session.provider)
-            ))
-            .size(self.effective_font_size())
-            .style(text::secondary),
+            container(
+                text(format!(
+                    "{} · review only",
+                    crate::review_text::bound_provider_label(&session.provider)
+                ))
+                .size((self.effective_font_size() - 1.0).max(9.0))
+                .color(Color::from_rgb8(184, 210, 255)),
+            )
+            .padding([2, 8])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.16, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.42, ..accent },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
             button(text("✕").size(self.effective_font_size()))
-                .style(button::secondary)
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
                 .on_press(Message::AiSuggestionDismiss(generation)),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(iced::Alignment::Center);
 
         let request = text(format!(
@@ -36882,22 +37191,42 @@ impl Frost {
         .wrapping(text::Wrapping::Word)
         .style(text::secondary);
 
-        let mut card = column![header, request].spacing(8);
+        let header_divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let mut card = column![header, header_divider, request].spacing(8);
         if let Some(context) = session.block_context.as_ref() {
             card = card.push(
-                text(format!(
-                    "Selected block context · exit {}{} · {}",
-                    context.exit_code,
-                    if context.truncated {
-                        " · output truncated"
-                    } else {
-                        ""
+                container(
+                    text(format!(
+                        "Selected block context · exit {}{} · {}",
+                        context.exit_code,
+                        if context.truncated {
+                            " · output truncated"
+                        } else {
+                            ""
+                        },
+                        command_correction::compact_one_line(&context.cmd, 72)
+                    ))
+                    .size((self.effective_font_size() - 0.5).max(9.0))
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::Word)
+                    .color(self.c_text_dim()),
+                )
+                .width(Length::Fill)
+                .padding([5, 8])
+                .style(move |_| container::Style {
+                    background: Some(Color::from_rgb8(9, 14, 24).into()),
+                    border: iced::Border {
+                        color: border_color,
+                        width: 1.0,
+                        radius: 6.0.into(),
                     },
-                    command_correction::compact_one_line(&context.cmd, 72)
-                ))
-                .size(self.effective_font_size())
-                .wrapping(text::Wrapping::Word)
-                .style(text::secondary),
+                    ..Default::default()
+                }),
             );
         }
         card = card.push(
@@ -36920,6 +37249,7 @@ impl Frost {
                 card = card.push(
                     text_input("generated command", &session.draft)
                         .id(AI_SUGGESTION_INPUT_ID.clone())
+                        .style(self.popup_input_style())
                         .on_input(move |draft| Message::AiSuggestionInput(generation, draft))
                         .on_submit(Message::AiSuggestionInsert(generation))
                         .size(self.effective_font_size())
@@ -36963,16 +37293,22 @@ impl Frost {
             );
         }
         // The sources' invariant, shown verbatim on the card.
-        card = card.push(
+        let footer_divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        card = card.push(footer_divider).push(
             text("Enter uses the labelled action · generated commands never run automatically")
-                .size(self.effective_font_size())
+                .size((self.effective_font_size() - 0.5).max(9.0))
                 .wrapping(text::Wrapping::Word)
-                .style(text::secondary),
+                .color(self.c_text_dim()),
         );
 
         let inner = container(card)
             .width(Length::Fixed(560.0))
-            .padding(12)
+            .padding(14)
             .style(self.popup_style());
         Some(
             container(inner)
@@ -36989,33 +37325,72 @@ impl Frost {
     /// action.
     fn ai_ask_overlay(&self) -> Element<'_, Message> {
         let query = self.ai_ask.as_deref().unwrap_or("");
+        let accent = self.c_accent();
+        let border_color = self.c_border();
+        let header = row![
+            container(
+                text("?")
+                    .size(self.effective_font_size())
+                    .color(Color::from_rgb8(184, 210, 255)),
+            )
+            .padding([1, 7])
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.18, ..accent }.into()),
+                border: iced::Border {
+                    color: Color { a: 0.45, ..accent },
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+            text("Ask AI to draft a command").size(self.effective_font_size()),
+            Space::new().width(Length::Fill),
+            button(text("✕").size(self.effective_font_size()))
+                .padding([2, 6])
+                .style(self.ghost_btn_style())
+                .on_press(Message::AiAskClose),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let input: Element<'_, Message> = text_input(
             "Describe the command you need… (e.g. find files modified today)",
             query,
         )
         .id(AI_ASK_INPUT_ID.clone())
+        .style(self.popup_input_style())
         .on_input(Message::AiAskInput)
         .on_submit(Message::AiAskSubmit)
         .size(self.effective_font_size())
         .into();
+        let divider = container(Space::new().height(1))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(border_color.into()),
+                ..Default::default()
+            });
+        let footer = self
+            .popup_text("Enter Draft command · Esc Cancel")
+            .color(self.c_text_dim());
         let body = column![
-            row![text("?").size(self.effective_font_size()), input]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
+            header,
+            input,
             text("AI drafts one shell command for your review. It is typed at the prompt only after you approve it and never runs automatically.")
-                .size(self.effective_font_size())
+                .size((self.effective_font_size() - 0.5).max(9.0))
                 .wrapping(text::Wrapping::Word)
-                .style(text::secondary),
+                .color(self.c_text_dim()),
+            divider,
+            footer,
         ]
         .spacing(8);
         let panel = container(body)
             .width(Length::Fixed(560.0))
-            .padding(12)
+            .padding(14)
             .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .style(self.modal_scrim_style()),
         )
         .on_press(Message::AiAskClose);
         let centered = container(panel)
