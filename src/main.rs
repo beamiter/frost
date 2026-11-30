@@ -36,6 +36,11 @@ mod config_retry;
 mod debug;
 mod delimited_reference;
 mod eva_companion;
+mod eva_native_trace;
+mod eva_task_attention;
+mod eva_trace_widget;
+#[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+mod workspace_wake;
 #[cfg(all(test, unix))]
 mod eva_handoff_tests;
 mod file_preview;
@@ -7753,6 +7758,8 @@ struct Frost {
     task_manager: agent_task::TaskManager,
     /// Owner of native Codex provider sessions and their bounded views.
     agent_runtime: agent_task::AgentRuntimeManager,
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    workspace_wake: Option<workspace_wake::WorkspaceWake>,
     /// iced-side state for the Tasks dashboard overlay.
     task_panel: agent_task_ui::TaskPanel,
     keybindings: keybindings::KeyBindings,
@@ -8088,6 +8095,11 @@ impl Frost {
         let eva = (config.eva_companion_enabled
             || jterm_core::companion_host::shared_mode_requested())
         .then(eva_companion::Eva::new);
+        let agent_runtime = agent_task::AgentRuntimeManager::hosted(
+            agent_sessions::workspace_task_namespace(),
+        );
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        let workspace_wake = workspace_wake::WorkspaceWake::attach(&agent_runtime);
         let mut app = Frost {
             owner_window: None,
             observers: std::collections::HashMap::new(),
@@ -8154,9 +8166,9 @@ impl Frost {
             ai_suggestion: None,
             ai_suggestion_generation: 0,
             task_manager: agent_task::TaskManager::new(),
-            agent_runtime: agent_task::AgentRuntimeManager::hosted(
-                agent_sessions::workspace_task_namespace(),
-            ),
+            agent_runtime,
+            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            workspace_wake,
             task_panel: agent_task_ui::TaskPanel::new(),
             keybindings: keybindings_load.bindings,
             config_panel_open: false,
@@ -16763,6 +16775,7 @@ impl Frost {
             PaletteAction::BlockCompareSelected
                 | PaletteAction::BlockExportSelectedMarkdown
                 | PaletteAction::BlockExportSelectedJson
+                | PaletteAction::EvaExplainSelection
         ) && greeting_target.is_none_or(|target| {
             self.sessions
                 .get(self.active)
@@ -16776,6 +16789,10 @@ impl Frost {
         }
         self.palette.record_use(action);
         match action {
+            PaletteAction::EvaAsk
+            | PaletteAction::EvaExplainSelection
+            | PaletteAction::EvaNeedsYou
+            | PaletteAction::EvaPauseCloud => self.eva_palette_action(action),
             PaletteAction::RemoteDesktop => self
                 .dispatch_command(keybindings::Command::RemoteDesktop)
                 .unwrap_or_else(Task::none),
@@ -18866,6 +18883,40 @@ impl Frost {
             | Message::CloseObserver(..)
             | Message::InitialWindowScale(..) => {}
             Message::WindowRescaled(scale) => self.set_native_window_scale(scale),
+            Message::Eva(eva_companion::Event::AttentionOpenTask(item, revision)) => {
+                if self.eva_attention_open_current(&item, revision) {
+                    self.close_eva_work_card();
+                    return self.update(Message::WorkspaceTask(item.task_id));
+                }
+            }
+            Message::Eva(eva_companion::Event::ToggleDetails) => {
+                let was_open = self.eva_work_card_open();
+                self.eva_event(eva_companion::Event::ToggleDetails);
+                if was_open {
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "frost-terminal-input-owner",
+                    ));
+                }
+            }
+            Message::Eva(eva_companion::Event::CloseCard) => {
+                if !self.native_enter_ownership.lock().ime_composing() {
+                    self.close_eva_work_card();
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "frost-terminal-input-owner",
+                    ));
+                }
+            }
+            Message::Eva(eva_companion::Event::ReplyLatest) => {
+                return iced::widget::operation::snap_to(
+                    iced::widget::Id::new(eva_companion::REPLY_READER_ID),
+                    iced::widget::scrollable::RelativeOffset { x: 0.0, y: 1.0 },
+                );
+            }
+            Message::Eva(eva_companion::Event::ReplyCodeCopy(turn, index)) => {
+                if let Some(code) = self.eva_reply_code(&turn, index) {
+                    return iced::clipboard::write(code);
+                }
+            }
             Message::Eva(event) => self.eva_event(event),
             Message::ReferenceToolsToggle => {
                 self.native_enter_ownership.lock().claim_held();
@@ -19011,6 +19062,12 @@ impl Frost {
                 self.file_preview.notebook.poll();
             }
             Message::ReferenceInspectorToggle => {
+                if self.eva_work_card_open() {
+                    self.close_eva_work_card();
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "frost-terminal-input-owner",
+                    ));
+                }
                 self.file_preview.close();
                 self.finish_sidebar_resize();
                 self.trace_reference_inspector("toggle-before");
@@ -21444,6 +21501,26 @@ impl Frost {
                         return iced::widget::operation::focus(iced::widget::Id::new(
                             "frost-terminal-input-owner",
                         ));
+                    }
+                    return Task::none();
+                }
+                if !self.config_panel_open && self.reference_eva_full_width() {
+                    if matches!(
+                        &event,
+                        keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                            repeat: false,
+                            ..
+                        }
+                    ) && !self.native_enter_ownership.lock().ime_composing()
+                    {
+                        self.close_eva_work_card();
+                        return iced::widget::operation::focus(iced::widget::Id::new(
+                            "frost-terminal-input-owner",
+                        ));
+                    }
+                    if let keyboard::Event::KeyReleased { physical_key, .. } = &event {
+                        self.keyboard_reports.discard(*physical_key);
                     }
                     return Task::none();
                 }
@@ -34531,7 +34608,15 @@ impl Frost {
                                 .as_mut()
                                 .and_then(|composer| composer.eva_operation.take())
                             {
-                                self.eva_handoff_created(&op, &task_id.to_string());
+                                #[cfg(feature = "eva-handoff-recovery")]
+                                if let Some(binding) = self.eva_handoff_binding(&op) {
+                                    if let Err(error) =
+                                        self.task_manager.bind_eva_handoff(task_id, binding)
+                                    {
+                                        log::warn!("Eva task recovery could not record the origin: {error}");
+                                    }
+                                }
+                                self.eva_handoff_created(&op, task_id);
                             }
                             self.task_panel.composer = None;
                             self.task_panel.composer_open = false;
@@ -34603,6 +34688,10 @@ impl Frost {
     /// Report all runtime data that can change the view, including replies
     /// to requests made while the task panel was visible in an earlier tick.
     fn poll_agent_runtime(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if self.workspace_wake.as_ref().is_some_and(workspace_wake::WorkspaceWake::take_catalog_hint) {
+            self.agent_runtime.invalidate_hosted_catalog();
+        }
         let selected = if self.ai_chats.is_open {
             None
         } else {
@@ -34617,6 +34706,10 @@ impl Frost {
             &mut self.task_manager,
             agent_task_ui::prompt_policy(&self.config),
         );
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if let Some(wake) = &self.workspace_wake {
+            wake.finish_poll(self.agent_runtime.hosted_catalog_refresh_pending());
+        }
         let outcomes = self.agent_runtime.take_prompt_outcomes();
         let mut changed = report.made_progress()
             || report.events_applied != 0
@@ -37968,6 +38061,10 @@ impl Frost {
             || self.task_panel.pending_creation.is_some()
             || self.task_panel.diff.state().loading
             || tasks_open;
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if let Some(wake) = &self.workspace_wake {
+            subs.push(wake.subscription());
+        }
         if task_polling {
             // Approval and review waits poll slowly; the user's own deny,
             // reply, finish or cancel requests a short fast burst.

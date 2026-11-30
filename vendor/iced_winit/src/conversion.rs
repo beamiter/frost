@@ -401,7 +401,9 @@ pub fn window_event(
                 content,
                 size.map(|(start, end)| start..end),
             ),
-            Ime::Commit(content) => input_method::Event::Commit(content),
+            Ime::Commit(content) | Ime::CommitFromConsumedKey(content) => {
+                input_method::Event::Commit(content)
+            }
             Ime::Disabled => input_method::Event::Closed,
         })),
         WindowEvent::Focused(focused) => Some(Event::Window(if focused {

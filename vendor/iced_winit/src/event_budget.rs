@@ -61,7 +61,9 @@ pub(crate) fn window_event_bytes(event: &mut winit::event::WindowEvent) -> usize
         keyboard::Key,
     };
     let dynamic = match event {
-        WindowEvent::Ime(Ime::Preedit(s, _) | Ime::Commit(s)) => s.capacity(),
+        WindowEvent::Ime(Ime::Preedit(s, _) | Ime::Commit(s) | Ime::CommitFromConsumedKey(s)) => {
+            s.capacity()
+        }
         WindowEvent::ActivationTokenDone { token, .. } => activation_token_bytes(token),
         WindowEvent::DroppedFile(path) | WindowEvent::HoveredFile(path) => path.capacity(),
         WindowEvent::KeyboardInput { event, .. } => {

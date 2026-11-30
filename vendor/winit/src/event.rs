@@ -830,6 +830,12 @@ pub enum Ime {
     /// Right before this event winit will send empty [`Self::Preedit`] event.
     Commit(String),
 
+    /// Text committed by X11's XIM lookup, which consumes its originating key event.
+    ///
+    /// The same native event cannot also produce [`WindowEvent::KeyboardInput`].
+    /// Other backends use [`Self::Commit`], where that ordering is not known.
+    CommitFromConsumedKey(String),
+
     /// Notifies when the IME was disabled.
     ///
     /// After receiving this event you won't get any more [`Preedit`][Self::Preedit] or

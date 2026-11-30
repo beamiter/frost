@@ -39,6 +39,10 @@ fn bound_palette_query(query: impl Into<String>) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     GreetCompanion,
+    EvaAsk,
+    EvaExplainSelection,
+    EvaNeedsYou,
+    EvaPauseCloud,
     RemoteDesktop,
     NewTab,
     CloseTab,
@@ -731,6 +735,34 @@ impl PaletteState {
                 shortcut: "",
                 action: PaletteAction::GreetCompanion,
             },
+            PaletteItem {
+                name: "Ask Eva",
+                description: "Open the Eva work card",
+                binding: None,
+                shortcut: "",
+                action: PaletteAction::EvaAsk,
+            },
+            PaletteItem {
+                name: "Explain selection",
+                description: "Review the current terminal selection for one Eva message",
+                binding: None,
+                shortcut: "",
+                action: PaletteAction::EvaExplainSelection,
+            },
+            PaletteItem {
+                name: "Show needs you",
+                description: "Review tasks waiting for your input in Eva",
+                binding: None,
+                shortcut: "",
+                action: PaletteAction::EvaNeedsYou,
+            },
+            PaletteItem {
+                name: "Pause cloud",
+                description: "Switch Eva to local companion mode",
+                binding: None,
+                shortcut: "",
+                action: PaletteAction::EvaPauseCloud,
+            },
         ];
         let row_identities = all.iter().map(|_| std::sync::Arc::new(())).collect();
         let haystacks = all
@@ -1031,6 +1063,21 @@ mod tests {
                 .len(),
             indices.len()
         );
+    }
+
+    #[test]
+    fn eva_actions_are_searchable() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        for (name, action) in [
+            ("Ask Eva", PaletteAction::EvaAsk),
+            ("Explain selection", PaletteAction::EvaExplainSelection),
+            ("Show needs you", PaletteAction::EvaNeedsYou),
+            ("Pause cloud", PaletteAction::EvaPauseCloud),
+        ] {
+            palette.set_query(name);
+            assert!(palette.filtered().iter().any(|(_, row)| row.name == name && row.action == action));
+        }
     }
 
     #[test]

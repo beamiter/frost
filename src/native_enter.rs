@@ -199,6 +199,13 @@ impl ImeReturn {
                 self.composing = false;
                 self.confirmation_pending = true;
             }
+            Ime::CommitFromConsumedKey(_) => {
+                // Winit's X11 lookup never also delivers its originating
+                // event as keyboard input. Any separately held Return still
+                // belongs to EnterState until its real release.
+                self.composing = false;
+                self.confirmation_pending = false;
+            }
             // A backend can disable IME after committing but before delivering
             // the confirming key. Keep that Return owned until release.
             Ime::Disabled => self.composing = false,
@@ -324,6 +331,26 @@ mod tests {
         assert!(ime.key(true, true));
         ime.key(false, true);
         assert!(!ime.key(true, true));
+    }
+
+    #[test]
+    fn x11_consumed_commit_allows_fresh_return_without_unowning_a_held_key() {
+        use iced_winit::winit::event::Ime;
+        let mut ime = ImeReturn::default();
+        ime.observe(&Ime::Preedit("你好".into(), Some((0, 6))));
+        assert!(ime.key(true, true));
+        ime.observe(&Ime::CommitFromConsumedKey("你好".into()));
+        assert!(!ime.key(true, true)); // Space consumed by XIM, then a new Return.
+
+        let mut state = WindowEnterState::default();
+        state.ime.observe(&Ime::Preedit("你好".into(), Some((0, 6))));
+        assert!(!state.native.transition(MAIN, true, false, true));
+        assert!(state.ime.key(true, true));
+        state.native.claim_pressed();
+        state.ime.observe(&Ime::CommitFromConsumedKey("你好".into()));
+        assert!(state.native.transition(MAIN, true, false, true));
+        state.native.transition(MAIN, false, false, true);
+        assert!(!state.native.transition(MAIN, true, false, true));
     }
     const MAIN: PhysicalKey = PhysicalKey::Code(KeyCode::Enter);
     const PAD: PhysicalKey = PhysicalKey::Code(KeyCode::NumpadEnter);

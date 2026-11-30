@@ -413,6 +413,9 @@ impl Frost {
     }
 
     pub(crate) fn reference_layout(&self) -> shell::Layout {
+        if let Some(docked) = self.reference_eva_dock() {
+            return docked;
+        }
         shell::Layout::with_panels(
             self.win_size.width,
             self.win_size.height,
@@ -422,6 +425,37 @@ impl Frost {
             self.reference_inspector_open,
         )
         .with_chrome_font_size(self.chrome_font_size())
+    }
+
+    fn reference_eva_dock(&self) -> Option<shell::Layout> {
+        if !self.eva_work_card_open() || self.is_split() {
+            return None;
+        }
+        let inspector_width = self
+            .config
+            .inspector_width
+            .filter(|width| width.is_finite())
+            .unwrap_or(360.0)
+            .clamp(320.0, 420.0);
+        let layout = shell::Layout::with_panels(
+            self.win_size.width,
+            self.win_size.height,
+            self.config.sidebar_width,
+            Some(inspector_width),
+            self.sidebar_open,
+            true,
+        )
+        .with_chrome_font_size(self.chrome_font_size());
+        let inspector = layout.inspector?;
+        let raw = layout.native_budget(0.0, 0.0, None).raw;
+        let (columns, _) = self
+            .metrics
+            .grid_size((raw.width - terminal_view::SCROLLBAR_WIDTH).max(0.0), raw.height);
+        (inspector.width >= 320.0 && columns >= 80).then_some(layout)
+    }
+
+    pub(crate) fn reference_eva_full_width(&self) -> bool {
+        self.eva_work_card_open() && self.reference_eva_dock().is_none()
     }
 
     fn reference_navigation_width(&self) -> f32 {
@@ -763,6 +797,7 @@ impl Frost {
         let mode_width = shell::MODE_CONTROL_MIN_WIDTH * (self.chrome_font_size() / 14.0).max(1.0);
         let right_minimum = (if compact { 32.0 } else { mode_width * 2.0 })
             + 32.0
+            + if self.eva.is_some() { 48.0 } else { 0.0 }
             + if self.win_size.width >= 500.0 {
                 28.0 + 4.0 * shell::METADATA_GAP
             } else {
@@ -834,6 +869,17 @@ impl Frost {
         if self.win_size.width >= 500.0 {
             right =
                 right.push(self.vector_button(Icon::Settings, Message::ToggleConfigPanel, false));
+        }
+        if self.eva.is_some() {
+            right = right.push(self.eva_trace_widget(
+                button(self.chrome_label("Eva", 11.0, false, false))
+                    .on_press(Message::Eva(crate::eva_companion::Event::ToggleDetails))
+                    .height(crate::glass_layout::chrome_control_height(self.chrome_font_size()))
+                    .padding([4, 8])
+                    .style(control(self.eva_work_card_open(), false)),
+                crate::eva_native_trace::Metric::Click,
+                u64::from(self.eva_work_card_open()),
+            ));
         }
         let inspector_visible = self.reference_inspector_visible();
         right = right.push(tooltip(
@@ -2364,6 +2410,23 @@ impl Frost {
             .into()
     }
 
+    fn reference_eva_work_card(&self) -> Element<'_, Message> {
+        container(opaque(
+            scrollable(self.eva_card())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|theme| {
+            let mut style = panel(theme, color::INSPECTOR, color::DARK_BORDER, shell::CARD_RADIUS);
+            let [r, g, b] = color::INSPECTOR;
+            style.background = Some(Color::from_rgb8(r, g, b).into());
+            style
+        })
+        .into()
+    }
+
     pub(crate) fn reference_input_metrics(
         &self,
     ) -> Option<crate::native_input_surface::DockMetrics> {
@@ -2770,6 +2833,7 @@ impl Frost {
     ) -> Element<'a, Message> {
         use crate::glass_shell_tokens as glass;
         let layout = self.reference_layout();
+        let eva_full = self.reference_eva_full_width();
         let recovery_height = self.startup_recovery.banner_height(self.chrome_font_size());
         let budget = self.reference_native_budget();
         let main_bottom = (self.win_size.height - layout.center.bottom()).max(0.0);
@@ -2915,7 +2979,14 @@ impl Frost {
             body = body.push(
                 column![
                     Space::new().height(glass::MAIN_TOP - glass::TOPBAR_HEIGHT),
-                    self.font_zoom_region(font_zoom::Group::Chrome, self.reference_inspector()),
+                    self.font_zoom_region(
+                        font_zoom::Group::Chrome,
+                        if self.eva_work_card_open() && !eva_full {
+                            self.reference_eva_work_card()
+                        } else {
+                            self.reference_inspector()
+                        },
+                    ),
                     Space::new().height(main_bottom)
                 ]
                 .width(inspector.width)
@@ -2993,6 +3064,28 @@ impl Frost {
         };
         // Constant base index preserves the native terminal/model through toggles.
         let workspace = crate::native_popup_surface::layers(workspace, dismiss, inspector);
+        let eva_overlay: Element<'_, Message> = if eva_full {
+            self.font_zoom_region(font_zoom::Group::Chrome, self.reference_eva_work_card())
+        } else {
+            Space::new().into()
+        };
+        let eva_rect = iced::Rectangle {
+            x: layout.center.x,
+            y: layout.center.y + recovery_height,
+            width: (self.win_size.width - layout.center.x - glass::OUTER_RIGHT).max(0.0),
+            height: (layout.center.height - recovery_height).max(0.0),
+        };
+        let workspace = crate::workspace_navigation_surface::surface(
+            workspace,
+            Space::new().into(),
+            eva_overlay,
+            crate::workspace_navigation_surface::Placement {
+                panel: eva_rect,
+                backdrop: eva_rect,
+                visible: eva_full,
+                drawer: eva_full,
+            },
+        );
         let drawer = self.reference_navigation_drawer_visible();
         let navigation_width = self.reference_navigation_width();
         let mut navigation = stack![container(self.reference_navigation())

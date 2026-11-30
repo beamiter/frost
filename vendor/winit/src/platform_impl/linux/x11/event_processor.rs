@@ -1066,8 +1066,12 @@ impl EventProcessor {
                 };
                 callback(&self.target, event);
 
-                let event =
-                    Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(written)) };
+                // This native event took the XIM branch instead of KeyboardInput.
+                // Preserve that distinction so a later fresh Enter is not claimed.
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Ime(Ime::CommitFromConsumedKey(written)),
+                };
 
                 self.is_composing = false;
                 callback(&self.target, event);
