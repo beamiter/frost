@@ -2229,14 +2229,50 @@ fn certified_emoji_joiners(cluster: &str) -> usize {
     count
 }
 
-fn record_selected_cluster(cluster: &str, ledger: Option<&std::cell::Cell<usize>>) {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SelectedClipboardControls {
+    joiners: usize,
+    presentation_selectors: usize,
+}
+
+#[cfg(feature = "native-grapheme-stable")]
+fn certified_emoji_presentation(cluster: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    let mut scalars = cluster.chars();
+    let (Some(base), Some('\u{fe0f}'), None) =
+        (scalars.next(), scalars.next(), scalars.next())
+    else {
+        return false;
+    };
+    // The in-row growth model admitted one narrow base and its emoji
+    // presentation selector as one two-column grapheme.
+    let mut encoded = [0; 4];
+    base.width() == Some(1)
+        && cluster.width() == 2
+        && cluster.graphemes(true).count() == 1
+        && !crate::block_mode::clipboard_multiline_is_unsafe(base.encode_utf8(&mut encoded))
+}
+
+fn record_selected_cluster(
+    cluster: &str,
+    ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
+) {
     #[cfg(feature = "native-grapheme-stable")]
-    if let Some(ledger) = ledger { ledger.set(ledger.get().saturating_add(certified_emoji_joiners(cluster))); }
+    if let Some(ledger) = ledger {
+        let mut controls = ledger.get();
+        controls.joiners = controls.joiners.saturating_add(certified_emoji_joiners(cluster));
+        controls.presentation_selectors = controls
+            .presentation_selectors
+            .saturating_add(usize::from(certified_emoji_presentation(cluster)));
+        ledger.set(controls);
+    }
     #[cfg(not(feature = "native-grapheme-stable"))]
     let _ = (cluster, ledger);
 }
 
-fn counted_native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize, ledger: Option<&std::cell::Cell<usize>>) -> Option<&'a str> {
+fn counted_native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<&'a str> {
     let cluster = native_copy_cluster(history, grid, absolute, column)?;
     record_selected_cluster(cluster, ledger);
     Some(cluster)
@@ -2259,7 +2295,7 @@ fn copy_projected_cells_with_clusters(
     scrollback: &VecDeque<ScrollbackLine>,
     grid: &TerminalGrid,
     rich: bool,
-    ledger: Option<&std::cell::Cell<usize>>,
+    ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
 ) -> Option<String> {
     let (start, end) = if selection.anchor.point <= selection.active.point {
         (selection.anchor.point, selection.active.point)
@@ -2443,7 +2479,7 @@ impl InlineTextSelection {
 
     fn copy(&self) -> Option<String> { self.copy_counted(None) }
 
-    fn copy_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
+    fn copy_counted(&self, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<String> {
         if self.range.anchor == self.range.active {
             return None;
         }
@@ -11387,7 +11423,7 @@ impl TerminalState {
 
     fn copy_projected_selection(&self) -> Option<String> { self.copy_projected_selection_counted(None) }
 
-    fn copy_projected_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
+    fn copy_projected_selection_counted(&self, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<String> {
         let selection = self.projected_selection.as_ref()?;
         let (plan_key, plan) = self.projection_plan_cache.as_ref()?;
         if plan.plan_revision == 0
@@ -11487,31 +11523,40 @@ impl TerminalState {
         Some(displayed)
     }
 
-    /// A narrowly scoped terminal-selection copy decision. This cannot bless
-    /// external text: the string must equal the current admitted displayed
-    /// selection and every joiner must have been emitted from a certified
-    /// model annotation head by that same copy traversal.
+    /// Only controls carried by the exact visible selected annotations are
+    /// eligible. The ordinary clipboard and command guards use their own rules.
     pub(crate) fn selection_clipboard_is_unsafe(&self, text: &str) -> bool {
-        if !crate::block_mode::clipboard_multiline_is_unsafe(text) { return false; }
+        if !crate::block_mode::clipboard_multiline_is_unsafe(text) {
+            return false;
+        }
         #[cfg(feature = "native-grapheme-stable")]
-        if self.native_rich_enabled {
-            let ledger = std::cell::Cell::new(0);
-            let Some(mut displayed) = self.copy_displayed_selection_counted(Some(&ledger)) else { return true; };
-            if displayed.as_str() != text { return true; }
-            let count = text.chars().filter(|c| *c == '\u{200d}').count();
-            if count > 0 && count == ledger.get() {
-                // Reuse the verified traversal buffer rather than allocating a
-                // third complete clipboard string for the existing checker.
-                displayed.retain(|c| c != '\u{200d}');
-                return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
+        if let Some(state) = &self.native_rich {
+            let requested = SelectedClipboardControls {
+                joiners: text.chars().filter(|c| *c == '\u{200d}').count(),
+                presentation_selectors: text.chars().filter(|c| *c == '\u{fe0f}').count(),
+            };
+            if requested == SelectedClipboardControls::default()
+                || requested.presentation_selectors > 0
+                    && state.layout != NativeGraphemeLayout::InRowGrowth
+            {
+                return true;
             }
+            let ledger = std::cell::Cell::new(SelectedClipboardControls::default());
+            let Some(mut displayed) = self.copy_displayed_selection_counted(Some(&ledger)) else {
+                return true;
+            };
+            if displayed != text || requested != ledger.get() {
+                return true;
+            }
+            displayed.retain(|c| !matches!(c, '\u{200d}' | '\u{fe0f}'));
+            return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
         }
         true
     }
 
     fn copy_displayed_selection(&self) -> Option<String> { self.copy_displayed_selection_counted(None) }
 
-    fn copy_displayed_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
+    fn copy_displayed_selection_counted(&self, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<String> {
         if self.projection_failure.is_some() {
             return None;
         }
@@ -11555,7 +11600,7 @@ impl TerminalState {
         })
     }
 
-    fn copy_wide_rectangle(&self, selection: Selection, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
+    fn copy_wide_rectangle(&self, selection: Selection, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<String> {
         let (start, end) = (
             selection.anchor.min(selection.active),
             selection.anchor.max(selection.active),

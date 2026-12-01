@@ -40,3 +40,34 @@ fn unbound_or_unselected_joiners_and_other_invisibles_never_gain_credit() {
         t.vt.screen.grid[1][0].character=bad;t.selection.as_mut().unwrap().anchor=(0,0);let text=t.copy_selection().unwrap();assert!(text.starts_with("👩\u{200d}💻X"));assert!(t.selection_clipboard_is_unsafe(&text),"other scalar must keep old refusal: {bad:?}");
     }
 }
+
+#[test]
+fn selected_in_row_emoji_presentation_round_trips_only_its_own_selector() {
+    assert!(!certified_emoji_presentation("a\u{fe0f}"));
+    assert!(!certified_emoji_presentation("\u{fe0f}"));
+
+    for grapheme in ["✈\u{fe0f}", "#\u{fe0f}"] {
+        let mut terminal = TerminalState::new(12, 2);
+        assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowGrowth));
+        let original = format!("{grapheme}X");
+        terminal.process_input(original.as_bytes());
+        terminal.selection = Some(Selection {
+            anchor: (0, 0),
+            active: (0, 2),
+            mode: SelectionMode::Normal,
+        });
+        let visible = terminal.copy_selection().unwrap();
+        assert_eq!(visible, original);
+        assert!(crate::block_mode::clipboard_multiline_is_unsafe(&visible));
+        assert!(!terminal.selection_clipboard_is_unsafe(&visible));
+
+        terminal.vt.screen.grid[1][0].character = '\u{fe0f}';
+        terminal.selection.as_mut().unwrap().active = (1, 0);
+        let with_unbound_selector = terminal.copy_selection().unwrap();
+        assert_eq!(
+            with_unbound_selector.chars().filter(|c| *c == '\u{fe0f}').count(),
+            2
+        );
+        assert!(terminal.selection_clipboard_is_unsafe(&with_unbound_selector));
+    }
+}
