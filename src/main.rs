@@ -21524,6 +21524,7 @@ impl Frost {
                 }
             }
             Message::WindowKey(id, event, native_keyboard) => {
+                self.terminal_ime.observe_keyboard_text(&event);
                 let ime_owned = self.terminal_ime.claim_enter(&event);
                 let mut native = self.native_enter_ownership.lock();
                 let native_owned = native.acknowledge(id, &event);
@@ -21542,6 +21543,7 @@ impl Frost {
                 return self.update(Message::Key(event, native_keyboard));
             }
             Message::Key(event, native_keyboard) => {
+                self.terminal_ime.observe_keyboard_text(&event);
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
                 }

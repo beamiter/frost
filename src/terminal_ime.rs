@@ -20,7 +20,9 @@ impl Eq for Owner {}
 enum Composition {
     #[default]
     Idle,
-    Active,
+    Active {
+        empty: bool,
+    },
     Cancelled {
         closed: bool,
     },
@@ -30,8 +32,7 @@ enum Composition {
 pub(crate) struct Ownership {
     owner: Option<Owner>,
     composition: Composition,
-    cancelled_enter_claimed: bool,
-    empty_preedit_for_owner: bool,
+    enter_claimed: bool,
 }
 
 impl Ownership {
@@ -46,11 +47,10 @@ impl Ownership {
             return false;
         }
         self.owner = owner;
-        self.empty_preedit_for_owner = false;
-        let active = matches!(self.composition, Composition::Active);
+        let active = matches!(self.composition, Composition::Active { .. });
         if active {
             self.composition = Composition::Cancelled { closed: false };
-            self.cancelled_enter_claimed = false;
+            self.enter_claimed = false;
         }
         active
     }
@@ -80,7 +80,8 @@ impl Ownership {
                     return false;
                 }
                 Event::Preedit(text, _) if *closed && !text.is_empty() => {
-                    self.composition = Composition::Active;
+                    self.composition = Composition::Active { empty: false };
+                    self.enter_claimed = false;
                 }
                 Event::Commit(_) => {
                     // Retire exactly the cancelled cycle. A subsequent commit-
@@ -93,16 +94,15 @@ impl Ownership {
         }
         match event {
             Event::Preedit(text, _) if !text.is_empty() => {
-                self.composition = Composition::Active;
-                self.empty_preedit_for_owner = false;
+                self.composition = Composition::Active { empty: false };
+                self.enter_claimed = false;
             }
-            Event::Preedit(_, _) if matches!(self.composition, Composition::Active) => {
-                self.empty_preedit_for_owner = true;
+            Event::Preedit(text, _) if text.is_empty() => {
+                if matches!(self.composition, Composition::Active { .. }) {
+                    self.composition = Composition::Active { empty: true };
+                }
             }
-            Event::Commit(_) | Event::Closed => {
-                self.composition = Composition::Idle;
-                self.empty_preedit_for_owner = false;
-            }
+            Event::Commit(_) | Event::Closed => self.composition = Composition::Idle,
             _ => {}
         }
         true
@@ -114,6 +114,24 @@ impl Ownership {
         }
     }
 
+    /// Fresh printable keyboard text ends an empty candidate guard while its
+    /// composition owner continues to govern any delayed IME Commit.
+    pub fn observe_keyboard_text(&mut self, event: &keyboard::Event) {
+        if let keyboard::Event::KeyPressed {
+            text: Some(text), ..
+        } = event
+        {
+            if text.chars().any(|character| !character.is_control())
+                && matches!(
+                    self.composition,
+                    Composition::Active { empty: true } | Composition::Cancelled { closed: false }
+                )
+            {
+                self.enter_claimed = true;
+            }
+        }
+    }
+
     /// Active or cancelled candidate confirmation belongs to IME, including
     /// while a new modal owns input. The existing native Enter tracker owns
     /// repeats until physical release; do not add an Iced-only key-up latch.
@@ -122,8 +140,7 @@ impl Ownership {
         // empty-before-Commit guard until a real Escape release proves this
         // current owner's composition was cancelled. Owner changes clear the
         // marker in sync; never retire Cancelled's stale-commit fence here.
-        if self.empty_preedit_for_owner
-            && matches!(self.composition, Composition::Active)
+        if matches!(self.composition, Composition::Active { empty: true })
             && matches!(
                 event,
                 keyboard::Event::KeyReleased {
@@ -133,7 +150,6 @@ impl Ownership {
             )
         {
             self.composition = Composition::Idle;
-            self.empty_preedit_for_owner = false;
         }
         if !matches!(
             event,
@@ -145,13 +161,18 @@ impl Ownership {
             return false;
         }
         match self.composition {
-            Composition::Active => true,
-            Composition::Cancelled { closed: false } if !self.cancelled_enter_claimed => {
+            Composition::Active { empty: false } => {
+                self.enter_claimed = true;
+                true
+            }
+            Composition::Active { empty: true } | Composition::Cancelled { closed: false }
+                if !self.enter_claimed =>
+            {
                 // The platform may cancel composition without another IME
                 // event. Claim at most one candidate press; native physical
                 // ownership handles its repeats. A fresh press after release
                 // must remain usable while stale Commit rejection stays armed.
-                self.cancelled_enter_claimed = true;
+                self.enter_claimed = true;
                 true
             }
             _ => false,
@@ -252,6 +273,62 @@ mod tests {
             }
         }
     }
+    fn keyboard_text() -> keyboard::Event {
+        let mut event = enter(true, false);
+        if let keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            text,
+            ..
+        } = &mut event
+        {
+            *key = keyboard::Key::Character("a".into());
+            *modified_key = key.clone();
+            *text = Some("a".into());
+        }
+        event
+    }
+
+    #[test]
+    fn printable_text_after_empty_preedit_preserves_return_and_late_commit_ownership() {
+        let mut state = Ownership::default();
+        state.sync(Some(owner(1)));
+        state.admit(&preedit());
+        state.admit(&Event::Preedit(String::new(), None));
+        state.observe_keyboard_text(&keyboard_text());
+        assert!(!state.claim_enter(&enter(true, false)));
+        assert!(
+            state.admit(&commit()),
+            "original composition owner can still commit"
+        );
+
+        state.admit(&preedit());
+        state.observe_keyboard_text(&keyboard_text());
+        assert!(
+            state.claim_enter(&enter(true, false)),
+            "visible candidate owns Return"
+        );
+        state.admit(&Event::Preedit(String::new(), None));
+        state.observe_keyboard_text(&keyboard_text());
+        state.sync(Some(owner(2)));
+        assert!(
+            !state.admit(&commit()),
+            "late Commit stays quarantined after owner switch"
+        );
+    }
+
+    #[test]
+    fn empty_preedit_claims_one_candidate_hold_before_fresh_return() {
+        let mut state = Ownership::default();
+        state.sync(Some(owner(1)));
+        state.admit(&preedit());
+        state.admit(&Event::Preedit(String::new(), None));
+        assert!(state.claim_enter(&enter(true, false)));
+        assert!(!state.claim_enter(&enter(false, false)));
+        assert!(!state.claim_enter(&enter(true, false)));
+        assert!(state.admit(&commit()));
+    }
+
     #[test]
     fn candidate_enter_is_owned_after_switch_and_stops_when_cycle_closes() {
         for overlay in [false, true] {
