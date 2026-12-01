@@ -133,11 +133,12 @@ fn run_child() {
     app.close_eva_work_card();
     assert_eq!(app.take_abandoned_eva_handoff(), None, "still open");
 
-    // A close from a stale widget is ignored; the current one closes the draft.
-    let _ = app.update(Message::TaskComposerClose(Arc::new(())));
+    // Exercise the real close reducer and collect its abandonment once here.
+    // The outer update also syncs enabled Eva and would consume that report.
+    let _ = app.update_message(Message::TaskComposerClose(Arc::new(())));
     assert!(app.task_composer_visible());
     let reference = app.task_panel.composer.as_ref().unwrap().reference();
-    let _ = app.update(Message::TaskComposerClose(reference));
+    let _ = app.update_message(Message::TaskComposerClose(reference));
     assert!(!app.task_composer_visible());
     assert_eq!(app.take_abandoned_eva_handoff().as_deref(), Some("op-1"));
     assert_eq!(app.take_abandoned_eva_handoff(), None, "reported once");
