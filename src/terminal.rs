@@ -1613,6 +1613,7 @@ pub struct ProjectionKey {
 #[allow(dead_code)] // Transformed fields are consumed by the P1 UI wiring slice.
 pub struct ProjectedViewport {
     unavailable: Option<ProjectionUnavailable>,
+    native_clusters: std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>>,
     cells: std::sync::Arc<VisibleRows>,
     row_wrapped: std::sync::Arc<Vec<bool>>,
     row_kinds: std::sync::Arc<Vec<ProjectedRowKind>>,
@@ -1697,6 +1698,13 @@ impl ProjectedViewport {
     /// Borrow immutable engine rows without the legacy nested-Vec conversion.
     pub fn row_view(&self) -> RowView<'_> {
         self.cells.view()
+    }
+
+    pub(crate) fn has_native_clusters(&self) -> bool { !self.native_clusters.is_empty() }
+
+    /// Original UTF-8 frozen with these exact published scalar rows.
+    pub(crate) fn native_cluster_text(&self, row: usize, column: usize) -> Option<&str> {
+        self.native_clusters.get(&(row, column)).map(AsRef::as_ref)
     }
 
     pub fn row_wrapped(&self) -> &[bool] {
@@ -2080,13 +2088,30 @@ struct LineOriginSpan {
     raw_absolute_row: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OriginSpan {
     view_row: usize,
     view_col_start: usize,
     view_col_end: usize,
     raw_row: RawRowId,
     raw_col_start: usize,
+    // Dense source position at publication. The stable ID below must still
+    // match before this private lookup hint may read an annotation.
+    raw_absolute_row: usize,
+}
+
+// Keep the established scalar replay/debug representation unchanged. The
+// lookup hint is not a new external identity or coordinate contract.
+impl std::fmt::Debug for OriginSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginSpan")
+            .field("view_row", &self.view_row)
+            .field("view_col_start", &self.view_col_start)
+            .field("view_col_end", &self.view_col_end)
+            .field("raw_row", &self.raw_row)
+            .field("raw_col_start", &self.raw_col_start)
+            .finish()
+    }
 }
 
 impl OriginSpan {
@@ -2171,11 +2196,52 @@ fn projected_copy_cell_flags(
 
 /// Pure projection-to-text core. The caller validates the selection/cache revision
 /// before entering; host chrome and collapsed cells never become selected text.
-fn copy_projected_cells(
+#[cfg(feature = "native-grapheme-stable")]
+fn certified_emoji_joiners(cluster: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let count = cluster.chars().filter(|c| *c == '\u{200d}').count();
+    if count == 0 || cluster.len() > 64 || cluster.starts_with('\u{200d}') || cluster.ends_with('\u{200d}')
+        || cluster.graphemes(true).count() != 1 || cluster.width() != 2 { return 0; }
+    let without: String = cluster.chars().filter(|c| *c != '\u{200d}').collect();
+    // unicode-width's emoji ZWJ contraction, together with a complete UAX29
+    // grapheme, is required. Merely containing a joiner or being two cells is
+    // insufficient. Other controls/invisibles retain the exact old policy.
+    if without.width() <= 2 || crate::block_mode::clipboard_multiline_is_unsafe(&without) { return 0; }
+    count
+}
+
+fn record_selected_cluster(cluster: &str, ledger: Option<&std::cell::Cell<usize>>) {
+    #[cfg(feature = "native-grapheme-stable")]
+    if let Some(ledger) = ledger { ledger.set(ledger.get().saturating_add(certified_emoji_joiners(cluster))); }
+    #[cfg(not(feature = "native-grapheme-stable"))]
+    let _ = (cluster, ledger);
+}
+
+fn counted_native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize, ledger: Option<&std::cell::Cell<usize>>) -> Option<&'a str> {
+    let cluster = native_copy_cluster(history, grid, absolute, column)?;
+    record_selected_cluster(cluster, ledger);
+    Some(cluster)
+}
+
+fn native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize) -> Option<&'a str> {
+    use jterm_engine::native_rich_text::NativeRichRow;
+    if absolute < history.len() { NativeRichRow::retained_cluster(&history[absolute], column) }
+    else { NativeRichRow::live_cluster(grid, absolute.checked_sub(history.len())?, column) }
+}
+
+#[cfg(test)]
+fn copy_projected_cells(plan: &ProjectionPlan, selection: &ProjectedSelection, scrollback: &VecDeque<ScrollbackLine>, grid: &TerminalGrid) -> Option<String> {
+    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false, None)
+}
+
+fn copy_projected_cells_with_clusters(
     plan: &ProjectionPlan,
     selection: &ProjectedSelection,
     scrollback: &VecDeque<ScrollbackLine>,
     grid: &TerminalGrid,
+    rich: bool,
+    ledger: Option<&std::cell::Cell<usize>>,
 ) -> Option<String> {
     let (start, end) = if selection.anchor.point <= selection.active.point {
         (selection.anchor.point, selection.active.point)
@@ -2271,9 +2337,10 @@ fn copy_projected_cells(
                     .col_start
                     .saturating_add(overlap_start - slice_start);
                 let source_end = source_start.saturating_add(overlap_end - overlap_start);
-                for cell in source.get(source_start..source_end)? {
+                for (offset, cell) in source.get(source_start..source_end)?.iter().enumerate() {
                     if !cell.flags.wide_continuation() {
-                        result.push(cell.character);
+                        if let Some(text) = rich.then(|| counted_native_copy_cluster(scrollback, grid, slice.source.absolute_row, source_start + offset, ledger)).flatten() { result.push_str(text); }
+                        else { result.push(cell.character); }
                     }
                 }
             }
@@ -2356,7 +2423,9 @@ impl InlineTextSelection {
         Some((start_col, end_col))
     }
 
-    fn copy(&self) -> Option<String> {
+    fn copy(&self) -> Option<String> { self.copy_counted(None) }
+
+    fn copy_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         if self.range.anchor == self.range.active {
             return None;
         }
@@ -2379,13 +2448,12 @@ impl InlineTextSelection {
                 }
             }
             let cells = self.viewport.row_view().get(row)?;
-            text.extend(
-                cells
-                    .get(left..=right)?
-                    .iter()
-                    .filter(|cell| !cell.flags.wide_continuation())
-                    .map(|cell| cell.character),
-            );
+            for (offset, cell) in cells.get(left..=right)?.iter().enumerate() {
+                if !cell.flags.wide_continuation() {
+                    if let Some(cluster) = self.viewport.native_clusters.get(&(row, left + offset)) { record_selected_cluster(cluster, ledger); text.push_str(cluster); }
+                    else { text.push(cell.character); }
+                }
+            }
             previous_row = Some(row);
         }
         Some(text)
@@ -2984,7 +3052,14 @@ struct CompletedCommandMetadata {
     completion_provenance: crate::block_mode::CompletionProvenance,
 }
 
+struct NativeRichState {
+    input: jterm_engine::native_graphemes::NativeGraphemeInput,
+    scope: std::num::NonZeroU64,
+    report: jterm_engine::native_graphemes::FeedReport,
+}
 pub struct TerminalState {
+    native_rich: Option<Box<NativeRichState>>,
+    native_rich_enabled: bool,
     /// Current admitted native input owner, independent of terminal resets.
     host_input_focused: bool,
     #[cfg(test)]
@@ -3275,6 +3350,8 @@ impl TerminalState {
         let mut screen = ScreenState::new_frost_legacy(rows, cols);
         screen.enable_extended_rendition();
         TerminalState {
+            native_rich: None,
+            native_rich_enabled: false,
             host_input_focused: false,
             #[cfg(test)]
             replay_legacy_alternate: false,
@@ -6928,7 +7005,13 @@ impl TerminalState {
         let scrollback_line = (direction == RegionDirection::Up
             && top == 0
             && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback))
-            .then(|| self.vt.screen.archive_frost_legacy_row(top));
+            .then(|| {
+                if self.native_rich_enabled {
+                    self.vt.screen.archive_frost_rich_text_row(top)
+                } else {
+                    self.vt.screen.archive_frost_legacy_row(top)
+                }
+            });
 
         let Some(effect) = self.vt.screen.scroll_region_one(
             direction,
@@ -7156,9 +7239,72 @@ impl TerminalState {
         }
     }
 
+    /// Private experimental stable-width text model/copy route; renderer unchanged. Refuse after scalar output or a pending decoder token.
+    pub fn enable_native_grapheme_model(&mut self) -> bool {
+        if self.native_rich_enabled {
+            return self.native_rich.is_some();
+        }
+        if !self.scrollback.is_empty()
+            || self.vt.screen.last_printed_char.is_some()
+            || self.vt.parser.retained_bytes() != 0
+        {
+            return false;
+        }
+        let Some(scope) = jterm_engine::native_graphemes::NativeGraphemeInput::fresh_scope() else {
+            return false;
+        };
+        self.native_rich = Some(Box::new(NativeRichState {
+            input: Default::default(),
+            scope,
+            report: Default::default(),
+        }));
+        self.native_rich_enabled = true;
+        true
+    }
+    /// Bounded source-row copy, independent of the unchanged UI selection path.
+    pub fn native_grapheme_copy_columns(
+        &self,
+        absolute: usize,
+        columns: std::ops::Range<usize>,
+        max_bytes: usize,
+    ) -> Result<String, jterm_engine::native_rich_text::CopyError> {
+        use jterm_engine::native_rich_text::{CopyError, NativeRichRow};
+        if !self.native_rich_enabled {
+            return Err(CopyError::MissingRow);
+        }
+        if absolute < self.scrollback.len() {
+            NativeRichRow::retained(&self.scrollback[absolute], 16384)?
+                .copy_columns(columns, max_bytes.min(1024 * 1024))
+        } else {
+            NativeRichRow::live(
+                &self.vt.screen.grid,
+                absolute - self.scrollback.len(),
+                16384,
+            )?
+            .copy_columns(columns, max_bytes.min(1024 * 1024))
+        }
+    }
+
     fn process_input_inner(&mut self, input: &[u8]) {
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
-        jterm_engine::native_terminal::NativeTerminal::feed_frost(self, input, stream_start);
+        if let Some(mut state) = self.native_rich.take() {
+            let report = jterm_engine::native_terminal::NativeTerminal::feed_frost_graphemes(
+                self,
+                input,
+                stream_start,
+                &mut state.input,
+                &mut state.scope,
+            );
+            state.report.unsupported = state.report.unsupported.saturating_add(report.unsupported);
+            state.report.needs_placement = state
+                .report
+                .needs_placement
+                .saturating_add(report.needs_placement);
+            state.report.scope_exhausted |= report.scope_exhausted;
+            self.native_rich = Some(state);
+        } else {
+            jterm_engine::native_terminal::NativeTerminal::feed_frost(self, input, stream_start);
+        }
     }
 
     #[cfg(test)]
@@ -7383,6 +7529,29 @@ impl TerminalState {
     /// Absolute buffer row represented by viewport row zero.
     pub fn viewport_absolute_start(&self) -> usize {
         self.scrollback.len().saturating_sub(self.scroll_offset)
+    }
+
+    /// Freeze text using every visible span's exact source, including rows
+    /// merged away by lazy reflow. No whole-history index/search is needed.
+    fn freeze_native_clusters(&self, provenance: &ProjectedProvenance, cells: RowView<'_>) -> std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>> {
+        let mut texts = BTreeMap::new();
+        if self.native_rich_enabled {
+            for span in &provenance.origin_spans {
+                let Some(view_row) = cells.get(span.view_row) else { continue; };
+                if !span.raw_row.is_tracked() || span.view_col_start >= span.view_col_end || span.view_col_end > view_row.len() { continue; }
+                let Some((source_id, source_columns)) = self.retained_raw_row(span.raw_absolute_row) else { continue; };
+                if source_id != span.raw_row { continue; }
+                let width = span.view_col_end - span.view_col_start;
+                let Some(source_end) = span.raw_col_start.checked_add(width) else { continue; };
+                if source_end > source_columns { continue; }
+                for offset in 0..width {
+                    if let Some(cluster) = native_copy_cluster(&self.scrollback, &self.vt.screen.grid, span.raw_absolute_row, span.raw_col_start + offset) {
+                        texts.insert((span.view_row, span.view_col_start + offset), std::sync::Arc::from(cluster));
+                    }
+                }
+            }
+        }
+        std::sync::Arc::new(texts)
     }
 
     /// Stable identity of one currently retained absolute buffer row.
@@ -8724,6 +8893,7 @@ impl TerminalState {
                     view_col_end: cols,
                     raw_row: source.raw_row,
                     raw_col_start: 0,
+                    raw_absolute_row: source.raw_absolute_row,
                 });
             }
         }
@@ -8775,6 +8945,7 @@ impl TerminalState {
                 view_col_end: span.view_col_end,
                 raw_row: span.raw_row,
                 raw_col_start: span.raw_col_start,
+                raw_absolute_row: span.raw_absolute_row,
             }));
         }
         if history.last().is_some_and(|line| line.wrapped) {
@@ -8822,6 +8993,7 @@ impl TerminalState {
                     view_col_end: cols,
                     raw_row: row_source.raw_row,
                     raw_col_start: 0,
+                    raw_absolute_row: row_source.raw_absolute_row,
                 });
             }
         }
@@ -8956,6 +9128,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
+            native_clusters: self.freeze_native_clusters(&provenance, cells.view()),
             unavailable: None,
             canvas_head: false,
             chat_rows: std::sync::Arc::new(Vec::new()),
@@ -9115,6 +9288,7 @@ impl TerminalState {
                             view_col_end: view_end,
                             raw_row: origin.row,
                             raw_col_start: origin.col_start,
+                            raw_absolute_row: slice.source.absolute_row,
                         });
                     }
                 }
@@ -9403,6 +9577,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
+            native_clusters: self.freeze_native_clusters(&materialized.provenance, RowView::Materialized(&materialized.cells)),
             unavailable: None,
             canvas_head: false,
             cells: std::sync::Arc::new(
@@ -9543,6 +9718,7 @@ impl TerminalState {
             );
             canvas.row_wrapped = std::sync::Arc::new(wrapped);
             canvas.row_kinds = std::sync::Arc::new(vec![ProjectedRowKind::Raw; canvas.cells.len()]);
+            canvas.native_clusters = self.freeze_native_clusters(&provenance, canvas.row_view());
             canvas.provenance = std::sync::Arc::new(provenance);
             canvas.raw_span_index = std::sync::Arc::new(spans);
             canvas.raw_row_index = std::sync::Arc::new(rows);
@@ -9592,6 +9768,7 @@ impl TerminalState {
         canvas.row_kinds = std::sync::Arc::new(materialized.row_kinds);
         canvas.chat_rows = std::sync::Arc::new(materialized.chat_rows);
         canvas.document_row_map = std::sync::Arc::new(materialized.document_row_map);
+        canvas.native_clusters = self.freeze_native_clusters(&materialized.provenance, canvas.row_view());
         canvas.provenance = std::sync::Arc::new(materialized.provenance);
         canvas.raw_span_index = std::sync::Arc::new(raw_span_index);
         canvas.raw_row_index = std::sync::Arc::new(raw_row_index);
@@ -10252,8 +10429,17 @@ impl TerminalState {
         point: (usize, usize),
         mode: SelectionMode,
     ) -> bool {
-        if self.inline_text_scope().is_none()
-            || self.projection_unavailable().is_some()
+        self.inline_text_scope().is_some()
+            && self.start_snapshot_text_selection(viewport, point, mode)
+    }
+
+    fn start_snapshot_text_selection(
+        &mut self,
+        viewport: &ProjectedViewport,
+        point: (usize, usize),
+        mode: SelectionMode,
+    ) -> bool {
+        if self.projection_unavailable().is_some()
             || viewport.unavailable().is_some()
             || viewport.key().source.alternate_screen
             || !viewport.chat_rows().is_empty()
@@ -10545,6 +10731,26 @@ impl TerminalState {
             return;
         }
 
+        // An identity viewport can still stitch together retained raw rows
+        // after a resize. Preserve the visible cells and their original text
+        // for the whole drag, including ranges crossing that stitched row.
+        if self.native_rich_enabled
+            && projection.mode() == ProjectionMode::Identity
+            && projection.has_native_clusters()
+            && projection.provenance.origin_spans.iter().any(|span| {
+                span.view_col_start != span.raw_col_start
+                    || projection
+                        .provenance
+                        .row_sources
+                        .get(span.view_row)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|source| source.raw_row != span.raw_row)
+            })
+            && self.start_snapshot_text_selection(projection, viewport_pos, mode)
+        {
+            return;
+        }
+
         if projection.mode() == ProjectionMode::Transformed {
             let Some(plan_revision) = self.projection_selection_revision(projection) else {
                 self.clear_text_selection();
@@ -10612,6 +10818,19 @@ impl TerminalState {
         self.selection_link_text = None;
         if !self.projection_interaction_allowed(projection) {
             self.clear_text_selection();
+            return;
+        }
+
+        if let Some(selection) = self
+            .inline_text_selection
+            .as_ref()
+            .filter(|selection| self.native_rich_enabled && selection.dragging)
+        {
+            if selection.viewport.key() == projection.key() {
+                self.update_inline_text_selection(viewport_pos);
+            } else {
+                self.clear_text_selection();
+            }
             return;
         }
 
@@ -11089,7 +11308,9 @@ impl TerminalState {
         jterm_engine::selection::extended_token_span(line, start_col)
     }
 
-    fn copy_projected_selection(&self) -> Option<String> {
+    fn copy_projected_selection(&self) -> Option<String> { self.copy_projected_selection_counted(None) }
+
+    fn copy_projected_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         let selection = self.projected_selection.as_ref()?;
         let (plan_key, plan) = self.projection_plan_cache.as_ref()?;
         if plan.plan_revision == 0
@@ -11098,7 +11319,7 @@ impl TerminalState {
         {
             return None;
         }
-        copy_projected_cells(plan, selection, &self.scrollback, &self.vt.screen.grid)
+        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled, ledger)
     }
 
     pub(crate) fn select_link_in_projection(
@@ -11189,23 +11410,47 @@ impl TerminalState {
         Some(displayed)
     }
 
-    fn copy_displayed_selection(&self) -> Option<String> {
+    /// A narrowly scoped terminal-selection copy decision. This cannot bless
+    /// external text: the string must equal the current admitted displayed
+    /// selection and every joiner must have been emitted from a certified
+    /// model annotation head by that same copy traversal.
+    pub(crate) fn selection_clipboard_is_unsafe(&self, text: &str) -> bool {
+        if !crate::block_mode::clipboard_multiline_is_unsafe(text) { return false; }
+        #[cfg(feature = "native-grapheme-stable")]
+        if self.native_rich_enabled {
+            let ledger = std::cell::Cell::new(0);
+            let Some(mut displayed) = self.copy_displayed_selection_counted(Some(&ledger)) else { return true; };
+            if displayed.as_str() != text { return true; }
+            let count = text.chars().filter(|c| *c == '\u{200d}').count();
+            if count > 0 && count == ledger.get() {
+                // Reuse the verified traversal buffer rather than allocating a
+                // third complete clipboard string for the existing checker.
+                displayed.retain(|c| c != '\u{200d}');
+                return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
+            }
+        }
+        true
+    }
+
+    fn copy_displayed_selection(&self) -> Option<String> { self.copy_displayed_selection_counted(None) }
+
+    fn copy_displayed_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         if self.projection_failure.is_some() {
             return None;
         }
         if let Some(selection) = &self.inline_text_selection {
             return (!self.is_alt_buffer_active())
-                .then(|| selection.copy())
+                .then(|| selection.copy_counted(ledger))
                 .flatten();
         }
         if self.projected_selection.is_some() {
-            return self.copy_projected_selection();
+            return self.copy_projected_selection_counted(ledger);
         }
         if let Some(selection) = self
             .selection
             .filter(|selection| selection.mode == SelectionMode::Block)
         {
-            return self.copy_wide_rectangle(selection);
+            return self.copy_wide_rectangle(selection, ledger);
         }
         self.selection.map(|sel| {
             use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
@@ -11222,18 +11467,18 @@ impl TerminalState {
             for row in copied.rows() {
                 if row < scrollback_len {
                     let line = decompress_history_row(&self.scrollback[row]);
-                    copied.push_row(row, &line, self.scrollback[row].is_wrapped);
+                    copied.push_row_with_text(row, &line, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 } else {
                     let grid_row = row - scrollback_len;
                     let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
-                    copied.push_row(row, &self.vt.screen.grid[grid_row], wrapped);
+                    copied.push_row_with_text(row, &self.vt.screen.grid[grid_row], wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 }
             }
             copied.finish()
         })
     }
 
-    fn copy_wide_rectangle(&self, selection: Selection) -> Option<String> {
+    fn copy_wide_rectangle(&self, selection: Selection, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         let (start, end) = (
             selection.anchor.min(selection.active),
             selection.anchor.max(selection.active),
@@ -11266,12 +11511,12 @@ impl TerminalState {
                     right.min(cells.len().saturating_sub(1)),
                     |column| cells.get(column).map(|cell| cell.flags),
                 )?;
-                text.extend(
-                    cells[left..=right]
-                        .iter()
-                        .filter(|cell| !cell.flags.wide_continuation())
-                        .map(|cell| cell.character),
-                );
+                for (offset, cell) in cells[left..=right].iter().enumerate() {
+                    if !cell.flags.wide_continuation() {
+                        if let Some(cluster) = self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, left + offset, ledger)).flatten() { text.push_str(cluster); }
+                        else { text.push(cell.character); }
+                    }
+                }
             }
             if row + 1 < row_end {
                 text.push('\n');
@@ -11391,10 +11636,15 @@ impl TerminalState {
     /// separate from `on_resize` so window/divider drags can debounce the O(n)
     /// decompress/reflow/recompress pass instead of freezing every pointer step.
     /// Returns `false` while a reader is scrolled back, or when a live lifecycle
-    /// already entered scrollback, and the caller must retry later; `true` when
-    /// normalization is complete (including an empty history).
+    /// already entered scrollback, and the caller must retry later. Returns
+    /// `true` when the current resize needs no further normalization work.
     pub fn normalize_scrollback_width(&mut self) -> bool {
         if self.scrollback.is_empty() {
+            return true;
+        }
+        // Completed no-op even while a reader/execution owns old-width rows.
+        // A later real resize schedules normalization at its new width.
+        if self.native_rich_enabled && self.vt.screen.grid.row_len() == 1 {
             return true;
         }
         // Reflow changes the number of physical rows, so doing it underneath a
@@ -11424,11 +11674,24 @@ impl TerminalState {
         let cols = self.vt.screen.grid.row_len().max(1);
         // Historical padding must stay neutral even when a live application has
         // a non-default background active at the instant the resize settles.
-        self.scrollback = std::mem::take(&mut self.scrollback).reflow_frost_legacy(
-            cols,
-            TerminalCell::default(),
-            self.max_scrollback,
-        );
+        if self.native_rich_enabled {
+            if !self.scrollback.reflow_frost_native(
+                cols,
+                TerminalCell::default(),
+                self.max_scrollback,
+            ) {
+                // The retained source is still intact and available through
+                // lazy projection. Retrying the same unsupported source at
+                // the same width would only repeat its preflight scan.
+                return true;
+            }
+        } else {
+            self.scrollback = std::mem::take(&mut self.scrollback).reflow_frost_legacy(
+                cols,
+                TerminalCell::default(),
+                self.max_scrollback,
+            );
+        }
         self.bump_history_revision();
         let new_scrollback_len = self.scrollback.len();
         self.kitty_graphics
@@ -22832,3 +23095,14 @@ mod hist001_mixed_rectangle {
         }
     }
 }
+#[cfg(test)]
+#[path = "terminal/native_grapheme_stable_oracles.rs"]
+mod native_grapheme_stable_oracles;
+
+#[cfg(all(test, feature = "native-grapheme-stable"))]
+#[path = "terminal/native_selection_clipboard_oracles.rs"]
+mod native_selection_clipboard_oracles;
+
+#[cfg(test)]
+#[path = "terminal/native_provenance_merge_oracles.rs"]
+mod native_provenance_merge_oracles;

@@ -135,6 +135,7 @@ fn viewport(terminal: &mut TerminalState, offset: usize) -> ProjectedViewport {
         terminal.materialize_projection_plan(plan, offset, terminal.vt.screen.grid.rows(), WIDTH);
     let (raw_span_index, raw_row_index) = TerminalState::projection_indexes(&m.provenance);
     let mut view = ProjectedViewport {
+        native_clusters: Default::default(),
         unavailable: None,
         canvas_head: false,
         cells: std::sync::Arc::new(VisibleRows::materialized(m.cells)),

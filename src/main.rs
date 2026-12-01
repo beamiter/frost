@@ -5924,6 +5924,15 @@ fn sync_session_focus_owners(sessions: &mut [Session], selected: Option<usize>) 
     }
 }
 
+#[cfg(feature = "native-grapheme-stable")]
+fn native_stable_profile_requested(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "stable-width-v1" => Ok(true),
+        Some(_) => anyhow::bail!("FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1 or must be unset"),
+    }
+}
+
 impl Session {
     fn spawn(
         config: &Config,
@@ -5959,6 +5968,14 @@ impl Session {
         command_argv: Option<&[String]>,
         extra_env: &[(&str, &str)],
     ) -> anyhow::Result<Session> {
+        // Construct and opt in before creating the child/reader. No initial
+        // PTY byte can enter the scalar route and then switch interpretation.
+        let mut terminal = TerminalState::new(cols, rows);
+        #[cfg(feature = "native-grapheme-stable")]
+        if native_stable_profile_requested(std::env::var_os("FROST_NATIVE_GRAPHEME_PROFILE").as_deref())? {
+            anyhow::ensure!(terminal.enable_native_grapheme_model(), "stable-width native model unavailable before PTY launch");
+            log::info!("Frost experimental native grapheme profile stable-width-v1 enabled");
+        }
         // Make plain `vim` a native editor in user-owned interactive shells.
         // Validation/helper argv and explicit child environments keep their
         // original PATH, and the bridge itself always launches absolute Vim.
@@ -6042,7 +6059,6 @@ impl Session {
                         crate::immersive_command::reading_agent_argv(&[program.to_owned()])
                     })
             });
-        let mut terminal = TerminalState::new(cols, rows);
         terminal.enable_pixel_mouse();
         terminal.set_inline_cli_launch(inline_agent_launch);
         terminal.set_max_scrollback(config.scrollback_lines);
@@ -15659,18 +15675,19 @@ impl Frost {
                 session.terminal.finish_inline_text_selection(true);
                 let text = session.terminal.copy_selection();
                 session.refresh();
-                return self.copy_terminal_selection_to_primary(text);
+                let source_id = session.id;
+                return self.copy_terminal_selection_to_primary(source_id, text);
             }
             _ => {}
         }
         Task::none()
     }
 
-    fn copy_terminal_selection_to_primary(&mut self, text: Option<String>) -> Task<Message> {
+    fn copy_terminal_selection_to_primary(&mut self, source_id: usize, text: Option<String>) -> Task<Message> {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Task::none();
         };
-        if crate::block_mode::clipboard_multiline_is_unsafe(&text) {
+        if self.session_index_by_id(source_id).and_then(|index| self.sessions.get(index)).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
             self.push_toast(
                 "Selection not copied: it contains control or visual-spoofing characters"
                     .to_string(),
@@ -16286,7 +16303,8 @@ impl Frost {
                         sess.refresh();
                     } else if !cancelled_click {
                         let text = sess.terminal.copy_selection();
-                        return self.copy_terminal_selection_to_primary(text);
+                        let source_id = sess.id;
+                        return self.copy_terminal_selection_to_primary(source_id, text);
                     }
                 }
             }
@@ -16838,7 +16856,7 @@ impl Frost {
             .and_then(|session| session.terminal.copy_selection())
             .filter(|text| !text.is_empty());
         if let Some(text) = text {
-            if crate::block_mode::clipboard_multiline_is_unsafe(&text) {
+            if self.sessions.get(self.active).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
                 self.push_toast(
                     "Selection not copied: it contains control or visual-spoofing characters"
                         .to_string(),
@@ -18518,6 +18536,7 @@ impl Frost {
             frame.projection.scroll_offset(),
             frame.projection.max_scroll_offset(),
         )
+        .native_projection(&frame.projection)
         .dynamic_palette(&frame.palette)
         .dynamic_defaults(frame.foreground, frame.background, frame.cursor_color)
         .images(frame.images.clone())
@@ -25135,6 +25154,7 @@ impl Frost {
             frame.projection.scroll_offset(),
             frame.projection.max_scroll_offset(),
         )
+        .native_projection(&frame.projection)
         .dynamic_palette(&frame.palette)
         .dynamic_defaults(frame.foreground, frame.background, frame.cursor_color)
         .projection_available(false)
@@ -30097,6 +30117,7 @@ impl Frost {
             sess.projection.scroll_offset(),
             sess.projection.max_scroll_offset(),
         )
+        .native_projection(&sess.projection)
         .projection_available(projection_available)
         .paint_retained_projection(paint_retained_projection)
         .retained_inline_text(retained_inline_text)
@@ -53334,5 +53355,18 @@ mod layout_reference_recovery_tests {
                 .unwrap()
                 < restore.find("snapshot.retain_restored_sessions(").unwrap()
         );
+    }
+}
+
+#[cfg(all(test, feature = "native-grapheme-stable"))]
+mod native_stable_startup_tests {
+    use super::*;
+    #[test]
+    fn feature_still_requires_exact_explicit_runtime_profile() {
+        assert!(!native_stable_profile_requested(None).unwrap());
+        assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new("stable-width-v1"))).unwrap());
+        for value in ["", "1", "true", "all-unicode", "stable-width-v2"] {
+            assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new(value))).is_err());
+        }
     }
 }
