@@ -11636,10 +11636,15 @@ impl TerminalState {
     /// separate from `on_resize` so window/divider drags can debounce the O(n)
     /// decompress/reflow/recompress pass instead of freezing every pointer step.
     /// Returns `false` while a reader is scrolled back, or when a live lifecycle
-    /// already entered scrollback, and the caller must retry later; `true` when
-    /// normalization is complete (including an empty history).
+    /// already entered scrollback, and the caller must retry later. Returns
+    /// `true` when the current resize needs no further normalization work.
     pub fn normalize_scrollback_width(&mut self) -> bool {
         if self.scrollback.is_empty() {
+            return true;
+        }
+        // Completed no-op even while a reader/execution owns old-width rows.
+        // A later real resize schedules normalization at its new width.
+        if self.native_rich_enabled && self.vt.screen.grid.row_len() == 1 {
             return true;
         }
         // Reflow changes the number of physical rows, so doing it underneath a
@@ -11669,11 +11674,24 @@ impl TerminalState {
         let cols = self.vt.screen.grid.row_len().max(1);
         // Historical padding must stay neutral even when a live application has
         // a non-default background active at the instant the resize settles.
-        self.scrollback = std::mem::take(&mut self.scrollback).reflow_frost_legacy(
-            cols,
-            TerminalCell::default(),
-            self.max_scrollback,
-        );
+        if self.native_rich_enabled {
+            if !self.scrollback.reflow_frost_native(
+                cols,
+                TerminalCell::default(),
+                self.max_scrollback,
+            ) {
+                // The retained source is still intact and available through
+                // lazy projection. Retrying the same unsupported source at
+                // the same width would only repeat its preflight scan.
+                return true;
+            }
+        } else {
+            self.scrollback = std::mem::take(&mut self.scrollback).reflow_frost_legacy(
+                cols,
+                TerminalCell::default(),
+                self.max_scrollback,
+            );
+        }
         self.bump_history_revision();
         let new_scrollback_len = self.scrollback.len();
         self.kitty_graphics

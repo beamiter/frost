@@ -88,3 +88,28 @@ fn real_primary_pointer_selection_reads_lazy_merged_native_row() {
     assert_eq!(selected, "👩\u{200d}💻X");
     assert!(!terminal.selection_clipboard_is_unsafe(&selected));
 }
+
+#[test]
+fn physical_normalization_keeps_the_same_native_clipboard_bytes() {
+    let mut terminal = TerminalState::new(38, 16);
+    assert!(terminal.enable_native_grapheme_model());
+    let line = format!("{}👩\u{200d}💻X\r\n", "A".repeat(38));
+    terminal.process_input(line.as_bytes());
+    terminal.process_input(b"FILLER\r\n".repeat(22).as_slice());
+    terminal.on_resize(65, 16);
+    assert_eq!(terminal.scroll_offset, 0);
+    assert!(terminal.normalize_scrollback_width());
+    terminal.scroll(30);
+    let viewport = terminal.get_projected_viewport(true);
+    let row = viewport
+        .cells()
+        .iter()
+        .position(|cells| cells.get(38).is_some_and(|cell| cell.character == '👩'))
+        .expect("the physically merged retained row remains visible");
+    assert_eq!(viewport.native_cluster_text(row, 38), Some("👩\u{200d}💻"));
+    terminal.start_selection_in_projection(&viewport, (row, 38), SelectionMode::Normal);
+    terminal.update_selection_in_projection(&viewport, (row, 40));
+    let selected = terminal.copy_selection().unwrap();
+    assert_eq!(selected, "👩\u{200d}💻X");
+    assert!(!terminal.selection_clipboard_is_unsafe(&selected));
+}
