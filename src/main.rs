@@ -1,4 +1,5 @@
 mod agent_cli;
+mod image_budget;
 use crate::theme::ThemeExt as _;
 pub(crate) use jterm_core::char_width;
 use jterm_core::click_cursor;
@@ -4706,6 +4707,7 @@ fn main() -> iced::Result {
 
 #[derive(Debug, Clone)]
 enum Message {
+    ImageBudgetAvailable,
     NativeWindowEvent(iced::window::Id, Box<Message>),
     NativeWindowClosed,
     OwnerWindowOpened(iced::window::Id),
@@ -7815,6 +7817,12 @@ struct Frost {
     /// retransmissions; the crop is part of the key because `x=`/`y=`/`w=`/`h=`
     /// let two placements show different sub-rectangles of one image.
     kitty_handles: std::collections::HashMap<KittyHandleKey, (iced::advanced::image::Handle, u64)>,
+    rendered_snapshots: std::collections::HashMap<usize, observer::Frame>,
+    kitty_image_budget: image_budget::ImageBudget,
+    #[cfg(feature = "image-budget-probe")]
+    image_budget_probe_frame: Option<observer::Frame>,
+    image_presentation_blocked: std::collections::HashSet<usize>,
+    image_budget_waiting: bool,
     /// Last persisted session-snapshot JSON, to skip redundant disk writes.
     last_session_save: Option<String>,
     pane_history: completed_history::PaneHistory,
@@ -8206,6 +8214,14 @@ impl Frost {
             links: Vec::new(),
             links_cache_key: None,
             kitty_handles: std::collections::HashMap::new(),
+            rendered_snapshots: std::collections::HashMap::new(),
+            kitty_image_budget: image_budget::ImageBudget::new(image_budget::configured_limit(
+                512 * 1024 * 1024,
+            )),
+            #[cfg(feature = "image-budget-probe")]
+            image_budget_probe_frame: None,
+            image_presentation_blocked: std::collections::HashSet::new(),
+            image_budget_waiting: false,
             last_session_save: None,
             pane_history: completed_history::PaneHistory::default(),
             session_dirty: true,
@@ -9048,6 +9064,7 @@ impl Frost {
     fn active_projection_interaction_allowed(&self) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             session.view_attachment.attached()
+                && !self.image_presentation_blocked.contains(&session.id)
                 && session
                     .terminal
                     .projection_interaction_allowed(&session.projection)
@@ -18367,6 +18384,13 @@ impl Frost {
     }
 
     fn observer_frame(&self, session: &Session) -> observer::Frame {
+        self.rendered_snapshots
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_else(|| self.build_rendered_snapshot(session))
+    }
+
+    fn build_rendered_snapshot(&self, session: &Session) -> observer::Frame {
         observer::Frame {
             projection: Arc::clone(&session.projection),
             cursor: session.cursor,
@@ -18376,7 +18400,7 @@ impl Frost {
             foreground: session.terminal.foreground_override(),
             background: session.terminal.background_override(),
             cursor_color: session.terminal.cursor_override(),
-            images: self.kitty_images(session),
+            images: self.build_kitty_images(session),
         }
     }
 
@@ -23728,6 +23752,13 @@ impl Frost {
             Message::ToggleConfigPanel => {
                 self.set_config_panel_open(!self.config_panel_open);
             }
+            Message::ImageBudgetAvailable => {
+                self.image_budget_waiting = false;
+                #[cfg(feature = "image-budget-probe")]
+                if std::env::var_os("JTERM_IMAGE_BUDGET_TRACE").is_some() {
+                    eprintln!("JTERM_IMAGE_BUDGET_WAKE");
+                }
+            }
             Message::BlinkTick => {
                 self.blink_on = !self.blink_on;
             }
@@ -24892,6 +24923,19 @@ impl Frost {
         }
         self.recompute_links();
         self.refresh_kitty_handles();
+        if !self.image_presentation_blocked.is_empty() && !self.image_budget_waiting {
+            self.image_budget_waiting = true;
+            let budget = self.kitty_image_budget.clone();
+            return Task::batch([
+                post_update_task,
+                Task::perform(
+                    async move {
+                        budget.wait_released().await;
+                    },
+                    |_| Message::ImageBudgetAvailable,
+                ),
+            ]);
+        }
         post_update_task
     }
 
@@ -24899,8 +24943,25 @@ impl Frost {
     /// focused pane when crops across the split exceed that budget.
     fn refresh_kitty_handles(&mut self) {
         const MAX_KITTY_HANDLE_BYTES: usize = 256 * 1024 * 1024;
+        #[cfg(feature = "image-budget-probe")]
+        if image_budget::borrow_probe_command() == Some(false)
+            && self.image_budget_probe_frame.take().is_some()
+        {
+            eprintln!("JTERM_IMAGE_BORROW {{\"held\":false}}");
+        }
+        // A refused presentation keeps the public projection old. Rebuild its
+        // candidate only inside this atomic admission attempt.
+        if !self.image_presentation_blocked.is_empty() {
+            for session in &mut self.sessions {
+                if self.image_presentation_blocked.contains(&session.id) {
+                    session.refresh();
+                }
+            }
+        }
         let Some(active) = self.sessions.get(self.active) else {
             self.kitty_handles.clear();
+            self.rendered_snapshots.clear();
+            self.image_presentation_blocked.clear();
             return;
         };
         let leaves = if self.pane_zoomed {
@@ -24908,13 +24969,69 @@ impl Frost {
         } else {
             self.layout().leaves()
         };
+        if self.kitty_handles.is_empty()
+            && self
+                .rendered_snapshots
+                .values()
+                .all(|frame| frame.images.is_empty())
+            && active
+                .terminal
+                .kitty_graphics
+                .placements_on(false)
+                .next()
+                .is_none()
+            && active
+                .terminal
+                .kitty_graphics
+                .placements_on(true)
+                .next()
+                .is_none()
+            && leaves.iter().all(|index| {
+                self.sessions.get(*index).is_none_or(|session| {
+                    session
+                        .terminal
+                        .kitty_graphics
+                        .placements_on(false)
+                        .next()
+                        .is_none()
+                        && session
+                            .terminal
+                            .kitty_graphics
+                            .placements_on(true)
+                            .next()
+                            .is_none()
+                })
+            })
+        {
+            self.rendered_snapshots.clear();
+            self.image_presentation_blocked.clear();
+            self.kitty_image_budget.trace();
+            return;
+        }
+        let held: std::collections::HashSet<_> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.presentation_held() || session.terminal.inline_text_dragging()
+            })
+            .map(|session| session.id)
+            .collect();
+        let mut refused_sessions: std::collections::HashSet<_> = self
+            .image_presentation_blocked
+            .iter()
+            .filter(|id| held.contains(id))
+            .copied()
+            .collect();
         let other_visible = leaves
             .into_iter()
             .filter(|&index| index != self.active)
             .filter_map(|index| self.sessions.get(index));
-        let mut remaining = MAX_KITTY_HANDLE_BYTES;
+        let mut remaining = self.kitty_image_budget.frame_limit(MAX_KITTY_HANDLE_BYTES);
         let mut live = std::collections::HashMap::new();
         for session in std::iter::once(active).chain(other_visible) {
+            if held.contains(&session.id) {
+                continue;
+            }
             if remaining == 0 {
                 break;
             }
@@ -24929,6 +25046,9 @@ impl Frost {
         // Drop stale/over-budget handles before copying replacements. Never hold
         // a second, unbounded batch of pending RGBA buffers beside the cache.
         self.kitty_handles.retain(|key, (_, generation)| {
+            if held.contains(&key.0) {
+                return true;
+            }
             live.get(key)
                 .is_some_and(|image| image.generation == *generation)
         });
@@ -24937,18 +25057,114 @@ impl Frost {
                 continue;
             }
             let (_, _, crop) = key;
-            let handle = iced::advanced::image::Handle::from_rgba(
-                crop.2,
-                crop.3,
-                kitty_graphics::crop_rgba(image, crop),
-            );
+            let Some(handle) = self
+                .kitty_image_budget
+                .handle_rgba(crop.2, crop.3, || kitty_graphics::crop_rgba(image, crop))
+            else {
+                refused_sessions.insert(key.0);
+                continue;
+            };
             self.kitty_handles.insert(key, (handle, image.generation));
         }
+        let existing: std::collections::HashSet<_> =
+            self.sessions.iter().map(|session| session.id).collect();
+        self.rendered_snapshots
+            .retain(|id, _| existing.contains(id));
+        let published: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                !held.contains(&session.id) && !refused_sessions.contains(&session.id)
+            })
+            .map(|session| (session.id, self.build_rendered_snapshot(session)))
+            .collect();
+        for (id, images) in published {
+            self.rendered_snapshots.insert(id, images);
+        }
+        self.image_presentation_blocked = refused_sessions;
+        for session in &mut self.sessions {
+            if self.image_presentation_blocked.contains(&session.id) {
+                if let Some(frame) = self.rendered_snapshots.get(&session.id) {
+                    session.projection = Arc::clone(&frame.projection);
+                    session.cursor = frame.cursor;
+                    session.cursor_visible = frame.cursor_visible;
+                    session.inline_text_frame = None;
+                    session.observe_transcript_scroll_domain();
+                }
+            }
+        }
+        #[cfg(feature = "image-budget-probe")]
+        if image_budget::borrow_probe_command() == Some(true)
+            && self.image_budget_probe_frame.is_none()
+        {
+            let borrowed = self
+                .sessions
+                .get(self.active)
+                .filter(|session| !held.contains(&session.id))
+                .map(|session| self.observer_frame(session))
+                .filter(|frame| !frame.images.is_empty());
+            if let Some(frame) = borrowed {
+                eprintln!(
+                    "JTERM_IMAGE_BORROW {{\"held\":true,\"images\":{}}}",
+                    frame.images.len()
+                );
+                self.image_budget_probe_frame = Some(frame);
+            }
+        }
+        self.kitty_image_budget.trace();
+    }
+
+    fn retained_image_budget_frame<'a>(
+        &'a self,
+        frame: &'a observer::Frame,
+    ) -> Element<'a, Message> {
+        TermWidget::new(
+            frame.projection.row_view(),
+            frame.cursor,
+            frame.cursor_visible,
+            frame.cursor_shape,
+            false,
+            &self.theme,
+            self.metrics,
+            self.mono,
+            self.cjk_mono,
+            self.symbol_mono,
+            self.math_symbol,
+            self.nerd_symbol,
+            Vec::new(),
+            frame.projection.scroll_offset(),
+            frame.projection.max_scroll_offset(),
+        )
+        .dynamic_palette(&frame.palette)
+        .dynamic_defaults(frame.foreground, frame.background, frame.cursor_color)
+        .projection_available(false)
+        .paint_retained_projection(true)
+        .interaction_mode(
+            self.config.effective_terminal_mode(),
+            self.terminal_interaction_epoch,
+        )
+        .scrollbar_always(matches!(
+            self.config.scrollbar_visibility,
+            config::ScrollbarVisibility::Always
+        ))
+        .block_compact(self.config.block_compact)
+        .shared_shell()
+        .blink_on(self.blink_on)
+        .opacity(self.config.opacity * glass_shell_tokens::TERMINAL[3] as f32 / 255.0)
+        .images(frame.images.clone())
+        .into()
+    }
+
+    fn kitty_images(&self, sess: &Session) -> Vec<KittyRender> {
+        self.rendered_snapshots
+            .get(&sess.id)
+            .map(|frame| frame.images.clone())
+            .unwrap_or_default()
     }
 
     /// Build the renderable image list for a session from its placements and the
     /// cached handles. Placements are already z-sorted by the graphics state.
-    fn kitty_images(&self, sess: &Session) -> Vec<KittyRender> {
+    fn build_kitty_images(&self, sess: &Session) -> Vec<KittyRender> {
         let kg = &sess.terminal.kitty_graphics;
         let alternate = sess.terminal.is_alt_buffer_active();
         kg.placements_on(alternate)
@@ -29718,9 +29934,15 @@ impl Frost {
                 .embedded_view(self.modifiers)
                 .map(move |message| Message::EmbeddedVim(id, Box::new(message)));
         }
-        let projection_available = sess
-            .terminal
-            .projection_interaction_allowed(&sess.projection);
+        if self.image_presentation_blocked.contains(&sess.id) {
+            if let Some(frame) = self.rendered_snapshots.get(&sess.id) {
+                return self.retained_image_budget_frame(frame);
+            }
+        }
+        let projection_available = !self.image_presentation_blocked.contains(&sess.id)
+            && sess
+                .terminal
+                .projection_interaction_allowed(&sess.projection);
         let paint_retained_projection = (sess.presentation_held()
             || sess.terminal.inline_text_dragging())
             && sess.projection.unavailable().is_none();
@@ -29802,7 +30024,7 @@ impl Frost {
             (Vec::new(), None)
         };
         let links: &[link::Link] = if is_active { &self.links } else { &[] };
-        let images = if projection_available {
+        let images = if projection_available || paint_retained_projection {
             self.kitty_images(sess)
         } else {
             Vec::new()

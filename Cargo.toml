@@ -13,6 +13,8 @@ keywords = ["terminal", "terminal-emulator", "iced", "gpu", "linux"]
 categories = ["command-line-utilities"]
 
 [features]
+# Explicit native QA probes and content-free image-budget diagnostics; off by default.
+image-budget-probe = []
 eva-handoff-recovery = []
 
 [dependencies]

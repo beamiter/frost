@@ -11,6 +11,7 @@ pub(crate) const MAX_VIEWS: usize = 8;
 mod identity;
 pub(crate) use identity::{role, title, Role, Target};
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     pub projection: Arc<ProjectedViewport>,
     pub cursor: (usize, usize),
