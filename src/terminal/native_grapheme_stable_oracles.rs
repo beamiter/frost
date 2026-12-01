@@ -255,3 +255,26 @@ fn explicit_reversible_width_preserves_contracted_copy_and_literal_cpr_at_every_
         assert_ne!(state.scope, scope);
     }
 }
+
+#[test]
+fn released_retraction_route_restores_the_original_styled_tail() {
+    let mut terminal = TerminalState::new(8, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowRetraction));
+    terminal.process_input(b"\x1b[1;3H\x1b[31mQ\x1b[0m\x1b[1;2H");
+    let original_tail = *terminal.vt.screen.grid.get(0, 2);
+
+    terminal.process_input("☕".as_bytes());
+    assert!(terminal.vt.screen.grid.get(0, 2).flags.wide_continuation());
+    for byte in "\u{fe0e}".as_bytes().chunks(1) {
+        terminal.process_input(byte);
+    }
+
+    let state = terminal.native_rich.as_ref().unwrap();
+    assert_eq!(state.layout, NativeGraphemeLayout::InRowRetraction);
+    assert_eq!(state.report, Default::default());
+    assert!(state.pending_refusal.is_none());
+    assert_eq!(*terminal.vt.screen.grid.get(0, 2), original_tail);
+    assert_eq!(terminal.native_grapheme_copy_columns(0, 1..3, 64).unwrap(), "☕\u{fe0e}Q");
+    terminal.process_input(b"\x1b[6n");
+    assert_eq!(terminal.output_buffer, b"\x1b[1;3R");
+}
