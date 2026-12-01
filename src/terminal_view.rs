@@ -7735,6 +7735,7 @@ mod mode_gesture_tests {
     fn owner(button: MouseButton, app: bool) -> crate::TerminalMouseGesture {
         crate::TerminalMouseGesture {
             session_id: 17,
+            callback_identity: None,
             button,
             report_to_app: app,
             last_app_position: app.then_some(crate::pixel_mouse::ReportPosition::Cell(7, 2)),

@@ -2151,6 +2151,10 @@ impl Ide {
                 let app = s.terminal.is_mouse_enabled() && !shift && app_eligible;
                 let mut gesture = super::TerminalMouseGesture {
                     session_id: s.id,
+                    callback_identity: Some(crate::pixel_mouse::CallbackIdentity {
+                        generation: s.terminal.native_wheel_generation(),
+                        size: s.measured_pty_size,
+                    }),
                     button,
                     report_to_app: app,
                     last_app_position: None,

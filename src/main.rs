@@ -7247,6 +7247,7 @@ type KittyHandleKey = (usize, u32, kitty_graphics::Crop);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TerminalMouseGesture {
     session_id: usize,
+    callback_identity: Option<pixel_mouse::CallbackIdentity>,
     button: MouseButton,
     report_to_app: bool,
     /// Last live-grid position whose press/drag report the PTY accepted. `None`
@@ -7324,6 +7325,7 @@ fn reject_chat_press(
     }
     gestures[button.slot()] = Some(TerminalMouseGesture {
         session_id,
+        callback_identity: None,
         button,
         report_to_app: false,
         last_app_position: None,
@@ -7459,6 +7461,25 @@ fn cancel_terminal_mouse_gestures_for_pane(
     }
     for slot in gestures {
         if slot.is_some_and(|gesture| gesture.session_id == session_id) {
+            *slot = None;
+        }
+    }
+}
+
+/// A delayed event can retire its own press while a newer press stays active.
+fn cancel_terminal_mouse_callback(
+    gestures: &mut [Option<TerminalMouseGesture>; 3],
+    clicks: &mut TerminalClickTracker,
+    session_id: usize,
+    identity: pixel_mouse::CallbackIdentity,
+) {
+    for slot in gestures {
+        if slot.is_some_and(|gesture| {
+            gesture.session_id == session_id && gesture.callback_identity == Some(identity)
+        }) {
+            if slot.is_some_and(|gesture| gesture.button == MouseButton::Left) {
+                clicks.cancel();
+            }
             *slot = None;
         }
     }
@@ -15664,6 +15685,7 @@ impl Frost {
                     self.click_tracker.cancel();
                     self.terminal_mouse_gestures[slot] = Some(TerminalMouseGesture {
                         session_id: id,
+                        callback_identity: None,
                         button: MouseButton::Left,
                         report_to_app: false,
                         last_app_position: None,
@@ -16027,6 +16049,10 @@ impl Frost {
                 );
                 let gesture = TerminalMouseGesture {
                     session_id: source_session_id,
+                    callback_identity: Some(pixel_mouse::CallbackIdentity {
+                        generation: self.sessions[source].terminal.native_wheel_generation(),
+                        size: self.sessions[source].measured_pty_size,
+                    }),
                     button,
                     report_to_app,
                     last_app_position: None,
@@ -22547,13 +22573,11 @@ impl Frost {
                     session.terminal.native_wheel_generation(),
                     session.measured_pty_size,
                 ) {
-                    if matches!(input, MouseInput::AppMotion { .. }) {
-                        return Task::none();
-                    }
-                    cancel_terminal_mouse_gestures_for_pane(
+                    cancel_terminal_mouse_callback(
                         &mut self.terminal_mouse_gestures,
                         &mut self.click_tracker,
                         session_id,
+                        mouse_identity,
                     );
                     return Task::none();
                 }
@@ -45743,6 +45767,7 @@ expect(b'.')
         let gesture = |session_id, button| {
             Some(TerminalMouseGesture {
                 session_id,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: Some(crate::pixel_mouse::ReportPosition::Cell(2, 3)),
@@ -45785,6 +45810,7 @@ expect(b'.')
         let mut gestures = [None; 3];
         gestures[MouseButton::Left.slot()] = Some(TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: false,
             last_app_position: None,
@@ -45804,6 +45830,7 @@ expect(b'.')
         let mut gestures = [None; 3];
         gestures[MouseButton::Left.slot()] = Some(TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: false,
             last_app_position: None,
@@ -45811,6 +45838,36 @@ expect(b'.')
         });
         let mut clicks = TerminalClickTracker::default();
         cancel_terminal_mouse_gestures_for_pane(&mut gestures, &mut clicks, 7);
+        assert!(gestures.iter().all(Option::is_none));
+        assert!(clicks.cancelled);
+    }
+
+    #[test]
+    fn stale_mouse_callback_preserves_a_newer_press_in_the_same_pane() {
+        let old = pixel_mouse::CallbackIdentity {
+            generation: Some(7),
+            size: Some((80, 24, 640, 384)),
+        };
+        let new = pixel_mouse::CallbackIdentity {
+            generation: Some(8),
+            ..old
+        };
+        let press = |button, identity| TerminalMouseGesture {
+            session_id: 7,
+            callback_identity: Some(identity),
+            button,
+            report_to_app: true,
+            last_app_position: None,
+            consumed: false,
+        };
+        let newer = press(MouseButton::Left, new);
+        let mut gestures = [Some(newer), Some(press(MouseButton::Middle, old)), None];
+        let mut clicks = TerminalClickTracker::default();
+        cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, old);
+        assert_eq!(gestures[MouseButton::Left.slot()], Some(newer));
+        assert!(gestures[MouseButton::Middle.slot()].is_none());
+        assert!(!clicks.cancelled);
+        cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, new);
         assert!(gestures.iter().all(Option::is_none));
         assert!(clicks.cancelled);
     }
@@ -45825,6 +45882,7 @@ expect(b'.')
         terminal.set_viewport_pixel_size(640, 480);
         let capture = |terminal: &TerminalState, width, height| TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: true,
             last_app_position: Some(ReportPosition::Pixel(PixelPosition {
@@ -45858,6 +45916,7 @@ expect(b'.')
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             gestures[button.slot()] = Some(TerminalMouseGesture {
                 session_id: 7,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: None,
@@ -45890,6 +45949,7 @@ expect(b'.')
             );
             let gesture = TerminalMouseGesture {
                 session_id: 1,
+                callback_identity: None,
                 button: MouseButton::Right,
                 report_to_app: true,
                 last_app_position: Some(crate::pixel_mouse::ReportPosition::Cell(0, 0)),
@@ -45927,6 +45987,7 @@ expect(b'.')
             let session_id = 40 + button.slot();
             gestures[button.slot()] = Some(TerminalMouseGesture {
                 session_id,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: None,
@@ -45974,6 +46035,7 @@ expect(b'.')
         let mut gestures = [None; 3];
         gestures[button.slot()] = Some(TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button,
             report_to_app: true,
             last_app_position: Some(crate::pixel_mouse::ReportPosition::Cell(1, 2)),
@@ -46472,6 +46534,7 @@ expect(b'.')
         tracker.update(caret_test_press(0, 7), 7, before.key(), true);
         let gesture = TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: true,
             last_app_position: Some(crate::pixel_mouse::ReportPosition::Cell(7, 0)),
@@ -46632,6 +46695,7 @@ expect(b'.')
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             gestures[button.slot()] = Some(TerminalMouseGesture {
                 session_id: 7,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: None,
@@ -46664,6 +46728,7 @@ expect(b'.')
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             gestures[button.slot()] = Some(TerminalMouseGesture {
                 session_id: 7,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: None,
@@ -46711,6 +46776,7 @@ expect(b'.')
         assert_eq!(history_cell, None);
         let gesture = TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: true,
             last_app_position: Some(crate::pixel_mouse::ReportPosition::Cell(2, 3)),
@@ -46735,6 +46801,7 @@ expect(b'.')
     fn overlay_only_dispatches_origin_app_release() {
         let app_left = TerminalMouseGesture {
             session_id: 7,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: true,
             last_app_position: None,
@@ -46742,6 +46809,7 @@ expect(b'.')
         };
         let local_right = TerminalMouseGesture {
             session_id: 8,
+            callback_identity: None,
             button: MouseButton::Right,
             report_to_app: false,
             last_app_position: None,
@@ -46749,6 +46817,7 @@ expect(b'.')
         };
         let consumed_middle = TerminalMouseGesture {
             session_id: 8,
+            callback_identity: None,
             button: MouseButton::Middle,
             report_to_app: false,
             last_app_position: None,
@@ -52043,6 +52112,7 @@ expect(b'.')
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             let gesture = TerminalMouseGesture {
                 session_id: 42,
+                callback_identity: None,
                 button,
                 report_to_app: true,
                 last_app_position: None,
@@ -52060,6 +52130,7 @@ expect(b'.')
         }
         let consumed = TerminalMouseGesture {
             session_id: 42,
+            callback_identity: None,
             button: MouseButton::Left,
             report_to_app: false,
             last_app_position: None,
