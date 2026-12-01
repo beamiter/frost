@@ -126,14 +126,56 @@ fn ris_matches_frozen_host_reset() {
         let mut reference = make();
         actual.full_reset();
         reference.frozen_ris();
+        let mut captured = parser_oracle_tests::snapshot(&mut reference);
+        // The old reset cleared mode 2026 but left publication suspended.
+        // Preserve every other parity observation, including scrollback.
+        if seed & 2 != 0 {
+            assert_eq!(
+                captured["sync_output_active"],
+                serde_json::Value::Bool(true)
+            );
+            captured.insert("sync_output_active".into(), serde_json::Value::Bool(false));
+        }
         assert_eq!(
             parser_oracle_tests::snapshot(&mut actual),
-            parser_oracle_tests::snapshot(&mut reference),
+            captured,
             "seed={seed}"
         );
         assert_eq!(
             format!("{:?}", actual.vt.protocol),
             format!("{:?}", reference.vt.protocol)
         );
+    }
+}
+
+#[test]
+fn ris_retires_synchronized_output_and_its_deadline_at_every_split() {
+    let reset = b"\x1bcNEW\x1b[?2026$p\x1b[6n";
+    for cut in 0..=reset.len() {
+        let mut terminal = TerminalState::new(8, 3);
+        terminal.process_input(b"OLD\x1b[?2026h\rHIDDEN");
+        let old_begin = terminal.vt.sync_output.started.unwrap();
+        assert!(terminal.vt.sync_output.active);
+
+        terminal.process_input(&reset[..cut]);
+        terminal.process_input(&reset[cut..]);
+        assert!(!terminal.vt.sync_output.active, "cut {cut}");
+        assert!(terminal.vt.sync_output.started.is_none(), "cut {cut}");
+        assert_eq!(terminal.get_output(), b"\x1b[?2026;2$y\x1b[1;4R");
+        let visible = |terminal: &TerminalState| {
+            terminal.vt.screen.grid[0][..3]
+                .iter()
+                .map(|cell| cell.character)
+                .collect::<String>()
+        };
+        assert_eq!(visible(&terminal), "NEW");
+        terminal.check_sync_output_timeout(old_begin + std::time::Duration::from_secs(2));
+        terminal.process_input(b"\x1b[?2026l");
+        assert!(!terminal.vt.sync_output.active);
+        assert_eq!(visible(&terminal), "NEW");
+        terminal.process_input(b"\x1b[?2026h\x1b[?2026$p");
+        assert!(terminal.vt.sync_output.active);
+        assert!(terminal.vt.sync_output.started.is_some());
+        assert_eq!(terminal.get_output(), b"\x1b[?2026;1$y");
     }
 }

@@ -7090,6 +7090,8 @@ impl TerminalState {
 
     /// RIS (ESC c): reset the terminal to its initial state.
     fn full_reset(&mut self) {
+        use jterm_engine::synchronized_output::{SyncProfile, SynchronizedOutput};
+
         self.retire_native_wheel();
         self.projection_scroll_guard.revoke();
         self.watch_batch.boundary = true;
@@ -7171,6 +7173,9 @@ impl TerminalState {
         self.kitty_graphics.clear();
         self.vt.parser.reset();
         self.clear_screen();
+        // Keep the reset's scrollback handling above, then retire both the
+        // publication hold and its deadline before publishing subsequent text.
+        self.vt.sync_output = SynchronizedOutput::new(SyncProfile::FrostLegacy);
     }
 
     fn clear_screen(&mut self) {
