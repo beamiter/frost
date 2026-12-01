@@ -28,7 +28,10 @@ jobs:
           mkdir -p native-provider-artifacts
           git rev-parse HEAD > native-provider-artifacts/commit.txt
           python3 scripts/test-cargo-test-artifact.py
+          python3 scripts/test-provider-sources.py
+          python3 scripts/test-provider-sync.py
           python3 scripts/verify-provider-sources.py 2>&1 | tee native-provider-artifacts/source-verification.log
+          python3 scripts/sync-provider-inputs.py --check 2>&1 | tee native-provider-artifacts/input-sync.log
       - name: Materialize bundled shared core
         shell: bash
         run: |

@@ -1,81 +1,78 @@
 {
   "production_manifest_sha256": "24bb5c0b70be32201852cef06fa8a3932ba0184cfaf6e169d3fe0e472ccc6d7e",
+  "lockfiles": {
+    "Cargo.lock": "5ae7e2862d0a4d1e69e845de9f22990a117f004d8e27a4d67f0005cd272b1384",
+    "scripts/provider-acceptance/Cargo.lock": "b91f71826abe2ed3085412e729571e93107a22615cc342dce83f7358668d2784",
+    "scripts/provider-acceptance/smithay-tests.lock": "fce7dcbb4ea30d43891f872f22df720f07ed174dc5b0f3e6d2d8dfcdb2228711"
+  },
   "files": [
     {
-      "path": "vendor/window_clipboard/.cargo_vcs_info.json",
-      "sha256": "028f10149852a14816c7506643c26da6a7eeb81cc50a6e57c3050918737dfb99"
+      "path": "scripts/isolated_cargo.py",
+      "sha256": "8704a6ae40d0022ea8b771757750d3aad816d22f0984f5edb673c9e8553885d3"
     },
     {
-      "path": "vendor/window_clipboard/.github/workflows/test.yml",
-      "sha256": "706828e8274a6c7d16b9c5ed86aae8d3b3882d5f0db783a6da18d5d272964caa"
+      "path": "scripts/native-clipboard-owner.c",
+      "sha256": "f9b7f9b0ed5b344cbbe0d780845e41dbbdb9c698f9cd0d7d2a2a7bf720851db1"
     },
     {
-      "path": "vendor/window_clipboard/.gitignore",
-      "sha256": "6b937008e0a58a438c32574627db6961a4d2aff4bf5c703d4e45cb56ef3b168a"
+      "path": "scripts/native-desktop-smoke.py",
+      "sha256": "67c3a20b0f1e28aa14208ba78f972b1f40745ef20abb5e7cea388fa1f2db400d"
     },
     {
-      "path": "vendor/window_clipboard/Cargo.lock",
-      "sha256": "7eb91904452ec34dde8313863abeec23b42983705657e0b0c1930cc140796246"
+      "path": "scripts/native-provider-acceptance.py",
+      "sha256": "7eac03b78ef92562c0e6ac6c5a9d0c5b2e603bc2de164f91c308356a673b0664"
     },
     {
-      "path": "vendor/window_clipboard/Cargo.toml",
-      "sha256": "1722786340ce8d82b0b6c50d38aff8c850ae180a2d0f1f47d3014e994cc27602"
+      "path": "scripts/prepare-provider-tests.py",
+      "sha256": "9be25cf692bf82c59a4950662f57837a46df7c8b74ea26564681fa9498d71ef6"
     },
     {
-      "path": "vendor/window_clipboard/Cargo.toml.orig",
-      "sha256": "e232f34e8a0eda21d131c68e62a89c44fa8a83d7f55fc859dbdcfc61cf3471c4"
+      "path": "scripts/protocols/wlr-data-control-unstable-v1.xml",
+      "sha256": "5f10d6bf9bfa9d12266a6f423fb77bbb98e415f6d64fe24680710ffb362a7082"
     },
     {
-      "path": "vendor/window_clipboard/LICENSE",
-      "sha256": "7faec985f3e9b1c4a1df646bfedc304ba67e409447f7ab7f4f591f68708d85dc"
+      "path": "scripts/provider-acceptance/Cargo.toml",
+      "sha256": "3158d3694849eab56e36ff2a6295e203da09ac5c94623970df96abbc8f44bb99"
     },
     {
-      "path": "vendor/window_clipboard/README.md",
-      "sha256": "4cad722cceb0b4a93fc963372e60b091f534595f3002db1f14c7038b3ce34009"
+      "path": "scripts/provider-acceptance/src/main.rs",
+      "sha256": "0bbd6e0da0a337978be38bc9e7593325bb1809578bd775e61f64f523bb50a843"
     },
     {
-      "path": "vendor/window_clipboard/examples/big_file.rs",
-      "sha256": "f9e27088e84857802fad5378b328afe1ff10e67e230c7a5ccbe25b2b3e97c044"
+      "path": "scripts/provider_test_workspace.py",
+      "sha256": "9f93f0cc9985b56a32875021e1e155318bd2b01050a5a5c01247a277ff0ef666"
     },
     {
-      "path": "vendor/window_clipboard/examples/read.rs",
-      "sha256": "e61d5b32e98a9565b8a24fe4e0fc0964ef5ecc4c41567e0bee120b5b5663f998"
+      "path": "scripts/record-cargo-test-artifact.py",
+      "sha256": "15a82a186810fe78ea2d91906ad70a11f13f3bee165e4201d667f333ae2ebec4"
     },
     {
-      "path": "vendor/window_clipboard/examples/write.rs",
-      "sha256": "e58be556d7440656a209c3ec42901dc38db170924b8507728d6332e5650936f7"
+      "path": "scripts/sync-provider-inputs.py",
+      "sha256": "e9bc5f3249bb4f90c01147ebdb09e3ad6d29b2de9cced5da8808db0abc0b0549"
     },
     {
-      "path": "vendor/window_clipboard/rustfmt.toml",
-      "sha256": "a93fb86040c045a6e7bcd4a0d4c115adafffc7c3830851c7cfb8d2a602bb565c"
+      "path": "scripts/verify-provider-sources.py",
+      "sha256": "c67f4e3dbbf00d8806c7273c0c2432102885003b469c8cfabc87550dcd416cc0"
     },
     {
-      "path": "vendor/window_clipboard/src/lib.rs",
-      "sha256": "bb7ae86a88e622eb3066115c31287514dfffeb103926beeb15f30f2140206bca"
+      "path": "vendor/clipboard_wayland/.cargo_vcs_info.json",
+      "sha256": "3220fd9e2064abc39b8833fa3d8fb61abe93873df3948bcb738264736b18dfb4"
     },
     {
-      "path": "vendor/window_clipboard/src/platform/android.rs",
-      "sha256": "d46fd55505a025a8c9addd935696f5c275a3830006fb391215ee5cc888028951"
+      "path": "vendor/clipboard_wayland/Cargo.toml",
+      "sha256": "65222b9781dece1a1f6a44ecc81bb5ce4154145395d0786b5735bd6a2a485234"
     },
     {
-      "path": "vendor/window_clipboard/src/platform/dummy.rs",
-      "sha256": "374ffaaeb1c058f74d9ee90d5830187fc033172ba9a4bba9e21f4791f292735e"
+      "path": "vendor/clipboard_wayland/Cargo.toml.orig",
+      "sha256": "2d2f3630018f466f55a613127637a88d1495315b278605cf61fb6db5e702c8e9"
     },
     {
-      "path": "vendor/window_clipboard/src/platform/ios.rs",
-      "sha256": "a67f236b77d5257dc21a238f98545a678ea8075e024cf952dbc7ba1221fa10ff"
+      "path": "vendor/clipboard_wayland/LICENSE",
+      "sha256": "a8ad31b1c3f40dca5a84119351b8fa8ddc868edd77fad8a8ebf6d8f2d16fa4ae"
     },
     {
-      "path": "vendor/window_clipboard/src/platform/linux.rs",
-      "sha256": "4b22b2760c2a2474936f70b1baaeec3b38e23a2826b83e1c9f6d8f21ccf99781"
-    },
-    {
-      "path": "vendor/window_clipboard/src/platform/macos.rs",
-      "sha256": "b291b4a4eef30a4d8149e17799d21532135e845ca9878d9e0fc2428d82dbaf88"
-    },
-    {
-      "path": "vendor/window_clipboard/src/platform/windows.rs",
-      "sha256": "43a20b96a762f9dae5e37431584930b65714c10e311ac93a65a7cfe5db827c77"
+      "path": "vendor/clipboard_wayland/src/lib.rs",
+      "sha256": "f457f46d3a25ac6c46a8550b89a1981e80d053cfa847a3c9a87f4042c7b1a34c"
     },
     {
       "path": "vendor/clipboard_x11/.cargo_vcs_info.json",
@@ -112,26 +109,6 @@
     {
       "path": "vendor/clipboard_x11/src/lib.rs",
       "sha256": "ae43afbf4be402d8ce6d5c48ef28442bf52b183a61d15d6bcbaa7475af32043a"
-    },
-    {
-      "path": "vendor/clipboard_wayland/.cargo_vcs_info.json",
-      "sha256": "3220fd9e2064abc39b8833fa3d8fb61abe93873df3948bcb738264736b18dfb4"
-    },
-    {
-      "path": "vendor/clipboard_wayland/Cargo.toml",
-      "sha256": "65222b9781dece1a1f6a44ecc81bb5ce4154145395d0786b5735bd6a2a485234"
-    },
-    {
-      "path": "vendor/clipboard_wayland/Cargo.toml.orig",
-      "sha256": "2d2f3630018f466f55a613127637a88d1495315b278605cf61fb6db5e702c8e9"
-    },
-    {
-      "path": "vendor/clipboard_wayland/LICENSE",
-      "sha256": "a8ad31b1c3f40dca5a84119351b8fa8ddc868edd77fad8a8ebf6d8f2d16fa4ae"
-    },
-    {
-      "path": "vendor/clipboard_wayland/src/lib.rs",
-      "sha256": "f457f46d3a25ac6c46a8550b89a1981e80d053cfa847a3c9a87f4042c7b1a34c"
     },
     {
       "path": "vendor/smithay-clipboard/.cargo_vcs_info.json",
@@ -270,16 +247,960 @@
       "sha256": "cc860987e54f8d85c940e97fa1270c69b6e4ad31fbcf5a7f00107ce1157f5e07"
     },
     {
-      "path": "scripts/native-desktop-smoke.py",
-      "sha256": "67c3a20b0f1e28aa14208ba78f972b1f40745ef20abb5e7cea388fa1f2db400d"
+      "path": "vendor/window_clipboard/.cargo_vcs_info.json",
+      "sha256": "028f10149852a14816c7506643c26da6a7eeb81cc50a6e57c3050918737dfb99"
     },
     {
-      "path": "scripts/native-clipboard-owner.c",
-      "sha256": "f9b7f9b0ed5b344cbbe0d780845e41dbbdb9c698f9cd0d7d2a2a7bf720851db1"
+      "path": "vendor/window_clipboard/.github/workflows/test.yml",
+      "sha256": "706828e8274a6c7d16b9c5ed86aae8d3b3882d5f0db783a6da18d5d272964caa"
     },
     {
-      "path": "scripts/protocols/wlr-data-control-unstable-v1.xml",
-      "sha256": "5f10d6bf9bfa9d12266a6f423fb77bbb98e415f6d64fe24680710ffb362a7082"
+      "path": "vendor/window_clipboard/.gitignore",
+      "sha256": "6b937008e0a58a438c32574627db6961a4d2aff4bf5c703d4e45cb56ef3b168a"
+    },
+    {
+      "path": "vendor/window_clipboard/Cargo.lock",
+      "sha256": "7eb91904452ec34dde8313863abeec23b42983705657e0b0c1930cc140796246"
+    },
+    {
+      "path": "vendor/window_clipboard/Cargo.toml",
+      "sha256": "1722786340ce8d82b0b6c50d38aff8c850ae180a2d0f1f47d3014e994cc27602"
+    },
+    {
+      "path": "vendor/window_clipboard/Cargo.toml.orig",
+      "sha256": "e232f34e8a0eda21d131c68e62a89c44fa8a83d7f55fc859dbdcfc61cf3471c4"
+    },
+    {
+      "path": "vendor/window_clipboard/LICENSE",
+      "sha256": "7faec985f3e9b1c4a1df646bfedc304ba67e409447f7ab7f4f591f68708d85dc"
+    },
+    {
+      "path": "vendor/window_clipboard/README.md",
+      "sha256": "4cad722cceb0b4a93fc963372e60b091f534595f3002db1f14c7038b3ce34009"
+    },
+    {
+      "path": "vendor/window_clipboard/examples/big_file.rs",
+      "sha256": "f9e27088e84857802fad5378b328afe1ff10e67e230c7a5ccbe25b2b3e97c044"
+    },
+    {
+      "path": "vendor/window_clipboard/examples/read.rs",
+      "sha256": "e61d5b32e98a9565b8a24fe4e0fc0964ef5ecc4c41567e0bee120b5b5663f998"
+    },
+    {
+      "path": "vendor/window_clipboard/examples/write.rs",
+      "sha256": "e58be556d7440656a209c3ec42901dc38db170924b8507728d6332e5650936f7"
+    },
+    {
+      "path": "vendor/window_clipboard/rustfmt.toml",
+      "sha256": "a93fb86040c045a6e7bcd4a0d4c115adafffc7c3830851c7cfb8d2a602bb565c"
+    },
+    {
+      "path": "vendor/window_clipboard/src/lib.rs",
+      "sha256": "bb7ae86a88e622eb3066115c31287514dfffeb103926beeb15f30f2140206bca"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/android.rs",
+      "sha256": "d46fd55505a025a8c9addd935696f5c275a3830006fb391215ee5cc888028951"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/dummy.rs",
+      "sha256": "374ffaaeb1c058f74d9ee90d5830187fc033172ba9a4bba9e21f4791f292735e"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/ios.rs",
+      "sha256": "a67f236b77d5257dc21a238f98545a678ea8075e024cf952dbc7ba1221fa10ff"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/linux.rs",
+      "sha256": "4b22b2760c2a2474936f70b1baaeec3b38e23a2826b83e1c9f6d8f21ccf99781"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/macos.rs",
+      "sha256": "b291b4a4eef30a4d8149e17799d21532135e845ca9878d9e0fc2428d82dbaf88"
+    },
+    {
+      "path": "vendor/window_clipboard/src/platform/windows.rs",
+      "sha256": "43a20b96a762f9dae5e37431584930b65714c10e311ac93a65a7cfe5db827c77"
+    },
+    {
+      "path": "vendor/winit/.cargo_vcs_info.json",
+      "sha256": "b8b2549c91dbf3dc4087197a6be89ab5acb5511c2d1eadc7349c249f646047bb"
+    },
+    {
+      "path": "vendor/winit/Cargo.lock",
+      "sha256": "b6183ac90e9aabac21f3fd993380cd8d8f7a28c7b7b67f8ae5549e95bedc205f"
+    },
+    {
+      "path": "vendor/winit/Cargo.toml",
+      "sha256": "d6d5539fea1f1533762502783ee12f3d4832e740dbb3a0f562c9b083574346c6"
+    },
+    {
+      "path": "vendor/winit/Cargo.toml.orig",
+      "sha256": "9e406724f6e8e69ea1986f1f4bc592617c3e19ff855b163cd076939d6c8969b9"
+    },
+    {
+      "path": "vendor/winit/FEATURES.md",
+      "sha256": "0e7a315f1016e07b0e1045511b6072ce13b3fc372c4fe097d0a8eea3d35ec2e1"
+    },
+    {
+      "path": "vendor/winit/JTERM_PATCH.md",
+      "sha256": "007117655dc6f5761d5e525f28e178109a67f6bcca6169b0139f82f7cadd6e8b"
+    },
+    {
+      "path": "vendor/winit/LICENSE",
+      "sha256": "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+    },
+    {
+      "path": "vendor/winit/README.md",
+      "sha256": "c21ecf8dc8b5cab43c5a8ecf0c043ad4eae6663b962ae6e9d10b7a6e3fb13039"
+    },
+    {
+      "path": "vendor/winit/build.rs",
+      "sha256": "eda62c3ebf765708bf1608b51ccf77501b4aa0253214c419f813c6d08d640b1a"
+    },
+    {
+      "path": "vendor/winit/docs/res/ATTRIBUTION.md",
+      "sha256": "cce791f4d42357649754427331e9a0e0d4ff21f7e49919708991c71a70b7b132"
+    },
+    {
+      "path": "vendor/winit/docs/res/keyboard_left_shift_key.svg",
+      "sha256": "c490cbbd7a0bd7de65d2ae46c074678dc8dd03da76e634996b58e76bef4d9551"
+    },
+    {
+      "path": "vendor/winit/docs/res/keyboard_numpad_1_key.svg",
+      "sha256": "2892b7039b857875fbfa71a2bbedaa245b92b060aedff71a79a3c555e2fef11c"
+    },
+    {
+      "path": "vendor/winit/docs/res/keyboard_right_shift_key.svg",
+      "sha256": "0d585a96f7ef3d06b1609c26d6c836b40bef823fb5337dbb661419bf9bc57929"
+    },
+    {
+      "path": "vendor/winit/docs/res/keyboard_standard_1_key.svg",
+      "sha256": "2fc962bb17eeb482dc79cef05b16937d1096d0d25a784c1c27150540437f3e9a"
+    },
+    {
+      "path": "vendor/winit/examples/child_window.rs",
+      "sha256": "a605c0d8d2b7e9bbc585a109f82fe0f032dda2ea80e4efb07c396d34576bc10c"
+    },
+    {
+      "path": "vendor/winit/examples/control_flow.rs",
+      "sha256": "3c3ab1670113f7ef4b826f91a1daf6b8419171cac3e6042cc3d871c31fcb858d"
+    },
+    {
+      "path": "vendor/winit/examples/data/cross.png",
+      "sha256": "4db9fec917c6cb3196872073e4168d28c4f3e0ad04c5c41865407088abf279e4"
+    },
+    {
+      "path": "vendor/winit/examples/data/cross2.png",
+      "sha256": "fbeeb71e5d6f24898017739d088acefb522d85108a6f1f96183e60e6b4b1f6e6"
+    },
+    {
+      "path": "vendor/winit/examples/data/gradient.png",
+      "sha256": "8f80c21867a59959b84f9ced19ff3aba7bf4e1cf0e2c24dea2c8465c8705c7ca"
+    },
+    {
+      "path": "vendor/winit/examples/data/icon.png",
+      "sha256": "4340d72fb8b5d95a10e3b2c02230f1060dff0950a137bd1d830c63dbc020dd45"
+    },
+    {
+      "path": "vendor/winit/examples/pump_events.rs",
+      "sha256": "9d2b52aee808ba58c4e987eda0562493c15da298de67bba210a5727ceb910c9c"
+    },
+    {
+      "path": "vendor/winit/examples/run_on_demand.rs",
+      "sha256": "b12ac771a8e4fd8945170f5dead56905ca6146e98c6203f2e197e50a364d0406"
+    },
+    {
+      "path": "vendor/winit/examples/util/fill.rs",
+      "sha256": "9fb51f71015d6a0bac1ab796c1b4806970f4cda6003d996ce2a5fce97c4f5260"
+    },
+    {
+      "path": "vendor/winit/examples/util/tracing.rs",
+      "sha256": "4df742b6fa78a20e1d1971c789042a154c3cfa83eaea7b670ff56ab6e04f5a86"
+    },
+    {
+      "path": "vendor/winit/examples/window.rs",
+      "sha256": "f7cd8787211bb307736dd385766dd22e93a74fecae5f4f45928152a0265537e7"
+    },
+    {
+      "path": "vendor/winit/examples/x11_embed.rs",
+      "sha256": "571f44156b395c4b2466f2bedae81c818817a6b87f1d1958e9b52c117df3f5ad"
+    },
+    {
+      "path": "vendor/winit/src/application.rs",
+      "sha256": "993ddc2bbffca969224b2045dfd6cefd6cadd923df83f8ba24da8da8e5ab3fb4"
+    },
+    {
+      "path": "vendor/winit/src/changelog/mod.rs",
+      "sha256": "55a97a82a15c4006dca76e46bbd7ade72e103f54bbcc111bc55341207dff5140"
+    },
+    {
+      "path": "vendor/winit/src/changelog/unreleased.md",
+      "sha256": "21810a83a3b89ef6dc1471c8028bcc9beecb467e88bbb944f2cdb9f04633ad1f"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.10.md",
+      "sha256": "3ed4a49e068409208aa2d1640693bcf835b5b0a5367fc19a03f458edb366a7cb"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.11.md",
+      "sha256": "81110653eea2a68ff69b19cd540c1461cff1d9a4353fec08dc3a4e26ff44db07"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.12.md",
+      "sha256": "41250756388ef71a6889f076a4ee87f63c6c70bf75597ce3dc5bd812d36d2f82"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.13.md",
+      "sha256": "021eb96e41f10de60fc33c0463df68194571ecd6169e17cc8c5c938f7f64e5ce"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.14.md",
+      "sha256": "8ed872d3e8abdd2c18ae1d65976734442ab41194195b31888c155b2bcba21c98"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.15.md",
+      "sha256": "3c96f73e28f85926440b9db7b445a1786f30bb7ec2844c3f3f57e7849db32b07"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.16.md",
+      "sha256": "5c8333b5bf024a2f39d91f93846ffe469d141c7b11e5ce501daa720ba64a9196"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.17.md",
+      "sha256": "2598e37dbb7e495bec60cafe693041fa5d58335a1a38b37a0779edae24e6942a"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.18.md",
+      "sha256": "f61eab5f6eace3ff07f66d4340c21926172332c748ba3e3fc4b7e07bdfa92ecf"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.19.md",
+      "sha256": "ea5ca936d53274e8a4f8bd385ba59fff5df866d889a4a69ca329791a664a3aee"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.20.md",
+      "sha256": "b04bf3e79ee11fd5f9646ccdc076a50c5a7e9749dc872adcc1f392fa1f1b1723"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.21.md",
+      "sha256": "ebc856323df17decd003fba57fc5e3f5b8c7ae8eaa763048b4d6dbef8ae09b01"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.22.md",
+      "sha256": "bd56cb152ac452ee4b354ace3976d3abda73d7db3a81afafee25c84cfdf08705"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.23.md",
+      "sha256": "6570ab734b9201360f5ca592343114bb3de9a608051333a4601c087dff234d5c"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.24.md",
+      "sha256": "a7bea6cd9d087c0a6ecddbbe5472dd3fa87735f088614c052db808c5742b57a8"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.25.md",
+      "sha256": "38d2cd8e8b067779b4c86c0b1d7d81a3b5f4101b2868eb316f41bd55e8bff71e"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.26.md",
+      "sha256": "b7a52b06cdddeff78c1c3e845ab42f5d41a268ef409c5237ddf3e15c1bbb7772"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.27.md",
+      "sha256": "51765d0114217504dc17c65894194ceb6928601eade2949fa72fcb6c00051528"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.28.md",
+      "sha256": "12829235afb1ae4481cc74bfff80997d404c987fda69c81bb657d7b709ead394"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.29.md",
+      "sha256": "04f9f09219695380622359e3ef74ebda5a89549cf8175b7aa965743a9e6d48b0"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.30.md",
+      "sha256": "5e436376fe1234cf94b08c4cb1dcd6d2e6e7684e4a33b71e17217a8fd0c18721"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.8.md",
+      "sha256": "c936e8b8ef369180ab9cf8fc24891d398dca5f238cb39467fe79a2f0b19539a1"
+    },
+    {
+      "path": "vendor/winit/src/changelog/v0.9.md",
+      "sha256": "fe9f9f731d585e83c2d35d7c2c560fa892c424d3e7ea1d13050ffdb467d50383"
+    },
+    {
+      "path": "vendor/winit/src/cursor.rs",
+      "sha256": "479eb73a7a23a58b718ce7255345f3f65ed2cf46d2e4e7d1716deb469dd9099b"
+    },
+    {
+      "path": "vendor/winit/src/error.rs",
+      "sha256": "549f95a2afff4435eed400c580b7d512229c7958df19258c0ce2ac30474f121d"
+    },
+    {
+      "path": "vendor/winit/src/event.rs",
+      "sha256": "64fd4128ea09d285b58d8a2f7ec81d57944f959f50fba49f36d46dd2ad89b4e7"
+    },
+    {
+      "path": "vendor/winit/src/event_loop.rs",
+      "sha256": "f84209476849188122139926697f1fe97e17409a41ef0e8dfadf9bd4718108c7"
+    },
+    {
+      "path": "vendor/winit/src/icon.rs",
+      "sha256": "42780fcdb3dfe001fa24c51e21d326df2961e4232e0b09b0e8d9c3518161e73b"
+    },
+    {
+      "path": "vendor/winit/src/keyboard.rs",
+      "sha256": "fb1400750fb0c6d376415e642c837e0e8ded95f55ba03a8889d336d180620394"
+    },
+    {
+      "path": "vendor/winit/src/lib.rs",
+      "sha256": "924aead3c0bd3e446e8ee51193c636916f8b0b9d2cbb964e81e160db0f07a2ec"
+    },
+    {
+      "path": "vendor/winit/src/monitor.rs",
+      "sha256": "60d8887910f1d3836544f12d000146d95790f8af54476d7288f73f822377083b"
+    },
+    {
+      "path": "vendor/winit/src/platform/android.rs",
+      "sha256": "7a576387937d93c03654067a7197ec65da6c9f3e39b145a32182fe43f93609bc"
+    },
+    {
+      "path": "vendor/winit/src/platform/ios.rs",
+      "sha256": "bfb43e3067cd74067ce6019048141f86c1524b5a7859756f7b938310e9d9984b"
+    },
+    {
+      "path": "vendor/winit/src/platform/macos.rs",
+      "sha256": "c6685a9e320715b00124d66eb5e9be088cf1f165678e832a86459f0026d215e9"
+    },
+    {
+      "path": "vendor/winit/src/platform/mod.rs",
+      "sha256": "371ae3adce64ba6353c03cc5f7251325b50f0516bed4eca50496f1e42b5f6dfc"
+    },
+    {
+      "path": "vendor/winit/src/platform/modifier_supplement.rs",
+      "sha256": "e23c4a667aec84232ce072b7066a2aa2c912a1a7d5c0b7d9b5b648f877fb642d"
+    },
+    {
+      "path": "vendor/winit/src/platform/orbital.rs",
+      "sha256": "e511445fa2d06fc7210a88abbc760395710c60a4c0376d1a4a0ee29e522bf2ac"
+    },
+    {
+      "path": "vendor/winit/src/platform/pump_events.rs",
+      "sha256": "bbdc0f490758f91609f1b46998976e071775bf9f17a7c4a3a12bd6781b0c6b3c"
+    },
+    {
+      "path": "vendor/winit/src/platform/run_on_demand.rs",
+      "sha256": "007047afc1e916f1bc01c5ee1bc959dd865049f17be97dc517abb7bacda66262"
+    },
+    {
+      "path": "vendor/winit/src/platform/scancode.rs",
+      "sha256": "2ce520012ee3ab6b5884d2f74e84380811b6e50c7139eee176fb233d75b25df2"
+    },
+    {
+      "path": "vendor/winit/src/platform/startup_notify.rs",
+      "sha256": "c2b3ba714649268109ab48ef5cc7dddd7dab0198518987f8735c174fe6b2c5b8"
+    },
+    {
+      "path": "vendor/winit/src/platform/wayland.rs",
+      "sha256": "4fd4601c7733275031f14c40d33caca8e493197c40bc721fdd055297f9690d00"
+    },
+    {
+      "path": "vendor/winit/src/platform/web.rs",
+      "sha256": "4dac8e96213a4ca4ec586946f18d16dfbad3666ce1e60b34c4e28eac6e213c5e"
+    },
+    {
+      "path": "vendor/winit/src/platform/windows.rs",
+      "sha256": "1a480966b317ac2f3117b26d379954b2d9af1740472a9ae07e055598862a24eb"
+    },
+    {
+      "path": "vendor/winit/src/platform/x11.rs",
+      "sha256": "6abeceb619de8003f2c24fb9698b40c866dcc61c1b728a5d5c694d7e48d8c2cf"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/android/keycodes.rs",
+      "sha256": "ee8674acc597a71665bedd05e7ac79b8efb76570fcefe616e5eeb81474822475"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/android/mod.rs",
+      "sha256": "17e982ffa857b36166b38a89c99bd4c19e199d847dfb3d43f289ca8d4e3bd066"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/app_state.rs",
+      "sha256": "f2ff4a1093ccd4d52f3db86458ea8fbd18805876082c3a4ccc127e8d8e614a6a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/event_loop.rs",
+      "sha256": "df8f0d5e25b799b63edba57168ccfd736283c10149d596aab146019fc770a5aa"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/mod.rs",
+      "sha256": "0707a46215de8a0c7692ae04ade45de27de19988fd3cb54fd4c5553e7c3aea7c"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/monitor.rs",
+      "sha256": "76abeeafdab29e5dd46426a3f0eb173931b392dcff356bdc1c218e00adefec37"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/notification_center.rs",
+      "sha256": "cdcee390403dc4518402248022ad7d7fcd61ac42a041633f3de684d6533bddd3"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/view.rs",
+      "sha256": "95f8cb9caf86ef10174c687eb017d110567d8ad3adba89c25c37f41fb6359cc6"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/view_controller.rs",
+      "sha256": "fe4d8403c4e8f8bba6cb5f45191532649c6e28886536173dc3f546a3c9c9ff69"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/ios/window.rs",
+      "sha256": "731b07469178cf763d44f43e6dc31a2b1dce89788ac4b5a9e8adf641237ea7f4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/common/mod.rs",
+      "sha256": "697b29a56eeebe70eed5e9549b53d15c474d8c7f54a7476f992646f8603aeb25"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/common/xkb/compose.rs",
+      "sha256": "d4f11c74f1e1ffd93ecc75d7fa2afdba25212925f0589d7a9c26b9784a43e344"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/common/xkb/keymap.rs",
+      "sha256": "e08d41edd547e57df87b6c8da271f7c956a0d4dcead1cf2b17ab2c67652e0c82"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/common/xkb/mod.rs",
+      "sha256": "55407dcee54fe5af4582c92d99de01a576ca7a1696e38499f88afcdb0d67a6ef"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/common/xkb/state.rs",
+      "sha256": "c7a940941b2d1c679a2da163b244d6ec131c2d5d24f75e5265921cdb938c3cb5"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/mod.rs",
+      "sha256": "70d651ea3ac6523b0aedb2c3a2dc4c69dbc6058f8fbf75d65b37ededbee7133f"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/event_loop/mod.rs",
+      "sha256": "dd1ceefa859550fb109460ff9b536307dfa457069899244da0220c0a81267edb"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/event_loop/proxy.rs",
+      "sha256": "090756d810c1cdf56832c8b283044f93965f0149db601f40625bb977a05468de"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/event_loop/sink.rs",
+      "sha256": "3f92a12b7d786f12edfe69925c2ba17194974c427614d4c449335aa843f9d2c2"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/mod.rs",
+      "sha256": "473911ef643fb20ca22dcc9a7eb9c87344b0914b470b019384d7ba1be1e92111"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/output.rs",
+      "sha256": "14982bc1e6ba130eb2c3d0da790905d28075cd1cec215b6f74e560fa449f5421"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/keyboard/mod.rs",
+      "sha256": "dd20e74809b3a7987864bc5cabdbeaf62a8474400ddbc4fc86188ed7a84dea62"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/mod.rs",
+      "sha256": "70bbd2a8c43a898f4cb2580d38c4f14e478e7331ab65d2e115feb0377fe2fc44"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs",
+      "sha256": "842ea0e853a3fef090ddf2ff6bc68f00c008f38db3b222468f8332451aa569b8"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/pointer/relative_pointer.rs",
+      "sha256": "c1e9a253d23827036950ec58fb78f4d3b326b2f57cdff7381f0c0cef8015bea9"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/text_input/mod.rs",
+      "sha256": "197f1b241915f4d579649e187b653efb7f1bfac9405821f2a2e0eef88e5375c2"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/touch/mod.rs",
+      "sha256": "dd16a75607cab3ba5723ad6b7a2ad6dd09fa2a63fffa57622367f137ea5d3987"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/state.rs",
+      "sha256": "1e8fa3e45b9a60041de084198fe4b59073428c9cb3e3d873a037942448916b3b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/cursor.rs",
+      "sha256": "b513bb85d34e3df1d5bc765e2f88a468e80f43d50464336d5dbaf54332fdf8e7"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/kwin_blur.rs",
+      "sha256": "6cbb4ce3e2484a01bacfa24a55ea3c1659503b18fc48e8f41f341d437f291ea4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/mod.rs",
+      "sha256": "a79a59ca8ae744168cf0a0e0691fc7004b9bd9536906a9abaf025551431e87ab"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/wp_fractional_scaling.rs",
+      "sha256": "c0897ffeee6f631aac024e9a737b90c18b807a775cf898e64b45fcca84ca97c7"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/wp_presentation.rs",
+      "sha256": "1d1f539ab76d1a76c35a315f83129ee879d3c476167c09455285be99fa17914e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/wp_viewporter.rs",
+      "sha256": "77b67951f7bdd959555e8b39a8830d4547b28f73a921a4f347a647a9758d156a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/types/xdg_activation.rs",
+      "sha256": "8d0fd39c97c6eb19b8231df20624777feca1aa45bb38692ab498e37e42aa5bab"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/window/mod.rs",
+      "sha256": "7d8b068877c67eaf727a11c2d9effd20a6d7c5950c4148d204c2a1f8e63232c1"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/window/state.rs",
+      "sha256": "d09f9c19235a36d0a0068eb82428a27e3a4f318f31925368e573310ae791030a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/activation.rs",
+      "sha256": "e30310151a7277aa8467adb0890b16482913efa6aea1e518a0b1d5ac83e3ec95"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/atoms.rs",
+      "sha256": "409f77f94faa03e9ae3ab09d62a01e044aaeb5bbde9c9ee5e55ad6994374138b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/dnd.rs",
+      "sha256": "89b186416d72fb36ecfaa350cae884949b1445d7a7b99a926eadba861d550243"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/event_processor.rs",
+      "sha256": "f623a42ffe039d7532b8fbb3e8496a1211e5af5b5a060f1d4301647026c8bdbd"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ffi.rs",
+      "sha256": "a311e1e922ce9dab1d1761854bcff0b64ff50d7c34848a869ef70820cbcbdd79"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/frame_feedback.rs",
+      "sha256": "041a1f7d95c6e830316c5acb91c4d749557a07792f82ba8e4a0eaa45740747fc"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ime/callbacks.rs",
+      "sha256": "82fe96afa6d46514b54d3c1a35bc9ea8ef44e91750976c17aada99f521f33325"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ime/context.rs",
+      "sha256": "411bb5f11ce29b743774bc04e231a783da488e6e9bab785a6fea0e8661bfe34a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ime/inner.rs",
+      "sha256": "0f8e8070b1590cff566db06d8fd4e849ebfd4066817f60a455cb020dff81ba2d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ime/input_method.rs",
+      "sha256": "b301d72119cd3c87109540a760a7c0cac5cec58ced425a4bf2a91ff1c7dfb700"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/ime/mod.rs",
+      "sha256": "f77da65cd9f69a684941041614c31690530872860b32f5890f821de473fc47d1"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/mod.rs",
+      "sha256": "573eaa7f026462b315bfb7a7e2e496e539f9fdfb92fe960eeb11bd9504c21d7f"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/monitor.rs",
+      "sha256": "e2404f30a4b3fcf19ad1af5b4cd470dbb632de62dd2aa2cf0922a0ec095d8931"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/tests/xsettings.dat",
+      "sha256": "26968fe327bd1b9617766cc73128812a582c6254eb9ed1d222bc0d0faea43aac"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/client_msg.rs",
+      "sha256": "76c0c08831829fc010be1150e8f9aa9cc366b25dd344dba381ce7f7d3d3373af"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/cookie.rs",
+      "sha256": "d53987a8d3bb8e0b4462ed3bf670ff35f1f9c8315f622ad199990cd7629adaef"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/cursor.rs",
+      "sha256": "e3d229d3f27ed087c8916ba9b7e9ec6f08af11a5064e659f45aeb364ca703d22"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/geometry.rs",
+      "sha256": "fd2054b2e1c086011cb639830038737654fb9ecbd7fd090f5bcc0cc1567a1803"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/hint.rs",
+      "sha256": "f5f4744d090bbe6280e09ce2d6ea2da76d0d899d87762059a99d1174b39e47f8"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/icon.rs",
+      "sha256": "598a457838fff1e3eccc4274a13bdd140419ce303684347604712b127d57c6d6"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/input.rs",
+      "sha256": "a1db43e9940a20581cc4308f9be5b749d9912208c5bfd5fa6ce7d2aac71daaef"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/keys.rs",
+      "sha256": "5d6af7d9c91107ad5d9d8451bc3f85922bc5dcb87deb9e215956d03d2a69acba"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/memory.rs",
+      "sha256": "b88e9bb56f20582c85bf07d176011dce4c6357c1de877c6241f2496ad4d27c42"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/mod.rs",
+      "sha256": "180f12c887da4c10904de7cf2934543784c917338b49d182aba7d098b183a899"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/modifiers.rs",
+      "sha256": "1f99aa3c76936f76eccc1eab18d39aa38916b97c4429e40818279650a09df78b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/mouse.rs",
+      "sha256": "5eb02a1b1206dc05d056da762c210e4828158758d10f547277e7e08d8cead38b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/randr.rs",
+      "sha256": "220d9343b2b3987c77fd346154fdfd9a23b004c077e1f57c3649c458a935b502"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/window_property.rs",
+      "sha256": "a079a7c6a7ed75e39b35cc76e4f55aff54b1cb6887711d1323fd60bc36ab4e4a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/wm.rs",
+      "sha256": "09ec80c212ce2110022c8d2d81731e1f7c90438722cff8fae8dbbcc5e92ae220"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/util/xmodmap.rs",
+      "sha256": "1bd99ff1891b79ff59f38773a1ab5ad3fb9a60fc55643a3787dd3c02b6afb48d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/window.rs",
+      "sha256": "82759e0ce102a7527fdad4758913e31faee8178e0c44dc5b16f39c256a86be75"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/xdisplay.rs",
+      "sha256": "7299a76ee90ad21bfaefe714be18d6e2cb165134aa52e8bc43e1d87d2e3347bb"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/linux/x11/xsettings.rs",
+      "sha256": "3429aea240688c0faaab7f9725b586b6cd2f3332d6f9b19ac8da7689605713b0"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/app.rs",
+      "sha256": "14ba9f49d955a906a115c34fd12fdbbda13ac9b75740606e9fe0daeffa903c5b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/app_state.rs",
+      "sha256": "cb346eda09cfb7ddb4941fead441e3242eec0c64639a621e7f3116702531b7a4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/cursor.rs",
+      "sha256": "537ee43a90cba74cc73801a45b67ef2356d99c7af12489865d0ff78273c6a9c9"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/event.rs",
+      "sha256": "dd073f82f85c5950eebb45256521da675e216ec56eaacadb7b413b96f1e894d4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/event_handler.rs",
+      "sha256": "05b01ef0413ef0eb1004decf7def1131aa0ac6ce445bbcc03606c9c8b3a862c5"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/event_loop.rs",
+      "sha256": "c538c57419a311e335842f18e55d3e1ba4d493fa88c111d3e956ef81458f0c89"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/ffi.rs",
+      "sha256": "ae4aed628db11c332c8de422bb181bec15b22e44712b50d0a8eabb98d25f417d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/menu.rs",
+      "sha256": "b0bcc89693df6c2f5ff5cbfadaad83cff7fd5815483e2aaeea07b55e61a32ceb"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/mod.rs",
+      "sha256": "584af72536847910a3e461fb40b9a0f9a375da3200f7ecf38f5d989b3c143d9d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/monitor.rs",
+      "sha256": "456ae20157b0c40f98cf2d7b6850fc07aacb510f5cfda27891c0ffcc2ee47e68"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/observer.rs",
+      "sha256": "c4b1a7e129237924d6f2f20eed2e66d1d9c111b267d2bf1556bec85accc509b4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/util.rs",
+      "sha256": "9c938d322c89cee11fb041ebd43ef77355fb1a38fc77151ce730133929e32955"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/view.rs",
+      "sha256": "de63351d7a757d58883600c3f1702fc369cb77b2ae323a4efca7cb520e9da90e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/window.rs",
+      "sha256": "981b8acb0e46f9b153c143b939c8e39a63b994b5d3f8f0c0f24c56b2993bd1f8"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/macos/window_delegate.rs",
+      "sha256": "791c8112b5eb95d4c5bf7efff3f458432cdfd77598053c3d756ae610323f36ae"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/mod.rs",
+      "sha256": "32e11e828a4cee9ad1dcb649beab6b6842f9b5bff4c1e070c67e78c7c1e3d6c6"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/orbital/event_loop.rs",
+      "sha256": "20865c2ee7405e5dec577bc5aa6c62ca043ae4c3ff0cbd17f6d029ee27b1726d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/orbital/mod.rs",
+      "sha256": "6b078d029061621f88dca6b1b88eba78671304779352281a9ee8d84e6c5829ca"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/orbital/window.rs",
+      "sha256": "a804344a32c90e8ff43a2640f99a63f3a3894a52137dd07a4503a435e7552279"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/abortable.rs",
+      "sha256": "9a6e1ca49d3cc19cd808dc5d0a94a1da16f7049021449aed05073703f1410f1e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/atomic_waker.rs",
+      "sha256": "d06e582da4c06722419566040cf2b9b131139072825d3c6da94183fa42d760ba"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/channel.rs",
+      "sha256": "32c90e56e0c975168e6f1cb05dbec119112f5c34925ebdae02ac3ff933ee66ad"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/concurrent_queue.rs",
+      "sha256": "b2db7edc5ae541bab5157cc057a5c5594aa4083acd6c564f615387799520c1b4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/dispatcher.rs",
+      "sha256": "8e9f12f85ff04ef43af769eb968208076c47bd8135e31af78e65defe972e58e1"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/mod.rs",
+      "sha256": "3d67f5c7205a9c506bf0273d97b786901225c015058eca4408f9aa09de4b5fa4"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/notifier.rs",
+      "sha256": "a13b0d9e0517da28716b86c5155fcce06294e3386f4267a20eac043e97b7fa90"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/waker.rs",
+      "sha256": "c6cde0c84e315972bc1735762961e29ff5cfdb4990a16c6e4196705a32305852"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/async/wrapper.rs",
+      "sha256": "03aa2bcbf2a4af964f023d34d89344268ecd6851ee14ed62ec80735f7633894e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/cursor.rs",
+      "sha256": "4c44bb489893ffa0ce6f72e3949d4f6ec208ef0848ab76e2f2491d49227dd63b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/device.rs",
+      "sha256": "b01dba26e4eaaa488e25637428d766d64e0ba3985645f9dd4f7a6c999d77243a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/error.rs",
+      "sha256": "aa81b02160abb8707f5420d373ce9fd664f3255fedb49982f8539caf3a5e6083"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/event_loop/mod.rs",
+      "sha256": "6352287ae6a0afb3ebcf3919d12c2dfb3821901f790dd31cdd4bf4a3846069a0"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/event_loop/proxy.rs",
+      "sha256": "03062c47460e5c53007bbccb233484435e081c515d7b59edd66bf808b40b3d62"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/event_loop/runner.rs",
+      "sha256": "e8ecd77ef8c4550ded308827e3975fdc54065ab58413a80b48e2f2bd1325bc8a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/event_loop/state.rs",
+      "sha256": "989601ab5a56c7eb6ba495d027f6093a64a8fb32facd31ad9e2f0da24697c98a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/event_loop/window_target.rs",
+      "sha256": "8c47586f4fba7a77d8ce339289893040287b6c78e6d98dc7f12522522ace337e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/keyboard.rs",
+      "sha256": "b15c5d89b2989b516ad87dbdc97b0b41aea6d09f929404894a0a907e4c4a2f6d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/main_thread.rs",
+      "sha256": "9658c9a69410784162c983144a5c37638eef4cd6967d24eaedd25f01567ab00c"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/mod.rs",
+      "sha256": "2208e8c703370f19caa7c545badae78fce6f4bd5c569399dfa5497399212c98e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/monitor.rs",
+      "sha256": "a746440b15fd8affbef1cc7bec63bbb40e548494a01b67bfc061fb0e4da77d38"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/animation_frame.rs",
+      "sha256": "6aee3f5a4ed6c2d6b8d5f570da552a618773e4e513c76746efcdd8c316f94043"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/canvas.rs",
+      "sha256": "f2272f16a45b2245bd2e7dfc9458899d1fd248a9615ab49d5976bd1584d9af56"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/event.rs",
+      "sha256": "f73d5c0509b1e4a430ac238712e5963d21d378e0701e9c2b67cf839d890e3fb1"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/event_handle.rs",
+      "sha256": "3e81317e037627fa4874d28ff6d43dff4cc3f2970f33496ed345910f33eed108"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/fullscreen.rs",
+      "sha256": "6cf26354391839b55f8d9f1426f842349bb159384a79598a47628da64ae5dc1d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs",
+      "sha256": "af2024c3fea10a70fa9fdbb6cca474730fecc9ccdcf1d3bb7cec6305fdb7346b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/media_query_handle.rs",
+      "sha256": "0c6dde21f28ee2f47db2cf10f859e158e156549dd1c10141be02d9496ea720ab"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/mod.rs",
+      "sha256": "60c26a5a11e998a7ebaa0432fdc11aa1458a9b6676ca6c398487f7d9dbbdffc9"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/pointer.rs",
+      "sha256": "e6277ddcc06acf6d3e09ba95ea54e618c3d355a82f92fa8ee56463bd30c6f643"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/resize_scaling.rs",
+      "sha256": "fe98de29d14f60d10447ddd87ffec46bd24bfdf90095b608143f8d253627e06e"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/schedule.rs",
+      "sha256": "351aa8dc3019b4efd8af1457129faafc35ea8ce0581b39b9ac95d141753f2c09"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/worker.js",
+      "sha256": "13d7ad44fd0ad212cb3691cda3b94c0350b8f553447ec3395647472ed8e008cf"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/web_sys/worker.min.js",
+      "sha256": "1781ca3da664be395164092322711dd677283d98753c6b4bfe448586e9fcc8fd"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/web/window.rs",
+      "sha256": "fc6a7844845ec3b9d84188b59c9ef4bc8f5357a922f34bcb62d7a1dd3ec29424"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/dark_mode.rs",
+      "sha256": "9fa225a2462e0a0467b7608fc126515f5138d7762f0f86688b17ef9d627f0fe1"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/definitions.rs",
+      "sha256": "d3eb11a33c6daf98682796f7c019238fdc8bd2d389119699a20c1ed7d9dbddaf"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/dpi.rs",
+      "sha256": "de57490ede1509fadd0b92404450bb1044aa42fb59a14619e32497618e1dac46"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/drop_handler.rs",
+      "sha256": "47abcad8770ba1d5ec8c877c8e725aa330c472ef07ec4ffcb60c1e7ae33c41c8"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/event_loop.rs",
+      "sha256": "f99c748e189ea8ce4bde08ec186ee27306756ce93d5235371e198c07e582c52d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/event_loop/runner.rs",
+      "sha256": "dfa68a445d4218098e39c731d27abfb172d55a2580c8e5bd16e209409f315f5b"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/icon.rs",
+      "sha256": "89dd2f1e567852327cdc20adfb78ce12404f9ecc6786178d4caffe425a8d96c5"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/ime.rs",
+      "sha256": "fb98b36a12d98bacf7fa88e8444f5d85713d51110e9ada028ce5ca12677a7feb"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/keyboard.rs",
+      "sha256": "93188bdea60bce1014d624f289d25063b59a14985a318ca736bf62d8ba3e5d16"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/keyboard_layout.rs",
+      "sha256": "d324796eaf474c35905f1b539cafaedaa3ee639e8ad7ad9ec559aeb2c56cf722"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/minimal_ime.rs",
+      "sha256": "f400011bf7f57b50dd6f47066b6b1f354339217887938c26cbd22a062594805c"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/mod.rs",
+      "sha256": "c739237f4903d6be9aaa3e913e50ae01575a689a4678486a3b82e214adf7020d"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/monitor.rs",
+      "sha256": "fb177904e37746a41ff7607b60863282c505a885180dc9e069904f379b66f206"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/raw_input.rs",
+      "sha256": "d36ff2c05cecc97b8b4e293a0a7dff4046a033b128101b07cc04812cbcc24b7a"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/util.rs",
+      "sha256": "beed128bdedfb31daaa28da786bc6bdae037cbb41e5bf4db4d10678a44c72a68"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/window.rs",
+      "sha256": "337a9fe3162e6ec2c4075b0a483fcdb9f424d57ac4c758bffc17adf712845bd7"
+    },
+    {
+      "path": "vendor/winit/src/platform_impl/windows/window_state.rs",
+      "sha256": "505e7ea90e1fa75500cb296cf6ec4cf3f04407c44731ffc9ae1f48e78d8d0f34"
+    },
+    {
+      "path": "vendor/winit/src/utils.rs",
+      "sha256": "a6b2a21ab09102d288d9c9bfdd4c9173ae24cd50b18f3b11c6d9842c69ea3fc9"
+    },
+    {
+      "path": "vendor/winit/src/window.rs",
+      "sha256": "13ca3474c3959245891736a4869431ac50c2801b4583ffea33d89f481207d5dd"
+    },
+    {
+      "path": "vendor/winit/tests/send_objects.rs",
+      "sha256": "dd13b75fa0584cb03f928de109afd08859cffe9fd7828529ea3f4f1041b5085d"
+    },
+    {
+      "path": "vendor/winit/tests/serde_objects.rs",
+      "sha256": "25ba1c2321a77a5b67196dd694eea65f7101f59c78d0a64f511ea02457937396"
+    },
+    {
+      "path": "vendor/winit/tests/sync_object.rs",
+      "sha256": "be6f81b8e53b705b6733135d7f3bb3a33294c3c3e28078ffbf3b448d19a98235"
     }
   ]
 }

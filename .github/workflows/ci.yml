@@ -21,6 +21,36 @@ env:
   CARGO_DENY_VERSION: "0.20.2"
 
 jobs:
+  provider-inputs:
+    name: Provider input preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check provider inputs offline
+        run: |
+          set -euo pipefail
+          mkdir -p provider-input-artifacts
+          git rev-parse HEAD > provider-input-artifacts/commit.txt
+          python3 scripts/test-cargo-test-artifact.py
+          python3 scripts/test-provider-sources.py
+          python3 scripts/test-provider-sync.py
+          python3 scripts/verify-provider-sources.py 2>&1 | tee provider-input-artifacts/source-verification.log
+          python3 scripts/sync-provider-inputs.py --check 2>&1 | tee provider-input-artifacts/input-sync.log
+
+      - name: Preserve provider preflight evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: frost-provider-inputs-${{ github.sha }}
+          path: provider-input-artifacts
+          if-no-files-found: error
+          retention-days: 14
+
   native-feedback:
     name: Native frame receipt state
     runs-on: ubuntu-latest
