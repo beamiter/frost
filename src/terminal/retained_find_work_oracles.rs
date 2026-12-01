@@ -1,0 +1,38 @@
+//! Production retained Find scope, with independent source-access counting.
+use super::*;
+use crate::search::{SearchState,SearchEngine,MAX_RETAINED_FIND_ROWS,MAX_RETAINED_FIND_SOURCE_BYTES};
+fn filled(rows:usize,columns:usize)->TerminalState {
+    let mut t=TerminalState::new(columns,2);t.set_max_scrollback(rows);let mut row=vec![b'x';columns];row.extend_from_slice(b"\r\n");
+    for _ in 0..rows/256 {t.process_input(&row.repeat(256));} t
+}
+#[test]
+fn no_hit_retained_find_has_total_byte_and_row_bounds() {
+    for columns in [8,512] {let t=filled(32768,columns);assert!(t.scrollback_len()>MAX_RETAINED_FIND_ROWS);
+        for regex in [false,true] {let mut state=SearchState::new();state.set_query("QZABSENT");state.use_regex=regex;state.case_sensitive=true;
+            FIND_SOURCE_ROWS.with(|c|c.set(0));let start=std::time::Instant::now();state.refresh_matches(&t,7,false);let read=FIND_SOURCE_ROWS.with(|c|c.get());let scope=state.coverage.as_ref().unwrap();
+            println!("FROST_FIND_BOUND columns={columns} regex={regex} total={} visited={read} charged_source_upper={} start={} end={} partial={} elapsed_us={}",scope.total_rows,scope.source_bytes_upper,scope.start,scope.end,scope.partial(),start.elapsed().as_micros());
+            assert_eq!(read,scope.rows_visited);assert!(read<=MAX_RETAINED_FIND_ROWS);assert!(scope.source_bytes_upper<=MAX_RETAINED_FIND_SOURCE_BYTES);assert!(scope.partial());assert!(state.matches.is_empty());assert!(state.coverage_status("No matches".into()).contains("No matches in search scope · Partial:"));
+        }
+    }
+}
+#[test]
+fn ordinary_results_regex_memo_and_absolute_coordinates_are_preserved() {
+    let mut t=TerminalState::new(24,4);t.process_input("needle A\r\n中é needle B\r\nneedle C\r\n\r\n".as_bytes());
+    for regex in [false,true] {for sensitive in [false,true] {let mut state=SearchState::new();state.set_query("needle");state.use_regex=regex;state.case_sensitive=sensitive;
+        let expected=SearchEngine::search_lines(t.search_lines(),"needle",regex,sensitive,&mut None).0;
+        state.refresh_matches(&t,7,false);assert_eq!(state.matches,expected);assert!(!state.coverage.as_ref().unwrap().partial());
+        let cached=state.regex_memo_identity();state.refresh_matches(&t,7,true);assert_eq!(cached,state.regex_memo_identity());
+    }}
+    let mut large=filled(16384,8);large.process_input(b"needle\r\n");let mut state=SearchState::new();state.set_query("needle");state.refresh_matches(&large,7,false);assert!(state.coverage.as_ref().unwrap().partial());assert!(state.matches.iter().all(|m|m.line>=state.coverage.as_ref().unwrap().start));assert_eq!(state.matches.last().unwrap().line,large.scrollback_len()+large.vt.screen.cursor_row.saturating_sub(1));
+}
+#[test]
+fn preview_keeps_reading_and_first_explicit_navigation_selects_an_edge() {
+    let mut t=TerminalState::new(12,3);for _ in 0..20 {t.process_input(b"needle\r\n");}t.scroll(5);let before=t.viewport_absolute_start();
+    for previous in [false,true] {let mut state=SearchState::new();state.set_query("needle");state.refresh_matches(&t,7,false);state.preview_without_navigation();assert_eq!(before,t.viewport_absolute_start());let mut dirty=false;state.navigate(&t,&mut dirty,7,previous);assert_eq!(state.current_match_index,if previous {state.matches.len()-1}else{0});assert_eq!(before,t.viewport_absolute_start(),"only host explicit reveal may scroll");}
+}
+#[test]
+fn empty_invalid_query_and_other_session_do_not_adopt_old_source() {
+    let t=filled(1024,8);let mut state=SearchState::new();FIND_SOURCE_ROWS.with(|c|c.set(0));state.refresh_matches(&t,1,false);assert_eq!(FIND_SOURCE_ROWS.with(|c|c.get()),0);assert!(state.coverage.is_none());
+    state.set_query("[");state.use_regex=true;FIND_SOURCE_ROWS.with(|c|c.set(0));state.refresh_matches(&t,1,false);assert_eq!(FIND_SOURCE_ROWS.with(|c|c.get()),0);assert!(state.error_message.is_some());
+    let mut other=TerminalState::new(8,3);other.process_input(b"needle\r\n");state.set_query("needle");state.use_regex=false;state.refresh_matches(&other,2,true);assert_eq!(state.matches.len(),1);assert!(state.matches[0].line<3);let mut dirty=false;state.navigate(&t,&mut dirty,1,false);assert!(state.matches.is_empty());
+}

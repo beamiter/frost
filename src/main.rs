@@ -10767,7 +10767,6 @@ impl Frost {
                 self.search_dirty = true;
             } else {
                 self.recompute_search();
-                self.reveal_current_search_match();
             }
         }
         self.recompute_links();
@@ -12664,7 +12663,6 @@ impl Frost {
             C::SearchOpen => {
                 self.search.toggle();
                 self.recompute_search();
-                self.reveal_current_search_match();
                 if self.search.is_open {
                     iced::widget::operation::focus(SEARCH_INPUT_ID.clone())
                 } else {
@@ -12699,7 +12697,6 @@ impl Frost {
                 self.search.history_prev();
                 self.search.current_match_index = 0;
                 self.recompute_search();
-                self.reveal_current_search_match();
                 Task::none()
             }
             C::SearchHistoryNext => {
@@ -12709,7 +12706,6 @@ impl Frost {
                 self.search.history_next();
                 self.search.current_match_index = 0;
                 self.recompute_search();
-                self.reveal_current_search_match();
                 Task::none()
             }
             C::SearchReplaceToggle => {
@@ -16398,6 +16394,7 @@ impl Frost {
     /// keep the full refresh cheap enough.
     fn recompute_search(&mut self) {
         self.refresh_search_matches(false);
+        self.search.preview_without_navigation();
     }
 
     fn active_history_reflow_pending(&self) -> bool {
@@ -16408,7 +16405,7 @@ impl Frost {
 
     fn refresh_search_matches(&mut self, preserve_match: bool) {
         if !self.active_projection_interaction_allowed() {
-            self.search.matches.clear();
+            self.search.invalidate_results();
             // A PTY batch may invalidate the source before Session::refresh
             // rebuilds its scoped projection. Keep the deferred refresh alive;
             // an unavailable projection also retries cheaply until recovery.
@@ -16420,7 +16417,7 @@ impl Frost {
             return;
         }
         let Some(sess) = self.sessions.get(self.active) else {
-            self.search.matches.clear();
+            self.search.invalidate_results();
             return;
         };
         self.search
@@ -16439,7 +16436,7 @@ impl Frost {
                 previous,
             );
         } else {
-            self.search.matches.clear();
+            self.search.invalidate_results();
             self.search_dirty = false;
         }
         self.reveal_current_search_match();
@@ -16458,6 +16455,7 @@ impl Frost {
         let Some(found) = self.search.current_match() else {
             return;
         };
+        self.search.mark_revealed();
         if let Some(sess) = self.sessions.get_mut(self.active) {
             let Some(origin) = sess
                 .terminal
@@ -16565,14 +16563,12 @@ impl Frost {
                 self.search.history_prev();
                 self.search.current_match_index = 0;
                 self.recompute_search();
-                self.reveal_current_search_match();
                 return true;
             }
             Key::Named(Named::ArrowDown) => {
                 self.search.history_next();
                 self.search.current_match_index = 0;
                 self.recompute_search();
-                self.reveal_current_search_match();
                 return true;
             }
             // Ctrl+R toggles regex, Ctrl+I toggles case sensitivity (Alt is the
@@ -16582,12 +16578,10 @@ impl Frost {
                     Some('r') => {
                         self.search.toggle_regex();
                         self.recompute_search();
-                        self.reveal_current_search_match();
                     }
                     Some('i') => {
                         self.search.toggle_case_sensitive();
                         self.recompute_search();
-                        self.reveal_current_search_match();
                     }
                     _ => {}
                 }
@@ -16600,7 +16594,6 @@ impl Frost {
             if let Some(t) = text {
                 if self.search.push_query_text(t) {
                     self.recompute_search();
-                    self.reveal_current_search_match();
                     return true;
                 }
             }
@@ -17766,7 +17759,7 @@ impl Frost {
 
         self.close_block_search();
         self.search.close();
-        self.search.matches.clear();
+        self.search.invalidate_results();
         self.search.current_match_index = 0;
         self.search.error_message = None;
         self.search_dirty = false;
@@ -23664,7 +23657,6 @@ impl Frost {
             Message::SearchToggleRegex => {
                 self.search.toggle_regex();
                 self.recompute_search();
-                self.reveal_current_search_match();
                 if self.search.is_open {
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
@@ -23672,7 +23664,6 @@ impl Frost {
             Message::SearchToggleCase => {
                 self.search.toggle_case_sensitive();
                 self.recompute_search();
-                self.reveal_current_search_match();
                 if self.search.is_open {
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
@@ -23694,7 +23685,6 @@ impl Frost {
             Message::SearchInput(value) => {
                 self.search.set_query(value);
                 self.recompute_search();
-                self.reveal_current_search_match();
             }
             Message::SearchPrevMatch => {
                 if self.search.is_open {
@@ -31772,6 +31762,8 @@ impl Frost {
         } else {
             String::new()
         };
+
+        let status = self.search.coverage_status(status);
 
         // Clickable mode toggles (also bound to Ctrl+R / Ctrl+I).
         let regex_btn = button(text(".*").size(self.effective_font_size()))
@@ -42662,10 +42654,10 @@ expect(b'.')
         assert!(full.contains("self.organism.reset_watch();"));
         assert!(full.contains("self.organism.cancel_live_greeting();"));
         assert!(full.contains("self.refresh_active_context_caches();"));
+        assert!(!full.contains("self.reveal_current_search_match();"), "context refresh must not navigate the reader");
         for cache in [
             "self.links_cache_key = None;",
             "self.recompute_search();",
-            "self.reveal_current_search_match();",
             "self.recompute_links();",
             "self.refresh_kitty_handles();",
         ] {

@@ -258,7 +258,25 @@ fn decompress_history_row(line: &ScrollbackLine) -> Vec<TerminalCell> {
     line.decompress()
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static FIND_SOURCE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedFindWindow {
+    pub start: usize,
+    pub end: usize,
+    pub total_rows: usize,
+    pub source_bytes_upper: usize,
+    pub rows_visited: usize,
+}
+impl RetainedFindWindow {
+    pub fn partial(&self) -> bool { self.start != 0 }
+    pub fn rows(&self) -> usize { self.end - self.start }
+}
+
 pub(crate) fn search_history_row(line: &ScrollbackLine) -> SearchLine<'_> {
+    #[cfg(test)]
+    FIND_SOURCE_ROWS.with(|count| count.set(count.get() + 1));
     SearchLine::from_retained(line, 4096)
 }
 
@@ -7524,6 +7542,37 @@ impl TerminalState {
                 .iter()
                 .map(|row| SearchLine::Cells(Cow::Borrowed(row))),
         )
+    }
+
+    /// Choose a bounded newest contiguous window before any history decode,
+    /// UTF-8 conversion, case folding or regex scan. Four bytes per physical
+    /// cell is a conservative decoded-source UTF-8 bound, not retained bytes.
+    pub(crate) fn retained_find_window(&self, max_rows: usize, max_bytes: usize) -> RetainedFindWindow {
+        let total_rows = self.scrollback.len().saturating_add(self.vt.screen.grid.rows());
+        let mut start = total_rows;
+        let mut bytes = 0usize;
+        while start > 0 && total_rows - start < max_rows {
+            let absolute = start - 1;
+            let columns = if absolute < self.scrollback.len() { self.scrollback[absolute].columns() }
+                else { self.vt.screen.grid.row_len() };
+            let Some(cost) = columns.checked_mul(4) else { break; };
+            let Some(next) = bytes.checked_add(cost).filter(|value| *value <= max_bytes) else { break; };
+            bytes = next;
+            start = absolute;
+        }
+        RetainedFindWindow { start, end: total_rows, total_rows, source_bytes_upper: bytes, rows_visited: 0 }
+    }
+
+    pub(crate) fn retained_find_lines(&self, window: &RetainedFindWindow) -> impl Iterator<Item = SearchLine<'_>> + '_ {
+        let range = window.start..window.end;
+        range.map(|absolute| {
+            if absolute < self.scrollback.len() { search_history_row(&self.scrollback[absolute]) }
+            else {
+                #[cfg(test)]
+                FIND_SOURCE_ROWS.with(|count| count.set(count.get() + 1));
+                SearchLine::Cells(Cow::Borrowed(&self.vt.screen.grid[absolute - self.scrollback.len()]))
+            }
+        })
     }
 
     /// Absolute buffer row represented by viewport row zero.
@@ -23106,3 +23155,7 @@ mod native_selection_clipboard_oracles;
 #[cfg(test)]
 #[path = "terminal/native_provenance_merge_oracles.rs"]
 mod native_provenance_merge_oracles;
+
+#[cfg(test)]
+#[path = "terminal/retained_find_work_oracles.rs"]
+mod retained_find_work_oracles;
