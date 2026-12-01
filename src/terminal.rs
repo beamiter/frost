@@ -2236,6 +2236,7 @@ struct SelectedClipboardControls {
     joiners: usize,
     presentation_selectors: usize,
     text_selectors: usize,
+    wrap_keycap_selectors: usize,
 }
 
 #[cfg(feature = "native-grapheme-stable")]
@@ -2274,6 +2275,25 @@ fn certified_text_presentation(cluster: &str) -> bool {
         && !crate::block_mode::clipboard_multiline_is_unsafe(base.encode_utf8(&mut bytes))
 }
 
+/// A wrap keycap gets credit only for a certified complete ASCII-key cluster.
+#[cfg(feature = "native-grapheme-stable")]
+fn certified_wrap_keycap_selector(cluster: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut chars = cluster.chars();
+    let (Some(base), Some('\u{fe0f}'), Some('\u{20e3}'), None) =
+        (chars.next(), chars.next(), chars.next(), chars.next())
+    else {
+        return 0;
+    };
+    usize::from(
+        matches!(base, '0'..='9' | '#' | '*')
+            && cluster.width() == 2
+            && cluster.graphemes(true).count() == 1
+            && !crate::block_mode::clipboard_multiline_is_unsafe(&format!("{base}\u{20e3}")),
+    )
+}
+
 fn record_selected_cluster(
     cluster: &str,
     ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
@@ -2290,6 +2310,9 @@ fn record_selected_cluster(
         controls.text_selectors = controls
             .text_selectors
             .saturating_add(usize::from(certified_text_presentation(cluster)));
+        controls.wrap_keycap_selectors = controls
+            .wrap_keycap_selectors
+            .saturating_add(certified_wrap_keycap_selector(cluster));
         ledger.set(controls);
     }
     #[cfg(not(feature = "native-grapheme-stable"))]
@@ -2308,9 +2331,20 @@ fn native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a Term
     else { NativeRichRow::live_cluster(grid, absolute.checked_sub(history.len())?, column) }
 }
 
+/// Exact physical source proof only: never infer a gap from a blank cell.
+fn native_synthetic_wrap_gap(history: &VecDeque<ScrollbackLine>, grid: &TerminalGrid, absolute: usize) -> Option<usize> {
+    if absolute < history.len() {
+        history[absolute].synthetic_margin_gap()
+    } else {
+        let row = absolute.checked_sub(history.len())?;
+        (row < grid.rows() && grid.wrap_margin(row) == WrapMargin::SyntheticGap)
+            .then(|| grid.cols().checked_sub(1)).flatten()
+    }
+}
+
 #[cfg(test)]
 fn copy_projected_cells(plan: &ProjectionPlan, selection: &ProjectedSelection, scrollback: &VecDeque<ScrollbackLine>, grid: &TerminalGrid) -> Option<String> {
-    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false, None)
+    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false, false, None)
 }
 
 fn copy_projected_cells_with_clusters(
@@ -2319,6 +2353,7 @@ fn copy_projected_cells_with_clusters(
     scrollback: &VecDeque<ScrollbackLine>,
     grid: &TerminalGrid,
     rich: bool,
+    drop_synthetic_seam: bool,
     ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
 ) -> Option<String> {
     let (start, end) = if selection.anchor.point <= selection.active.point {
@@ -2415,7 +2450,11 @@ fn copy_projected_cells_with_clusters(
                     .col_start
                     .saturating_add(overlap_start - slice_start);
                 let source_end = source_start.saturating_add(overlap_end - overlap_start);
+                let gap = (drop_synthetic_seam && selection.mode == SelectionMode::Normal
+                    && document_row < end.0 && planned.wrapped)
+                    .then(|| native_synthetic_wrap_gap(scrollback, grid, slice.source.absolute_row)).flatten();
                 for (offset, cell) in source.get(source_start..source_end)?.iter().enumerate() {
+                    if gap == Some(source_start + offset) { continue; }
                     if !cell.flags.wide_continuation() {
                         if let Some(text) = rich.then(|| counted_native_copy_cluster(scrollback, grid, slice.source.absolute_row, source_start + offset, ledger)).flatten() { result.push_str(text); }
                         else { result.push(cell.character); }
@@ -2501,9 +2540,13 @@ impl InlineTextSelection {
         Some((start_col, end_col))
     }
 
-    fn copy(&self) -> Option<String> { self.copy_counted(None) }
+    fn copy(&self) -> Option<String> { self.copy_counted(None, false) }
 
-    fn copy_counted(&self, ledger: Option<&std::cell::Cell<SelectedClipboardControls>>) -> Option<String> {
+    fn copy_counted(
+        &self,
+        ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
+        drop_synthetic_seam: bool,
+    ) -> Option<String> {
         if self.range.anchor == self.range.active {
             return None;
         }
@@ -2526,7 +2569,11 @@ impl InlineTextSelection {
                 }
             }
             let cells = self.viewport.row_view().get(row)?;
+            let skip_gap = drop_synthetic_seam && self.range.mode == SelectionMode::Normal
+                && row < end.0 && self.viewport.row_wrapped().get(row) == Some(&true)
+                && self.viewport.wrap_margins().get(row) == Some(&WrapMargin::SyntheticGap);
             for (offset, cell) in cells.get(left..=right)?.iter().enumerate() {
+                if skip_gap && left + offset + 1 == cells.len() { continue; }
                 if !cell.flags.wide_continuation() {
                     if let Some(cluster) = self.viewport.native_clusters.get(&(row, left + offset)) { record_selected_cluster(cluster, ledger); text.push_str(cluster); }
                     else { text.push(cell.character); }
@@ -3136,6 +3183,7 @@ pub(crate) enum NativeGraphemeLayout {
     InRowGrowth,
     InRowRetraction,
     ReversibleWidth,
+    ReversibleWrap,
 }
 
 #[cfg_attr(not(feature = "native-grapheme-stable"), allow(dead_code))]
@@ -3159,6 +3207,8 @@ struct NativeRichState {
 pub struct TerminalState {
     native_rich: Option<Box<NativeRichState>>,
     native_rich_enabled: bool,
+    // Keep the chosen profile available during the feed's temporary state move.
+    native_wrap_growth_enabled: bool,
     native_owner_incarnation: Option<std::num::NonZeroU64>,
     native_owner_epoch: Option<u64>,
     /// Current admitted native input owner, independent of terminal resets.
@@ -3453,6 +3503,7 @@ impl TerminalState {
         TerminalState {
             native_rich: None,
             native_rich_enabled: false,
+            native_wrap_growth_enabled: false,
             native_owner_incarnation: None,
             native_owner_epoch: None,
             host_input_focused: false,
@@ -7282,6 +7333,7 @@ impl TerminalState {
             report: Default::default(),
             layout,
         }));
+        self.native_wrap_growth_enabled = layout == NativeGraphemeLayout::ReversibleWrap;
         self.native_rich_enabled = true;
         true
     }
@@ -7367,6 +7419,18 @@ impl TerminalState {
                         unreachable!("private profile/input invariant")
                     };
                     NativeTerminal::feed_frost_graphemes_reversible_in_row(
+                        self,
+                        input,
+                        stream_start,
+                        legacy,
+                        &mut state.scope,
+                    )
+                }
+                NativeGraphemeLayout::ReversibleWrap => {
+                    let NativeRichInput::Legacy(legacy) = &mut state.input else {
+                        unreachable!("private profile/input invariant")
+                    };
+                    NativeTerminal::feed_frost_graphemes_reversible_with_wrap(
                         self,
                         input,
                         stream_start,
@@ -11431,7 +11495,7 @@ impl TerminalState {
         {
             return None;
         }
-        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled, ledger)
+        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled, self.native_wrap_growth_enabled, ledger)
     }
 
     pub(crate) fn select_link_in_projection(
@@ -11534,12 +11598,13 @@ impl TerminalState {
                 joiners: text.chars().filter(|c| *c == '\u{200d}').count(),
                 presentation_selectors: text.chars().filter(|c| *c == '\u{fe0f}').count(),
                 text_selectors: text.chars().filter(|c| *c == '\u{fe0e}').count(),
+                wrap_keycap_selectors: 0,
             };
             if requested == SelectedClipboardControls::default()
                 || requested.presentation_selectors > 0
-                    && !matches!(state.layout, NativeGraphemeLayout::InRowGrowth | NativeGraphemeLayout::ReversibleWidth)
+                    && !matches!(state.layout, NativeGraphemeLayout::InRowGrowth | NativeGraphemeLayout::ReversibleWidth | NativeGraphemeLayout::ReversibleWrap)
                 || requested.text_selectors > 0
-                    && !matches!(state.layout, NativeGraphemeLayout::InRowRetraction | NativeGraphemeLayout::ReversibleWidth)
+                    && !matches!(state.layout, NativeGraphemeLayout::InRowRetraction | NativeGraphemeLayout::ReversibleWidth | NativeGraphemeLayout::ReversibleWrap)
             {
                 return true;
             }
@@ -11547,7 +11612,14 @@ impl TerminalState {
             let Some(mut displayed) = self.copy_displayed_selection_counted(Some(&ledger)) else {
                 return true;
             };
-            if displayed != text || requested != ledger.get() {
+            let mut admitted = ledger.get();
+            if state.layout == NativeGraphemeLayout::ReversibleWrap {
+                admitted.presentation_selectors = admitted
+                    .presentation_selectors
+                    .saturating_add(admitted.wrap_keycap_selectors);
+            }
+            admitted.wrap_keycap_selectors = 0;
+            if displayed != text || requested != admitted {
                 return true;
             }
             displayed.retain(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{fe0e}'));
@@ -11564,7 +11636,7 @@ impl TerminalState {
         }
         if let Some(selection) = &self.inline_text_selection {
             return (!self.is_alt_buffer_active())
-                .then(|| selection.copy_counted(ledger))
+                .then(|| selection.copy_counted(ledger, self.native_wrap_growth_enabled))
                 .flatten();
         }
         if self.projected_selection.is_some() {
@@ -11580,6 +11652,7 @@ impl TerminalState {
             use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
             let scrollback_len = self.scrollback.len();
             let spaces = SoftWrapSpaces::Preserve;
+            let last_selected_row = sel.anchor.max(sel.active).0;
             let mut copied = SelectionCopy::new(
                 sel.anchor,
                 sel.active,
@@ -11591,11 +11664,20 @@ impl TerminalState {
             for row in copied.rows() {
                 if row < scrollback_len {
                     let line = decompress_history_row(&self.scrollback[row]);
-                    copied.push_row_with_text(row, &line, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
+                    let trim = self.native_wrap_growth_enabled && sel.mode == SelectionMode::Normal
+                        && row < last_selected_row && self.scrollback[row].is_wrapped
+                        && line.len().checked_sub(1).is_some_and(|gap| self.scrollback[row].synthetic_margin_gap() == Some(gap));
+                    let cells = &line[..line.len().saturating_sub(usize::from(trim))];
+                    copied.push_row_with_text(row, cells, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 } else {
                     let grid_row = row - scrollback_len;
                     let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
-                    copied.push_row_with_text(row, &self.vt.screen.grid[grid_row], wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
+                    let line = &self.vt.screen.grid[grid_row];
+                    let trim = self.native_wrap_growth_enabled && sel.mode == SelectionMode::Normal
+                        && row < last_selected_row && wrapped
+                        && self.vt.screen.grid.wrap_margin(grid_row) == WrapMargin::SyntheticGap;
+                    let cells = &line[..line.len().saturating_sub(usize::from(trim))];
+                    copied.push_row_with_text(row, cells, wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 }
             }
             copied.finish()
@@ -22794,6 +22876,37 @@ impl jterm_engine::native_terminal::NativeTerminalHost for TerminalState {
     fn idle_capture_active(&self) -> bool {
         self.idle_background_capture_active()
     }
+    fn permits_frost_edge_growth(&self, row: RawRowId) -> bool {
+        // Initial physical-wrap scope is deliberately ownerless. This check is
+        // made before the provisional narrow print as well as before commit:
+        // checking empty maps only after that print could miss provenance it
+        // already invalidated. Active shell geometry needs its own undo proof.
+        self.native_wrap_growth_enabled
+            && self.native_rich_enabled
+            && !self.vt.screen.use_alt_buffer
+            && self.vt.screen.grid.raw_row_id(self.vt.screen.cursor_row) == Some(row)
+            && matches!(self.current_zone_state, ZoneState::Idle)
+            && self.idle_background_output.is_none()
+            && !self.inline_cli_owner_active()
+            && self.finished_output_provenance.is_empty()
+            && self.finished_output_owners.is_empty()
+            && self.kitty_graphics.placements_on(false).next().is_none()
+            && self.kitty_graphics.placements_on(true).next().is_none()
+    }
+    fn commit_frost_edge_growth(
+        &mut self,
+        growth: jterm_engine::native_terminal::FrostEdgeGrowth<'_>,
+    ) -> Result<bool, jterm_engine::native_graphemes::AdmissionError> {
+        if !self.native_wrap_growth_enabled {
+            return Ok(false);
+        }
+        // Actual TerminalState callbacks are synchronous and non-reentrant:
+        // Wrap performs canonical cursor/scroll/archive; Idle changes host
+        // metadata only; Written marks dirty/provenance/echo. No foreign VT
+        // mutation or user callback occurs between undo and wide annotation.
+        // The core revalidates the ownerless permit before restoring source.
+        growth.commit(self)
+    }
     fn native_effect(&mut self, effect: jterm_engine::native_terminal::NativeEffect<'_>) {
         use jterm_engine::native_terminal::NativeEffect;
         match effect {
@@ -23223,6 +23336,10 @@ mod hist001_mixed_rectangle {
 #[cfg(test)]
 #[path = "terminal/native_grapheme_stable_oracles.rs"]
 mod native_grapheme_stable_oracles;
+
+#[cfg(all(test, feature = "native-grapheme-stable"))]
+#[path = "terminal/native_wrap_growth_oracles.rs"]
+mod native_wrap_growth_oracles;
 
 #[cfg(all(test, feature = "native-grapheme-stable"))]
 #[path = "terminal/native_selection_clipboard_oracles.rs"]

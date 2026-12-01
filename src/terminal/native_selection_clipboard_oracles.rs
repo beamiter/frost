@@ -185,3 +185,79 @@ fn reversible_selector_credit_cannot_pay_for_unattached_or_unapproved_text() {
     assert_eq!(text, "☕\u{fe0e}✈\u{fe0f}X");
     assert!(terminal.selection_clipboard_is_unsafe(&text));
 }
+
+#[test]
+fn wrap_profile_uses_only_current_selected_annotation_selector_credit() {
+    for archived in [false, true] {
+        for mode in [SelectionMode::Normal, SelectionMode::Block] {
+            let mut terminal = TerminalState::new(8, 2);
+            assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+            terminal.process_input(if archived { "☕\u{fe0e}✈\u{fe0f}X\r\n\r\n" } else { "☕\u{fe0e}✈\u{fe0f}X" }.as_bytes());
+            terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 3), mode });
+            let text = terminal.copy_selection().unwrap();
+            assert_eq!(text, "☕\u{fe0e}✈\u{fe0f}X");
+            assert!(crate::block_mode::clipboard_multiline_is_unsafe(&text));
+            assert!(!terminal.selection_clipboard_is_unsafe(&text));
+            assert!(terminal.selection_clipboard_is_unsafe("☕\u{fe0e}"));
+        }
+    }
+    let mut terminal = TerminalState::new(8, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+    terminal.process_input("✈\u{fe0f}X".as_bytes());
+    terminal.selection = Some(Selection { anchor: (0, 0), active: (1, 0), mode: SelectionMode::Normal });
+    for bad in ['\u{fe0e}', '\u{fe0f}', '\u{202e}', '\u{200d}'] {
+        terminal.vt.screen.grid[1][0].character = bad;
+        assert!(terminal.selection_clipboard_is_unsafe(&terminal.copy_selection().unwrap()));
+    }
+}
+
+#[test]
+fn wrap_keycap_credit_requires_the_complete_independently_valid_shape() {
+    for base in "0123456789#*".chars() {
+        assert_eq!(certified_wrap_keycap_selector(&format!("{base}\u{fe0f}\u{20e3}")), 1);
+    }
+    for text in ["\u{fe0f}\u{20e3}", "a\u{fe0f}\u{20e3}", "1\u{fe0e}\u{20e3}",
+                 "1\u{fe0f}", "1\u{fe0f}\u{20e3}\u{fe0f}", "1\u{fe0f}\u{20e3}\u{202e}"] {
+        assert_eq!(certified_wrap_keycap_selector(text), 0, "{text}");
+    }
+}
+
+#[test]
+fn only_wrap_profile_selected_live_or_retained_keycaps_can_pay_for_vs16() {
+    for base in "0123456789#*".chars() {
+        for archived in [false, true] {
+            for mode in [SelectionMode::Normal, SelectionMode::Block] {
+                let text = format!("{base}\u{fe0f}\u{20e3}X");
+                let mut terminal = TerminalState::new(8, 2);
+                assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+                terminal.process_input(format!("{text}{}", if archived { "\r\n\r\n" } else { "" }).as_bytes());
+                terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 2), mode });
+                assert_eq!(terminal.copy_selection().as_deref(), Some(text.as_str()));
+                assert!(!terminal.selection_clipboard_is_unsafe(&text));
+                assert!(crate::block_mode::clipboard_multiline_is_unsafe(&text));
+                terminal.native_rich.as_mut().unwrap().layout = NativeGraphemeLayout::InRowGrowth;
+                assert!(terminal.selection_clipboard_is_unsafe(&text), "old profile gains no new credit");
+            }
+        }
+    }
+}
+
+#[test]
+fn unannotated_keycap_and_extra_selector_or_bidi_text_remain_unsafe() {
+    let mut terminal = TerminalState::new(8, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+    let text = "1\u{fe0f}\u{20e3}X";
+    terminal.process_input(text.as_bytes());
+    terminal.selection = Some(Selection { anchor: (0, 0), active: (1, 0), mode: SelectionMode::Normal });
+    for bad in ['\u{fe0f}', '\u{202e}', '\u{200d}'] {
+        terminal.vt.screen.grid[1][0].character = bad;
+        assert!(terminal.selection_clipboard_is_unsafe(&terminal.copy_selection().unwrap()));
+    }
+    for (cell, character) in terminal.vt.screen.grid[0].iter_mut().zip(text.chars()) {
+        *cell = TerminalCell::default();
+        cell.character = character;
+    }
+    terminal.selection.as_mut().unwrap().active = (0, 3);
+    assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+    assert!(terminal.selection_clipboard_is_unsafe(text));
+}

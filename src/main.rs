@@ -5936,8 +5936,9 @@ fn native_grapheme_layout(
         Some(value) if value == "in-row-growth-v1" => Ok(Some(NativeGraphemeLayout::InRowGrowth)),
         Some(value) if value == "in-row-retraction-v1" => Ok(Some(NativeGraphemeLayout::InRowRetraction)),
         Some(value) if value == "reversible-width-v1" => Ok(Some(NativeGraphemeLayout::ReversibleWidth)),
+        Some(value) if value == "reversible-wrap-v1" => Ok(Some(NativeGraphemeLayout::ReversibleWrap)),
         Some(_) => anyhow::bail!(
-            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, in-row-retraction-v1, reversible-width-v1, or an unset value"
+            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, in-row-retraction-v1, reversible-width-v1, reversible-wrap-v1, or an unset value"
         ),
     }
 }
@@ -53384,6 +53385,7 @@ mod native_stable_startup_tests {
             ("in-row-growth-v1", NativeGraphemeLayout::InRowGrowth),
             ("in-row-retraction-v1", NativeGraphemeLayout::InRowRetraction),
             ("reversible-width-v1", NativeGraphemeLayout::ReversibleWidth),
+            ("reversible-wrap-v1", NativeGraphemeLayout::ReversibleWrap),
         ] {
             assert_eq!(
                 native_grapheme_layout(Some(std::ffi::OsStr::new(profile))).unwrap(),
