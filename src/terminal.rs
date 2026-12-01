@@ -5537,23 +5537,53 @@ impl TerminalState {
     /// If the recorded start cuts a wide glyph, the range expands left to hide
     /// the complete glyph. The end is encoded on the last included row so an
     /// output ending at the bottom of the document needs no fictitious next id.
-    #[allow(dead_code)] // Public Stage A contract; projection wiring lands next.
+    #[allow(dead_code)] // Public range API; collapse projection shares its resolver.
     pub fn finished_output_range(&self, zone_id: u64) -> Option<FinishedOutputRange> {
+        self.resolve_finished_output(zone_id)
+            .map(|resolved| resolved.range)
+    }
+
+    fn resolve_finished_output(&self, zone_id: u64) -> Option<ResolvedCollapse> {
         let zone = self.zone_by_id(zone_id)?;
         if zone.rows_evicted {
             return None;
         }
         let provenance = self.finished_output_provenance.get(&zone_id)?;
-        let total_rows = self
-            .scrollback
-            .len()
-            .checked_add(self.vt.screen.grid.rows())?;
-        let start_absolute = zone.output_start?;
-        let end_absolute = zone.output_end?;
-        if start_absolute >= end_absolute
-            || end_absolute > total_rows
-            || end_absolute - start_absolute != provenance.row_ids.len()
+        let first = *provenance.row_ids.first()?;
+        let last = *provenance.row_ids.last()?;
+        let recorded_start = zone.output_start?;
+        let row_count = provenance.row_ids.len();
+        if zone.output_end?.checked_sub(recorded_start)? != row_count
+            || provenance.range.zone_id != zone_id
+            || !first.is_tracked()
+            || !last.is_tracked()
+            || provenance.range.start.row != first
+            || provenance.range.end.row != last
         {
+            return None;
+        }
+        let history_rows = self.scrollback.len();
+        let total_rows = history_rows.checked_add(self.vt.screen.grid.rows())?;
+        let start_absolute = if self.retained_raw_row(recorded_start)?.0 == first {
+            recorded_start
+        } else {
+            // A physical line edit moves live identities, not archived rows.
+            // Keep the normal positional lookup fast and never scan history
+            // to repair a stale live position.
+            if recorded_start < history_rows {
+                return None;
+            }
+            let live = self
+                .vt
+                .screen
+                .grid
+                .row_ids()
+                .iter()
+                .position(|id| *id == first)?;
+            history_rows.checked_add(live)?
+        };
+        let end_absolute = start_absolute.checked_add(row_count)?;
+        if end_absolute > total_rows {
             return None;
         }
         for (offset, expected) in provenance.row_ids.iter().copied().enumerate() {
@@ -5566,7 +5596,11 @@ impl TerminalState {
         if provenance.range.start.col > start_width || provenance.range.end.col > end_width {
             return None;
         }
-        Some(provenance.range)
+        Some(ResolvedCollapse {
+            range: provenance.range,
+            start_absolute,
+            end_absolute: end_absolute - 1,
+        })
     }
 
     /// Remove every finalized OSC 133 block while leaving the live prompt (or
@@ -7846,26 +7880,7 @@ impl TerminalState {
     fn resolved_collapses(&self, policy: &ProjectionPolicy) -> Vec<ResolvedCollapse> {
         let mut candidates: Vec<_> = policy
             .collapsed_zone_ids()
-            .filter_map(|zone_id| {
-                let zone = self.zone_by_id(zone_id)?;
-                if zone.rows_evicted {
-                    return None;
-                }
-                let provenance = self.finished_output_provenance.get(&zone_id)?;
-                let start_absolute = zone.output_start?;
-                let end_absolute = zone.output_end?.checked_sub(1)?;
-                let expected_rows = end_absolute.checked_sub(start_absolute)?.checked_add(1)?;
-                (start_absolute <= end_absolute
-                    && provenance.row_ids.len() == expected_rows
-                    && provenance.range.zone_id == zone_id
-                    && provenance.range.start.row.is_tracked()
-                    && provenance.range.end.row.is_tracked())
-                .then_some(ResolvedCollapse {
-                    range: provenance.range,
-                    start_absolute,
-                    end_absolute,
-                })
-            })
+            .filter_map(|zone_id| self.resolve_finished_output(zone_id))
             .collect();
         candidates.sort_unstable_by_key(|collapse| {
             (
@@ -7907,16 +7922,8 @@ impl TerminalState {
 
         candidates
             .into_iter()
-            .enumerate()
-            .filter_map(|(index, collapse)| {
-                if rejected[index]
-                    || self.finished_output_range(collapse.range.zone_id) != Some(collapse.range)
-                {
-                    None
-                } else {
-                    Some(collapse)
-                }
-            })
+            .zip(rejected)
+            .filter_map(|(collapse, rejected)| (!rejected).then_some(collapse))
             .collect()
     }
 
@@ -22372,6 +22379,57 @@ mod retained_output_content_tests {
         assert!(t.projection_plan_cache.is_none());
         assert!(t.projected_viewport_cache.is_none());
         coherent(&t);
+    }
+
+    #[test]
+    fn line_insertion_and_deletion_keep_a_contiguous_output_owner() {
+        let (mut terminal, id) = completed(b"OUT");
+        let range = terminal.finished_output_range(id).unwrap();
+        let captured = terminal.zone_output_text_capped(id).unwrap();
+        let revision = terminal.vt.screen.grid.identity_revision();
+        let mut policy = ProjectionPolicy::new();
+        assert!(policy.collapse(id));
+        terminal.cached_collapsed_projection_plan(20, &policy);
+
+        terminal.process_input(b"\x1b[1;1H\x1b[L");
+        assert_ne!(terminal.vt.screen.grid.identity_revision(), revision);
+        assert_eq!(terminal.vt.screen.grid.raw_row_id(1), Some(range.start.row));
+        assert_eq!(terminal.finished_output_range(id), Some(range));
+        assert_eq!(terminal.zone_output_text_capped(id), Some(captured.clone()));
+        let moved = terminal.resolved_collapses(&policy);
+        assert_eq!(moved.len(), 1);
+        assert_eq!((moved[0].start_absolute, moved[0].end_absolute), (1, 1));
+        assert_eq!(moved[0].range, range);
+
+        terminal.process_input(b"\x1b[3;1H\x1b[M");
+        assert_eq!(terminal.finished_output_range(id), Some(range));
+        terminal.process_input(b"\x1b[1;1H\x1b[M");
+        let restored = terminal.resolved_collapses(&policy);
+        assert_eq!(restored.len(), 1);
+        assert_eq!((restored[0].start_absolute, restored[0].end_absolute), (0, 0));
+        assert_eq!(terminal.zone_output_text_capped(id), Some(captured));
+        coherent(&terminal);
+    }
+
+    #[test]
+    fn missing_and_separated_output_rows_never_resolve_as_a_contiguous_owner() {
+        for edit in [
+            b"\x1b[2;1H\x1b[L".as_slice(), // New row between retained rows.
+            b"\x1b[2;1H\x1b[M",          // Last owned row removed.
+            b"\x1b[1;1H\x1b[M",          // First owned row removed.
+        ] {
+            let (mut terminal, id) = completed(b"ONE\r\nTWO");
+            let exact = terminal.resolve_finished_output(id).unwrap();
+            assert_eq!((exact.start_absolute, exact.end_absolute), (0, 1));
+            let captured = terminal.zone_output_text_capped(id).unwrap();
+            let mut policy = ProjectionPolicy::new();
+            assert!(policy.collapse(id));
+            terminal.process_input(edit);
+            assert_eq!(terminal.finished_output_range(id), None, "{edit:?}");
+            assert!(terminal.resolved_collapses(&policy).is_empty(), "{edit:?}");
+            assert_eq!(terminal.zone_output_text_capped(id), Some(captured));
+            coherent(&terminal);
+        }
     }
 
     #[test]
