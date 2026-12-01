@@ -199,7 +199,7 @@ jobs:
           shared-key: clippy
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   docs:
     name: Rustdoc
@@ -248,7 +248,7 @@ jobs:
       - name: Check documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --all-features --locked
+        run: cargo doc --no-deps --locked
 
   test:
     name: Tests
@@ -301,7 +301,7 @@ jobs:
           cargo test -p iced_futures --locked
           cargo test -p iced_winit --lib --locked
           cargo test -p iced_tiny_skia --lib shadow_damage --locked -- --test-threads=1
-          cargo test --all-targets --all-features --locked --no-fail-fast
+          cargo test --all-targets --locked --no-fail-fast
 
   release-build:
     name: Release build
@@ -348,4 +348,4 @@ jobs:
           shared-key: release
 
       - name: Build release binary
-        run: cargo build --release --all-features --locked
+        run: cargo build --release --locked

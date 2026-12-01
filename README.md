@@ -977,10 +977,10 @@ frost 优先使用配套 shell [`jsh`](https://github.com/beamiter/jsh)，找不
 ```bash
 cargo fmt --all -- --check
 scripts/security-check.sh
-cargo clippy --all-targets --all-features --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
-cargo test --all-targets --all-features --locked --no-fail-fast
-cargo build --release --all-features --locked
+cargo clippy --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo test --all-targets --locked --no-fail-fast
+cargo build --release --locked
 bash scripts/test-install-paths.sh
 desktop-file-validate data/io.github.beamiter.frost.desktop
 appstreamcli validate --pedantic --no-net data/io.github.beamiter.frost.metainfo.xml

@@ -460,6 +460,15 @@ pub fn classify(command: Option<&str>, exit_code: Option<i32>) -> BlockOutcome {
     }
 }
 
+pub(crate) fn eva_failure_zone(zone: &crate::terminal::CommandZone) -> bool {
+    !zone.rows_evicted
+        && zone.command_exact
+        && !zone.command_truncated
+        && assess_lifecycle(zone.start_mark_seen, zone.completion_provenance)
+            == BlockLifecycleHealth::Healthy
+        && matches!(classify(zone.command.as_deref(), zone.exit_code), BlockOutcome::Failed(_))
+}
+
 /// Human duration for the block badge (family contract, same as forge).
 /// Minute-plus durations keep their seconds ("1m32s") — a bare "2m" can't
 /// distinguish a 61s build from a 179s one, which is exactly the range users

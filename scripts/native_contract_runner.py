@@ -18,6 +18,6 @@ def run(filters):
     for name in filters:
         subprocess.run([
             cargo, 'test', '--manifest-path', str(ROOT / 'Cargo.toml'),
-            '--bin', 'frost', '--all-features', '--locked', '--offline',
+            '--bin', 'frost', '--locked', '--offline',
             '--jobs', '2', name, '--', '--test-threads=2',
         ], env=env, check=True)

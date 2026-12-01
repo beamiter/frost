@@ -749,6 +749,8 @@ pub(crate) struct TaskPanel {
     hosted_followups: std::collections::HashMap<String, (TaskId, u64, String)>,
     pub(crate) owned_validation_tabs: std::collections::HashMap<String, usize>,
     pub(crate) pending_creation: Option<PendingTaskCreation>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    pub(crate) pending_eva_save: Option<(TaskId, String)>,
     /// Failed-block context waiting for an explicit provider choice.
     pub(crate) provider_picker: Option<TaskProviderPicker>,
     pub(crate) composer: Option<crate::agent_task_workspace::TaskComposer>,
@@ -788,6 +790,8 @@ impl TaskPanel {
             hosted_followups: Default::default(),
             owned_validation_tabs: Default::default(),
             pending_creation: None,
+            #[cfg(feature = "eva-handoff-recovery")]
+            pending_eva_save: None,
             provider_picker: None,
             composer: None,
             composer_open: false,

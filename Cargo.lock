@@ -715,6 +715,8 @@ dependencies = [
  "eva-character-atlas",
  "libc",
  "uuid",
+ "wayland-client",
+ "wayland-scanner",
 ]
 
 [[package]]

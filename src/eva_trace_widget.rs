@@ -55,7 +55,7 @@ impl<Drawn: Fn()> Widget<Message, Theme, Renderer> for Observed<'_, Drawn> {
         self.content
             .as_widget()
             .draw(tree, renderer, theme, style, layout, cursor, viewport);
-        if layout.bounds().intersection(viewport) == Some(layout.bounds()) {
+        if fully_visible(layout.bounds(), viewport) {
             (self.drawn)();
         }
     }
@@ -112,5 +112,55 @@ impl<Drawn: Fn()> Widget<Message, Theme, Renderer> for Observed<'_, Drawn> {
         self.content
             .as_widget_mut()
             .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+fn fully_visible(bounds: Rectangle, viewport: &Rectangle) -> bool {
+    // Intersecting reconstructs the size from two rounded coordinates.
+    // A contained fractional widget can lose equality in that round trip.
+    bounds.width > 0.0 && bounds.height > 0.0 && bounds.is_within(viewport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_visibility_preserves_fractional_bounds_and_rejects_clipping() {
+        let widget = Rectangle {
+            x: 345.0,
+            y: 468.0,
+            width: 91.2,
+            height: 25.0,
+        };
+        let viewport = Rectangle {
+            x: 333.0,
+            y: 46.0,
+            width: 612.0,
+            height: 462.0,
+        };
+        assert_ne!(widget.intersection(&viewport), Some(widget));
+        assert!(fully_visible(widget, &viewport));
+        assert!(fully_visible(widget, &widget));
+
+        let clipped = Rectangle {
+            height: 440.0,
+            ..viewport
+        };
+        assert!(!fully_visible(widget, &clipped));
+        assert!(!fully_visible(
+            Rectangle {
+                width: 0.0,
+                ..widget
+            },
+            &viewport
+        ));
+        assert!(!fully_visible(
+            Rectangle {
+                height: 0.0,
+                ..widget
+            },
+            &viewport
+        ));
     }
 }

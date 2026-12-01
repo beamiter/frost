@@ -39,7 +39,7 @@ mod eva_companion;
 mod eva_native_trace;
 mod eva_task_attention;
 mod eva_trace_widget;
-#[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+#[cfg(target_os = "linux")]
 mod workspace_wake;
 #[cfg(all(test, unix))]
 mod eva_handoff_tests;
@@ -2930,6 +2930,7 @@ enum BlockMenuAction {
     ExpandOutput,
     FixWithAgent,
     ExplainWithAgent,
+    AnalyzeFailureWithEva,
     CreateTask,
     Retry,
     Clear,
@@ -7760,7 +7761,7 @@ struct Frost {
     task_manager: agent_task::TaskManager,
     /// Owner of native Codex provider sessions and their bounded views.
     agent_runtime: agent_task::AgentRuntimeManager,
-    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    #[cfg(target_os = "linux")]
     workspace_wake: Option<workspace_wake::WorkspaceWake>,
     /// iced-side state for the Tasks dashboard overlay.
     task_panel: agent_task_ui::TaskPanel,
@@ -8100,7 +8101,7 @@ impl Frost {
         let agent_runtime = agent_task::AgentRuntimeManager::hosted(
             agent_sessions::workspace_task_namespace(),
         );
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(target_os = "linux")]
         let workspace_wake = workspace_wake::WorkspaceWake::attach(&agent_runtime);
         let mut app = Frost {
             owner_window: None,
@@ -8170,7 +8171,7 @@ impl Frost {
             ai_suggestion_generation: 0,
             task_manager: agent_task::TaskManager::new(),
             agent_runtime,
-            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            #[cfg(target_os = "linux")]
             workspace_wake,
             task_panel: agent_task_ui::TaskPanel::new(),
             keybindings: keybindings_load.bindings,
@@ -13720,6 +13721,9 @@ impl Frost {
                     FailedBlockAgentIntent::Explain,
                 );
             }
+            BlockMenuAction::AnalyzeFailureWithEva => {
+                return self.review_failed_block_with_eva(menu.session_id, menu.zone_id);
+            }
             BlockMenuAction::Retry => {
                 return self.failed_block_retry_task(menu.session_id, menu.zone_id);
             }
@@ -13800,6 +13804,7 @@ impl Frost {
             BlockMenuAction::Close
             | BlockMenuAction::FixWithAgent
             | BlockMenuAction::ExplainWithAgent
+            | BlockMenuAction::AnalyzeFailureWithEva
             | BlockMenuAction::CreateTask
             | BlockMenuAction::Retry => Task::none(),
         }
@@ -13904,6 +13909,42 @@ impl Frost {
                     }
                 };
                 self.push_toast(message, ToastKind::Warning);
+                Task::none()
+            }
+        }
+    }
+
+    fn review_failed_block_with_eva(&mut self, session_id: usize, zone_id: u64) -> Task<Message> {
+        let excerpt = self
+            .sessions
+            .get(self.active)
+            .filter(|session| {
+                session.id == session_id
+                    && session.allows_plain_file_preview()
+                    && session.pty_is_alive()
+                    && session.observed_ssh_command().is_none()
+                    && !matches!(session.fg_proc().as_deref(), Some("ssh" | "mosh" | "telnet"))
+            })
+            .and_then(|session| session.terminal.zone_by_id(zone_id))
+            .filter(|zone| block_mode::eva_failure_zone(zone))
+            .and_then(|zone| {
+                let command = zone.command.as_deref()?;
+                let exit = zone.exit_code?;
+                let output = zone
+                    .captured_output
+                    .as_ref()
+                    .map_or("", |(text, _)| text.as_str());
+                Some(companion_host::work_card::failed_command_excerpt(
+                    command, exit, output,
+                ))
+            });
+        match excerpt {
+            Some(excerpt) => self.eva_review_failed_output(session_id, excerpt),
+            None => {
+                self.push_toast(
+                    "No reviewable failure is available from this local terminal.",
+                    ToastKind::Info,
+                );
                 Task::none()
             }
         }
@@ -18486,6 +18527,8 @@ impl Frost {
                     return Task::none();
                 }
                 if matches!(*message, Message::NativeWindowClosed) {
+                    #[cfg(target_os = "linux")]
+                    self.clear_eva_wayland_owner();
                     self.owner_window = None;
                     return self.exit_flushing_durable_state();
                 }
@@ -18764,6 +18807,8 @@ impl Frost {
             task,
             self.dispatch_block_search_work(),
             self.sync_git_meta_visibility(!was_focused && self.focused),
+            #[cfg(target_os = "linux")]
+            self.register_eva_wayland_owner(),
         ]);
         // A quiet host poll with shared Eva still runs its normal companion,
         // terminal layout and motion maintenance before suppressing paint.
@@ -18940,6 +18985,7 @@ impl Frost {
                 }
             }
             Message::Eva(eva_companion::Event::ReplyLatest) => {
+                self.eva_event(eva_companion::Event::ReplyLatest);
                 // The card can clip the bottom of the nested reply reader.
                 // Expose that part of the card as well as scrolling the reply.
                 return Task::batch(
@@ -18955,6 +19001,16 @@ impl Frost {
                 if let Some(code) = self.eva_reply_code(&turn, index) {
                     return iced::clipboard::write(code);
                 }
+            }
+            Message::Eva(eva_companion::Event::EditAndResend(turn, revision, conversation)) => {
+                if self.eva_edit_failed_message(&turn, revision, &conversation) {
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        eva_companion::COMPOSER_ID,
+                    ));
+                }
+            }
+            Message::Eva(eva_companion::Event::ProjectConversationReturn(revision)) => {
+                self.eva_return_project_conversation(revision);
             }
             Message::Eva(event) => self.eva_event(event),
             Message::ReferenceToolsToggle => {
@@ -28483,6 +28539,15 @@ impl Frost {
                 // Failed completed blocks expose the ember-style action chain:
                 // fresh Fix/Explain Agent tasks and a guarded semantic Retry.
                 if matches!(outcome, block_mode::BlockOutcome::Failed(_)) {
+                    if self.eva.is_some()
+                        && sess.allows_plain_file_preview()
+                        && block_mode::eva_failure_zone(zone)
+                    {
+                        body = body.push(row_btn(
+                            "Analyze failure with Eva",
+                            BlockMenuAction::AnalyzeFailureWithEva,
+                        ));
+                    }
                     body = body.push(
                         row![
                             row_btn("Fix with Agent", BlockMenuAction::FixWithAgent),
@@ -34678,6 +34743,23 @@ impl Frost {
                     base_commit: worktree.head,
                     source_context: prepared.context,
                 };
+                #[cfg(feature = "eva-handoff-recovery")]
+                if let Some((brief, operation)) = prepared.brief.as_ref().zip(
+                    self.task_panel.composer.as_ref().and_then(|composer| composer.eva_operation.clone()),
+                ) {
+                    let saved = self.eva_handoff_binding(&operation)
+                        .ok_or_else(|| "The Eva handoff is no longer available. Reopen it from Eva.".to_string())
+                        .and_then(|binding| self.agent_runtime.save_eva_draft(new_task, brief.clone(), binding)
+                            .map_err(|error| error.to_string()));
+                    match saved {
+                        Ok(id) => self.task_panel.pending_eva_save = Some((id, operation)),
+                        Err(error) => {
+                            self.task_composer_failed(&error);
+                            self.push_toast(error, ToastKind::Warning);
+                        }
+                    }
+                    return;
+                }
                 let registered = match prepared.brief {
                     Some(brief) => self.task_manager.create_with_brief(new_task, brief),
                     None => self.task_manager.create(new_task),
@@ -34695,14 +34777,6 @@ impl Frost {
                                 .as_mut()
                                 .and_then(|composer| composer.eva_operation.take())
                             {
-                                #[cfg(feature = "eva-handoff-recovery")]
-                                if let Some(binding) = self.eva_handoff_binding(&op) {
-                                    if let Err(error) =
-                                        self.task_manager.bind_eva_handoff(task_id, binding)
-                                    {
-                                        log::warn!("Eva task recovery could not record the origin: {error}");
-                                    }
-                                }
                                 self.eva_handoff_created(&op, task_id);
                             }
                             self.task_panel.composer = None;
@@ -34775,7 +34849,7 @@ impl Frost {
     /// Report all runtime data that can change the view, including replies
     /// to requests made while the task panel was visible in an earlier tick.
     fn poll_agent_runtime(&mut self) -> bool {
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(target_os = "linux")]
         if self.workspace_wake.as_ref().is_some_and(workspace_wake::WorkspaceWake::take_catalog_hint) {
             self.agent_runtime.invalidate_hosted_catalog();
         }
@@ -34793,7 +34867,28 @@ impl Frost {
             &mut self.task_manager,
             agent_task_ui::prompt_policy(&self.config),
         );
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(feature = "eva-handoff-recovery")]
+        for outcome in self.agent_runtime.take_eva_draft_outcomes() {
+            if self.task_panel.pending_eva_save.as_ref().is_some_and(|(id, _)| *id == outcome.task_id) {
+                let (id, operation) = self.task_panel.pending_eva_save.take().expect("matched Eva draft");
+                match outcome.result {
+                    Ok(()) => {
+                        self.eva_handoff_created(&operation, id);
+                        self.task_panel.composer = None;
+                        self.task_panel.composer_open = false;
+                        self.task_panel.set_show_hidden(false);
+                        self.task_panel.clear_dashboard_filters();
+                        self.task_panel.select(Some(id));
+                        self.push_toast("Task created. Review the goal, then choose Start.", ToastKind::Success);
+                    }
+                    Err(error) => {
+                        self.task_composer_failed(&error);
+                        self.push_toast(error, ToastKind::Warning);
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
         if let Some(wake) = &self.workspace_wake {
             wake.finish_poll(self.agent_runtime.hosted_catalog_refresh_pending());
         }
@@ -38148,7 +38243,7 @@ impl Frost {
             || self.task_panel.pending_creation.is_some()
             || self.task_panel.diff.state().loading
             || tasks_open;
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(target_os = "linux")]
         if let Some(wake) = &self.workspace_wake {
             subs.push(wake.subscription());
         }

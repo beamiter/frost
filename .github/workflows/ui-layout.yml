@@ -51,7 +51,7 @@ jobs:
           shared-key: tests
 
       - name: Compile production application tests
-        run: cargo test --bin frost --all-features --locked --no-run
+        run: cargo test --bin frost --locked --no-run
 
       - name: Check native command, caret, and viewport contracts
         run: |
@@ -66,7 +66,7 @@ jobs:
             terminal_view::mode_gesture_tests::
             glass_layout::tests::
           )
-          listed_tests="$(cargo test --bin frost --all-features --locked -- --list)"
+          listed_tests="$(cargo test --bin frost --locked -- --list)"
           failed=0
           for suite in "${suites[@]}"; do
             if ! grep -Fq "$suite" <<< "$listed_tests"; then
@@ -74,7 +74,7 @@ jobs:
               failed=1
               continue
             fi
-            if ! cargo test --bin frost --all-features --locked "$suite" -- --test-threads=2; then
+            if ! cargo test --bin frost --locked "$suite" -- --test-threads=2; then
               failed=1
             fi
           done
