@@ -55,7 +55,7 @@ fn run_child() {
         shell: Some("/bin/sh".into()),
         restore_session: false,
         ascii_organism_enabled: false,
-        eva_companion_enabled: false,
+        eva_companion_enabled: true,
         experimental_task_sidebar: false,
         ..Config::default()
     };
@@ -71,14 +71,27 @@ fn run_child() {
     let app = &mut app.0;
     app.is_first_instance = false;
     app.focused = true;
+    app.eva_event(eva_companion::Event::ToggleDetails);
+    assert!(
+        app.eva_work_card_open(),
+        "approval starts in the Eva work card"
+    );
 
     assert_eq!(
         app.open_eva_handoff(handoff("op-off")),
         Err("agent_tasks_disabled")
     );
     assert!(!app.task_composer_visible());
+    assert!(
+        app.eva_work_card_open(),
+        "a refused handoff keeps the Eva card"
+    );
     app.config.experimental_task_sidebar = true;
     app.open_eva_handoff(handoff("op-1")).unwrap();
+    assert!(
+        !app.eva_work_card_open() && app.tasks_surface_visible(),
+        "the Eva card must release the inspector to the accepted draft"
+    );
     assert!(
         app.task_composer_visible(),
         "the composer is shown, not just filled"
@@ -95,11 +108,29 @@ fn run_child() {
         app.task_manager.tasks().is_empty() && app.task_panel.pending_creation.is_none(),
         "opening a handoff creates nothing"
     );
+    let kept = (
+        composer.title.clone(),
+        composer.goal.text(),
+        composer.eva_operation.clone(),
+        composer.reference(),
+    );
+    app.eva_event(eva_companion::Event::ToggleDetails);
+    assert!(app.eva_work_card_open());
     assert_eq!(
         app.open_eva_handoff(handoff("op-2")),
         Err("task_draft_in_progress"),
         "a second handoff never replaces the draft"
     );
+    assert!(
+        app.eva_work_card_open(),
+        "a refused replacement keeps the Eva card"
+    );
+    let composer = app.task_panel.composer.as_ref().unwrap();
+    assert_eq!(composer.title, kept.0);
+    assert_eq!(composer.goal.text(), kept.1);
+    assert_eq!(composer.eva_operation, kept.2);
+    assert!(Arc::ptr_eq(&composer.reference(), &kept.3));
+    app.close_eva_work_card();
     assert_eq!(app.take_abandoned_eva_handoff(), None, "still open");
 
     // A close from a stale widget is ignored; the current one closes the draft.
@@ -143,6 +174,7 @@ fn eva_handoff_opens_an_ordinary_visible_draft_and_closing_abandons_it_once() {
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_RUNTIME_DIR", &root)
+        .env("EVA_COMPANION_SOCKET", root.join("offline-eva.sock"))
         .env_remove("EVA_COMPANION_MODE")
         .current_dir(Path::new(&root))
         .status()

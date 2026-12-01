@@ -420,6 +420,9 @@ impl crate::Frost {
             .as_mut()
             .ok_or("no_task_composer")?;
         draft.prefill_eva_handoff(handoff);
+        // The Eva work card owns the inspector while it is open. Reveal the
+        // accepted draft before reporting ComposerOpened to the coordinator.
+        self.close_eva_work_card();
         Ok(())
     }
 
