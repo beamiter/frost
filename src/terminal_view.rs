@@ -1182,6 +1182,7 @@ pub struct TermWidget<'a, Message> {
     on_mouse:
         Option<Box<dyn Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a>>,
     pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
+    pixel_scale: Option<f64>,
     on_summary: Option<Box<dyn Fn(SummaryActivation) -> Message + 'a>>,
     projection_key: Option<ProjectionKey>,
     /// Detected clickable links in visible-grid coordinates (line = grid row).
@@ -1314,6 +1315,7 @@ impl<'a, Message> TermWidget<'a, Message> {
             ctrl: false,
             on_mouse: None,
             pixel_tracking: None,
+            pixel_scale: None,
             on_summary: None,
             projection_key: None,
             links: &[],
@@ -1962,10 +1964,12 @@ impl<'a, Message> TermWidget<'a, Message> {
     pub(crate) fn on_mouse_with_offset(
         mut self,
         pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
+        pixel_scale: Option<f64>,
         f: impl Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a,
     ) -> Self {
         self.on_mouse = Some(Box::new(f));
         self.pixel_tracking = pixel_tracking;
+        self.pixel_scale = pixel_scale;
         self
     }
 
@@ -2021,11 +2025,15 @@ impl<'a, Message> TermWidget<'a, Message> {
         row: usize,
     ) -> Option<crate::pixel_mouse::CellOffset> {
         self.pixel_tracking?;
+        let scale = self.pixel_scale?;
         let left = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
-        let x = (pos.x - left) / self.metrics.cell_w - col as f32;
-        let y = (pos.y - self.row_y(bounds, row)) / self.metrics.cell_h;
-        ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y))
-            .then_some(crate::pixel_mouse::CellOffset { x, y })
+        let cell_width = f64::from(self.metrics.cell_w);
+        let cell_height = f64::from(self.metrics.cell_h);
+        // Keep the actual painted origin, but perform subtraction before any
+        // division into cell fractions. The app may map this row to a live row.
+        let x = f64::from(pos.x) - f64::from(left) - col as f64 * cell_width;
+        let y = f64::from(pos.y) - f64::from(self.row_y(bounds, row));
+        crate::pixel_mouse::CellOffset::from_logical(x, y, cell_width, cell_height, scale)
     }
 
     fn retained_text_input(

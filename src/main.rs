@@ -30098,6 +30098,9 @@ impl Frost {
         let mouse_projection_key = ProjectionCallbackIdentity::capture(&sess.projection);
         let pixel_mouse = sess.terminal.pixel_mouse_mode();
         let pixel_viewport = sess.pixel_mouse_viewport();
+        let input_pixel_scale = self
+            .native_window_scale
+            .map(|scale| f64::from(scale * self.scale_factor()));
         let pixel_tracking = pixel_viewport
             .filter(|_| sess.terminal.application_owns_pointer())
             .and_then(|_| sess.terminal.vt.protocol.modes().mouse_report_profile())
@@ -30207,7 +30210,7 @@ impl Frost {
         .shared_shell()
         .blink_on(self.blink_on)
         .opacity(self.config.opacity * glass_shell_tokens::TERMINAL[3] as f32 / 255.0)
-        .on_mouse_with_offset(pixel_tracking, move |input, offset| {
+        .on_mouse_with_offset(pixel_tracking, input_pixel_scale, move |input, offset| {
             let coordinates = if pixel_mouse {
                 pixel_mouse::ReportCoordinates::Pixel(pixel_viewport.zip(offset))
             } else {
