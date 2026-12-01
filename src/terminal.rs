@@ -10352,6 +10352,18 @@ impl TerminalState {
         }
     }
 
+    // Selection endpoints use the frame that received the pointer, including
+    // retained rows. Never look up a replacement live row to find its wide head.
+    fn snapshot_wide_head_column(cells: &[TerminalCell], column: usize) -> usize {
+        column
+            - usize::from(
+                column > 0
+                    && cells
+                        .get(column)
+                        .is_some_and(|cell| cell.flags.wide_continuation()),
+            )
+    }
+
     /// Mint one selection endpoint from a viewport position: its document
     /// coordinates in the current plan, plus the stable raw identity used to
     /// place it again after the plan is rebuilt.
@@ -10363,16 +10375,9 @@ impl TerminalState {
             row: viewport_pos.0,
             col: viewport_pos.1,
         };
-        if projection
-            .row_view()
-            .get(cell.row)?
-            .get(cell.col)?
-            .flags
-            .wide_continuation()
-            && cell.col > 0
-        {
-            cell.col -= 1;
-        }
+        let cells = projection.row_view().get(cell.row)?;
+        cells.get(cell.col)?;
+        cell.col = Self::snapshot_wide_head_column(cells, cell.col);
         // The raw origin was already computed here and thrown away; it is
         // exactly the identity the endpoint needs to survive a rebuild.
         let anchor = match projection.view_to_raw(cell) {
@@ -10495,9 +10500,15 @@ impl TerminalState {
             return;
         }
         self.projected_selection = None;
+        let column = projection
+            .row_view()
+            .get(viewport_pos.0)
+            .map_or(viewport_pos.1, |cells| {
+                Self::snapshot_wide_head_column(cells, viewport_pos.1)
+            });
         let abs = (
             self.projected_row_to_absolute(projection, viewport_pos.0),
-            viewport_pos.1,
+            column,
         );
         self.selection = Some(Selection {
             anchor: abs,
@@ -10561,8 +10572,14 @@ impl TerminalState {
             return;
         }
         let abs_row = self.projected_row_to_absolute(projection, viewport_pos.0);
+        let column = projection
+            .row_view()
+            .get(viewport_pos.0)
+            .map_or(viewport_pos.1, |cells| {
+                Self::snapshot_wide_head_column(cells, viewport_pos.1)
+            });
         if let Some(ref mut sel) = self.selection {
-            sel.active = (abs_row, viewport_pos.1);
+            sel.active = (abs_row, column);
         }
     }
 
@@ -22501,5 +22518,72 @@ mod native_focus_owner_tests {
         assert_eq!(terminal.get_output(), b"\x1b[I");
         terminal.process_input(b"\x1b[?1004s\x1b[?1004l\x1b[?1004r");
         assert_eq!(terminal.get_output(), b"\x1b[I");
+    }
+}
+
+#[cfg(test)]
+mod hist001_snapshot_endpoints {
+    use super::*;
+
+    #[test]
+    fn identity_endpoints_keep_wide_heads_in_live_and_retained_snapshots() {
+        for retained in [false, true] {
+            let mut terminal = TerminalState::new(12, 6);
+            terminal.process_input("ABC界Z\r\nDEF界Y".as_bytes());
+            if retained {
+                terminal.process_input(format!("\x1b[6;1H{}", "\r\n".repeat(10)).as_bytes());
+                terminal.scroll(1000);
+            }
+            let viewport = terminal.get_projected_viewport(false);
+            let find = |needle| {
+                viewport
+                    .cells()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(row, cells)| {
+                        cells
+                            .iter()
+                            .position(|cell| cell.character == needle)
+                            .map(|col| (row, col))
+                    })
+                    .expect("the selected snapshot retains both rows")
+            };
+            let a = find('A');
+            let d = find('D');
+            let z = find('Z');
+            let y = find('Y');
+            let tail = (a.0, a.1 + 4);
+            let other_tail = (d.0, d.1 + 4);
+            assert!(viewport.cells()[tail.0][tail.1].flags.wide_continuation());
+            for (start, end, mode, expected) in [
+                (tail, z, SelectionMode::Normal, "界Z"),
+                (a, tail, SelectionMode::Normal, "ABC界"),
+                (tail, y, SelectionMode::Block, "界Z\n界Y"),
+                (a, other_tail, SelectionMode::Block, "ABC界\nDEF界"),
+            ] {
+                terminal.start_selection_in_projection(&viewport, start, mode);
+                terminal.update_selection_in_projection(&viewport, end);
+                assert_eq!(
+                    terminal.copy_selection().as_deref(),
+                    Some(expected),
+                    "retained={retained}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_head_lookup_uses_only_the_selected_snapshot() {
+        let mut terminal = TerminalState::new(12, 6);
+        terminal.process_input("ABC界Z".as_bytes());
+        let viewport = terminal.get_projected_viewport(false);
+        let selected = &viewport.cells()[0];
+        assert_eq!(TerminalState::snapshot_wide_head_column(selected, 4), 3);
+        terminal.process_input(b"\x1b[2J\x1b[Hnew live frame");
+        assert_eq!(TerminalState::snapshot_wide_head_column(selected, 4), 3);
+        assert_eq!(
+            TerminalState::snapshot_wide_head_column(&terminal.vt.screen.grid[0], 4),
+            4
+        );
     }
 }
