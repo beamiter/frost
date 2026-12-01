@@ -272,6 +272,11 @@ sudo apt-get install --no-install-recommends \
   libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
 ```
 
+透明 X11 窗口的 Vulkan 路径已验证 Ubuntu 24.04 的 Mesa 25.2.8 和 Ubuntu 26.04 的 Mesa 26.0.8。
+Mesa 23.2.1 的 Lavapipe 会向 32 位透明窗口提交 24 位 X11 `PutImage`，触发 `BadMatch` 并显示黑窗。
+旧环境可使用发行版提供的已修驱动，或用 `WGPU_BACKEND=gl frost` 保留透明窗口并走已验证的 X11 OpenGL 路径。
+[原生同步输出验证与旧驱动修复记录](https://github.com/beamiter/jterm_core/blob/master/docs/terminal-plan/execution-2026-12-01.md#frost-transparent-vulkan-presentation-on-x11)
+
 安装脚本会把六个 workflow 示例一并复制到运行时数据目录。默认前缀会遵循
 `XDG_DATA_HOME`，未设置时对应
 `~/.local/share/frost/workflows/`；标准 `/usr`、`/usr/local` 前缀则由
