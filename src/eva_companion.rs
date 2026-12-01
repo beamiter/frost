@@ -74,27 +74,35 @@ fn eva_reply_body<'a>(eva: &Eva, turn: &str, reply: &str) -> Element<'a, Message
     for (index, part) in work_card::reply_parts(reply).into_iter().enumerate() {
         match part {
             ReplyPart::Text(value) => {
-                body = body.push(text(value.to_owned()).size(12).wrapping(text::Wrapping::WordOrGlyph));
+                body = body.push(
+                    text(value.to_owned())
+                        .size(12)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
             }
             ReplyPart::Code(code) => {
                 let key = (turn.to_owned(), index);
                 let expandable = code.lines().count() > 8;
                 let expanded = eva.expanded_code.contains(&key);
-                let mut controls = row![
-                    companion_button(text("Copy code")).on_press(Message::Eva(
-                        Event::ReplyCodeCopy(key.0.clone(), key.1),
-                    )),
-                ].spacing(5);
+                let mut controls = row![companion_button(text("Copy code"))
+                    .on_press(Message::Eva(Event::ReplyCodeCopy(key.0.clone(), key.1),)),]
+                .spacing(5);
                 if expandable {
                     controls = controls.push(
-                        companion_button(text(if expanded { "Collapse code" } else { "Expand code" }))
-                            .on_press(Message::Eva(Event::ReplyCodeToggle(key.0, key.1))),
+                        companion_button(text(if expanded {
+                            "Collapse code"
+                        } else {
+                            "Expand code"
+                        }))
+                        .on_press(Message::Eva(Event::ReplyCodeToggle(key.0, key.1))),
                     );
                 }
                 body = body.push(controls.wrap());
                 if !expandable || expanded {
                     body = body.push(
-                        text(code.to_owned()).font(iced::Font::MONOSPACE).size(11)
+                        text(code.to_owned())
+                            .font(iced::Font::MONOSPACE)
+                            .size(11)
                             .wrapping(text::Wrapping::WordOrGlyph),
                     );
                 }
@@ -653,7 +661,10 @@ impl Eva {
                 self.clear_dialogue_scope();
             }
         }
-        if self.memory_retrieval_until.is_some_and(|until| until <= Instant::now()) {
+        if self
+            .memory_retrieval_until
+            .is_some_and(|until| until <= Instant::now())
+        {
             self.memory_retrieval.clear();
             self.memory_retrieval_until = None;
         }
@@ -810,7 +821,8 @@ impl Eva {
                 {
                     self.memory_retrieval.clear();
                     self.memory_retrieval_until = None;
-                    self.memory_status = "Memory retrieval permissions could not be updated.".into();
+                    self.memory_status =
+                        "Memory retrieval permissions could not be updated.".into();
                 }
                 shared::Reply::MemoryResult { status, .. } => {
                     self.memory_status = status;
@@ -927,7 +939,9 @@ impl Eva {
             }
             self.draft = next
                 .and_then(|scope| self.scoped_drafts.remove(&scope))
-                .map_or_else(text_editor::Content::new, |draft| text_editor::Content::with_text(&draft));
+                .map_or_else(text_editor::Content::new, |draft| {
+                    text_editor::Content::with_text(&draft)
+                });
         }
     }
 
@@ -994,7 +1008,11 @@ impl Eva {
 
     fn reply_code(&self, turn: &str, index: usize) -> Option<&str> {
         let current = self.dialogue.as_ref().filter(|(id, origin)| {
-            id == turn && self.context.as_ref().is_some_and(|context| draft_scope(context) == draft_scope(origin))
+            id == turn
+                && self
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| draft_scope(context) == draft_scope(origin))
         });
         let reply = if current.is_some() {
             self.dialogue_reply.as_str()
@@ -1042,7 +1060,10 @@ impl Eva {
         action: shared::ConversationAction,
     ) {
         use shared::ConversationAction::*;
-        self.send(Request::ConversationControl { context: context.clone(), action });
+        self.send(Request::ConversationControl {
+            context: context.clone(),
+            action,
+        });
         if action != Inspect {
             self.conversation_transfer.clear();
         }
@@ -1066,9 +1087,14 @@ impl Eva {
         }
     }
 
-    fn send_memory_retrieval(&mut self, context: shared::ContextRef, scopes: Vec<shared::MemoryScope>) {
+    fn send_memory_retrieval(
+        &mut self,
+        context: shared::ContextRef,
+        scopes: Vec<shared::MemoryScope>,
+    ) {
         self.memory_retrieval = scopes.clone();
-        self.memory_retrieval_until = (!scopes.is_empty()).then(|| Instant::now() + Duration::from_secs(30 * 60));
+        self.memory_retrieval_until =
+            (!scopes.is_empty()).then(|| Instant::now() + Duration::from_secs(30 * 60));
         self.send(Request::MemoryUse { context, scopes });
     }
 
@@ -1096,7 +1122,8 @@ impl Eva {
         match event {
             #[cfg(target_os = "linux")]
             Event::WaylandOwnerRegistration(sequence, outcome) => {
-                self.wayland_owner.complete(&mut self.host, sequence, outcome);
+                self.wayland_owner
+                    .complete(&mut self.host, sequence, outcome);
             }
             Event::OwnerDiagnosticsToggle
                 if self.details_open && self.host.owner_diagnostics().is_some() =>
@@ -1108,24 +1135,39 @@ impl Eva {
             }
             Event::ProactivityToggle => self.proactivity_open = !self.proactivity_open,
             Event::ProactivityControl(action, revision) => {
-                if let Some(context) = self.context.as_ref().filter(|context| context.revision == revision) {
+                if let Some(context) = self
+                    .context
+                    .as_ref()
+                    .filter(|context| context.revision == revision)
+                {
                     let _ = self.host.control_proactivity(context, action);
                 }
             }
             Event::MemoryRetrievalPause(revision) => {
-                if let Some(context) = self.context.clone().filter(|context| context.revision == revision) {
+                if let Some(context) = self
+                    .context
+                    .clone()
+                    .filter(|context| context.revision == revision)
+                {
                     self.send_memory_retrieval(context, Vec::new());
                 }
             }
             Event::MemoryRetrievalToggle(scope, selected, revision) => {
-                if let Some(context) = self.context.clone().filter(|context| context.revision == revision) {
+                if let Some(context) = self
+                    .context
+                    .clone()
+                    .filter(|context| context.revision == revision)
+                {
                     let allowed = match &scope {
                         shared::MemoryScope::Task(task) => context.task_id.as_ref() == Some(task),
-                        shared::MemoryScope::Project(project) => context.project_id.as_ref() == Some(project),
+                        shared::MemoryScope::Project(project) => {
+                            context.project_id.as_ref() == Some(project)
+                        }
                         shared::MemoryScope::Global => true,
                     };
                     if allowed && self.host.gate.admits_work_card() {
-                        let mut scopes = self.memory_retrieval_until
+                        let mut scopes = self
+                            .memory_retrieval_until
                             .filter(|until| *until > Instant::now())
                             .map_or_else(Vec::new, |_| self.memory_retrieval.clone());
                         scopes.retain(|old| old != &scope);
@@ -1203,11 +1245,11 @@ impl Eva {
                 self.selection_approved = None;
             }
             Event::SelectionReview(rev, source_event_id) => {
-                if let Some((context, text, source)) = self
-                    .selection_preview
-                    .clone()
-                    .filter(|(c, _, source)| {
-                        c.revision == rev && self.context.as_ref() == Some(c) && source == &source_event_id
+                if let Some((context, text, source)) =
+                    self.selection_preview.clone().filter(|(c, _, source)| {
+                        c.revision == rev
+                            && self.context.as_ref() == Some(c)
+                            && source == &source_event_id
                     })
                 {
                     self.send(Request::ContextAccessRequested {
@@ -1355,7 +1397,8 @@ impl Eva {
                     self.draft.perform(action);
                     return;
                 }
-                if matches!(&action, text_editor::Action::Edit(text_editor::Edit::Paste(text)) if text.len() > 8192) {
+                if matches!(&action, text_editor::Action::Edit(text_editor::Edit::Paste(text)) if text.len() > 8192)
+                {
                     return;
                 }
                 let previous = self.draft.text();
@@ -1395,7 +1438,9 @@ impl Eva {
                             }
                         };
                         if let Some((previous, _)) = self.dialogue.as_ref().filter(|(_, origin)| {
-                            origin == &context && !self.dialogue_has_private_source && !self.dialogue_reply.is_empty()
+                            origin == &context
+                                && !self.dialogue_has_private_source
+                                && !self.dialogue_reply.is_empty()
                         }) {
                             if self.earlier_replies.len() == 8 {
                                 if let Some((expired, _)) = self.earlier_replies.pop_front() {
@@ -1412,7 +1457,9 @@ impl Eva {
                             || !self.memory_retrieval.is_empty()
                             || !self.host.gate.conversation_supported();
                         self.expanded_code.retain(|(turn, _)| {
-                            self.earlier_replies.iter().any(|(previous, _)| previous == turn)
+                            self.earlier_replies
+                                .iter()
+                                .any(|(previous, _)| previous == turn)
                         });
                         self.dialogue = Some((turn_id.clone(), context.clone()));
                         self.conversation_history = Some(Default::default());
@@ -1423,8 +1470,11 @@ impl Eva {
                         self.retry_draft = false;
                         self.dialogue_save.begin(&turn_id, &context, &draft);
                         if let Some(conversation) = self.conversation_id.as_deref() {
-                            self.dialogue_save
-                                .confirm_conversation(&turn_id, &context, conversation);
+                            self.dialogue_save.confirm_conversation(
+                                &turn_id,
+                                &context,
+                                conversation,
+                            );
                         }
                         self.selection_approved = None;
                         self.conversation_transfer.clear();
@@ -1814,13 +1864,16 @@ impl Eva {
         }
         #[cfg(target_os = "linux")]
         if let Some(at) = self.wayland_owner.retry_at() {
-            subscriptions.push(iced::Subscription::run_with((self.wake.id, at, "owner-registration"), |key| {
-                let (_, at, _) = *key;
-                iced::futures::stream::once(async move {
-                    tokio::time::sleep_until(at.into()).await;
-                    Message::Eva(Event::Wake)
-                })
-            }));
+            subscriptions.push(iced::Subscription::run_with(
+                (self.wake.id, at, "owner-registration"),
+                |key| {
+                    let (_, at, _) = *key;
+                    iced::futures::stream::once(async move {
+                        tokio::time::sleep_until(at.into()).await;
+                        Message::Eva(Event::Wake)
+                    })
+                },
+            ));
         }
         iced::Subscription::batch(subscriptions)
     }
@@ -1868,7 +1921,11 @@ impl Frost {
         value: u64,
     ) -> Element<'a, Message> {
         let content = content.into();
-        if let Some(eva) = self.eva.as_ref().filter(|eva| eva.submission.trace.enabled()) {
+        if let Some(eva) = self
+            .eva
+            .as_ref()
+            .filter(|eva| eva.submission.trace.enabled())
+        {
             let submission = Arc::clone(&eva.submission);
             Element::new(crate::eva_trace_widget::Observed {
                 content,
@@ -1919,7 +1976,8 @@ impl Frost {
             return false;
         }
         eva.draft = text_editor::Content::with_text(input);
-        eva.draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        eva.draft
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         eva.retry_draft = true;
         self.native_enter_ownership.lock().claim_held();
         true
@@ -1937,13 +1995,20 @@ impl Frost {
         }) else {
             return;
         };
-        let Some(current) = eva.context.as_ref().filter(|ctx| ctx.revision == expected_revision) else {
+        let Some(current) = eva
+            .context
+            .as_ref()
+            .filter(|ctx| ctx.revision == expected_revision)
+        else {
             return;
         };
         let Some(origin) = eva.project_switch.begin_return(current) else {
             return;
         };
-        let pane = origin.pane_id.strip_prefix("pane-").and_then(|id| id.parse::<usize>().ok());
+        let pane = origin
+            .pane_id
+            .strip_prefix("pane-")
+            .and_then(|id| id.parse::<usize>().ok());
         let destination = pane.and_then(|pane| {
             let task = eva
                 .task_ids
@@ -1959,7 +2024,10 @@ impl Frost {
                 session.id == pane
                     && !session.managed_remote
                     && !session.transcript_read_only()
-                    && !matches!(session.fg_proc_cache.as_deref(), Some("ssh" | "mosh" | "telnet"))
+                    && !matches!(
+                        session.fg_proc_cache.as_deref(),
+                        Some("ssh" | "mosh" | "telnet")
+                    )
             })
         });
         let focused = destination
@@ -2010,7 +2078,11 @@ impl Frost {
             let reason = self.eva.as_ref().and_then(|eva| eva.provider_notice);
             self.push_toast(
                 reason.unwrap_or("Cloud pause requested."),
-                if reason.is_some() { ToastKind::Warning } else { ToastKind::Info },
+                if reason.is_some() {
+                    ToastKind::Warning
+                } else {
+                    ToastKind::Info
+                },
             );
             return iced::Task::none();
         }
@@ -2067,36 +2139,49 @@ impl Frost {
         excerpt: String,
     ) -> iced::Task<Message> {
         let pane = format!("pane-{pane}");
-        let result = self.eva.as_mut().ok_or("Enable Eva in Settings first.").and_then(|eva| {
-            if !eva.host.gate.admits_work_card() {
-                return Err("Eva must be available in this pane to review a failure.");
-            }
-            let Some(context) = eva.context.clone().filter(|context| context.pane_id == pane) else {
-                return Err("The source pane changed. Review the failed block again in its terminal.");
-            };
-            if eva.dialogue_status.pending() {
-                return Err("Finish the current Eva reply before reviewing a failure.");
-            }
-            if eva.selection_preview.is_some()
-                || eva.selection_review.is_some()
-                || eva.selection_approved.is_some()
-                || eva.conversation_selection_until.is_some()
-            {
-                return Err("Finish or discard the current shared context before reviewing a failure.");
-            }
-            if jterm_core::redact::redact_secrets(&excerpt) != excerpt {
-                return Err("Choose a separate excerpt without credentials.");
-            }
-            let excerpt = crate::review_text::visible_multiline_bounded(&excerpt, CONTEXT_EXCERPT_BYTES);
-            eva.attention_first = false;
-            eva.set_selection_preview(
-                context,
-                excerpt,
-                format!("{FAILED_OUTPUT_SOURCE}-{}", uuid::Uuid::new_v4()),
-                true,
-            );
-            Ok(eva.details_open)
-        });
+        let result = self
+            .eva
+            .as_mut()
+            .ok_or("Enable Eva in Settings first.")
+            .and_then(|eva| {
+                if !eva.host.gate.admits_work_card() {
+                    return Err("Eva must be available in this pane to review a failure.");
+                }
+                let Some(context) = eva
+                    .context
+                    .clone()
+                    .filter(|context| context.pane_id == pane)
+                else {
+                    return Err(
+                        "The source pane changed. Review the failed block again in its terminal.",
+                    );
+                };
+                if eva.dialogue_status.pending() {
+                    return Err("Finish the current Eva reply before reviewing a failure.");
+                }
+                if eva.selection_preview.is_some()
+                    || eva.selection_review.is_some()
+                    || eva.selection_approved.is_some()
+                    || eva.conversation_selection_until.is_some()
+                {
+                    return Err(
+                        "Finish or discard the current shared context before reviewing a failure.",
+                    );
+                }
+                if jterm_core::redact::redact_secrets(&excerpt) != excerpt {
+                    return Err("Choose a separate excerpt without credentials.");
+                }
+                let excerpt =
+                    crate::review_text::visible_multiline_bounded(&excerpt, CONTEXT_EXCERPT_BYTES);
+                eva.attention_first = false;
+                eva.set_selection_preview(
+                    context,
+                    excerpt,
+                    format!("{FAILED_OUTPUT_SOURCE}-{}", uuid::Uuid::new_v4()),
+                    true,
+                );
+                Ok(eva.details_open)
+            });
         match result {
             Ok(open) => {
                 if !open {
@@ -2125,7 +2210,11 @@ impl Frost {
             Event::ProjectConversationStart(_)
                 if !self.focused || self.native_enter_ownership.lock().ime_composing() => {}
             Event::SelectionCapture(rev, one_use) => {
-                if self.eva.as_ref().is_some_and(|eva| eva.dialogue_status.pending()) {
+                if self
+                    .eva
+                    .as_ref()
+                    .is_some_and(|eva| eva.dialogue_status.pending())
+                {
                     self.push_toast(
                         "Finish the current Eva reply before reviewing a selection.",
                         crate::ToastKind::Warning,
@@ -2175,7 +2264,10 @@ impl Frost {
                         }
                     }
                 } else if one_use {
-                    self.push_toast("Select the terminal text you want to review.", crate::ToastKind::Warning);
+                    self.push_toast(
+                        "Select the terminal text you want to review.",
+                        crate::ToastKind::Warning,
+                    );
                 }
             }
             Event::PreviewPose(v) => {
@@ -2366,18 +2458,19 @@ impl Frost {
                 .origin(operation_id)
                 .and_then(|context| context.project_id.clone())
             {
-                eva.task_projects.retain(|id, _| self.task_manager.get(*id).is_some());
+                eva.task_projects
+                    .retain(|id, _| self.task_manager.get(*id).is_some());
                 eva.task_projects.insert(task_id, project);
             }
             eva.host.handoff_created(operation_id, &task_id.to_string());
         }
     }
 
-    fn eva_task_attention(
-        &self,
-        eva: &Eva,
-    ) -> (Vec<AttentionItem>, Option<WorkspacePresentation>) {
-        let Some(context) = eva.context.as_ref().filter(|_| self.config.experimental_task_sidebar)
+    fn eva_task_attention(&self, eva: &Eva) -> (Vec<AttentionItem>, Option<WorkspacePresentation>) {
+        let Some(context) = eva
+            .context
+            .as_ref()
+            .filter(|_| self.config.experimental_task_sidebar)
         else {
             return (Vec::new(), None);
         };
@@ -2386,7 +2479,9 @@ impl Frost {
             rows.iter()
                 .filter_map(|(id, row)| {
                     #[cfg(feature = "eva-handoff-recovery")]
-                    let project = self.task_manager.get(*id)
+                    let project = self
+                        .task_manager
+                        .get(*id)
                         .and_then(|task| task.eva_handoff.as_ref())
                         .and_then(|binding| binding.project_id.as_deref());
                     #[cfg(not(feature = "eva-handoff-recovery"))]
@@ -2395,10 +2490,13 @@ impl Frost {
                 })
                 .collect(),
         );
-        let preview = eva.attention_review.as_ref()
+        let preview = eva
+            .attention_review
+            .as_ref()
             .filter(|selected| items.iter().any(|item| item.same_destination(selected)))
             .and_then(|selected| {
-                rows.iter().find(|(id, row)| *id == selected.task_id && row.id == selected.conversation)
+                rows.iter()
+                    .find(|(id, row)| *id == selected.task_id && row.id == selected.conversation)
             })
             .map(|(_, row)| row.presentation());
         (items, preview)
@@ -2406,9 +2504,17 @@ impl Frost {
 
     fn eva_attention_current(&self, item: &AttentionItem, revision: u64) -> bool {
         self.eva.as_ref().is_some_and(|eva| {
-            eva.details_open && eva.attention_open
-                && eva.context.as_ref().is_some_and(|context| context.revision == revision)
-                && self.eva_task_attention(eva).0.iter().any(|row| row.same_destination(item))
+            eva.details_open
+                && eva.attention_open
+                && eva
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.revision == revision)
+                && self
+                    .eva_task_attention(eva)
+                    .0
+                    .iter()
+                    .any(|row| row.same_destination(item))
         })
     }
 
@@ -2643,7 +2749,8 @@ impl Frost {
                         } else {
                             Motion::Animated
                         };
-                        let pose = atlas::Pose::from_key(eva.host.gate.pose()).unwrap_or(atlas::Pose::Idle);
+                        let pose = atlas::Pose::from_key(eva.host.gate.pose())
+                            .unwrap_or(atlas::Pose::Idle);
                         (motion, pose.key())
                     }),
                 })
@@ -2710,7 +2817,9 @@ impl Frost {
                 if owner.locator_available() {
                     controls = controls.push(
                         companion_button(text("Locate previous window")).on_press_maybe(
-                            owner.can_locate().then_some(Message::Eva(Event::LocatePreviousOwner)),
+                            owner
+                                .can_locate()
+                                .then_some(Message::Eva(Event::LocatePreviousOwner)),
                         ),
                     );
                 }
@@ -2724,7 +2833,8 @@ impl Frost {
         let reuse_selection = eva
             .conversation_selection_until
             .is_some_and(|expires| expires > Instant::now());
-        let mut selection_controls = Self::eva_selection_controls(eva, conversation_supported, reuse_selection);
+        let mut selection_controls =
+            Self::eva_selection_controls(eva, conversation_supported, reuse_selection);
         let failure_review = eva
             .selection_preview
             .as_ref()
@@ -2791,47 +2901,67 @@ impl Frost {
         {
             let ready = !preedit && !palette_owns_keys && !eva.dialogue_status.pending();
             card = card
-                .push(companion_button(text("Return to the original Eva conversation")).on_press_maybe(
-                    ready.then_some(Message::Eva(Event::ProjectConversationReturn(context_revision))),
-                ))
-                .push(companion_button(text("Start a new Eva conversation here")).on_press_maybe(
-                    ready.then_some(Message::Eva(Event::ProjectConversationStart(context_revision))),
-                ));
+                .push(
+                    companion_button(text("Return to the original Eva conversation"))
+                        .on_press_maybe(ready.then_some(Message::Eva(
+                            Event::ProjectConversationReturn(context_revision),
+                        ))),
+                )
+                .push(
+                    companion_button(text("Start a new Eva conversation here")).on_press_maybe(
+                        ready.then_some(Message::Eva(Event::ProjectConversationStart(
+                            context_revision,
+                        ))),
+                    ),
+                );
         }
         card = card
-            .push(self.eva_trace_widget(
-                text_editor(&eva.draft)
-                    .id(iced::widget::Id::new(COMPOSER_ID))
-                    .placeholder(if enter_sends {
-                        "Ask Eva · Enter to send"
-                    } else {
-                        "Ask Eva · Ctrl+Enter to send"
-                    })
-                    .size(12)
-                    .height(68.0)
-                    .on_action(move |action| Message::Eva(Event::DraftAction(action, context_revision)))
-                    .key_binding(move |key| {
-                        if palette_owns_keys || preedit && matches!(
-                            key.key,
-                            iced::keyboard::Key::Named(
-                                iced::keyboard::key::Named::Enter | iced::keyboard::key::Named::Escape
-                            )
-                        ) {
-                            None
-                        } else if crate::ai_chats::composer_submit_key(&key, enter_sends) {
-                            Some(text_editor::Binding::Custom(Message::Eva(Event::Submit(context_revision))))
-                        } else if matches!(key.status, text_editor::Status::Focused { .. })
-                            && key.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                            && key.modifiers.is_empty()
-                        {
-                            Some(text_editor::Binding::Custom(Message::Eva(Event::CloseCard)))
+            .push(
+                self.eva_trace_widget(
+                    text_editor(&eva.draft)
+                        .id(iced::widget::Id::new(COMPOSER_ID))
+                        .placeholder(if enter_sends {
+                            "Ask Eva · Enter to send"
                         } else {
-                            text_editor::Binding::from_key_press(key)
-                        }
-                    }),
-                Metric::CardOpened,
-                1,
-            ))
+                            "Ask Eva · Ctrl+Enter to send"
+                        })
+                        .size(12)
+                        .height(68.0)
+                        .on_action(move |action| {
+                            Message::Eva(Event::DraftAction(action, context_revision))
+                        })
+                        .key_binding(move |key| {
+                            if palette_owns_keys
+                                || preedit
+                                    && matches!(
+                                        key.key,
+                                        iced::keyboard::Key::Named(
+                                            iced::keyboard::key::Named::Enter
+                                                | iced::keyboard::key::Named::Escape
+                                        )
+                                    )
+                            {
+                                None
+                            } else if crate::ai_chats::composer_submit_key(&key, enter_sends) {
+                                Some(text_editor::Binding::Custom(Message::Eva(Event::Submit(
+                                    context_revision,
+                                ))))
+                            } else if matches!(key.status, text_editor::Status::Focused { .. })
+                                && key.key
+                                    == iced::keyboard::Key::Named(
+                                        iced::keyboard::key::Named::Escape,
+                                    )
+                                && key.modifiers.is_empty()
+                            {
+                                Some(text_editor::Binding::Custom(Message::Eva(Event::CloseCard)))
+                            } else {
+                                text_editor::Binding::from_key_press(key)
+                            }
+                        }),
+                    Metric::CardOpened,
+                    1,
+                ),
+            )
             .push(
                 row![
                     companion_button(text(if eva.selection_approved.is_some() {
@@ -2858,9 +2988,15 @@ impl Frost {
             ));
         if !preedit && !palette_owns_keys && eva.can_fill_retry_draft() {
             if let Some((turn, conversation, _)) = eva.failed_message() {
-                card = card.push(companion_button(text("Edit and resend")).on_press(Message::Eva(
-                    Event::EditAndResend(turn.to_owned(), context_revision, conversation.to_owned()),
-                )));
+                card = card.push(
+                    companion_button(text("Edit and resend")).on_press(Message::Eva(
+                        Event::EditAndResend(
+                            turn.to_owned(),
+                            context_revision,
+                            conversation.to_owned(),
+                        ),
+                    )),
+                );
             }
         }
         if let Some(context) = &eva.context {
@@ -2897,24 +3033,45 @@ impl Frost {
                         );
                 }
             }
-            let active = eva.memory_retrieval_until.is_some_and(|until| until > Instant::now());
+            let active = eva
+                .memory_retrieval_until
+                .is_some_and(|until| until > Instant::now());
             let allowed = [
-                ("Current task", context.task_id.clone().map(shared::MemoryScope::Task)),
-                ("Current project", context.project_id.clone().map(shared::MemoryScope::Project)),
+                (
+                    "Current task",
+                    context.task_id.clone().map(shared::MemoryScope::Task),
+                ),
+                (
+                    "Current project",
+                    context.project_id.clone().map(shared::MemoryScope::Project),
+                ),
                 ("Global", Some(shared::MemoryScope::Global)),
             ];
             let mut scopes = row![].spacing(5);
-            for (label, scope) in allowed.into_iter().filter_map(|(label, scope)| scope.map(|scope| (label, scope))) {
+            for (label, scope) in allowed
+                .into_iter()
+                .filter_map(|(label, scope)| scope.map(|scope| (label, scope)))
+            {
                 let selected = active && eva.memory_retrieval.contains(&scope);
-                scopes = scopes.push(checkbox(selected).label(label).text_size(11)
-                    .on_toggle(move |selected| Message::Eva(Event::MemoryRetrievalToggle(scope.clone(), selected, context_revision))));
+                scopes = scopes.push(checkbox(selected).label(label).text_size(11).on_toggle(
+                    move |selected| {
+                        Message::Eva(Event::MemoryRetrievalToggle(
+                            scope.clone(),
+                            selected,
+                            context_revision,
+                        ))
+                    },
+                ));
             }
             card = card
                 .push(text("Reuse approved memories for 30 minutes").size(11))
                 .push(scopes.wrap())
-                .push(companion_button(text("Pause memory retrieval")).on_press_maybe(
-                    (active && !eva.memory_retrieval.is_empty()).then_some(Message::Eva(Event::MemoryRetrievalPause(context_revision))),
-                ));
+                .push(
+                    companion_button(text("Pause memory retrieval"))
+                        .on_press_maybe((active && !eva.memory_retrieval.is_empty()).then_some(
+                            Message::Eva(Event::MemoryRetrievalPause(context_revision)),
+                        )),
+                );
         }
         if eva.host.gate.conversation_transfer_supported() && eva.context.is_some() {
             card = card.push(
@@ -3026,7 +3183,10 @@ impl Frost {
         });
         card = card.push(
             companion_button(text("Preview current selection (local only)")).on_press_maybe(
-                can_select.then_some(Message::Eva(Event::SelectionCapture(context_revision, false))),
+                can_select.then_some(Message::Eva(Event::SelectionCapture(
+                    context_revision,
+                    false,
+                ))),
             ),
         );
         if let Some(section) = selection_controls {
@@ -3081,11 +3241,19 @@ impl Frost {
         if !eva.host.proposals.status().is_empty() {
             card = card.push(text(eva.host.proposals.status().to_owned()).size(11));
         }
-        if let Some(view) = eva.context.as_ref().and_then(|context| eva.host.proactivity(context)) {
+        if let Some(view) = eva
+            .context
+            .as_ref()
+            .and_then(|context| eva.host.proactivity(context))
+        {
             use shared::{ProactivityAction::*, ProactivityStatus::*};
             card = card.push(
-                companion_button(text(if eva.proactivity_open { "Close suggestions" } else { "Eva suggestions" }))
-                    .on_press(Message::Eva(Event::ProactivityToggle)),
+                companion_button(text(if eva.proactivity_open {
+                    "Close suggestions"
+                } else {
+                    "Eva suggestions"
+                }))
+                .on_press(Message::Eva(Event::ProactivityToggle)),
             );
             if eva.proactivity_open {
                 let available = !matches!(view.status, DesktopUnusable | StaleContext);
@@ -3095,7 +3263,10 @@ impl Frost {
                     ("Focus for two hours", FocusTwoHours)
                 };
                 card = card.push(companion_button(text(label)).on_press_maybe(
-                    available.then_some(Message::Eva(Event::ProactivityControl(action, context_revision))),
+                    available.then_some(Message::Eva(Event::ProactivityControl(
+                        action,
+                        context_revision,
+                    ))),
                 ));
                 let (label, action) = if view.task_remaining_ms.is_some() {
                     ("Resume suggestions for this task", ResumeTask)
@@ -3103,8 +3274,9 @@ impl Frost {
                     ("Pause suggestions for this task", PauseTask)
                 };
                 card = card.push(companion_button(text(label)).on_press_maybe(
-                    (available && view.task_available)
-                        .then_some(Message::Eva(Event::ProactivityControl(action, context_revision))),
+                    (available && view.task_available).then_some(Message::Eva(
+                        Event::ProactivityControl(action, context_revision),
+                    )),
                 ));
                 if view.status == LimitReached {
                     card = card.push(text("Resume suggestions for another task first.").size(11));
@@ -3130,7 +3302,8 @@ impl Frost {
             }
             if reply_in_scope && !eva.earlier_replies.is_empty() {
                 card = card.push(
-                    companion_button(text("Go to latest reply")).on_press(Message::Eva(Event::ReplyLatest)),
+                    companion_button(text("Go to latest reply"))
+                        .on_press(Message::Eva(Event::ReplyLatest)),
                 );
             }
             card = card.push(
@@ -3217,7 +3390,9 @@ impl Frost {
                     } else {
                         format!(
                             "Local snapshot · {} · range/source {} · {} bytes",
-                            origin.pane_id, source, selected.len(),
+                            origin.pane_id,
+                            source,
+                            selected.len(),
                         )
                     })
                     .size(11),
@@ -3225,8 +3400,9 @@ impl Frost {
                 .push(scrollable(text(selected.clone()).size(12)).height(90));
             if eva.selection_review.is_none() || !is_failed_output(source) {
                 section = section.push(
-                    companion_button(text("Request review of this exact snapshot"))
-                        .on_press(Message::Eva(Event::SelectionReview(origin.revision, source.clone()))),
+                    companion_button(text("Request review of this exact snapshot")).on_press(
+                        Message::Eva(Event::SelectionReview(origin.revision, source.clone())),
+                    ),
                 );
             }
         }
@@ -3287,12 +3463,14 @@ impl Frost {
     fn eva_attention_section(&self, eva: &Eva, context_revision: u64) -> Element<'_, Message> {
         let mut section = column![].spacing(6);
         let (attention, preview) = self.eva_task_attention(eva);
-        section = section.push(self.eva_trace_widget(
-            companion_button(text(format!("Needs you · {}", attention.len())))
-                .on_press(Message::Eva(Event::AttentionToggle)),
-            Metric::LocalFact,
-            attention.len() as u64,
-        ));
+        section = section.push(
+            self.eva_trace_widget(
+                companion_button(text(format!("Needs you · {}", attention.len())))
+                    .on_press(Message::Eva(Event::AttentionToggle)),
+                Metric::LocalFact,
+                attention.len() as u64,
+            ),
+        );
         if eva.attention_open {
             for item in attention {
                 let selected = eva
@@ -3302,20 +3480,22 @@ impl Frost {
                 section = section.push(
                     companion_button(text(format!("{} · {}", item.title, item.reason.label())))
                         .on_press(Message::Eva(Event::AttentionReview(
-                            item.clone(), context_revision,
+                            item.clone(),
+                            context_revision,
                         ))),
                 );
                 if selected {
                     if let Some(preview) = &preview {
-                        for label in [preview.task_label, preview.validation_label].into_iter().flatten() {
+                        for label in [preview.task_label, preview.validation_label]
+                            .into_iter()
+                            .flatten()
+                        {
                             section = section.push(text(label).size(11));
                         }
                     }
-                    section = section.push(
-                        companion_button(text("Open original task")).on_press(Message::Eva(
-                            Event::AttentionOpenTask(item, context_revision),
-                        )),
-                    );
+                    section = section.push(companion_button(text("Open original task")).on_press(
+                        Message::Eva(Event::AttentionOpenTask(item, context_revision)),
+                    ));
                 }
             }
         }
@@ -3865,7 +4045,9 @@ impl canvas::Program<Message> for Glyphs<'_> {
         if let Some(submission) = self.submission {
             submission.body_tree.store(self.serial, Ordering::Release);
             if let Some((motion, pose)) = self.trace_body {
-                submission.trace.body_drawn(motion, pose, atlas_frame.frame_index);
+                submission
+                    .trace
+                    .body_drawn(motion, pose, atlas_frame.frame_index);
             }
         }
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
@@ -3916,7 +4098,8 @@ mod tests {
         eva.dialogue = Some(("turn".into(), context.clone()));
         eva.conversation_id = Some("conversation".into());
         eva.dialogue_status = DialogueStatus::from_wire("provider_Timeout");
-        eva.dialogue_save.begin("turn", &context, "Original question");
+        eva.dialogue_save
+            .begin("turn", &context, "Original question");
         eva.dialogue_save
             .confirm_conversation("turn", &context, "conversation");
         eva.dialogue_save

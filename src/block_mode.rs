@@ -466,7 +466,10 @@ pub(crate) fn eva_failure_zone(zone: &crate::terminal::CommandZone) -> bool {
         && !zone.command_truncated
         && assess_lifecycle(zone.start_mark_seen, zone.completion_provenance)
             == BlockLifecycleHealth::Healthy
-        && matches!(classify(zone.command.as_deref(), zone.exit_code), BlockOutcome::Failed(_))
+        && matches!(
+            classify(zone.command.as_deref(), zone.exit_code),
+            BlockOutcome::Failed(_)
+        )
 }
 
 /// Human duration for the block badge (family contract, same as forge).

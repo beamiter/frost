@@ -450,7 +450,8 @@ impl crate::Frost {
         };
         #[cfg(feature = "eva-handoff-recovery")]
         if composer.eva_operation.is_some() && !task.provider.supports_native_driver() {
-            composer.notice = Some("Choose Codex, Claude or Kimi to save this Eva task for recovery.".into());
+            composer.notice =
+                Some("Choose Codex, Claude or Kimi to save this Eva task for recovery.".into());
             return;
         }
         match crate::agent_task_ui::begin_authored_creation(task) {

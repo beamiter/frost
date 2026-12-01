@@ -1076,7 +1076,10 @@ mod tests {
             ("Pause cloud", PaletteAction::EvaPauseCloud),
         ] {
             palette.set_query(name);
-            assert!(palette.filtered().iter().any(|(_, row)| row.name == name && row.action == action));
+            assert!(palette
+                .filtered()
+                .iter()
+                .any(|(_, row)| row.name == name && row.action == action));
         }
     }
 

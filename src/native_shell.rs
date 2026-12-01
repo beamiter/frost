@@ -448,9 +448,10 @@ impl Frost {
         .with_chrome_font_size(self.chrome_font_size());
         let inspector = layout.inspector?;
         let raw = layout.native_budget(0.0, 0.0, None).raw;
-        let (columns, _) = self
-            .metrics
-            .grid_size((raw.width - terminal_view::SCROLLBAR_WIDTH).max(0.0), raw.height);
+        let (columns, _) = self.metrics.grid_size(
+            (raw.width - terminal_view::SCROLLBAR_WIDTH).max(0.0),
+            raw.height,
+        );
         (inspector.width >= 320.0 && columns >= 80).then_some(layout)
     }
 
@@ -871,15 +872,19 @@ impl Frost {
                 right.push(self.vector_button(Icon::Settings, Message::ToggleConfigPanel, false));
         }
         if self.eva.is_some() {
-            right = right.push(self.eva_trace_widget(
-                button(self.chrome_label("Eva", 11.0, false, false))
-                    .on_press(Message::Eva(crate::eva_companion::Event::ToggleDetails))
-                    .height(crate::glass_layout::chrome_control_height(self.chrome_font_size()))
-                    .padding([4, 8])
-                    .style(control(self.eva_work_card_open(), false)),
-                crate::eva_native_trace::Metric::Click,
-                u64::from(self.eva_work_card_open()),
-            ));
+            right = right.push(
+                self.eva_trace_widget(
+                    button(self.chrome_label("Eva", 11.0, false, false))
+                        .on_press(Message::Eva(crate::eva_companion::Event::ToggleDetails))
+                        .height(crate::glass_layout::chrome_control_height(
+                            self.chrome_font_size(),
+                        ))
+                        .padding([4, 8])
+                        .style(control(self.eva_work_card_open(), false)),
+                    crate::eva_native_trace::Metric::Click,
+                    u64::from(self.eva_work_card_open()),
+                ),
+            );
         }
         let inspector_visible = self.reference_inspector_visible();
         right = right.push(tooltip(
@@ -2419,7 +2424,12 @@ impl Frost {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|theme| {
-            let mut style = panel(theme, color::INSPECTOR, color::DARK_BORDER, shell::CARD_RADIUS);
+            let mut style = panel(
+                theme,
+                color::INSPECTOR,
+                color::DARK_BORDER,
+                shell::CARD_RADIUS,
+            );
             let [r, g, b] = color::INSPECTOR;
             style.background = Some(Color::from_rgb8(r, g, b).into());
             style

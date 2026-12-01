@@ -22406,7 +22406,10 @@ mod retained_output_content_tests {
         terminal.process_input(b"\x1b[1;1H\x1b[M");
         let restored = terminal.resolved_collapses(&policy);
         assert_eq!(restored.len(), 1);
-        assert_eq!((restored[0].start_absolute, restored[0].end_absolute), (0, 0));
+        assert_eq!(
+            (restored[0].start_absolute, restored[0].end_absolute),
+            (0, 0)
+        );
         assert_eq!(terminal.zone_output_text_capped(id), Some(captured));
         coherent(&terminal);
     }
@@ -22415,8 +22418,8 @@ mod retained_output_content_tests {
     fn missing_and_separated_output_rows_never_resolve_as_a_contiguous_owner() {
         for edit in [
             b"\x1b[2;1H\x1b[L".as_slice(), // New row between retained rows.
-            b"\x1b[2;1H\x1b[M",          // Last owned row removed.
-            b"\x1b[1;1H\x1b[M",          // First owned row removed.
+            b"\x1b[2;1H\x1b[M",            // Last owned row removed.
+            b"\x1b[1;1H\x1b[M",            // First owned row removed.
         ] {
             let (mut terminal, id) = completed(b"ONE\r\nTWO");
             let exact = terminal.resolve_finished_output(id).unwrap();

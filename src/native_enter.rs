@@ -343,11 +343,15 @@ mod tests {
         assert!(!ime.key(true, true)); // Space consumed by XIM, then a new Return.
 
         let mut state = WindowEnterState::default();
-        state.ime.observe(&Ime::Preedit("你好".into(), Some((0, 6))));
+        state
+            .ime
+            .observe(&Ime::Preedit("你好".into(), Some((0, 6))));
         assert!(!state.native.transition(MAIN, true, false, true));
         assert!(state.ime.key(true, true));
         state.native.claim_pressed();
-        state.ime.observe(&Ime::CommitFromConsumedKey("你好".into()));
+        state
+            .ime
+            .observe(&Ime::CommitFromConsumedKey("你好".into()));
         assert!(state.native.transition(MAIN, true, false, true));
         state.native.transition(MAIN, false, false, true);
         assert!(!state.native.transition(MAIN, true, false, true));

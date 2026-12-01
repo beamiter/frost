@@ -36,13 +36,11 @@ mod config_retry;
 mod debug;
 mod delimited_reference;
 mod eva_companion;
+#[cfg(all(test, unix))]
+mod eva_handoff_tests;
 mod eva_native_trace;
 mod eva_task_attention;
 mod eva_trace_widget;
-#[cfg(target_os = "linux")]
-mod workspace_wake;
-#[cfg(all(test, unix))]
-mod eva_handoff_tests;
 mod file_preview;
 mod find_focus;
 mod fold_preview;
@@ -57,6 +55,8 @@ mod immersive_command;
 mod inspector_layout;
 #[cfg(target_os = "linux")]
 mod notebook;
+#[cfg(target_os = "linux")]
+mod workspace_wake;
 use jterm_core::jterm_remote_client as jwm_remote_session;
 mod keybindings;
 mod keyboard_reports;
@@ -8098,9 +8098,8 @@ impl Frost {
         let eva = (config.eva_companion_enabled
             || jterm_core::companion_host::shared_mode_requested())
         .then(eva_companion::Eva::new);
-        let agent_runtime = agent_task::AgentRuntimeManager::hosted(
-            agent_sessions::workspace_task_namespace(),
-        );
+        let agent_runtime =
+            agent_task::AgentRuntimeManager::hosted(agent_sessions::workspace_task_namespace());
         #[cfg(target_os = "linux")]
         let workspace_wake = workspace_wake::WorkspaceWake::attach(&agent_runtime);
         let mut app = Frost {
@@ -13923,7 +13922,10 @@ impl Frost {
                     && session.allows_plain_file_preview()
                     && session.pty_is_alive()
                     && session.observed_ssh_command().is_none()
-                    && !matches!(session.fg_proc().as_deref(), Some("ssh" | "mosh" | "telnet"))
+                    && !matches!(
+                        session.fg_proc().as_deref(),
+                        Some("ssh" | "mosh" | "telnet")
+                    )
             })
             .and_then(|session| session.terminal.zone_by_id(zone_id))
             .filter(|zone| block_mode::eva_failure_zone(zone))
@@ -16652,16 +16654,13 @@ impl Frost {
 
     fn open_command_palette(&mut self) -> Task<Message> {
         self.palette.toggle();
-        self.palette.bind_greeting_target(
-            self.sessions.get(self.active).map(|session| session.id),
-        );
+        self.palette
+            .bind_greeting_target(self.sessions.get(self.active).map(|session| session.id));
         if let Some(revision) = self.eva_palette_composer_revision() {
             // Sample the exact editor before focusing the query unfocuses it.
             let epoch = self.palette.epoch();
-            iced::widget::operation::is_focused(iced::widget::Id::new(
-                eva_companion::COMPOSER_ID,
-            ))
-            .map(move |focused| Message::PaletteComposerFocus(epoch.clone(), revision, focused))
+            iced::widget::operation::is_focused(iced::widget::Id::new(eva_companion::COMPOSER_ID))
+                .map(move |focused| Message::PaletteComposerFocus(epoch.clone(), revision, focused))
         } else {
             iced::widget::operation::focus(PALETTE_INPUT_ID.clone())
         }
@@ -18989,7 +18988,11 @@ impl Frost {
                 // The card can clip the bottom of the nested reply reader.
                 // Expose that part of the card as well as scrolling the reply.
                 return Task::batch(
-                    [eva_companion::CARD_SCROLL_ID, eva_companion::REPLY_READER_ID].map(|id| {
+                    [
+                        eva_companion::CARD_SCROLL_ID,
+                        eva_companion::REPLY_READER_ID,
+                    ]
+                    .map(|id| {
                         iced::widget::operation::snap_to(
                             iced::widget::Id::new(id),
                             iced::widget::scrollable::RelativeOffset { x: 0.0, y: 1.0 },
@@ -31279,9 +31282,8 @@ impl Frost {
         // Leaf terminal/editor widgets own their content font. A capturing
         // scope around the entire tree would resize the shell behind Vim.
         let body: Element<'_, Message> = body.into();
-        let palette_over_card = !self.config_panel_open
-            && self.palette.is_open
-            && self.reference_eva_full_width();
+        let palette_over_card =
+            !self.config_panel_open && self.palette.is_open && self.reference_eva_full_width();
         let body: Element<'_, Message> = if self.config_panel_open {
             let overlay = if self.theme_editor.is_some() {
                 self.theme_editor_view()
@@ -34745,12 +34747,22 @@ impl Frost {
                 };
                 #[cfg(feature = "eva-handoff-recovery")]
                 if let Some((brief, operation)) = prepared.brief.as_ref().zip(
-                    self.task_panel.composer.as_ref().and_then(|composer| composer.eva_operation.clone()),
+                    self.task_panel
+                        .composer
+                        .as_ref()
+                        .and_then(|composer| composer.eva_operation.clone()),
                 ) {
-                    let saved = self.eva_handoff_binding(&operation)
-                        .ok_or_else(|| "The Eva handoff is no longer available. Reopen it from Eva.".to_string())
-                        .and_then(|binding| self.agent_runtime.save_eva_draft(new_task, brief.clone(), binding)
-                            .map_err(|error| error.to_string()));
+                    let saved = self
+                        .eva_handoff_binding(&operation)
+                        .ok_or_else(|| {
+                            "The Eva handoff is no longer available. Reopen it from Eva."
+                                .to_string()
+                        })
+                        .and_then(|binding| {
+                            self.agent_runtime
+                                .save_eva_draft(new_task, brief.clone(), binding)
+                                .map_err(|error| error.to_string())
+                        });
                     match saved {
                         Ok(id) => self.task_panel.pending_eva_save = Some((id, operation)),
                         Err(error) => {
@@ -34850,7 +34862,11 @@ impl Frost {
     /// to requests made while the task panel was visible in an earlier tick.
     fn poll_agent_runtime(&mut self) -> bool {
         #[cfg(target_os = "linux")]
-        if self.workspace_wake.as_ref().is_some_and(workspace_wake::WorkspaceWake::take_catalog_hint) {
+        if self
+            .workspace_wake
+            .as_ref()
+            .is_some_and(workspace_wake::WorkspaceWake::take_catalog_hint)
+        {
             self.agent_runtime.invalidate_hosted_catalog();
         }
         let selected = if self.ai_chats.is_open {
@@ -34869,8 +34885,17 @@ impl Frost {
         );
         #[cfg(feature = "eva-handoff-recovery")]
         for outcome in self.agent_runtime.take_eva_draft_outcomes() {
-            if self.task_panel.pending_eva_save.as_ref().is_some_and(|(id, _)| *id == outcome.task_id) {
-                let (id, operation) = self.task_panel.pending_eva_save.take().expect("matched Eva draft");
+            if self
+                .task_panel
+                .pending_eva_save
+                .as_ref()
+                .is_some_and(|(id, _)| *id == outcome.task_id)
+            {
+                let (id, operation) = self
+                    .task_panel
+                    .pending_eva_save
+                    .take()
+                    .expect("matched Eva draft");
                 match outcome.result {
                     Ok(()) => {
                         self.eva_handoff_created(&operation, id);
@@ -34879,7 +34904,10 @@ impl Frost {
                         self.task_panel.set_show_hidden(false);
                         self.task_panel.clear_dashboard_filters();
                         self.task_panel.select(Some(id));
-                        self.push_toast("Task created. Review the goal, then choose Start.", ToastKind::Success);
+                        self.push_toast(
+                            "Task created. Review the goal, then choose Start.",
+                            ToastKind::Success,
+                        );
                     }
                     Err(error) => {
                         self.task_composer_failed(&error);

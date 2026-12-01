@@ -62,11 +62,15 @@ impl Registration {
         host: &mut SharedHost,
         window_id: Option<window::Id>,
     ) -> Task<Message> {
-        let Some((id, deadline_ns)) = window_id.zip(host.wayland_owner_challenge_deadline_ns()) else {
+        let Some((id, deadline_ns)) = window_id.zip(host.wayland_owner_challenge_deadline_ns())
+        else {
             self.clear();
             return Task::none();
         };
-        let Some(challenge) = host.wayland_owner_challenge().filter(|_| before_deadline(deadline_ns)) else {
+        let Some(challenge) = host
+            .wayland_owner_challenge()
+            .filter(|_| before_deadline(deadline_ns))
+        else {
             self.clear();
             return Task::none();
         };
@@ -85,7 +89,11 @@ impl Registration {
                 window: id,
                 challenge: Arc::from(challenge),
                 deadline_ns,
-                guest: Arc::new(Mutex::new(Guest { live: true, registration: None, origin: None })),
+                guest: Arc::new(Mutex::new(Guest {
+                    live: true,
+                    registration: None,
+                    origin: None,
+                })),
                 pending: false,
                 retry_at: Some(Instant::now()),
             });
@@ -99,12 +107,18 @@ impl Registration {
         let sequence = attempt.sequence;
         let challenge = Arc::clone(&attempt.challenge);
         let guest = Arc::clone(&attempt.guest);
-        window::run(id, move |window| register(window, &guest, &challenge, deadline_ns))
-            .map(move |outcome| Message::Eva(Event::WaylandOwnerRegistration(sequence, outcome)))
+        window::run(id, move |window| {
+            register(window, &guest, &challenge, deadline_ns)
+        })
+        .map(move |outcome| Message::Eva(Event::WaylandOwnerRegistration(sequence, outcome)))
     }
 
     pub(super) fn complete(&mut self, host: &mut SharedHost, sequence: u64, outcome: Outcome) {
-        let Some(attempt) = self.attempt.as_mut().filter(|attempt| attempt.sequence == sequence) else {
+        let Some(attempt) = self
+            .attempt
+            .as_mut()
+            .filter(|attempt| attempt.sequence == sequence)
+        else {
             return;
         };
         attempt.pending = false;
@@ -147,22 +161,28 @@ fn register(
     if !guest.live || !before_deadline(deadline_ns) {
         return Outcome::Unavailable;
     }
-    let handles = window.display_handle().ok().zip(window.window_handle().ok());
+    let handles = window
+        .display_handle()
+        .ok()
+        .zip(window.window_handle().ok());
     let Some((RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface))) =
         handles.map(|(display, surface)| (display.as_raw(), surface.as_raw()))
     else {
         return Outcome::Unavailable;
     };
-    let origin = (display.display.as_ptr() as usize, surface.surface.as_ptr() as usize);
+    let origin = (
+        display.display.as_ptr() as usize,
+        surface.surface.as_ptr() as usize,
+    );
     if guest.origin.is_some_and(|old| old != origin) {
         return Outcome::Unavailable;
     }
     guest.origin = Some(origin);
     // The current Iced owner-window callback retains the event loop and
     // toplevel throughout this call. Drop this cache on owner exit.
-    let registration = guest.registration.get_or_insert_with(|| unsafe {
-        GuestRegistration::new(display.display)
-    });
+    let registration = guest
+        .registration
+        .get_or_insert_with(|| unsafe { GuestRegistration::new(display.display) });
     if !registration.poll_pending() || !before_deadline(deadline_ns) {
         return Outcome::Unavailable;
     }
@@ -197,8 +217,15 @@ mod tests {
 
     #[test]
     fn expired_or_cancelled_callback_does_not_borrow_native_handles() {
-        let guest = Mutex::new(Guest { live: true, registration: None, origin: None });
-        assert!(matches!(register(&UnreadWindow, &guest, "expired", 0), Outcome::Unavailable));
+        let guest = Mutex::new(Guest {
+            live: true,
+            registration: None,
+            origin: None,
+        });
+        assert!(matches!(
+            register(&UnreadWindow, &guest, "expired", 0),
+            Outcome::Unavailable
+        ));
         guest.lock().unwrap().live = false;
         assert!(matches!(
             register(&UnreadWindow, &guest, "withdrawn", u64::MAX),
