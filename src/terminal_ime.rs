@@ -31,6 +31,7 @@ pub(crate) struct Ownership {
     owner: Option<Owner>,
     composition: Composition,
     cancelled_enter_claimed: bool,
+    empty_preedit_for_owner: bool,
 }
 
 impl Ownership {
@@ -45,6 +46,7 @@ impl Ownership {
             return false;
         }
         self.owner = owner;
+        self.empty_preedit_for_owner = false;
         let active = matches!(self.composition, Composition::Active);
         if active {
             self.composition = Composition::Cancelled { closed: false };
@@ -90,8 +92,17 @@ impl Ownership {
             }
         }
         match event {
-            Event::Preedit(text, _) if !text.is_empty() => self.composition = Composition::Active,
-            Event::Commit(_) | Event::Closed => self.composition = Composition::Idle,
+            Event::Preedit(text, _) if !text.is_empty() => {
+                self.composition = Composition::Active;
+                self.empty_preedit_for_owner = false;
+            }
+            Event::Preedit(_, _) if matches!(self.composition, Composition::Active) => {
+                self.empty_preedit_for_owner = true;
+            }
+            Event::Commit(_) | Event::Closed => {
+                self.composition = Composition::Idle;
+                self.empty_preedit_for_owner = false;
+            }
             _ => {}
         }
         true
@@ -107,6 +118,23 @@ impl Ownership {
     /// while a new modal owns input. The existing native Enter tracker owns
     /// repeats until physical release; do not add an Iced-only key-up latch.
     pub fn claim_enter(&mut self, event: &keyboard::Event) -> bool {
+        // XIM Done is an empty preedit, not necessarily Closed. Keep the
+        // empty-before-Commit guard until a real Escape release proves this
+        // current owner's composition was cancelled. Owner changes clear the
+        // marker in sync; never retire Cancelled's stale-commit fence here.
+        if self.empty_preedit_for_owner
+            && matches!(self.composition, Composition::Active)
+            && matches!(
+                event,
+                keyboard::Event::KeyReleased {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }
+            )
+        {
+            self.composition = Composition::Idle;
+            self.empty_preedit_for_owner = false;
+        }
         if !matches!(
             event,
             keyboard::Event::KeyPressed {
@@ -266,5 +294,64 @@ mod tests {
         assert!(!state.claim_enter(&enter(true, false)));
         assert!(!state.claim_enter(&enter(true, false)));
         assert!(!state.admit(&commit()));
+    }
+    fn escape_release() -> keyboard::Event {
+        let mut event = enter(false, false);
+        if let keyboard::Event::KeyReleased {
+            key, modified_key, ..
+        } = &mut event
+        {
+            *key = keyboard::Key::Named(keyboard::key::Named::Escape);
+            *modified_key = key.clone();
+        }
+        event
+    }
+    #[test]
+    fn empty_preedit_then_escape_release_retires_only_current_cancelled_claim() {
+        let mut state = Ownership::default();
+        state.sync(Some(owner(1)));
+        state.admit(&preedit());
+        state.admit(&Event::Preedit(String::new(), None));
+        assert!(
+            state.claim_enter(&enter(true, false)),
+            "empty alone must keep candidate confirmation ownership"
+        );
+        state.claim_enter(&escape_release());
+        assert!(!state.claim_enter(&enter(true, false)));
+        assert!(
+            state.admit(&commit()),
+            "same-owner commit-only input remains admitted"
+        );
+    }
+    #[test]
+    fn escape_release_without_empty_or_after_new_preedit_does_not_retire_active() {
+        let mut state = Ownership::default();
+        state.sync(Some(owner(1)));
+        state.admit(&preedit());
+        state.claim_enter(&escape_release());
+        assert!(state.claim_enter(&enter(true, false)));
+        state.admit(&Event::Preedit(String::new(), None));
+        state.admit(&preedit());
+        state.claim_enter(&escape_release());
+        assert!(state.claim_enter(&enter(true, false)));
+        state.admit(&Event::Preedit(String::new(), None));
+        assert!(state.admit(&commit()));
+        assert!(!state.claim_enter(&enter(true, false)));
+    }
+    #[test]
+    fn old_owner_late_escape_release_cannot_retire_cancelled_commit_fence() {
+        for replacement in [None, Some(owner(1)), Some(owner(2))] {
+            let mut state = Ownership::default();
+            state.sync(Some(owner(1)));
+            state.admit(&preedit());
+            state.admit(&Event::Preedit(String::new(), None));
+            state.sync(replacement);
+            state.claim_enter(&escape_release());
+            assert!(state.claim_enter(&enter(true, false)));
+            assert!(
+                !state.admit(&commit()),
+                "old owner's late commit stays rejected"
+            );
+        }
     }
 }
