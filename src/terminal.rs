@@ -3135,6 +3135,7 @@ pub(crate) enum NativeGraphemeLayout {
     StableWidth,
     InRowGrowth,
     InRowRetraction,
+    ReversibleWidth,
 }
 
 #[cfg_attr(not(feature = "native-grapheme-stable"), allow(dead_code))]
@@ -7361,6 +7362,18 @@ impl TerminalState {
                         &mut state.scope,
                     )
                 }
+                NativeGraphemeLayout::ReversibleWidth => {
+                    let NativeRichInput::Legacy(legacy) = &mut state.input else {
+                        unreachable!("private profile/input invariant")
+                    };
+                    NativeTerminal::feed_frost_graphemes_reversible_in_row(
+                        self,
+                        input,
+                        stream_start,
+                        legacy,
+                        &mut state.scope,
+                    )
+                }
             };
             state.report.unsupported = state.report.unsupported.saturating_add(report.unsupported);
             state.report.needs_placement = state
@@ -11524,9 +11537,9 @@ impl TerminalState {
             };
             if requested == SelectedClipboardControls::default()
                 || requested.presentation_selectors > 0
-                    && state.layout != NativeGraphemeLayout::InRowGrowth
+                    && !matches!(state.layout, NativeGraphemeLayout::InRowGrowth | NativeGraphemeLayout::ReversibleWidth)
                 || requested.text_selectors > 0
-                    && state.layout != NativeGraphemeLayout::InRowRetraction
+                    && !matches!(state.layout, NativeGraphemeLayout::InRowRetraction | NativeGraphemeLayout::ReversibleWidth)
             {
                 return true;
             }

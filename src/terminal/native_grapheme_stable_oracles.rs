@@ -226,3 +226,32 @@ fn actual_projected_copy_uses_original_clusters_and_keeps_stale_plan_guard() {
         assert_eq!(t.copy_selection(), None);
     }
 }
+
+#[test]
+fn explicit_reversible_width_preserves_contracted_copy_and_literal_cpr_at_every_fragment() {
+    for partition in 0..3 {
+        let mut terminal = TerminalState::new(8, 2);
+        assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWidth));
+        let text = "A☕\u{fe0e}Z";
+        let pieces: Vec<&[u8]> = match partition {
+            0 => vec![text.as_bytes()],
+            1 => text.char_indices().map(|(at, ch)| &text.as_bytes()[at..at + ch.len_utf8()]).collect(),
+            _ => text.as_bytes().chunks(1).collect(),
+        };
+        for piece in pieces { terminal.process_input(piece); }
+        assert_eq!(terminal.native_rich.as_ref().unwrap().report, Default::default());
+        assert_eq!(terminal.native_grapheme_copy_columns(0, 0..3, 64).unwrap(), text);
+        assert_eq!(terminal.native_grapheme_copy_columns(0, 1..2, 64).unwrap(), "☕\u{fe0e}");
+        terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 2), mode: SelectionMode::Normal });
+        assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+        assert!(!terminal.selection_clipboard_is_unsafe(text));
+        terminal.process_input(b"\x1b[6n");
+        assert_eq!(terminal.output_buffer, b"\x1b[1;4R");
+        assert!(!terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowGrowth));
+        let scope = terminal.native_rich.as_ref().unwrap().scope;
+        terminal.process_input(b"\x1bc");
+        let state = terminal.native_rich.as_ref().unwrap();
+        assert_eq!(state.layout, NativeGraphemeLayout::ReversibleWidth);
+        assert_ne!(state.scope, scope);
+    }
+}

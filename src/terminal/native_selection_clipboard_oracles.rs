@@ -71,3 +71,117 @@ fn selected_in_row_emoji_presentation_round_trips_only_its_own_selector() {
         assert!(terminal.selection_clipboard_is_unsafe(&with_unbound_selector));
     }
 }
+
+fn selected_growth(archived: bool, mode: SelectionMode) -> TerminalState {
+    let mut terminal = TerminalState::new(12, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowGrowth));
+    terminal.process_input(if archived { "✈\u{fe0f}X\r\n\r\n" } else { "✈\u{fe0f}X" }.as_bytes());
+    terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 2), mode });
+    terminal
+}
+
+#[test]
+fn growth_selection_certifies_its_own_live_and_retained_emoji_selector() {
+    for archived in [false, true] {
+        for mode in [SelectionMode::Normal, SelectionMode::Block] {
+            let terminal = selected_growth(archived, mode);
+            let text = terminal.copy_selection().unwrap();
+            assert_eq!(text, "✈\u{fe0f}X");
+            assert!(crate::block_mode::clipboard_multiline_is_unsafe(&text));
+            assert!(!terminal.selection_clipboard_is_unsafe(&text));
+            assert!(terminal.selection_clipboard_is_unsafe("✈\u{fe0f}"));
+        }
+    }
+}
+
+#[test]
+fn growth_selector_credit_cannot_pay_for_unattached_selectors_or_other_controls() {
+    let mut terminal = selected_growth(false, SelectionMode::Normal);
+    terminal.selection.as_mut().unwrap().active = (1, 0);
+    for character in ['\u{fe0f}', '\u{fe0e}', '\u{202e}', '\u{2066}', '\u{200d}', '\x1b'] {
+        terminal.vt.screen.grid[1][0].character = character;
+        let text = terminal.copy_selection().unwrap();
+        assert!(text.starts_with("✈\u{fe0f}X"));
+        assert!(terminal.selection_clipboard_is_unsafe(&text), "{character:?}");
+    }
+    terminal.vt.screen.grid[1][0].character = '\u{fe0f}';
+    terminal.selection.as_mut().unwrap().anchor = (1, 0);
+    assert!(terminal.selection_clipboard_is_unsafe(&terminal.copy_selection().unwrap()));
+}
+
+#[test]
+fn identical_selector_text_without_annotation_or_growth_policy_stays_refused() {
+    let mut terminal = selected_growth(false, SelectionMode::Normal);
+    let text = terminal.copy_selection().unwrap();
+    terminal.native_rich.as_mut().unwrap().layout = NativeGraphemeLayout::StableWidth;
+    assert!(terminal.selection_clipboard_is_unsafe(&text));
+    terminal.native_rich.as_mut().unwrap().layout = NativeGraphemeLayout::InRowGrowth;
+    // A scalar row replacement retires its annotations even if its visible
+    // scalars reconstruct the identical candidate clipboard string.
+    let row = &mut terminal.vt.screen.grid[0];
+    for (cell, character) in row.iter_mut().zip(['✈', '\u{fe0f}', 'X']) {
+        *cell = TerminalCell::default();
+        cell.character = character;
+    }
+    assert_eq!(terminal.copy_selection().as_deref(), Some(text.as_str()));
+    assert!(terminal.selection_clipboard_is_unsafe(&text));
+}
+
+#[test]
+fn only_real_emoji_text_presentation_contraction_certifies_vs15() {
+    for text in ["☕\u{fe0e}", "⌚\u{fe0e}"] {
+        assert!(certified_text_presentation(text), "{text}");
+    }
+    for text in ["\u{fe0e}", "a\u{fe0e}", "界\u{fe0e}", "✈\u{fe0e}",
+                 "☕\u{fe0f}", "☕\u{fe0e}\u{fe0e}", "☕\u{fe0e}\u{202e}"] {
+        assert!(!certified_text_presentation(text), "{text}");
+    }
+}
+
+fn selected_reversible(archived: bool, mode: SelectionMode) -> TerminalState {
+    let mut terminal = TerminalState::new(12, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWidth));
+    terminal.process_input(if archived { "☕\u{fe0e}✈\u{fe0f}X\r\n\r\n" } else { "☕\u{fe0e}✈\u{fe0f}X" }.as_bytes());
+    terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 3), mode });
+    terminal
+}
+
+#[test]
+fn reversible_selection_certifies_both_selectors_only_from_its_live_or_retained_heads() {
+    for archived in [false, true] {
+        for mode in [SelectionMode::Normal, SelectionMode::Block] {
+            let mut terminal = selected_reversible(archived, mode);
+            let text = terminal.copy_selection().unwrap();
+            assert_eq!(text, "☕\u{fe0e}✈\u{fe0f}X");
+            assert!(crate::block_mode::clipboard_multiline_is_unsafe(&text));
+            assert!(!terminal.selection_clipboard_is_unsafe(&text));
+            assert!(terminal.selection_clipboard_is_unsafe("☕\u{fe0e}"));
+            for profile in [NativeGraphemeLayout::StableWidth, NativeGraphemeLayout::InRowGrowth] {
+                terminal.native_rich.as_mut().unwrap().layout = profile;
+                assert!(terminal.selection_clipboard_is_unsafe(&text));
+            }
+        }
+    }
+}
+
+#[test]
+fn reversible_selector_credit_cannot_pay_for_unattached_or_unapproved_text() {
+    let mut terminal = selected_reversible(false, SelectionMode::Normal);
+    terminal.selection.as_mut().unwrap().active = (1, 0);
+    for character in ['\u{fe0e}', '\u{fe0f}', '\u{202e}', '\u{2066}', '\u{200d}', '\x1b'] {
+        terminal.vt.screen.grid[1][0].character = character;
+        let text = terminal.copy_selection().unwrap();
+        assert!(text.starts_with("☕\u{fe0e}✈\u{fe0f}X"));
+        assert!(terminal.selection_clipboard_is_unsafe(&text), "{character:?}");
+    }
+    // Identical bytes reconstructed from scalars have no annotation provenance.
+    terminal.selection.as_mut().unwrap().active = (0, 4);
+    let row = &mut terminal.vt.screen.grid[0];
+    for (cell, character) in row.iter_mut().zip(['☕', '\u{fe0e}', '✈', '\u{fe0f}', 'X']) {
+        *cell = TerminalCell::default();
+        cell.character = character;
+    }
+    let text = terminal.copy_selection().unwrap();
+    assert_eq!(text, "☕\u{fe0e}✈\u{fe0f}X");
+    assert!(terminal.selection_clipboard_is_unsafe(&text));
+}
