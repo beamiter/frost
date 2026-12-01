@@ -18527,6 +18527,8 @@ impl Frost {
                     return Task::none();
                 }
                 if matches!(*message, Message::NativeWindowClosed) {
+                    #[cfg(target_os = "linux")]
+                    self.clear_eva_wayland_owner();
                     self.owner_window = None;
                     return self.exit_flushing_durable_state();
                 }
@@ -18805,6 +18807,8 @@ impl Frost {
             task,
             self.dispatch_block_search_work(),
             self.sync_git_meta_visibility(!was_focused && self.focused),
+            #[cfg(target_os = "linux")]
+            self.register_eva_wayland_owner(),
         ]);
         // A quiet host poll with shared Eva still runs its normal companion,
         // terminal layout and motion maintenance before suppressing paint.
@@ -18997,6 +19001,16 @@ impl Frost {
                 if let Some(code) = self.eva_reply_code(&turn, index) {
                     return iced::clipboard::write(code);
                 }
+            }
+            Message::Eva(eva_companion::Event::EditAndResend(turn, revision, conversation)) => {
+                if self.eva_edit_failed_message(&turn, revision, &conversation) {
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        eva_companion::COMPOSER_ID,
+                    ));
+                }
+            }
+            Message::Eva(eva_companion::Event::ProjectConversationReturn(revision)) => {
+                self.eva_return_project_conversation(revision);
             }
             Message::Eva(event) => self.eva_event(event),
             Message::ReferenceToolsToggle => {

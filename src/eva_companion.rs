@@ -12,6 +12,7 @@ use iced::widget::{
 use iced::{Color, Element, Length, Point, Rectangle};
 use jterm_core::agent_workspace::WorkspacePresentation;
 use shared::{
+    conversation_switch::ProjectConversationSwitch,
     provider::{CloudMode, ModelRole},
     work_card::{self, ConversationTransferView, DialogueState, DialogueStatus, ReplyPart},
 };
@@ -21,6 +22,10 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+#[path = "eva_wayland_owner.rs"]
+mod wayland_owner;
 
 type DraftScope = (String, Option<String>, Option<String>);
 pub(crate) const REPLY_READER_ID: &str = "eva-reply-reader";
@@ -102,7 +107,11 @@ fn eva_reply_body<'a>(eva: &Eva, turn: &str, reply: &str) -> Element<'a, Message
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
     Wake,
+    #[cfg(target_os = "linux")]
+    WaylandOwnerRegistration(u64, wayland_owner::Outcome),
     ToggleDetails,
+    OwnerDiagnosticsToggle,
+    LocatePreviousOwner,
     CloseCard,
     ForceClose(u64),
     KeepOpen(u64),
@@ -120,6 +129,7 @@ pub(crate) enum Event {
     Night(bool),
     InputFocus(bool),
     DraftAction(text_editor::Action, u64),
+    EditAndResend(String, u64, String),
     Submit(u64),
     CancelDialogue(String),
     ReplySeen(String),
@@ -139,6 +149,8 @@ pub(crate) enum Event {
     VoiceTextReview(u64),
     VoiceTextForget(u64),
     ConversationControl(shared::ConversationAction, u64),
+    ProjectConversationReturn(u64),
+    ProjectConversationStart(u64),
     ConversationTransferToggle,
     ConversationTransferExport(u64),
     ConversationTransferRevoke(u64),
@@ -334,7 +346,11 @@ pub(crate) struct Eva {
     proactivity_open: bool,
     input_focused: bool,
     details_open: bool,
+    #[cfg(target_os = "linux")]
+    wayland_owner: wayland_owner::Registration,
+    owner_diagnostics_open: bool,
     draft: text_editor::Content,
+    retry_draft: bool,
     scoped_drafts: std::collections::BTreeMap<DraftScope, String>,
     dialogue: Option<(String, shared::ContextRef)>,
     dialogue_save: shared::DialogueSave,
@@ -347,6 +363,8 @@ pub(crate) struct Eva {
     dialogue_status: DialogueStatus,
     work_card_withdrawal: u64,
     conversation_requested: Option<shared::ContextRef>,
+    conversation_id: Option<String>,
+    project_switch: ProjectConversationSwitch,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
     conversation_history: Option<(usize, Vec<shared::HistorySource>)>,
@@ -446,7 +464,11 @@ impl Eva {
             context_revision: 0,
             input_focused: false,
             details_open: false,
+            #[cfg(target_os = "linux")]
+            wayland_owner: Default::default(),
+            owner_diagnostics_open: false,
             draft: Default::default(),
+            retry_draft: false,
             scoped_drafts: Default::default(),
             dialogue: None,
             dialogue_save: Default::default(),
@@ -456,6 +478,8 @@ impl Eva {
             dialogue_status: DialogueStatus::READY,
             work_card_withdrawal: 0,
             conversation_requested: None,
+            conversation_id: None,
+            project_switch: Default::default(),
             #[cfg(not(feature = "eva-handoff-recovery"))]
             task_projects: Default::default(),
             attention_open: false,
@@ -553,6 +577,9 @@ impl Eva {
             self.host.frame_presented(body);
         }
         let received = self.host.poll();
+        if self.owner_diagnostics_open && self.host.owner_diagnostics().is_none() {
+            self.owner_diagnostics_open = false;
+        }
         let comfort = (self.host.gate.quiet(), self.host.gate.night());
         if comfort != self.comfort {
             self.comfort = comfort;
@@ -573,9 +600,10 @@ impl Eva {
             self.admission_generation = connection;
             self.metadata = None;
             self.running_task = None;
+            self.project_switch.clear();
+            self.clear_consents();
             self.switch_draft(None);
             self.context = None;
-            self.clear_consents();
             self.conversation_requested = None;
             self.memory_review = None;
             self.retirement_armed = None;
@@ -586,10 +614,9 @@ impl Eva {
         let withdrawal = self.host.work_card_withdrawal_generation();
         if self.work_card_withdrawal != withdrawal {
             self.work_card_withdrawal = withdrawal;
+            self.project_switch.clear();
+            self.project_switch.observe_context(self.context.as_ref());
             self.clear_consents();
-            self.dialogue = None;
-            self.dialogue_reply.clear();
-            self.dialogue_status = DialogueStatus::READY;
             self.model_role = ModelRole::Work;
         }
         if self.details_open
@@ -623,13 +650,7 @@ impl Eva {
                 self.conversation_selection_until = None;
                 self.conversation_history = None;
                 self.conversation_history_expanded = false;
-                self.dialogue = None;
-                self.dialogue_save.clear();
-                self.dialogue_reply.clear();
-                self.earlier_replies.clear();
-                self.expanded_code.clear();
-                self.dialogue_status = DialogueStatus::READY;
-                self.conversation_requested = None;
+                self.clear_dialogue_scope();
             }
         }
         if self.memory_retrieval_until.is_some_and(|until| until <= Instant::now()) {
@@ -651,6 +672,7 @@ impl Eva {
         }
         if let Some(shared::Reply::ConversationContext {
             context,
+            conversation_id,
             paused,
             selection_expires_in_ms,
             turn_id,
@@ -660,6 +682,21 @@ impl Eva {
         }) = self.host.take_conversation()
         {
             if self.context.as_ref() == Some(&context) {
+                if self
+                    .conversation_id
+                    .as_deref()
+                    .is_some_and(|previous| previous != conversation_id)
+                {
+                    self.clear_dialogue_scope();
+                    self.conversation_history = None;
+                    self.conversation_history_expanded = false;
+                }
+                if let Some(turn) = turn_id.as_deref() {
+                    self.dialogue_save
+                        .confirm_conversation(turn, &context, &conversation_id);
+                }
+                self.project_switch.acknowledge(&context, &conversation_id);
+                self.conversation_id = Some(conversation_id);
                 self.conversation_paused = paused;
                 self.conversation_selection_until =
                     selection_expires_in_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -708,9 +745,15 @@ impl Eva {
                 reply,
             } = reply
             {
-                self.dialogue_save
-                    .observe(&turn_id, &context, &status, reply.as_deref());
-                if self.dialogue.as_ref() == Some(&(turn_id.clone(), context.clone())) {
+                if self.dialogue_status.pending()
+                    && self.context.as_ref() == Some(&context)
+                    && self
+                        .dialogue
+                        .as_ref()
+                        .is_some_and(|(id, origin)| id == &turn_id && origin == &context)
+                {
+                    self.dialogue_save
+                        .observe(&turn_id, &context, &status, reply.as_deref());
                     self.dialogue_status = DialogueStatus::from_wire(&status);
                     if self.dialogue_status.state == DialogueState::Cancelled {
                         self.submission.trace.arm(Metric::Cancel, 1);
@@ -804,7 +847,7 @@ impl Eva {
             }
         }
         self.generation = self.generation.saturating_add(1);
-        received || submitted != 0 || body != 0
+        self.project_switch.expire(Instant::now()) || received || submitted != 0 || body != 0
     }
     fn needs_native_draw(&self) -> bool {
         self.submission.pending.load(Ordering::Acquire)
@@ -834,9 +877,10 @@ impl Eva {
     }
     fn sync_context(&mut self, pane: Option<usize>) {
         let Some(pane) = pane else {
+            self.clear_consents();
             self.switch_draft(None);
             self.context = None;
-            self.clear_consents();
+            self.project_switch.observe_context(None);
             self.memory_review = None;
             return;
         };
@@ -857,9 +901,10 @@ impl Eva {
                 project_id,
                 revision: self.context_revision,
             };
+            self.clear_consents();
             self.switch_draft(Some(&context));
             self.context = Some(context.clone());
-            self.clear_consents();
+            self.project_switch.observe_context(Some(&context));
             self.memory_review = None;
             self.memory_context = None;
             self.memory_next = None;
@@ -886,10 +931,46 @@ impl Eva {
         }
     }
 
-    fn clear_consents(&mut self) {
+    fn retire_retry_draft(&mut self) {
+        if std::mem::take(&mut self.retry_draft) {
+            self.draft = text_editor::Content::new();
+        }
+    }
+
+    fn clear_dialogue_scope(&mut self) {
+        self.retire_retry_draft();
+        self.conversation_id = None;
+        self.conversation_requested = None;
+        self.dialogue = None;
         self.dialogue_save.clear();
+        self.dialogue_reply.clear();
         self.earlier_replies.clear();
         self.expanded_code.clear();
+        self.dialogue_status = DialogueStatus::READY;
+    }
+
+    fn failed_message(&self) -> Option<(&str, &str, &str)> {
+        let (turn, origin) = self.dialogue.as_ref()?;
+        let current = self.context.as_ref().filter(|current| *current == origin)?;
+        let conversation = self.conversation_id.as_deref()?;
+        if self.dialogue_status.pending() {
+            return None;
+        }
+        let input = self
+            .dialogue_save
+            .editable_failure_input_in(turn, current, conversation)?;
+        Some((turn, conversation, input))
+    }
+
+    fn can_fill_retry_draft(&self) -> bool {
+        self.draft.is_empty()
+            && self.selection_preview.is_none()
+            && self.selection_review.is_none()
+            && self.selection_approved.is_none()
+    }
+
+    fn clear_consents(&mut self) {
+        self.clear_dialogue_scope();
         self.attention_review = None;
         self.proactivity_open = false;
         self.selection_preview = None;
@@ -978,12 +1059,7 @@ impl Eva {
             if !self.memory_retrieval.is_empty() {
                 self.send_memory_retrieval(context, Vec::new());
             }
-            self.dialogue = None;
-            self.dialogue_save.clear();
-            self.dialogue_reply.clear();
-            self.earlier_replies.clear();
-            self.expanded_code.clear();
-            self.dialogue_status = DialogueStatus::READY;
+            self.clear_dialogue_scope();
         }
         if action == New {
             self.draft = text_editor::Content::new();
@@ -1018,6 +1094,18 @@ impl Eva {
 
     fn interaction(&mut self, event: Event) {
         match event {
+            #[cfg(target_os = "linux")]
+            Event::WaylandOwnerRegistration(sequence, outcome) => {
+                self.wayland_owner.complete(&mut self.host, sequence, outcome);
+            }
+            Event::OwnerDiagnosticsToggle
+                if self.details_open && self.host.owner_diagnostics().is_some() =>
+            {
+                self.owner_diagnostics_open = !self.owner_diagnostics_open;
+            }
+            Event::LocatePreviousOwner if self.details_open && self.owner_diagnostics_open => {
+                let _ = self.host.locate_previous_owner();
+            }
             Event::ProactivityToggle => self.proactivity_open = !self.proactivity_open,
             Event::ProactivityControl(action, revision) => {
                 if let Some(context) = self.context.as_ref().filter(|context| context.revision == revision) {
@@ -1089,6 +1177,23 @@ impl Eva {
                 if self.host.gate.conversation_supported() {
                     if let Some(context) = self.context.clone().filter(|c| c.revision == revision) {
                         self.conversation_control(context, action);
+                    }
+                }
+            }
+            Event::ProjectConversationStart(revision) => {
+                if let Some(context) = self.context.clone().filter(|context| {
+                    context.revision == revision
+                        && self.host.gate.admits_work_card()
+                        && self.host.gate.conversation_supported()
+                        && self.details_open
+                        && !self.dialogue_status.pending()
+                }) {
+                    if self.project_switch.start_here(&context) {
+                        let draft = (!self.retry_draft).then(|| std::mem::take(&mut self.draft));
+                        self.conversation_control(context, shared::ConversationAction::New);
+                        if let Some(draft) = draft {
+                            self.draft = draft;
+                        }
                     }
                 }
             }
@@ -1167,6 +1272,7 @@ impl Eva {
                         }
                     }
                     self.clear_consents();
+                    self.switch_draft(None);
                     self.context = None;
                 }
             }
@@ -1257,9 +1363,17 @@ impl Eva {
                 if self.draft.text().chars().count() > 2048 {
                     self.draft = text_editor::Content::with_text(&previous);
                 }
+                if self.retry_draft && self.draft.is_empty() {
+                    // Retire the editor's undo buffer as well as the restored text.
+                    self.retire_retry_draft();
+                }
             }
             Event::Submit(expected) => {
                 if let Some(context) = self.context.clone().filter(|c| c.revision == expected) {
+                    if self.retry_draft && self.failed_message().is_none() {
+                        self.retire_retry_draft();
+                        return;
+                    }
                     let draft = self.draft.text();
                     if !draft.trim().is_empty() && !self.dialogue_status.pending() {
                         let turn_id = format!("frost-{}", uuid::Uuid::new_v4());
@@ -1306,7 +1420,12 @@ impl Eva {
                         self.dialogue_reply.clear();
                         self.dialogue_status = DialogueStatus::PREPARING;
                         self.draft = text_editor::Content::new();
+                        self.retry_draft = false;
                         self.dialogue_save.begin(&turn_id, &context, &draft);
+                        if let Some(conversation) = self.conversation_id.as_deref() {
+                            self.dialogue_save
+                                .confirm_conversation(&turn_id, &context, conversation);
+                        }
                         self.selection_approved = None;
                         self.conversation_transfer.clear();
                         self.model_role = ModelRole::Work;
@@ -1530,6 +1649,8 @@ impl Eva {
     }
     pub fn request_close(&mut self) {
         if !self.closing {
+            #[cfg(target_os = "linux")]
+            self.wayland_owner.clear();
             self.close_ui_revision = self.close_ui_revision.saturating_add(1);
             self.force_close = false;
             self.closing = true;
@@ -1634,6 +1755,8 @@ impl Eva {
             && (self.force_close || self.host.gate.withdrawal_accepted())
     }
     pub fn close(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.wayland_owner.clear();
         self.closed = true;
         self.registration = None;
         self.cached = None;
@@ -1680,6 +1803,25 @@ impl Eva {
                 },
             ));
         }
+        if let Some(at) = self.project_switch.return_deadline() {
+            subscriptions.push(iced::Subscription::run_with((self.wake.id, at), |key| {
+                let (_, at) = *key;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(at.into()).await;
+                    Message::Eva(Event::Wake)
+                })
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(at) = self.wayland_owner.retry_at() {
+            subscriptions.push(iced::Subscription::run_with((self.wake.id, at, "owner-registration"), |key| {
+                let (_, at, _) = *key;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(at.into()).await;
+                    Message::Eva(Event::Wake)
+                })
+            }));
+        }
         iced::Subscription::batch(subscriptions)
     }
 }
@@ -1689,6 +1831,25 @@ impl Drop for Eva {
     }
 }
 impl Frost {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_eva_wayland_owner(&mut self) -> iced::Task<Message> {
+        let Some(eva) = self.eva.as_mut() else {
+            return iced::Task::none();
+        };
+        if eva.closed || eva.closing {
+            eva.wayland_owner.clear();
+            return iced::Task::none();
+        }
+        eva.wayland_owner.task(&mut eva.host, self.owner_window)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_eva_wayland_owner(&mut self) {
+        if let Some(eva) = self.eva.as_mut() {
+            eva.wayland_owner.clear();
+        }
+    }
+
     pub(crate) fn eva_work_card_open(&self) -> bool {
         self.eva.as_ref().is_some_and(|eva| eva.details_open)
     }
@@ -1727,6 +1888,96 @@ impl Frost {
     pub(crate) fn eva_reply_code(&self, turn: &str, index: usize) -> Option<String> {
         let eva = self.eva.as_ref().filter(|eva| eva.details_open)?;
         eva.reply_code(turn, index).map(str::to_owned)
+    }
+
+    pub(crate) fn eva_edit_failed_message(
+        &mut self,
+        expected_turn: &str,
+        expected_revision: u64,
+        expected_conversation: &str,
+    ) -> bool {
+        if !self.focused || self.native_enter_ownership.lock().ime_composing() {
+            return false;
+        }
+        let Some(pane) = self.sessions.get(self.active).map(|session| session.id) else {
+            return false;
+        };
+        let Some(eva) = self.eva.as_mut().filter(|eva| {
+            eva.details_open && eva.host.gate.admits_work_card() && eva.can_fill_retry_draft()
+        }) else {
+            return false;
+        };
+        if eva.context.as_ref().is_none_or(|context| {
+            context.revision != expected_revision || context.pane_id != format!("pane-{pane}")
+        }) {
+            return false;
+        }
+        let Some((turn, conversation, input)) = eva.failed_message() else {
+            return false;
+        };
+        if turn != expected_turn || conversation != expected_conversation {
+            return false;
+        }
+        eva.draft = text_editor::Content::with_text(input);
+        eva.draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        eva.retry_draft = true;
+        self.native_enter_ownership.lock().claim_held();
+        true
+    }
+
+    pub(crate) fn eva_return_project_conversation(&mut self, expected_revision: u64) {
+        if !self.focused || self.native_enter_ownership.lock().ime_composing() {
+            return;
+        }
+        let Some(eva) = self.eva.as_mut().filter(|eva| {
+            eva.details_open
+                && eva.host.gate.admits_work_card()
+                && eva.host.gate.conversation_supported()
+                && !eva.dialogue_status.pending()
+        }) else {
+            return;
+        };
+        let Some(current) = eva.context.as_ref().filter(|ctx| ctx.revision == expected_revision) else {
+            return;
+        };
+        let Some(origin) = eva.project_switch.begin_return(current) else {
+            return;
+        };
+        let pane = origin.pane_id.strip_prefix("pane-").and_then(|id| id.parse::<usize>().ok());
+        let destination = pane.and_then(|pane| {
+            let task = eva
+                .task_ids
+                .get(&pane)
+                .map(|id| task_reference(eva.host.gate.host_id(), pane, *id));
+            if origin.host_id != eva.host.gate.host_id()
+                || origin.project_id.as_ref() != eva.projects.get(&origin.pane_id)
+                || origin.task_id != task
+            {
+                return None;
+            }
+            self.sessions.iter().position(|session| {
+                session.id == pane
+                    && !session.managed_remote
+                    && !session.transcript_read_only()
+                    && !matches!(session.fg_proc_cache.as_deref(), Some("ssh" | "mosh" | "telnet"))
+            })
+        });
+        let focused = destination
+            .filter(|index| self.tab_of_session(*index).is_some())
+            .is_some_and(|index| {
+                if self.active != index {
+                    self.pane_zoomed = false;
+                }
+                self.focus_session(index)
+            });
+        if focused {
+            self.native_enter_ownership.lock().claim_held();
+            self.sidebar_files_focused = false;
+            self.relayout();
+            self.refresh_active_context();
+        } else if let Some(eva) = self.eva.as_mut() {
+            eva.project_switch.unavailable();
+        }
     }
 
     pub(crate) fn eva_closing(&self) -> bool {
@@ -1869,6 +2120,10 @@ impl Frost {
         }
         match event {
             Event::Submit(_) if self.native_enter_ownership.lock().ime_composing() => {}
+            Event::LocatePreviousOwner
+                if !self.focused || self.native_enter_ownership.lock().ime_composing() => {}
+            Event::ProjectConversationStart(_)
+                if !self.focused || self.native_enter_ownership.lock().ime_composing() => {}
             Event::SelectionCapture(rev, one_use) => {
                 if self.eva.as_ref().is_some_and(|eva| eva.dialogue_status.pending()) {
                     self.push_toast(
@@ -2431,10 +2686,36 @@ impl Frost {
         ]
         .align_y(iced::Alignment::Center),]
         .spacing(6);
+        let owner = eva.host.owner_diagnostics();
+        if let Some(owner) = owner {
+            card = card.push(text(owner.status()).size(11));
+        }
         if !eva.details_open {
             return container(card).padding(12).width(Length::Fill).into();
         }
         let mut controls = column![].spacing(6);
+        if let Some(owner) = owner {
+            controls = controls.push(
+                companion_button(text(if eva.owner_diagnostics_open {
+                    "Hide previous window details"
+                } else {
+                    "Previous Eva window"
+                }))
+                .on_press(Message::Eva(Event::OwnerDiagnosticsToggle)),
+            );
+            if eva.owner_diagnostics_open {
+                if let Some(location) = owner.location_text() {
+                    controls = controls.push(text(location).size(11));
+                }
+                if owner.locator_available() {
+                    controls = controls.push(
+                        companion_button(text("Locate previous window")).on_press_maybe(
+                            owner.can_locate().then_some(Message::Eva(Event::LocatePreviousOwner)),
+                        ),
+                    );
+                }
+            }
+        }
         if let Some(error) = eva.host.gate.operation_error() {
             controls = controls.push(text(error.to_string()).size(11));
         }
@@ -2499,6 +2780,24 @@ impl Frost {
         let enter_sends = self.config.ai_chat_send_on_enter;
         let preedit = self.native_enter_ownership.lock().ime_composing();
         let palette_owns_keys = self.palette.is_open;
+        if let Some(status) = eva.project_switch.status() {
+            card = card.push(text(status).size(11));
+        }
+        if conversation_supported
+            && eva
+                .context
+                .as_ref()
+                .is_some_and(|context| eva.project_switch.previous(context).is_some())
+        {
+            let ready = !preedit && !palette_owns_keys && !eva.dialogue_status.pending();
+            card = card
+                .push(companion_button(text("Return to the original Eva conversation")).on_press_maybe(
+                    ready.then_some(Message::Eva(Event::ProjectConversationReturn(context_revision))),
+                ))
+                .push(companion_button(text("Start a new Eva conversation here")).on_press_maybe(
+                    ready.then_some(Message::Eva(Event::ProjectConversationStart(context_revision))),
+                ));
+        }
         card = card
             .push(self.eva_trace_widget(
                 text_editor(&eva.draft)
@@ -2557,6 +2856,13 @@ impl Frost {
                 Metric::Cancel,
                 u64::from(eva.dialogue_status.state == DialogueState::Cancelled),
             ));
+        if !preedit && !palette_owns_keys && eva.can_fill_retry_draft() {
+            if let Some((turn, conversation, _)) = eva.failed_message() {
+                card = card.push(companion_button(text("Edit and resend")).on_press(Message::Eva(
+                    Event::EditAndResend(turn.to_owned(), context_revision, conversation.to_owned()),
+                )));
+            }
+        }
         if let Some(context) = &eva.context {
             if let Some(project) = &context.project_id {
                 card = card.push(text(format!("Project · {project}")).size(11));
@@ -3595,6 +3901,42 @@ impl canvas::Program<Message> for Glyphs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_draft_and_failure_status_retire_with_the_exact_conversation() {
+        let context = shared::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane-1".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 4,
+        };
+        let mut eva = Eva::new();
+        eva.context = Some(context.clone());
+        eva.dialogue = Some(("turn".into(), context.clone()));
+        eva.conversation_id = Some("conversation".into());
+        eva.dialogue_status = DialogueStatus::from_wire("provider_Timeout");
+        eva.dialogue_save.begin("turn", &context, "Original question");
+        eva.dialogue_save
+            .confirm_conversation("turn", &context, "conversation");
+        eva.dialogue_save
+            .observe("turn", &context, "provider_Timeout", None);
+        assert_eq!(
+            eva.failed_message(),
+            Some(("turn", "conversation", "Original question"))
+        );
+        eva.draft = text_editor::Content::with_text("Independent draft");
+        assert!(!eva.can_fill_retry_draft());
+        eva.retire_retry_draft();
+        assert_eq!(eva.draft.text(), "Independent draft");
+        eva.draft = text_editor::Content::with_text("Original question");
+        eva.retry_draft = true;
+        eva.clear_dialogue_scope();
+        assert!(eva.draft.is_empty());
+        assert_eq!(eva.dialogue_status, DialogueStatus::READY);
+        assert_eq!(eva.failed_message(), None);
+    }
+
     #[test]
     fn default_navigation_hosts_body_without_opening_inspector() {
         assert_eq!(navigation_slot(280., 700.), Some((240., 242.)));
