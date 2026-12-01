@@ -10429,8 +10429,17 @@ impl TerminalState {
         point: (usize, usize),
         mode: SelectionMode,
     ) -> bool {
-        if self.inline_text_scope().is_none()
-            || self.projection_unavailable().is_some()
+        self.inline_text_scope().is_some()
+            && self.start_snapshot_text_selection(viewport, point, mode)
+    }
+
+    fn start_snapshot_text_selection(
+        &mut self,
+        viewport: &ProjectedViewport,
+        point: (usize, usize),
+        mode: SelectionMode,
+    ) -> bool {
+        if self.projection_unavailable().is_some()
             || viewport.unavailable().is_some()
             || viewport.key().source.alternate_screen
             || !viewport.chat_rows().is_empty()
@@ -10722,6 +10731,26 @@ impl TerminalState {
             return;
         }
 
+        // An identity viewport can still stitch together retained raw rows
+        // after a resize. Preserve the visible cells and their original text
+        // for the whole drag, including ranges crossing that stitched row.
+        if self.native_rich_enabled
+            && projection.mode() == ProjectionMode::Identity
+            && projection.has_native_clusters()
+            && projection.provenance.origin_spans.iter().any(|span| {
+                span.view_col_start != span.raw_col_start
+                    || projection
+                        .provenance
+                        .row_sources
+                        .get(span.view_row)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|source| source.raw_row != span.raw_row)
+            })
+            && self.start_snapshot_text_selection(projection, viewport_pos, mode)
+        {
+            return;
+        }
+
         if projection.mode() == ProjectionMode::Transformed {
             let Some(plan_revision) = self.projection_selection_revision(projection) else {
                 self.clear_text_selection();
@@ -10789,6 +10818,19 @@ impl TerminalState {
         self.selection_link_text = None;
         if !self.projection_interaction_allowed(projection) {
             self.clear_text_selection();
+            return;
+        }
+
+        if let Some(selection) = self
+            .inline_text_selection
+            .as_ref()
+            .filter(|selection| self.native_rich_enabled && selection.dragging)
+        {
+            if selection.viewport.key() == projection.key() {
+                self.update_inline_text_selection(viewport_pos);
+            } else {
+                self.clear_text_selection();
+            }
             return;
         }
 

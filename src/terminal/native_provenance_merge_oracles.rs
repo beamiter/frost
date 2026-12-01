@@ -55,3 +55,36 @@ fn runtime_unset_scalar_reflow_keeps_legacy_nfc_and_no_annotation() {
     let selected=InlineTextSelection {viewport:view.as_ref().clone(),range:Selection{anchor:(row,0),active:(row,3),mode:SelectionMode::Normal},dragging:false};
     assert_eq!(selected.copy().as_deref(),Some("ABéX"));
 }
+
+
+#[test]
+fn real_primary_pointer_selection_reads_lazy_merged_native_row() {
+    let mut terminal = TerminalState::new(38, 16);
+    assert!(terminal.enable_native_grapheme_model());
+    let line = format!(
+        "{}\x1b[48;2;19;83;127m👩\u{200d}💻\x1b[48;2;197;43;71mX\x1b[0m\r\n",
+        "A".repeat(38)
+    );
+    terminal.process_input(line.as_bytes());
+    terminal.process_input(b"FILLER\r\n".repeat(22).as_slice());
+    terminal.scroll(30);
+    assert!(terminal.scroll_offset > 0);
+    terminal.on_resize(65, 16);
+    assert!(!terminal.normalize_scrollback_width());
+    let viewport = terminal.get_projected_viewport(true);
+    let (row, column) = viewport
+        .cells()
+        .iter()
+        .enumerate()
+        .find_map(|(row, cells)| {
+            cells.iter().position(|cell| cell.character == '👩').map(|column| (row, column))
+        })
+        .expect("the merged retained row remains visible");
+    assert_eq!(viewport.native_cluster_text(row, column), Some("👩\u{200d}💻"));
+    terminal.start_selection_in_projection(&viewport, (row, column), SelectionMode::Normal);
+    terminal.update_selection_in_projection(&viewport, (row, column + 2));
+    terminal.finish_inline_text_selection(true);
+    let selected = terminal.copy_selection().unwrap();
+    assert_eq!(selected, "👩\u{200d}💻X");
+    assert!(!terminal.selection_clipboard_is_unsafe(&selected));
+}
