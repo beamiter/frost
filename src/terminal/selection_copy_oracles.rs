@@ -1,5 +1,6 @@
 //! Raw-copy bodies frozen before the shared inclusive-selection extraction.
-//! Expected bytes retain the native profile's original bounds and whitespace.
+//! Expected bytes retain native bounds/whitespace, with the explicit wide-rectangle
+//! correction below. The frozen historical copier itself remains unchanged.
 use super::*;
 
 impl TerminalState {
@@ -149,9 +150,34 @@ fn shared_raw_copy_matches_frozen_native_bytes() {
                     },
                 });
                 {
+                    let historical = t.frozen_raw_copy();
+                    // In this fixed seed every wide body is column1 and its
+                    // tail column2. Rectangles beginning at2 previously lost
+                    // the literal 界 on these known rows; that bug is corrected.
+                    let expected = if block && anchor.1.min(active.1) == 2 {
+                        historical.map(|text| {
+                            let (start, end) = (anchor.min(active), anchor.max(active));
+                            let mut old_lines = text.split('\n');
+                            (start.0..=end.0.min(total.saturating_sub(1)))
+                                .map(|row| {
+                                    let old = old_lines
+                                        .next()
+                                        .expect("one frozen record per selected row");
+                                    if matches!(row, 0 | 1 | 3 | 4 | 5 | 6 | 7) {
+                                        format!("界{old}")
+                                    } else {
+                                        old.to_owned()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                    } else {
+                        historical
+                    };
                     assert_eq!(
                         t.copy_displayed_selection(),
-                        t.frozen_raw_copy(),
+                        expected,
                         "anchor={anchor:?} active={active:?} block={block}"
                     );
                 }

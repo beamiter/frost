@@ -1,7 +1,7 @@
 use jterm_core::screen_replay::{CapturedExecutionSource, RunningExecutionSource};
 use jterm_engine::archived_text::{ArchiveAnnotationBuilder, ArchiveAnnotations, ArchiveStyle};
 use jterm_engine::command_blocks::{ShellMarkerClock, ShellMarkerPosition};
-use jterm_engine::grid::RegionDirection;
+use jterm_engine::grid::{RegionDirection, StyleFlags};
 use jterm_engine::protocol_state::{ProtocolState, TerminalModes};
 use jterm_engine::retained_history::RetainedHistory;
 use jterm_engine::screen::{Charset, ScreenState, VerticalMotion};
@@ -2111,6 +2111,64 @@ impl OriginSpan {
     }
 }
 
+// Expand only against flags from the same selected row/plan that supplies text.
+// A clipped or malformed tail cannot be repaired by consulting a newer live row.
+fn wide_atomic_selection_columns(
+    mut left: usize,
+    mut right: usize,
+    mut flags_at: impl FnMut(usize) -> Option<StyleFlags>,
+) -> Option<(usize, usize)> {
+    if left > right {
+        return None;
+    }
+    if flags_at(left).is_some_and(|flags| flags.wide_continuation()) {
+        let head = left.checked_sub(1)?;
+        if !flags_at(head).is_some_and(|flags| flags.wide()) {
+            return None;
+        }
+        left = head;
+    }
+    if flags_at(right).is_some_and(|flags| flags.wide()) {
+        let tail = right.checked_add(1)?;
+        if flags_at(tail).is_some_and(|flags| flags.wide_continuation()) {
+            right = tail;
+        }
+    }
+    Some((left, right))
+}
+
+fn projected_copy_cell_flags(
+    planned: &ProjectionPlanRow,
+    column: usize,
+    scrollback: &VecDeque<ScrollbackLine>,
+    grid: &TerminalGrid,
+    history_cache: &mut Option<(usize, Vec<TerminalCell>)>,
+) -> Option<StyleFlags> {
+    let slice = planned.raw_slices.iter().find(|slice| {
+        column >= slice.view_col_start && column < slice.view_col_start.saturating_add(slice.len)
+    })?;
+    let source_column = slice
+        .source
+        .col_start
+        .checked_add(column.checked_sub(slice.view_col_start)?)?;
+    let absolute = slice.source.absolute_row;
+    if absolute < scrollback.len() {
+        if history_cache.as_ref().map(|(row, _)| *row) != Some(absolute) {
+            *history_cache = Some((absolute, decompress_history_row(scrollback.get(absolute)?)));
+        }
+        history_cache
+            .as_ref()?
+            .1
+            .get(source_column)
+            .map(|cell| cell.flags)
+    } else {
+        let row = absolute.checked_sub(scrollback.len())?;
+        (row < grid.rows())
+            .then(|| grid[row].get(source_column).map(|cell| cell.flags))
+            .flatten()
+    }
+}
+
 /// Pure projection-to-text core. The caller validates the selection/cache revision
 /// before entering; host chrome and collapsed cells never become selected text.
 fn copy_projected_cells(
@@ -2160,6 +2218,13 @@ fn copy_projected_cells(
             continue;
         }
         if matches!(planned.kind, ProjectedRowKind::Raw) {
+            let (selected_left, selected_right) = if selection.mode == SelectionMode::Block {
+                wide_atomic_selection_columns(selected_left, selected_right, |column| {
+                    projected_copy_cell_flags(planned, column, scrollback, grid, &mut history_cache)
+                })?
+            } else {
+                (selected_left, selected_right)
+            };
             if hard_break_pending {
                 result.push('\n');
                 hard_break_pending = false;
@@ -11136,6 +11201,12 @@ impl TerminalState {
         if self.projected_selection.is_some() {
             return self.copy_projected_selection();
         }
+        if let Some(selection) = self
+            .selection
+            .filter(|selection| selection.mode == SelectionMode::Block)
+        {
+            return self.copy_wide_rectangle(selection);
+        }
         self.selection.map(|sel| {
             use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
             let scrollback_len = self.scrollback.len();
@@ -11160,6 +11231,53 @@ impl TerminalState {
             }
             copied.finish()
         })
+    }
+
+    fn copy_wide_rectangle(&self, selection: Selection) -> Option<String> {
+        let (start, end) = (
+            selection.anchor.min(selection.active),
+            selection.anchor.max(selection.active),
+        );
+        let history_len = self.scrollback.len();
+        let row_end = end
+            .0
+            .saturating_add(1)
+            .min(history_len + self.vt.screen.grid.rows());
+        let left = selection.anchor.1.min(selection.active.1);
+        let right = selection
+            .anchor
+            .1
+            .max(selection.active.1)
+            .min(self.vt.screen.grid.row_len().saturating_sub(1));
+        let mut text = String::new();
+        for row in start.0..row_end {
+            // These are the same canonical selected rows used by the legacy
+            // copier. Do not request a replacement viewport for their flags.
+            let history;
+            let cells = if row < history_len {
+                history = decompress_history_row(&self.scrollback[row]);
+                history.as_slice()
+            } else {
+                &self.vt.screen.grid[row - history_len]
+            };
+            if left <= right && left < cells.len() {
+                let (left, right) = wide_atomic_selection_columns(
+                    left,
+                    right.min(cells.len().saturating_sub(1)),
+                    |column| cells.get(column).map(|cell| cell.flags),
+                )?;
+                text.extend(
+                    cells[left..=right]
+                        .iter()
+                        .filter(|cell| !cell.flags.wide_continuation())
+                        .map(|cell| cell.character),
+                );
+            }
+            if row + 1 < row_end {
+                text.push('\n');
+            }
+        }
+        Some(text)
     }
 
     pub fn scroll(&mut self, lines: isize) {
@@ -11548,6 +11666,15 @@ impl TerminalState {
                 Self::projected_row_real_column_bounds(projection, viewport_row)?;
             left = left.max(real_left);
             right = right.min(real_right);
+            if selection.mode == SelectionMode::Block {
+                let cells = projection.row_view().get(viewport_row)?;
+                return wide_atomic_selection_columns(left, right, |column| {
+                    (real_left..=real_right)
+                        .contains(&column)
+                        .then(|| cells.get(column).map(|cell| cell.flags))
+                        .flatten()
+                });
+            }
             if projection
                 .row_view()
                 .get(viewport_row)
@@ -11559,7 +11686,19 @@ impl TerminalState {
             return (left <= right).then_some((left, right));
         }
         let abs_row = self.projected_row_to_absolute(projection, viewport_row);
-        self.selection_cols_at_absolute_row(abs_row)
+        let (left, right) = self.selection_cols_at_absolute_row(abs_row)?;
+        if self
+            .selection
+            .is_some_and(|selection| selection.mode == SelectionMode::Block)
+        {
+            let cells = projection.row_view().get(viewport_row)?;
+            return wide_atomic_selection_columns(
+                left,
+                right.min(cells.len().checked_sub(1)?),
+                |column| cells.get(column).map(|cell| cell.flags),
+            );
+        }
+        Some((left, right))
     }
 
     fn selection_cols_at_absolute_row(&self, abs_row: usize) -> Option<(usize, usize)> {
@@ -22585,5 +22724,111 @@ mod hist001_snapshot_endpoints {
             TerminalState::snapshot_wide_head_column(&terminal.vt.screen.grid[0], 4),
             4
         );
+    }
+}
+
+#[cfg(test)]
+mod hist001_mixed_rectangle {
+    use super::*;
+
+    fn frame(
+        terminal: &mut TerminalState,
+        transformed: bool,
+        retained: bool,
+    ) -> std::sync::Arc<ProjectedViewport> {
+        if !transformed {
+            return terminal.get_projected_viewport(false);
+        }
+        let policy = ProjectionPolicy {
+            retain_identity_canvas: true,
+            ..ProjectionPolicy::default()
+        };
+        let mut state = ProjectionViewState::new();
+        let viewport = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        if retained {
+            state.scroll(1000, &viewport);
+        }
+        let viewport = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        assert_eq!(viewport.mode(), ProjectionMode::Transformed);
+        viewport
+    }
+
+    #[test]
+    fn differently_placed_wide_cells_use_each_selected_rows_bounds() {
+        for transformed in [false, true] {
+            for retained in [false, true] {
+                let mut terminal = TerminalState::new(12, 6);
+                terminal.process_batch("ABC界Z\r\nDE界 Y".as_bytes());
+                if retained {
+                    terminal.process_batch(format!("\x1b[6;1H{}", "\r\n".repeat(10)).as_bytes());
+                    terminal.scroll(1000);
+                }
+                let viewport = frame(&mut terminal, transformed, retained);
+                let find = |needle| {
+                    viewport
+                        .cells()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(row, cells)| {
+                            cells
+                                .iter()
+                                .position(|cell| cell.character == needle)
+                                .map(|column| (row, column))
+                        })
+                        .unwrap()
+                };
+                let a = find('A');
+                let d = find('D');
+                let y = find('Y');
+                for (start, end) in [((a.0, 4), y), (y, (a.0, 4))] {
+                    terminal.start_selection_in_projection(&viewport, start, SelectionMode::Block);
+                    terminal.update_selection_in_projection(&viewport, end);
+                    assert_eq!(
+                        terminal.row_selection_cols_in_projection(&viewport, a.0),
+                        Some((3, 5))
+                    );
+                    assert_eq!(
+                        terminal.row_selection_cols_in_projection(&viewport, d.0),
+                        Some((2, 5))
+                    );
+                    assert_eq!(terminal.copy_selection().as_deref(), Some("界Z\n界 Y"));
+                }
+                terminal.process_batch(b"\x1b[2J\x1b[Hreplacement live rows");
+                assert_eq!(
+                    terminal.row_selection_cols_in_projection(&viewport, a.0),
+                    None,
+                    "a stale projection must not be repaired from replacement live rows"
+                );
+                if transformed {
+                    assert_eq!(
+                        terminal.copy_selection(),
+                        None,
+                        "stale selected plan must not copy replacement live text"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn per_row_right_edge_and_unavailable_head_never_substitute_live_cells() {
+        for transformed in [false, true] {
+            let mut terminal = TerminalState::new(12, 6);
+            terminal.process_batch("ABC界Z\r\nDEFGY".as_bytes());
+            let viewport = frame(&mut terminal, transformed, false);
+            terminal.start_selection_in_projection(&viewport, (0, 0), SelectionMode::Block);
+            terminal.update_selection_in_projection(&viewport, (1, 3));
+            assert_eq!(
+                terminal.row_selection_cols_in_projection(&viewport, 0),
+                Some((0, 4))
+            );
+            assert_eq!(
+                terminal.row_selection_cols_in_projection(&viewport, 1),
+                Some((0, 3))
+            );
+            assert_eq!(terminal.copy_selection().as_deref(), Some("ABC界\nDEFG"));
+            let flags = viewport.cells()[0][4].flags;
+            assert_eq!(wide_atomic_selection_columns(0, 0, |_| Some(flags)), None);
+        }
     }
 }
