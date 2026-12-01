@@ -317,6 +317,7 @@ impl super::TerminalState {
         self.visible_cells_cache = None;
         self.clear_text_selection();
         std::sync::Arc::new(super::ProjectedViewport {
+            native_clusters: Default::default(),
             unavailable: Some(reason),
             cells: std::sync::Arc::new(super::VisibleRows::materialized(Vec::new())),
             row_wrapped: Default::default(),

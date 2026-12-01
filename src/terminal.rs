@@ -1613,6 +1613,7 @@ pub struct ProjectionKey {
 #[allow(dead_code)] // Transformed fields are consumed by the P1 UI wiring slice.
 pub struct ProjectedViewport {
     unavailable: Option<ProjectionUnavailable>,
+    native_clusters: std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>>,
     cells: std::sync::Arc<VisibleRows>,
     row_wrapped: std::sync::Arc<Vec<bool>>,
     row_kinds: std::sync::Arc<Vec<ProjectedRowKind>>,
@@ -1697,6 +1698,13 @@ impl ProjectedViewport {
     /// Borrow immutable engine rows without the legacy nested-Vec conversion.
     pub fn row_view(&self) -> RowView<'_> {
         self.cells.view()
+    }
+
+    pub(crate) fn has_native_clusters(&self) -> bool { !self.native_clusters.is_empty() }
+
+    /// Original UTF-8 frozen with these exact published scalar rows.
+    pub(crate) fn native_cluster_text(&self, row: usize, column: usize) -> Option<&str> {
+        self.native_clusters.get(&(row, column)).map(AsRef::as_ref)
     }
 
     pub fn row_wrapped(&self) -> &[bool] {
@@ -2171,11 +2179,23 @@ fn projected_copy_cell_flags(
 
 /// Pure projection-to-text core. The caller validates the selection/cache revision
 /// before entering; host chrome and collapsed cells never become selected text.
-fn copy_projected_cells(
+fn native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize) -> Option<&'a str> {
+    use jterm_engine::native_rich_text::NativeRichRow;
+    if absolute < history.len() { NativeRichRow::retained_cluster(&history[absolute], column) }
+    else { NativeRichRow::live_cluster(grid, absolute.checked_sub(history.len())?, column) }
+}
+
+#[cfg(test)]
+fn copy_projected_cells(plan: &ProjectionPlan, selection: &ProjectedSelection, scrollback: &VecDeque<ScrollbackLine>, grid: &TerminalGrid) -> Option<String> {
+    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false)
+}
+
+fn copy_projected_cells_with_clusters(
     plan: &ProjectionPlan,
     selection: &ProjectedSelection,
     scrollback: &VecDeque<ScrollbackLine>,
     grid: &TerminalGrid,
+    rich: bool,
 ) -> Option<String> {
     let (start, end) = if selection.anchor.point <= selection.active.point {
         (selection.anchor.point, selection.active.point)
@@ -2271,9 +2291,10 @@ fn copy_projected_cells(
                     .col_start
                     .saturating_add(overlap_start - slice_start);
                 let source_end = source_start.saturating_add(overlap_end - overlap_start);
-                for cell in source.get(source_start..source_end)? {
+                for (offset, cell) in source.get(source_start..source_end)?.iter().enumerate() {
                     if !cell.flags.wide_continuation() {
-                        result.push(cell.character);
+                        if let Some(text) = rich.then(|| native_copy_cluster(scrollback, grid, slice.source.absolute_row, source_start + offset)).flatten() { result.push_str(text); }
+                        else { result.push(cell.character); }
                     }
                 }
             }
@@ -2379,13 +2400,12 @@ impl InlineTextSelection {
                 }
             }
             let cells = self.viewport.row_view().get(row)?;
-            text.extend(
-                cells
-                    .get(left..=right)?
-                    .iter()
-                    .filter(|cell| !cell.flags.wide_continuation())
-                    .map(|cell| cell.character),
-            );
+            for (offset, cell) in cells.get(left..=right)?.iter().enumerate() {
+                if !cell.flags.wide_continuation() {
+                    if let Some(cluster) = self.viewport.native_clusters.get(&(row, left + offset)) { text.push_str(cluster); }
+                    else { text.push(cell.character); }
+                }
+            }
             previous_row = Some(row);
         }
         Some(text)
@@ -2984,7 +3004,14 @@ struct CompletedCommandMetadata {
     completion_provenance: crate::block_mode::CompletionProvenance,
 }
 
+struct NativeRichState {
+    input: jterm_engine::native_graphemes::NativeGraphemeInput,
+    scope: std::num::NonZeroU64,
+    report: jterm_engine::native_graphemes::FeedReport,
+}
 pub struct TerminalState {
+    native_rich: Option<Box<NativeRichState>>,
+    native_rich_enabled: bool,
     /// Current admitted native input owner, independent of terminal resets.
     host_input_focused: bool,
     #[cfg(test)]
@@ -3275,6 +3302,8 @@ impl TerminalState {
         let mut screen = ScreenState::new_frost_legacy(rows, cols);
         screen.enable_extended_rendition();
         TerminalState {
+            native_rich: None,
+            native_rich_enabled: false,
             host_input_focused: false,
             #[cfg(test)]
             replay_legacy_alternate: false,
@@ -6928,7 +6957,13 @@ impl TerminalState {
         let scrollback_line = (direction == RegionDirection::Up
             && top == 0
             && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback))
-            .then(|| self.vt.screen.archive_frost_legacy_row(top));
+            .then(|| {
+                if self.native_rich_enabled {
+                    self.vt.screen.archive_frost_rich_text_row(top)
+                } else {
+                    self.vt.screen.archive_frost_legacy_row(top)
+                }
+            });
 
         let Some(effect) = self.vt.screen.scroll_region_one(
             direction,
@@ -7156,9 +7191,72 @@ impl TerminalState {
         }
     }
 
+    /// Private experimental stable-width text model/copy route; renderer unchanged. Refuse after scalar output or a pending decoder token.
+    pub fn enable_native_grapheme_model(&mut self) -> bool {
+        if self.native_rich_enabled {
+            return self.native_rich.is_some();
+        }
+        if !self.scrollback.is_empty()
+            || self.vt.screen.last_printed_char.is_some()
+            || self.vt.parser.retained_bytes() != 0
+        {
+            return false;
+        }
+        let Some(scope) = jterm_engine::native_graphemes::NativeGraphemeInput::fresh_scope() else {
+            return false;
+        };
+        self.native_rich = Some(Box::new(NativeRichState {
+            input: Default::default(),
+            scope,
+            report: Default::default(),
+        }));
+        self.native_rich_enabled = true;
+        true
+    }
+    /// Bounded source-row copy, independent of the unchanged UI selection path.
+    pub fn native_grapheme_copy_columns(
+        &self,
+        absolute: usize,
+        columns: std::ops::Range<usize>,
+        max_bytes: usize,
+    ) -> Result<String, jterm_engine::native_rich_text::CopyError> {
+        use jterm_engine::native_rich_text::{CopyError, NativeRichRow};
+        if !self.native_rich_enabled {
+            return Err(CopyError::MissingRow);
+        }
+        if absolute < self.scrollback.len() {
+            NativeRichRow::retained(&self.scrollback[absolute], 16384)?
+                .copy_columns(columns, max_bytes.min(1024 * 1024))
+        } else {
+            NativeRichRow::live(
+                &self.vt.screen.grid,
+                absolute - self.scrollback.len(),
+                16384,
+            )?
+            .copy_columns(columns, max_bytes.min(1024 * 1024))
+        }
+    }
+
     fn process_input_inner(&mut self, input: &[u8]) {
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
-        jterm_engine::native_terminal::NativeTerminal::feed_frost(self, input, stream_start);
+        if let Some(mut state) = self.native_rich.take() {
+            let report = jterm_engine::native_terminal::NativeTerminal::feed_frost_graphemes(
+                self,
+                input,
+                stream_start,
+                &mut state.input,
+                &mut state.scope,
+            );
+            state.report.unsupported = state.report.unsupported.saturating_add(report.unsupported);
+            state.report.needs_placement = state
+                .report
+                .needs_placement
+                .saturating_add(report.needs_placement);
+            state.report.scope_exhausted |= report.scope_exhausted;
+            self.native_rich = Some(state);
+        } else {
+            jterm_engine::native_terminal::NativeTerminal::feed_frost(self, input, stream_start);
+        }
     }
 
     #[cfg(test)]
@@ -7386,6 +7484,24 @@ impl TerminalState {
     }
 
     /// Stable identity of one currently retained absolute buffer row.
+    fn freeze_native_clusters(&self, provenance: &ProjectedProvenance, plan: Option<&ProjectionPlan>) -> std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>> {
+        let mut texts = BTreeMap::new();
+        if self.native_rich_enabled {
+            for span in &provenance.origin_spans {
+                let absolute = provenance.row_sources.iter().flatten().find(|row| row.raw_row == span.raw_row).map(|row| row.raw_absolute_row)
+                    .or_else(|| plan.and_then(|plan| plan.raw_absolute_row(span.raw_row)));
+                let Some(absolute) = absolute else { continue; };
+                if self.raw_row_id_at_absolute(absolute) != Some(span.raw_row) { continue; }
+                for col in span.view_col_start..span.view_col_end {
+                    if let Some(cluster) = native_copy_cluster(&self.scrollback, &self.vt.screen.grid, absolute, span.raw_col_start + col - span.view_col_start) {
+                        texts.insert((span.view_row, col), std::sync::Arc::from(cluster));
+                    }
+                }
+            }
+        }
+        std::sync::Arc::new(texts)
+    }
+
     pub fn raw_row_id_at_absolute(&self, absolute_row: usize) -> Option<RawRowId> {
         if absolute_row < self.scrollback.len() {
             self.scrollback
@@ -8956,6 +9072,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
+            native_clusters: self.freeze_native_clusters(&provenance, None),
             unavailable: None,
             canvas_head: false,
             chat_rows: std::sync::Arc::new(Vec::new()),
@@ -9403,6 +9520,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
+            native_clusters: self.freeze_native_clusters(&materialized.provenance, Some(plan.as_ref())),
             unavailable: None,
             canvas_head: false,
             cells: std::sync::Arc::new(
@@ -9543,6 +9661,7 @@ impl TerminalState {
             );
             canvas.row_wrapped = std::sync::Arc::new(wrapped);
             canvas.row_kinds = std::sync::Arc::new(vec![ProjectedRowKind::Raw; canvas.cells.len()]);
+            canvas.native_clusters = self.freeze_native_clusters(&provenance, None);
             canvas.provenance = std::sync::Arc::new(provenance);
             canvas.raw_span_index = std::sync::Arc::new(spans);
             canvas.raw_row_index = std::sync::Arc::new(rows);
@@ -9592,6 +9711,7 @@ impl TerminalState {
         canvas.row_kinds = std::sync::Arc::new(materialized.row_kinds);
         canvas.chat_rows = std::sync::Arc::new(materialized.chat_rows);
         canvas.document_row_map = std::sync::Arc::new(materialized.document_row_map);
+        canvas.native_clusters = self.freeze_native_clusters(&materialized.provenance, Some(plan.as_ref()));
         canvas.provenance = std::sync::Arc::new(materialized.provenance);
         canvas.raw_span_index = std::sync::Arc::new(raw_span_index);
         canvas.raw_row_index = std::sync::Arc::new(raw_row_index);
@@ -11098,7 +11218,7 @@ impl TerminalState {
         {
             return None;
         }
-        copy_projected_cells(plan, selection, &self.scrollback, &self.vt.screen.grid)
+        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled)
     }
 
     pub(crate) fn select_link_in_projection(
@@ -11222,11 +11342,11 @@ impl TerminalState {
             for row in copied.rows() {
                 if row < scrollback_len {
                     let line = decompress_history_row(&self.scrollback[row]);
-                    copied.push_row(row, &line, self.scrollback[row].is_wrapped);
+                    copied.push_row_with_text(row, &line, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column)).flatten());
                 } else {
                     let grid_row = row - scrollback_len;
                     let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
-                    copied.push_row(row, &self.vt.screen.grid[grid_row], wrapped);
+                    copied.push_row_with_text(row, &self.vt.screen.grid[grid_row], wrapped, |column| self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column)).flatten());
                 }
             }
             copied.finish()
@@ -11266,12 +11386,12 @@ impl TerminalState {
                     right.min(cells.len().saturating_sub(1)),
                     |column| cells.get(column).map(|cell| cell.flags),
                 )?;
-                text.extend(
-                    cells[left..=right]
-                        .iter()
-                        .filter(|cell| !cell.flags.wide_continuation())
-                        .map(|cell| cell.character),
-                );
+                for (offset, cell) in cells[left..=right].iter().enumerate() {
+                    if !cell.flags.wide_continuation() {
+                        if let Some(cluster) = self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, left + offset)).flatten() { text.push_str(cluster); }
+                        else { text.push(cell.character); }
+                    }
+                }
             }
             if row + 1 < row_end {
                 text.push('\n');
@@ -22832,3 +22952,6 @@ mod hist001_mixed_rectangle {
         }
     }
 }
+#[cfg(test)]
+#[path = "terminal/native_grapheme_stable_oracles.rs"]
+mod native_grapheme_stable_oracles;

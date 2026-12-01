@@ -5924,6 +5924,15 @@ fn sync_session_focus_owners(sessions: &mut [Session], selected: Option<usize>) 
     }
 }
 
+#[cfg(feature = "native-grapheme-stable")]
+fn native_stable_profile_requested(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "stable-width-v1" => Ok(true),
+        Some(_) => anyhow::bail!("FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1 or must be unset"),
+    }
+}
+
 impl Session {
     fn spawn(
         config: &Config,
@@ -5959,6 +5968,14 @@ impl Session {
         command_argv: Option<&[String]>,
         extra_env: &[(&str, &str)],
     ) -> anyhow::Result<Session> {
+        // Construct and opt in before creating the child/reader. No initial
+        // PTY byte can enter the scalar route and then switch interpretation.
+        let mut terminal = TerminalState::new(cols, rows);
+        #[cfg(feature = "native-grapheme-stable")]
+        if native_stable_profile_requested(std::env::var_os("FROST_NATIVE_GRAPHEME_PROFILE").as_deref())? {
+            anyhow::ensure!(terminal.enable_native_grapheme_model(), "stable-width native model unavailable before PTY launch");
+            log::info!("Frost experimental native grapheme profile stable-width-v1 enabled");
+        }
         // Make plain `vim` a native editor in user-owned interactive shells.
         // Validation/helper argv and explicit child environments keep their
         // original PATH, and the bridge itself always launches absolute Vim.
@@ -6042,7 +6059,6 @@ impl Session {
                         crate::immersive_command::reading_agent_argv(&[program.to_owned()])
                     })
             });
-        let mut terminal = TerminalState::new(cols, rows);
         terminal.enable_pixel_mouse();
         terminal.set_inline_cli_launch(inline_agent_launch);
         terminal.set_max_scrollback(config.scrollback_lines);
@@ -18518,6 +18534,7 @@ impl Frost {
             frame.projection.scroll_offset(),
             frame.projection.max_scroll_offset(),
         )
+        .native_projection(&frame.projection)
         .dynamic_palette(&frame.palette)
         .dynamic_defaults(frame.foreground, frame.background, frame.cursor_color)
         .images(frame.images.clone())
@@ -25135,6 +25152,7 @@ impl Frost {
             frame.projection.scroll_offset(),
             frame.projection.max_scroll_offset(),
         )
+        .native_projection(&frame.projection)
         .dynamic_palette(&frame.palette)
         .dynamic_defaults(frame.foreground, frame.background, frame.cursor_color)
         .projection_available(false)
@@ -30097,6 +30115,7 @@ impl Frost {
             sess.projection.scroll_offset(),
             sess.projection.max_scroll_offset(),
         )
+        .native_projection(&sess.projection)
         .projection_available(projection_available)
         .paint_retained_projection(paint_retained_projection)
         .retained_inline_text(retained_inline_text)
@@ -53334,5 +53353,18 @@ mod layout_reference_recovery_tests {
                 .unwrap()
                 < restore.find("snapshot.retain_restored_sessions(").unwrap()
         );
+    }
+}
+
+#[cfg(all(test, feature = "native-grapheme-stable"))]
+mod native_stable_startup_tests {
+    use super::*;
+    #[test]
+    fn feature_still_requires_exact_explicit_runtime_profile() {
+        assert!(!native_stable_profile_requested(None).unwrap());
+        assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new("stable-width-v1"))).unwrap());
+        for value in ["", "1", "true", "all-unicode", "stable-width-v2"] {
+            assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new(value))).is_err());
+        }
     }
 }
