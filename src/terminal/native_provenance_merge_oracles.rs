@@ -113,3 +113,23 @@ fn physical_normalization_keeps_the_same_native_clipboard_bytes() {
     assert_eq!(selected, "👩\u{200d}💻X");
     assert!(!terminal.selection_clipboard_is_unsafe(&selected));
 }
+
+#[test]
+fn explicit_row_growth_preserves_presentation_text_and_follows_the_new_width() {
+    let mut terminal = TerminalState::new(8, 2);
+    assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowGrowth));
+    terminal.process_input("✈".as_bytes());
+    terminal.process_input("\u{fe0f}X".as_bytes());
+    let view = terminal.get_projected_viewport(true);
+    assert_eq!(view.native_cluster_text(0, 0), Some("✈\u{fe0f}"));
+    assert!(view.cells()[0][1].flags.wide_continuation());
+    assert_eq!(view.cells()[0][2].character, 'X');
+    assert_eq!(terminal.vt.screen.cursor_col, 3);
+    assert!(!terminal.enable_native_grapheme_model());
+
+    let mut stable = TerminalState::new(8, 2);
+    assert!(stable.enable_native_grapheme_model());
+    stable.process_input("✈\u{fe0f}X".as_bytes());
+    assert_eq!(stable.vt.screen.grid[0][1].character, 'X');
+    assert_eq!(stable.vt.screen.cursor_col, 2);
+}

@@ -3070,10 +3070,17 @@ struct CompletedCommandMetadata {
     completion_provenance: crate::block_mode::CompletionProvenance,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeGraphemeLayout {
+    StableWidth,
+    InRowGrowth,
+}
+
 struct NativeRichState {
     input: jterm_engine::native_graphemes::NativeGraphemeInput,
     scope: std::num::NonZeroU64,
     report: jterm_engine::native_graphemes::FeedReport,
+    layout: NativeGraphemeLayout,
 }
 pub struct TerminalState {
     native_rich: Option<Box<NativeRichState>>,
@@ -7257,10 +7264,17 @@ impl TerminalState {
         }
     }
 
-    /// Private experimental stable-width text model/copy route; renderer unchanged. Refuse after scalar output or a pending decoder token.
+    /// Enable stable-width native graphemes before any scalar output.
     pub fn enable_native_grapheme_model(&mut self) -> bool {
+        self.enable_native_grapheme_layout(NativeGraphemeLayout::StableWidth)
+    }
+
+    pub(crate) fn enable_native_grapheme_layout(&mut self, layout: NativeGraphemeLayout) -> bool {
         if self.native_rich_enabled {
-            return self.native_rich.is_some();
+            return self
+                .native_rich
+                .as_ref()
+                .is_some_and(|state| state.layout == layout);
         }
         if !self.scrollback.is_empty()
             || self.vt.screen.last_printed_char.is_some()
@@ -7275,6 +7289,7 @@ impl TerminalState {
             input: Default::default(),
             scope,
             report: Default::default(),
+            layout,
         }));
         self.native_rich_enabled = true;
         true
@@ -7304,15 +7319,28 @@ impl TerminalState {
     }
 
     fn process_input_inner(&mut self, input: &[u8]) {
+        use jterm_engine::native_terminal::NativeTerminal;
+
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
         if let Some(mut state) = self.native_rich.take() {
-            let report = jterm_engine::native_terminal::NativeTerminal::feed_frost_graphemes(
-                self,
-                input,
-                stream_start,
-                &mut state.input,
-                &mut state.scope,
-            );
+            let report = match state.layout {
+                NativeGraphemeLayout::StableWidth => NativeTerminal::feed_frost_graphemes(
+                    self,
+                    input,
+                    stream_start,
+                    &mut state.input,
+                    &mut state.scope,
+                ),
+                NativeGraphemeLayout::InRowGrowth => {
+                    NativeTerminal::feed_frost_graphemes_in_row_growth(
+                        self,
+                        input,
+                        stream_start,
+                        &mut state.input,
+                        &mut state.scope,
+                    )
+                }
+            };
             state.report.unsupported = state.report.unsupported.saturating_add(report.unsupported);
             state.report.needs_placement = state
                 .report
@@ -7321,7 +7349,7 @@ impl TerminalState {
             state.report.scope_exhausted |= report.scope_exhausted;
             self.native_rich = Some(state);
         } else {
-            jterm_engine::native_terminal::NativeTerminal::feed_frost(self, input, stream_start);
+            NativeTerminal::feed_frost(self, input, stream_start);
         }
     }
 

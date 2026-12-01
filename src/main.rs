@@ -5925,11 +5925,18 @@ fn sync_session_focus_owners(sessions: &mut [Session], selected: Option<usize>) 
 }
 
 #[cfg(feature = "native-grapheme-stable")]
-fn native_stable_profile_requested(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+fn native_grapheme_layout(
+    value: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<terminal::NativeGraphemeLayout>> {
+    use terminal::NativeGraphemeLayout;
+
     match value {
-        None => Ok(false),
-        Some(value) if value == "stable-width-v1" => Ok(true),
-        Some(_) => anyhow::bail!("FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1 or must be unset"),
+        None => Ok(None),
+        Some(value) if value == "stable-width-v1" => Ok(Some(NativeGraphemeLayout::StableWidth)),
+        Some(value) if value == "in-row-growth-v1" => Ok(Some(NativeGraphemeLayout::InRowGrowth)),
+        Some(_) => anyhow::bail!(
+            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, or an unset value"
+        ),
     }
 }
 
@@ -5972,9 +5979,18 @@ impl Session {
         // PTY byte can enter the scalar route and then switch interpretation.
         let mut terminal = TerminalState::new(cols, rows);
         #[cfg(feature = "native-grapheme-stable")]
-        if native_stable_profile_requested(std::env::var_os("FROST_NATIVE_GRAPHEME_PROFILE").as_deref())? {
-            anyhow::ensure!(terminal.enable_native_grapheme_model(), "stable-width native model unavailable before PTY launch");
-            log::info!("Frost experimental native grapheme profile stable-width-v1 enabled");
+        {
+            let profile = std::env::var_os("FROST_NATIVE_GRAPHEME_PROFILE");
+            if let Some(layout) = native_grapheme_layout(profile.as_deref())? {
+                anyhow::ensure!(
+                    terminal.enable_native_grapheme_layout(layout),
+                    "native grapheme model unavailable before PTY launch"
+                );
+                log::info!(
+                    "Frost experimental native grapheme profile {} enabled",
+                    profile.as_deref().unwrap_or_default().to_string_lossy()
+                );
+            }
         }
         // Make plain `vim` a native editor in user-owned interactive shells.
         // Validation/helper argv and explicit child environments keep their
@@ -53355,10 +53371,20 @@ mod native_stable_startup_tests {
     use super::*;
     #[test]
     fn feature_still_requires_exact_explicit_runtime_profile() {
-        assert!(!native_stable_profile_requested(None).unwrap());
-        assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new("stable-width-v1"))).unwrap());
+        use terminal::NativeGraphemeLayout;
+
+        assert_eq!(native_grapheme_layout(None).unwrap(), None);
+        for (profile, layout) in [
+            ("stable-width-v1", NativeGraphemeLayout::StableWidth),
+            ("in-row-growth-v1", NativeGraphemeLayout::InRowGrowth),
+        ] {
+            assert_eq!(
+                native_grapheme_layout(Some(std::ffi::OsStr::new(profile))).unwrap(),
+                Some(layout)
+            );
+        }
         for value in ["", "1", "true", "all-unicode", "stable-width-v2"] {
-            assert!(native_stable_profile_requested(Some(std::ffi::OsStr::new(value))).is_err());
+            assert!(native_grapheme_layout(Some(std::ffi::OsStr::new(value))).is_err());
         }
     }
 }
