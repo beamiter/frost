@@ -7134,17 +7134,21 @@ impl Session {
     /// Queue data in-order. The actor either accepts the complete message or
     /// refuses it before the writer sees any of its bytes.
     fn write_pty(&mut self, data: &[u8]) -> bool {
-        self.write_pty_with_origin(data, true)
+        self.write_pty_with_origin(data, true, false)
+    }
+
+    fn write_paste_pty(&mut self, data: &[u8]) -> bool {
+        self.write_pty_with_origin(data, true, true)
     }
 
     /// Queue an already-reviewed Agent payload. The terminal was armed before
     /// this call, so these exact bytes must not taint their own prompt; any
     /// subsequent ordinary input still goes through `write_pty` and does.
     fn write_agent_pty(&mut self, data: &[u8]) -> bool {
-        self.write_pty_with_origin(data, false)
+        self.write_pty_with_origin(data, false, false)
     }
 
-    fn write_pty_with_origin(&mut self, data: &[u8], taint_prompt: bool) -> bool {
+    fn write_pty_with_origin(&mut self, data: &[u8], taint_prompt: bool, paste: bool) -> bool {
         if iced::advanced::subscription::Event::input_overloaded() {
             return false;
         }
@@ -7159,7 +7163,12 @@ impl Session {
         if self.transcript_read_only() || !self.view_attachment.attached() {
             return false;
         }
-        match self.pty.write(data) {
+        let admission = if paste {
+            self.pty.write_paste(data.to_vec())
+        } else {
+            self.pty.write(data)
+        };
+        match admission {
             Ok(()) => {
                 // The UI processes the possible echo only after this update
                 // returns, so prompt taint is visible before parser ingestion.
@@ -15019,7 +15028,7 @@ impl Frost {
                             sess.block_selection.clear();
                             sess.scroll_after_input();
                         }
-                        let written = sess.write_pty(bytes);
+                        let written = sess.write_paste_pty(bytes);
                         sess.note_cli_keyboard_input(bytes, written);
                         sess.refresh();
                         written
@@ -51208,7 +51217,7 @@ expect(b'.')
             .0;
         assert!(writer.contains("paste_feedback::encode_and_write("));
         assert!(writer.contains("sess.can_queue_user_bytes(bytes.len())"));
-        assert!(writer.contains("sess.write_pty(bytes)"));
+        assert!(writer.contains("sess.write_paste_pty(bytes)"));
         assert!(writer.contains("if let Some(message) = outcome.feedback()"));
         assert!(source.contains(
             "if self.write_paste_to_session(session_id, &commands, block_reinput_policy(), true)\n            == paste_feedback::PasteOutcome::Written"
