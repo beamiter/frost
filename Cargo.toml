@@ -14,12 +14,15 @@ categories = ["command-line-utilities"]
 
 [features]
 # Experimental stable-width original-cluster model/copy/paint. Runtime opt-in also required.
-native-grapheme-stable = []
+native-grapheme-stable = ["dep:unicode-segmentation", "dep:unicode-width"]
 # Explicit native QA probes and content-free image-budget diagnostics; off by default.
 image-budget-probe = []
 eva-handoff-recovery = []
 
 [dependencies]
+# Same locked Unicode tables as the model; opt-in selection provenance only.
+unicode-segmentation = { version = "=1.13.3", optional = true }
+unicode-width = { version = "=0.2.3", optional = true }
 # The engine and core declare the same immutable release source.
 jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "2e2a3fafec4e8667fefe5b40ac697cac8d8f50b3" }
 jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "2e2a3fafec4e8667fefe5b40ac697cac8d8f50b3" }

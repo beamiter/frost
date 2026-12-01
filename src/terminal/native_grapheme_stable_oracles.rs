@@ -29,6 +29,8 @@ fn verify(text: &str, width: usize, bytes: &[u8], partition: usize) -> TerminalS
     );
     t.selection = Some(Selection { anchor: (0, 0), active: (0, width), mode: SelectionMode::Normal });
     assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
+        #[cfg(feature = "native-grapheme-stable")]
+        assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
     t.selection = Some(Selection { anchor: (0, 0), active: (0, width - 1), mode: SelectionMode::Block });
     assert_eq!(t.copy_selection().as_deref(), Some(text));
     if width == 2 {
@@ -184,6 +186,8 @@ fn actual_ui_copy_live_rectangle_and_frozen_inline_annotation() {
         t.process_input(format!("{text}X").as_bytes());
         t.selection = Some(Selection { anchor: (0, 0), active: (0, width), mode: SelectionMode::Normal });
         assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
+        #[cfg(feature = "native-grapheme-stable")]
+        assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
         t.selection = Some(Selection { anchor: (0, width - 1), active: (0, width - 1), mode: SelectionMode::Block });
         assert_eq!(t.copy_selection().as_deref(), Some(text));
         let viewport = t.get_projected_viewport(true);
@@ -211,6 +215,8 @@ fn actual_projected_copy_uses_original_clusters_and_keeps_stale_plan_guard() {
         t.start_selection_in_projection(&view, (row,col), SelectionMode::Normal);
         t.update_selection_in_projection(&view, (row,col+width));
         assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
+        #[cfg(feature = "native-grapheme-stable")]
+        assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
         t.start_selection_in_projection(&view, (row,col+width-1), SelectionMode::Block);
         t.update_selection_in_projection(&view, (row,col+width-1));
         assert_eq!(t.copy_selection().as_deref(), Some(text));

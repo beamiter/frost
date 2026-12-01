@@ -1364,6 +1364,8 @@ dependencies = [
  "tokio",
  "toml",
  "unicode-normalization",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "zbus",
  "zstd",

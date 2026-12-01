@@ -2179,6 +2179,34 @@ fn projected_copy_cell_flags(
 
 /// Pure projection-to-text core. The caller validates the selection/cache revision
 /// before entering; host chrome and collapsed cells never become selected text.
+#[cfg(feature = "native-grapheme-stable")]
+fn certified_emoji_joiners(cluster: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let count = cluster.chars().filter(|c| *c == '\u{200d}').count();
+    if count == 0 || cluster.len() > 64 || cluster.starts_with('\u{200d}') || cluster.ends_with('\u{200d}')
+        || cluster.graphemes(true).count() != 1 || cluster.width() != 2 { return 0; }
+    let without: String = cluster.chars().filter(|c| *c != '\u{200d}').collect();
+    // unicode-width's emoji ZWJ contraction, together with a complete UAX29
+    // grapheme, is required. Merely containing a joiner or being two cells is
+    // insufficient. Other controls/invisibles retain the exact old policy.
+    if without.width() <= 2 || crate::block_mode::clipboard_multiline_is_unsafe(&without) { return 0; }
+    count
+}
+
+fn record_selected_cluster(cluster: &str, ledger: Option<&std::cell::Cell<usize>>) {
+    #[cfg(feature = "native-grapheme-stable")]
+    if let Some(ledger) = ledger { ledger.set(ledger.get().saturating_add(certified_emoji_joiners(cluster))); }
+    #[cfg(not(feature = "native-grapheme-stable"))]
+    let _ = (cluster, ledger);
+}
+
+fn counted_native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize, ledger: Option<&std::cell::Cell<usize>>) -> Option<&'a str> {
+    let cluster = native_copy_cluster(history, grid, absolute, column)?;
+    record_selected_cluster(cluster, ledger);
+    Some(cluster)
+}
+
 fn native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a TerminalGrid, absolute: usize, column: usize) -> Option<&'a str> {
     use jterm_engine::native_rich_text::NativeRichRow;
     if absolute < history.len() { NativeRichRow::retained_cluster(&history[absolute], column) }
@@ -2187,7 +2215,7 @@ fn native_copy_cluster<'a>(history: &'a VecDeque<ScrollbackLine>, grid: &'a Term
 
 #[cfg(test)]
 fn copy_projected_cells(plan: &ProjectionPlan, selection: &ProjectedSelection, scrollback: &VecDeque<ScrollbackLine>, grid: &TerminalGrid) -> Option<String> {
-    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false)
+    copy_projected_cells_with_clusters(plan, selection, scrollback, grid, false, None)
 }
 
 fn copy_projected_cells_with_clusters(
@@ -2196,6 +2224,7 @@ fn copy_projected_cells_with_clusters(
     scrollback: &VecDeque<ScrollbackLine>,
     grid: &TerminalGrid,
     rich: bool,
+    ledger: Option<&std::cell::Cell<usize>>,
 ) -> Option<String> {
     let (start, end) = if selection.anchor.point <= selection.active.point {
         (selection.anchor.point, selection.active.point)
@@ -2293,7 +2322,7 @@ fn copy_projected_cells_with_clusters(
                 let source_end = source_start.saturating_add(overlap_end - overlap_start);
                 for (offset, cell) in source.get(source_start..source_end)?.iter().enumerate() {
                     if !cell.flags.wide_continuation() {
-                        if let Some(text) = rich.then(|| native_copy_cluster(scrollback, grid, slice.source.absolute_row, source_start + offset)).flatten() { result.push_str(text); }
+                        if let Some(text) = rich.then(|| counted_native_copy_cluster(scrollback, grid, slice.source.absolute_row, source_start + offset, ledger)).flatten() { result.push_str(text); }
                         else { result.push(cell.character); }
                     }
                 }
@@ -2377,7 +2406,9 @@ impl InlineTextSelection {
         Some((start_col, end_col))
     }
 
-    fn copy(&self) -> Option<String> {
+    fn copy(&self) -> Option<String> { self.copy_counted(None) }
+
+    fn copy_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         if self.range.anchor == self.range.active {
             return None;
         }
@@ -2402,7 +2433,7 @@ impl InlineTextSelection {
             let cells = self.viewport.row_view().get(row)?;
             for (offset, cell) in cells.get(left..=right)?.iter().enumerate() {
                 if !cell.flags.wide_continuation() {
-                    if let Some(cluster) = self.viewport.native_clusters.get(&(row, left + offset)) { text.push_str(cluster); }
+                    if let Some(cluster) = self.viewport.native_clusters.get(&(row, left + offset)) { record_selected_cluster(cluster, ledger); text.push_str(cluster); }
                     else { text.push(cell.character); }
                 }
             }
@@ -11209,7 +11240,9 @@ impl TerminalState {
         jterm_engine::selection::extended_token_span(line, start_col)
     }
 
-    fn copy_projected_selection(&self) -> Option<String> {
+    fn copy_projected_selection(&self) -> Option<String> { self.copy_projected_selection_counted(None) }
+
+    fn copy_projected_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         let selection = self.projected_selection.as_ref()?;
         let (plan_key, plan) = self.projection_plan_cache.as_ref()?;
         if plan.plan_revision == 0
@@ -11218,7 +11251,7 @@ impl TerminalState {
         {
             return None;
         }
-        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled)
+        copy_projected_cells_with_clusters(plan, selection, &self.scrollback, &self.vt.screen.grid, self.native_rich_enabled, ledger)
     }
 
     pub(crate) fn select_link_in_projection(
@@ -11309,23 +11342,47 @@ impl TerminalState {
         Some(displayed)
     }
 
-    fn copy_displayed_selection(&self) -> Option<String> {
+    /// A narrowly scoped terminal-selection copy decision. This cannot bless
+    /// external text: the string must equal the current admitted displayed
+    /// selection and every joiner must have been emitted from a certified
+    /// model annotation head by that same copy traversal.
+    pub(crate) fn selection_clipboard_is_unsafe(&self, text: &str) -> bool {
+        if !crate::block_mode::clipboard_multiline_is_unsafe(text) { return false; }
+        #[cfg(feature = "native-grapheme-stable")]
+        if self.native_rich_enabled {
+            let ledger = std::cell::Cell::new(0);
+            let Some(mut displayed) = self.copy_displayed_selection_counted(Some(&ledger)) else { return true; };
+            if displayed.as_str() != text { return true; }
+            let count = text.chars().filter(|c| *c == '\u{200d}').count();
+            if count > 0 && count == ledger.get() {
+                // Reuse the verified traversal buffer rather than allocating a
+                // third complete clipboard string for the existing checker.
+                displayed.retain(|c| c != '\u{200d}');
+                return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
+            }
+        }
+        true
+    }
+
+    fn copy_displayed_selection(&self) -> Option<String> { self.copy_displayed_selection_counted(None) }
+
+    fn copy_displayed_selection_counted(&self, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         if self.projection_failure.is_some() {
             return None;
         }
         if let Some(selection) = &self.inline_text_selection {
             return (!self.is_alt_buffer_active())
-                .then(|| selection.copy())
+                .then(|| selection.copy_counted(ledger))
                 .flatten();
         }
         if self.projected_selection.is_some() {
-            return self.copy_projected_selection();
+            return self.copy_projected_selection_counted(ledger);
         }
         if let Some(selection) = self
             .selection
             .filter(|selection| selection.mode == SelectionMode::Block)
         {
-            return self.copy_wide_rectangle(selection);
+            return self.copy_wide_rectangle(selection, ledger);
         }
         self.selection.map(|sel| {
             use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
@@ -11342,18 +11399,18 @@ impl TerminalState {
             for row in copied.rows() {
                 if row < scrollback_len {
                     let line = decompress_history_row(&self.scrollback[row]);
-                    copied.push_row_with_text(row, &line, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column)).flatten());
+                    copied.push_row_with_text(row, &line, self.scrollback[row].is_wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 } else {
                     let grid_row = row - scrollback_len;
                     let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
-                    copied.push_row_with_text(row, &self.vt.screen.grid[grid_row], wrapped, |column| self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column)).flatten());
+                    copied.push_row_with_text(row, &self.vt.screen.grid[grid_row], wrapped, |column| self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, column, ledger)).flatten());
                 }
             }
             copied.finish()
         })
     }
 
-    fn copy_wide_rectangle(&self, selection: Selection) -> Option<String> {
+    fn copy_wide_rectangle(&self, selection: Selection, ledger: Option<&std::cell::Cell<usize>>) -> Option<String> {
         let (start, end) = (
             selection.anchor.min(selection.active),
             selection.anchor.max(selection.active),
@@ -11388,7 +11445,7 @@ impl TerminalState {
                 )?;
                 for (offset, cell) in cells[left..=right].iter().enumerate() {
                     if !cell.flags.wide_continuation() {
-                        if let Some(cluster) = self.native_rich_enabled.then(|| native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, left + offset)).flatten() { text.push_str(cluster); }
+                        if let Some(cluster) = self.native_rich_enabled.then(|| counted_native_copy_cluster(&self.scrollback, &self.vt.screen.grid, row, left + offset, ledger)).flatten() { text.push_str(cluster); }
                         else { text.push(cell.character); }
                     }
                 }
@@ -22955,3 +23012,7 @@ mod hist001_mixed_rectangle {
 #[cfg(test)]
 #[path = "terminal/native_grapheme_stable_oracles.rs"]
 mod native_grapheme_stable_oracles;
+
+#[cfg(all(test, feature = "native-grapheme-stable"))]
+#[path = "terminal/native_selection_clipboard_oracles.rs"]
+mod native_selection_clipboard_oracles;

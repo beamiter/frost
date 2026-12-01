@@ -15675,18 +15675,19 @@ impl Frost {
                 session.terminal.finish_inline_text_selection(true);
                 let text = session.terminal.copy_selection();
                 session.refresh();
-                return self.copy_terminal_selection_to_primary(text);
+                let source_id = session.id;
+                return self.copy_terminal_selection_to_primary(source_id, text);
             }
             _ => {}
         }
         Task::none()
     }
 
-    fn copy_terminal_selection_to_primary(&mut self, text: Option<String>) -> Task<Message> {
+    fn copy_terminal_selection_to_primary(&mut self, source_id: usize, text: Option<String>) -> Task<Message> {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Task::none();
         };
-        if crate::block_mode::clipboard_multiline_is_unsafe(&text) {
+        if self.session_index_by_id(source_id).and_then(|index| self.sessions.get(index)).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
             self.push_toast(
                 "Selection not copied: it contains control or visual-spoofing characters"
                     .to_string(),
@@ -16302,7 +16303,8 @@ impl Frost {
                         sess.refresh();
                     } else if !cancelled_click {
                         let text = sess.terminal.copy_selection();
-                        return self.copy_terminal_selection_to_primary(text);
+                        let source_id = sess.id;
+                        return self.copy_terminal_selection_to_primary(source_id, text);
                     }
                 }
             }
@@ -16854,7 +16856,7 @@ impl Frost {
             .and_then(|session| session.terminal.copy_selection())
             .filter(|text| !text.is_empty());
         if let Some(text) = text {
-            if crate::block_mode::clipboard_multiline_is_unsafe(&text) {
+            if self.sessions.get(self.active).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
                 self.push_toast(
                     "Selection not copied: it contains control or visual-spoofing characters"
                         .to_string(),
