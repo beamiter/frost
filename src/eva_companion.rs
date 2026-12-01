@@ -26,6 +26,14 @@ type DraftScope = (String, Option<String>, Option<String>);
 pub(crate) const REPLY_READER_ID: &str = "eva-reply-reader";
 pub(crate) const COMPOSER_ID: &str = "eva-composer";
 pub(crate) const CARD_SCROLL_ID: &str = "eva-card-scroll";
+const CONTEXT_EXCERPT_BYTES: usize = 4096;
+const FAILED_OUTPUT_SOURCE: &str = "failed-output";
+
+fn is_failed_output(source: &str) -> bool {
+    source
+        .strip_prefix(FAILED_OUTPUT_SOURCE)
+        .is_some_and(|suffix| suffix.starts_with('-'))
+}
 
 fn draft_scope(context: &shared::ContextRef) -> DraftScope {
     (
@@ -126,6 +134,7 @@ pub(crate) enum Event {
     GoalStop(String),
     DialogueSave(String, u64),
     HistoryScope(String),
+    HistorySourcesToggle(String, u64),
     HistoryLoad(bool, u64),
     VoiceTextReview(u64),
     VoiceTextForget(u64),
@@ -147,7 +156,7 @@ pub(crate) enum Event {
     ProactivityToggle,
     ProactivityControl(shared::ProactivityAction, u64),
     SelectionCapture(u64, bool),
-    SelectionReview(u64),
+    SelectionReview(u64, String),
     SelectionApprove(String, u64, bool),
     SelectionCancel,
     ProjectDraft(String),
@@ -340,7 +349,8 @@ pub(crate) struct Eva {
     conversation_requested: Option<shared::ContextRef>,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
-    conversation_history_count: usize,
+    conversation_history: Option<(usize, Vec<shared::HistorySource>)>,
+    conversation_history_expanded: bool,
     memory_retrieval: Vec<shared::MemoryScope>,
     memory_retrieval_until: Option<Instant>,
     conversation_transfer: ConversationTransferView,
@@ -374,7 +384,7 @@ pub(crate) struct Eva {
     memory_key: String,
     memory_value: String,
     memory_context: Option<shared::ContextRef>,
-    memory_entries: Vec<shared::MemoryEntry>,
+    memory_entries: Vec<shared::MemoryManagementEntry>,
     memory_review: Option<(shared::ContextRef, shared::MemoryReview)>,
     memory_status: String,
     memory_paused: bool,
@@ -454,7 +464,8 @@ impl Eva {
             proactivity_open: false,
             conversation_paused: false,
             conversation_selection_until: None,
-            conversation_history_count: 0,
+            conversation_history: None,
+            conversation_history_expanded: false,
             memory_retrieval: Vec::new(),
             memory_retrieval_until: None,
             conversation_transfer: Default::default(),
@@ -610,7 +621,8 @@ impl Eva {
                 self.selection_approved = None;
                 self.conversation_source = None;
                 self.conversation_selection_until = None;
-                self.conversation_history_count = 0;
+                self.conversation_history = None;
+                self.conversation_history_expanded = false;
                 self.dialogue = None;
                 self.dialogue_save.clear();
                 self.dialogue_reply.clear();
@@ -643,6 +655,7 @@ impl Eva {
             selection_expires_in_ms,
             turn_id,
             used_turn_ids,
+            used_turns,
             ..
         }) = self.host.take_conversation()
         {
@@ -653,8 +666,16 @@ impl Eva {
                 if self.conversation_selection_until.is_none() {
                     self.conversation_source = None;
                 }
-                if turn_id.is_some() {
-                    self.conversation_history_count = used_turn_ids.len();
+                if let Some(history) = self.conversation_history.as_mut() {
+                    if turn_id.is_none() || paused {
+                        *history = Default::default();
+                        self.conversation_history_expanded = false;
+                    } else if self.dialogue.as_ref().is_some_and(|(turn, origin)| {
+                        turn_id.as_ref() == Some(turn) && origin == &context
+                    }) {
+                        // SharedHost supplies text only after validating the negotiated turn IDs.
+                        *history = (used_turn_ids.len(), used_turns);
+                    }
                 }
             }
         }
@@ -694,8 +715,12 @@ impl Eva {
                     if self.dialogue_status.state == DialogueState::Cancelled {
                         self.submission.trace.arm(Metric::Cancel, 1);
                     }
+                    if reply.is_none() && !self.dialogue_status.pending() {
+                        self.conversation_history = None;
+                        self.conversation_history_expanded = false;
+                    }
                     if let Some(reply) = reply {
-                        self.dialogue_reply = reply.chars().take(4096).collect();
+                        self.dialogue_reply = reply;
                     }
                 }
             }
@@ -729,23 +754,6 @@ impl Eva {
                 } if self.context.as_ref() == Some(&context) => {
                     self.scope_review = Some((context, scope, review_id, digest));
                 }
-                shared::Reply::MemoryList {
-                    context,
-                    entries,
-                    paused,
-                    next_before_id,
-                    scope,
-                } if self.memory_context.as_ref() == Some(&context)
-                    && self.memory_scope().as_ref() == Some(&scope) =>
-                {
-                    self.memory_entries = entries;
-                    self.memory_next = next_before_id;
-                    self.memory_append = false;
-                    self.memory_paused = paused;
-                    if self.memory_status == "No memory write receipt" {
-                        self.memory_status = "Memory list received; no write receipt".into();
-                    }
-                }
                 shared::Reply::MemoryReview { context, review }
                     if self.memory_context.as_ref() == Some(&context) =>
                 {
@@ -777,7 +785,22 @@ impl Eva {
                         });
                     }
                 }
-                _ => {}
+                reply => {
+                    let Some(page) = work_card::memory_management_page(reply) else {
+                        continue;
+                    };
+                    if self.memory_context.as_ref() == Some(&page.context)
+                        && self.memory_scope().as_ref() == Some(&page.scope)
+                    {
+                        self.memory_entries = page.entries;
+                        self.memory_next = page.next_before_id;
+                        self.memory_append = false;
+                        self.memory_paused = page.paused;
+                        if self.memory_status == "No memory write receipt" {
+                            self.memory_status = "Memory list received; no write receipt".into();
+                        }
+                    }
+                }
             }
         }
         self.generation = self.generation.saturating_add(1);
@@ -875,7 +898,8 @@ impl Eva {
         self.conversation_source = None;
         self.conversation_paused = false;
         self.conversation_selection_until = None;
-        self.conversation_history_count = 0;
+        self.conversation_history = None;
+        self.conversation_history_expanded = false;
         self.memory_retrieval.clear();
         self.memory_retrieval_until = None;
         self.conversation_transfer.clear();
@@ -947,7 +971,8 @@ impl Eva {
             self.selection_approved = None;
             self.conversation_source = None;
             self.conversation_selection_until = None;
-            self.conversation_history_count = 0;
+            self.conversation_history = None;
+            self.conversation_history_expanded = false;
         }
         if matches!(action, New | Clear) {
             if !self.memory_retrieval.is_empty() {
@@ -969,6 +994,26 @@ impl Eva {
         self.memory_retrieval = scopes.clone();
         self.memory_retrieval_until = (!scopes.is_empty()).then(|| Instant::now() + Duration::from_secs(30 * 60));
         self.send(Request::MemoryUse { context, scopes });
+    }
+
+    fn set_selection_preview(
+        &mut self,
+        context: shared::ContextRef,
+        text: String,
+        source: String,
+        one_use: bool,
+    ) {
+        if self.conversation_selection_until.is_some() {
+            self.conversation_control(context.clone(), shared::ConversationAction::RevokeSelection);
+        }
+        self.selection_review = None;
+        self.selection_once = one_use;
+        self.selection_approved = None;
+        self.selection_captured_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.selection_preview = Some((context, text, source));
     }
 
     fn interaction(&mut self, event: Event) {
@@ -1052,11 +1097,13 @@ impl Eva {
                 self.selection_review = None;
                 self.selection_approved = None;
             }
-            Event::SelectionReview(rev) => {
+            Event::SelectionReview(rev, source_event_id) => {
                 if let Some((context, text, source)) = self
                     .selection_preview
                     .clone()
-                    .filter(|(c, _, _)| c.revision == rev && self.context.as_ref() == Some(c))
+                    .filter(|(c, _, source)| {
+                        c.revision == rev && self.context.as_ref() == Some(c) && source == &source_event_id
+                    })
                 {
                     self.send(Request::ContextAccessRequested {
                         context,
@@ -1254,6 +1301,8 @@ impl Eva {
                             self.earlier_replies.iter().any(|(previous, _)| previous == turn)
                         });
                         self.dialogue = Some((turn_id.clone(), context.clone()));
+                        self.conversation_history = Some(Default::default());
+                        self.conversation_history_expanded = false;
                         self.dialogue_reply.clear();
                         self.dialogue_status = DialogueStatus::PREPARING;
                         self.draft = text_editor::Content::new();
@@ -1263,6 +1312,19 @@ impl Eva {
                         self.model_role = ModelRole::Work;
                         self.send(request);
                     }
+                }
+            }
+            Event::HistorySourcesToggle(turn, revision) => {
+                if self.dialogue.as_ref().is_some_and(|(current, origin)| {
+                    current == &turn
+                        && origin.revision == revision
+                        && self.context.as_ref() == Some(origin)
+                }) && self
+                    .conversation_history
+                    .as_ref()
+                    .is_some_and(|(_, entries)| !entries.is_empty())
+                {
+                    self.conversation_history_expanded = !self.conversation_history_expanded;
                 }
             }
             Event::HistoryScope(label) => {
@@ -1337,6 +1399,7 @@ impl Eva {
                     }
                 }
             }
+            Event::ReplyLatest => self.conversation_history_expanded = false,
             // The card shows a notice; the user confirms it was seen or closes it.
             Event::NoticeSeen(notice_id) => self.host.notice_displayed(&notice_id),
             Event::NoticeDismiss(notice_id) => self.host.dismiss_notice(&notice_id),
@@ -1354,6 +1417,8 @@ impl Eva {
             Event::CancelDialogue(expected) => {
                 if let Some((turn_id, _)) = self.dialogue.as_ref().filter(|(id, _)| id == &expected)
                 {
+                    self.conversation_history = None;
+                    self.conversation_history_expanded = false;
                     self.send(Request::DialogueCancel {
                         turn_id: turn_id.clone(),
                     });
@@ -1399,18 +1464,18 @@ impl Eva {
                 }
                 if let Some(scope) = self.memory_scope() {
                     if !self.memory_key.trim().is_empty() && !self.memory_value.trim().is_empty() {
-                        let revision = self
+                        let existing = self
                             .memory_entries
                             .iter()
-                            .find(|entry| entry.key == self.memory_key && entry.scope == scope)
-                            .map(|e| e.revision);
+                            .map(|row| &row.entry)
+                            .find(|entry| entry.key == self.memory_key && entry.scope == scope);
                         self.propose(shared::MemoryChange::Put {
                             scope,
                             key: self.memory_key.clone(),
                             value: self.memory_value.clone(),
                             source_event_id: format!("frost-memory-{}", uuid::Uuid::new_v4()),
-                            expected_revision: revision,
-                            expires_at: None,
+                            expected_revision: existing.map(|entry| entry.revision),
+                            expires_at: existing.and_then(|entry| entry.expires_at),
                         });
                     }
                 }
@@ -1744,6 +1809,60 @@ impl Frost {
             eva.appearance(eva.host.gate.skin().to_string(), motion.to_string());
         }
     }
+
+    pub(crate) fn eva_review_failed_output(
+        &mut self,
+        pane: usize,
+        excerpt: String,
+    ) -> iced::Task<Message> {
+        let pane = format!("pane-{pane}");
+        let result = self.eva.as_mut().ok_or("Enable Eva in Settings first.").and_then(|eva| {
+            if !eva.host.gate.admits_work_card() {
+                return Err("Eva must be available in this pane to review a failure.");
+            }
+            let Some(context) = eva.context.clone().filter(|context| context.pane_id == pane) else {
+                return Err("The source pane changed. Review the failed block again in its terminal.");
+            };
+            if eva.dialogue_status.pending() {
+                return Err("Finish the current Eva reply before reviewing a failure.");
+            }
+            if eva.selection_preview.is_some()
+                || eva.selection_review.is_some()
+                || eva.selection_approved.is_some()
+                || eva.conversation_selection_until.is_some()
+            {
+                return Err("Finish or discard the current shared context before reviewing a failure.");
+            }
+            if jterm_core::redact::redact_secrets(&excerpt) != excerpt {
+                return Err("Choose a separate excerpt without credentials.");
+            }
+            let excerpt = crate::review_text::visible_multiline_bounded(&excerpt, CONTEXT_EXCERPT_BYTES);
+            eva.attention_first = false;
+            eva.set_selection_preview(
+                context,
+                excerpt,
+                format!("{FAILED_OUTPUT_SOURCE}-{}", uuid::Uuid::new_v4()),
+                true,
+            );
+            Ok(eva.details_open)
+        });
+        match result {
+            Ok(open) => {
+                if !open {
+                    self.eva_event(Event::ToggleDetails);
+                }
+                iced::widget::operation::snap_to(
+                    iced::widget::Id::new(CARD_SCROLL_ID),
+                    iced::widget::operation::RelativeOffset { x: 0.0, y: 0.0 },
+                )
+            }
+            Err(reason) => {
+                self.push_toast(reason, crate::ToastKind::Warning);
+                iced::Task::none()
+            }
+        }
+    }
+
     pub(crate) fn eva_event(&mut self, event: Event) {
         if matches!(event, Event::KeepOpen(_)) && self.eva_closing() {
             self.native_enter_ownership.lock().claim_held();
@@ -1777,7 +1896,7 @@ impl Frost {
                         .clone()
                         .filter(|c| c.revision == rev && c.pane_id == format!("pane-{pane}"))
                     {
-                        if text.len() > 4096 {
+                        if text.len() > CONTEXT_EXCERPT_BYTES {
                             eva.dialogue_status = DialogueStatus::new(
                                 DialogueState::NeedsYou,
                                 "Select a smaller excerpt of up to 4096 bytes.",
@@ -1785,21 +1904,7 @@ impl Frost {
                             return;
                         }
                         if !text.is_empty() {
-                            if eva.conversation_selection_until.is_some() {
-                                eva.conversation_control(
-                                    context.clone(),
-                                    shared::ConversationAction::RevokeSelection,
-                                );
-                            }
-                            eva.selection_review = None;
-                            eva.selection_once = one_use;
-                            eva.selection_approved = None;
-                            eva.selection_captured_at = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                                as u64;
-                            eva.selection_preview = Some((
+                            eva.set_selection_preview(
                                 context,
                                 text,
                                 format!(
@@ -1810,7 +1915,8 @@ impl Frost {
                                     range.active.0,
                                     range.active.1
                                 ),
-                            ));
+                                one_use,
+                            );
                         }
                     }
                 } else if one_use {
@@ -2333,6 +2439,24 @@ impl Frost {
             controls = controls.push(text(error.to_string()).size(11));
         }
         card = card.push(controls.push(self.eva_controls()));
+        let conversation_supported = eva.host.gate.conversation_supported();
+        let reuse_selection = eva
+            .conversation_selection_until
+            .is_some_and(|expires| expires > Instant::now());
+        let mut selection_controls = Self::eva_selection_controls(eva, conversation_supported, reuse_selection);
+        let failure_review = eva
+            .selection_preview
+            .as_ref()
+            .is_some_and(|(_, _, source)| is_failed_output(source))
+            || eva
+                .selection_approved
+                .as_ref()
+                .is_some_and(|source| is_failed_output(&source.source_event_id));
+        if failure_review {
+            if let Some(section) = selection_controls.take() {
+                card = card.push(section);
+            }
+        }
         let mut attention = (self.config.experimental_task_sidebar && eva.context.is_some())
             .then(|| self.eva_attention_section(eva, context_revision));
         if eva.attention_first {
@@ -2433,10 +2557,6 @@ impl Frost {
                 Metric::Cancel,
                 u64::from(eva.dialogue_status.state == DialogueState::Cancelled),
             ));
-        let conversation_supported = eva.host.gate.conversation_supported();
-        let reuse_selection = eva
-            .conversation_selection_until
-            .is_some_and(|expires| expires > Instant::now());
         if let Some(context) = &eva.context {
             if let Some(project) = &context.project_id {
                 card = card.push(text(format!("Project · {project}")).size(11));
@@ -2462,15 +2582,6 @@ impl Frost {
                     .spacing(4)
                     .wrap(),
                 );
-                if eva.conversation_history_count > 0 {
-                    card = card.push(
-                        text(format!(
-                            "Included {} earlier exchanges in the last message.",
-                            eva.conversation_history_count
-                        ))
-                        .size(11),
-                    );
-                }
                 if reuse_selection {
                     card = card
                         .push(text("Selected text is included in follow-up messages.").size(11))
@@ -2612,63 +2723,8 @@ impl Frost {
                 can_select.then_some(Message::Eva(Event::SelectionCapture(context_revision, false))),
             ),
         );
-        if let Some((origin, selected, source)) = &eva.selection_preview {
-            card = card
-                .push(
-                    text(format!(
-                        "Local snapshot · {} · range/source {} · {} bytes",
-                        origin.pane_id,
-                        source,
-                        selected.len()
-                    ))
-                    .size(11),
-                )
-                .push(scrollable(text(selected.clone()).size(12)).height(90))
-                .push(
-                    companion_button(text("Request review of this exact snapshot"))
-                        .on_press(Message::Eva(Event::SelectionReview(origin.revision))),
-                );
-        }
-        if let Some(evidence) = &eva.selection_review {
-            card = card.push(companion_button(text("Share once")).on_press(Message::Eva(
-                Event::SelectionApprove(
-                    evidence.consent_id.clone(),
-                    evidence.context.revision,
-                    false,
-                ),
-            )));
-            if conversation_supported && !eva.conversation_paused && !eva.selection_once {
-                card = card.push(
-                    companion_button(text("Use in this conversation for 30 minutes")).on_press(
-                        Message::Eva(Event::SelectionApprove(
-                            evidence.consent_id.clone(),
-                            evidence.context.revision,
-                            true,
-                        )),
-                    ),
-                );
-            }
-        }
-        if eva.selection_approved.is_some() && !reuse_selection {
-            card = card.push(text("Selected text will be shared with the next message.").size(11));
-        }
-        if let Some(source) = eva
-            .selection_approved
-            .as_ref()
-            .or(eva.conversation_source.as_ref().filter(|_| reuse_selection))
-        {
-            card = card
-                .push(text(format!("Selected text · {} bytes", source.text.len())).size(11))
-                .push(scrollable(text(source.text.as_str()).size(12)).height(64));
-        }
-        if eva.selection_preview.is_some()
-            || eva.selection_review.is_some()
-            || eva.selection_approved.is_some()
-        {
-            card = card.push(
-                companion_button(text("Discard selected context"))
-                    .on_press(Message::Eva(Event::SelectionCancel)),
-            );
+        if let Some(section) = selection_controls {
+            card = card.push(section);
         }
         // Proactive notice (negotiated only). Its offer is a label; nothing here runs it.
         if let Some(notice) = notice {
@@ -2777,6 +2833,46 @@ impl Frost {
                     .height(170.0),
             );
         }
+        if let Some((count, entries)) = eva
+            .conversation_history
+            .as_ref()
+            .filter(|(count, _)| *count > 0)
+        {
+            if entries.is_empty() {
+                card = card.push(text(format!("Earlier exchanges used: {count}")).size(11));
+            } else {
+                let label = if eva.conversation_history_expanded {
+                    "Hide earlier exchanges used"
+                } else {
+                    "Show earlier exchanges used"
+                };
+                card = card.push(
+                    companion_button(text(format!("{label} ({count})"))).on_press(Message::Eva(
+                        Event::HistorySourcesToggle(turn.clone(), context_revision),
+                    )),
+                );
+                if eva.conversation_history_expanded {
+                    let mut sources = column![].spacing(4);
+                    for (index, entry) in entries.iter().enumerate() {
+                        sources = sources
+                            .push(text(format!("Exchange {}", index + 1)).size(12))
+                            .push(text("You").size(11))
+                            .push(
+                                text(entry.user.as_str())
+                                    .size(11)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            )
+                            .push(text("Eva").size(11))
+                            .push(
+                                text(entry.assistant.as_str())
+                                    .size(11)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                    }
+                    card = card.push(scrollable(sources).height(140.0));
+                }
+            }
+        }
         if reply_in_scope {
             card = card.push(
                 companion_button(text("Acknowledge displayed reply"))
@@ -2794,6 +2890,94 @@ impl Frost {
             |v| Message::Eva(Event::InputFocus(v)),
         )
     }
+    fn eva_selection_controls(
+        eva: &Eva,
+        conversation_supported: bool,
+        reuse_selection: bool,
+    ) -> Option<Element<'_, Message>> {
+        if eva.selection_preview.is_none()
+            && eva.selection_review.is_none()
+            && eva.selection_approved.is_none()
+            && !(reuse_selection && eva.conversation_source.is_some())
+        {
+            return None;
+        }
+        let mut section = column![].spacing(6);
+        if let Some((origin, selected, source)) = &eva.selection_preview {
+            section = section
+                .push(
+                    text(if is_failed_output(source) {
+                        format!("Failed command excerpt · {} bytes", selected.len())
+                    } else {
+                        format!(
+                            "Local snapshot · {} · range/source {} · {} bytes",
+                            origin.pane_id, source, selected.len(),
+                        )
+                    })
+                    .size(11),
+                )
+                .push(scrollable(text(selected.clone()).size(12)).height(90));
+            if eva.selection_review.is_none() || !is_failed_output(source) {
+                section = section.push(
+                    companion_button(text("Request review of this exact snapshot"))
+                        .on_press(Message::Eva(Event::SelectionReview(origin.revision, source.clone()))),
+                );
+            }
+        }
+        if let Some(evidence) = &eva.selection_review {
+            section = section.push(companion_button(text("Share once")).on_press(Message::Eva(
+                Event::SelectionApprove(
+                    evidence.consent_id.clone(),
+                    evidence.context.revision,
+                    false,
+                ),
+            )));
+            if conversation_supported && !eva.conversation_paused && !eva.selection_once {
+                section = section.push(
+                    companion_button(text("Use in this conversation for 30 minutes")).on_press(
+                        Message::Eva(Event::SelectionApprove(
+                            evidence.consent_id.clone(),
+                            evidence.context.revision,
+                            true,
+                        )),
+                    ),
+                );
+            }
+        }
+        if let Some(source) = eva.selection_approved.as_ref().filter(|_| !reuse_selection) {
+            let label = if is_failed_output(&source.source_event_id) {
+                "Failed command excerpt will be shared with the next message."
+            } else {
+                "Selected text will be shared with the next message."
+            };
+            section = section.push(text(label).size(11));
+        }
+        if let Some(source) = eva
+            .selection_approved
+            .as_ref()
+            .or(eva.conversation_source.as_ref().filter(|_| reuse_selection))
+        {
+            let label = if is_failed_output(&source.source_event_id) {
+                "Failed command excerpt"
+            } else {
+                "Selected text"
+            };
+            section = section
+                .push(text(format!("{label} · {} bytes", source.text.len())).size(11))
+                .push(scrollable(text(source.text.as_str()).size(12)).height(64));
+        }
+        if eva.selection_preview.is_some()
+            || eva.selection_review.is_some()
+            || eva.selection_approved.is_some()
+        {
+            section = section.push(
+                companion_button(text("Discard selected context"))
+                    .on_press(Message::Eva(Event::SelectionCancel)),
+            );
+        }
+        Some(section.into())
+    }
+
     fn eva_attention_section(&self, eva: &Eva, context_revision: u64) -> Element<'_, Message> {
         let mut section = column![].spacing(6);
         let (attention, preview) = self.eva_task_attention(eva);
@@ -3162,7 +3346,8 @@ impl Frost {
                         .on_press(Message::Eva(Event::MemorySave(context_revision))),
                 )
                 .push(text(eva.memory_status.clone()).size(12));
-            for entry in eva.memory_entries.iter().take(64) {
+            for memory in eva.memory_entries.iter().take(64) {
+                let entry = &memory.entry;
                 controls = controls.push(
                     row![
                         text(format!(
@@ -3178,6 +3363,9 @@ impl Frost {
                     .spacing(4)
                     .width(Length::Fill),
                 );
+                for line in work_card::memory_detail_lines(memory) {
+                    controls = controls.push(text(line).size(11).width(Length::Fill));
+                }
             }
             if eva.memory_next.is_some() {
                 controls = controls.push(

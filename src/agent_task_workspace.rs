@@ -417,11 +417,19 @@ impl crate::Frost {
 
     /// The Eva operation of a handoff draft the user closed, once.
     pub(crate) fn take_abandoned_eva_handoff(&mut self) -> Option<String> {
+        #[cfg(feature = "eva-handoff-recovery")]
+        if self.task_panel.pending_eva_save.is_some() {
+            return None;
+        }
         let open = self.task_panel.composer_open;
         self.task_panel.composer.as_mut()?.take_abandoned_eva(open)
     }
 
     pub(crate) fn task_composer_create(&mut self, reference: Arc<()>) {
+        #[cfg(feature = "eva-handoff-recovery")]
+        if self.task_panel.pending_eva_save.is_some() {
+            return;
+        }
         if !self.task_composer_visible() || self.task_panel.pending_creation.is_some() {
             return;
         }
@@ -440,6 +448,11 @@ impl crate::Frost {
                 return;
             }
         };
+        #[cfg(feature = "eva-handoff-recovery")]
+        if composer.eva_operation.is_some() && !task.provider.supports_native_driver() {
+            composer.notice = Some("Choose Codex, Claude or Kimi to save this Eva task for recovery.".into());
+            return;
+        }
         match crate::agent_task_ui::begin_authored_creation(task) {
             Ok(pending) => {
                 composer.busy = true;

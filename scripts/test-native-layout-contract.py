@@ -29,7 +29,7 @@ if args.output:
     report.write_text(json.dumps({
         'source_sha256': after,
         'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
-        'assertion_policy': 'Actual TermWidget owner/clip/event and native allocator assertions; debug all-features target',
+        'assertion_policy': 'Actual TermWidget owner/clip/event and native allocator assertions; debug target with published build features',
         'native_pixel_font_zoom': 'separate gate; not certified by this component runner',
     }, indent=2) + '\n')
 print('actual native body and viewport contracts passed')
