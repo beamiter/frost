@@ -4,6 +4,7 @@ use std::io;
 
 impl TerminalState {
     pub(super) fn mark_completed_history_changed(&mut self) {
+        super::native_retraction::bump(self);
         self.completed_history_revision = self.completed_history_revision.saturating_add(1);
     }
 

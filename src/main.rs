@@ -5934,8 +5934,9 @@ fn native_grapheme_layout(
         None => Ok(None),
         Some(value) if value == "stable-width-v1" => Ok(Some(NativeGraphemeLayout::StableWidth)),
         Some(value) if value == "in-row-growth-v1" => Ok(Some(NativeGraphemeLayout::InRowGrowth)),
+        Some(value) if value == "in-row-retraction-v1" => Ok(Some(NativeGraphemeLayout::InRowRetraction)),
         Some(_) => anyhow::bail!(
-            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, or an unset value"
+            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, in-row-retraction-v1, or an unset value"
         ),
     }
 }

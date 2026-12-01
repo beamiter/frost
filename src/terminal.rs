@@ -1,3 +1,5 @@
+#[path = "terminal/native_retraction.rs"]
+mod native_retraction;
 use jterm_core::screen_replay::{CapturedExecutionSource, RunningExecutionSource};
 use jterm_engine::archived_text::{ArchiveAnnotationBuilder, ArchiveAnnotations, ArchiveStyle};
 use jterm_engine::command_blocks::{ShellMarkerClock, ShellMarkerPosition};
@@ -2233,6 +2235,7 @@ fn certified_emoji_joiners(cluster: &str) -> usize {
 struct SelectedClipboardControls {
     joiners: usize,
     presentation_selectors: usize,
+    text_selectors: usize,
 }
 
 #[cfg(feature = "native-grapheme-stable")]
@@ -2255,6 +2258,22 @@ fn certified_emoji_presentation(cluster: &str) -> bool {
         && !crate::block_mode::clipboard_multiline_is_unsafe(base.encode_utf8(&mut encoded))
 }
 
+#[cfg(feature = "native-grapheme-stable")]
+fn certified_text_presentation(cluster: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let mut scalars = cluster.chars();
+    let (Some(base), Some('\u{fe0e}'), None) = (scalars.next(), scalars.next(), scalars.next())
+    else {
+        return false;
+    };
+    let mut bytes = [0; 4];
+    base.width() == Some(2)
+        && cluster.width() == 1
+        && cluster.graphemes(true).count() == 1
+        && !crate::block_mode::clipboard_multiline_is_unsafe(base.encode_utf8(&mut bytes))
+}
+
 fn record_selected_cluster(
     cluster: &str,
     ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
@@ -2262,10 +2281,15 @@ fn record_selected_cluster(
     #[cfg(feature = "native-grapheme-stable")]
     if let Some(ledger) = ledger {
         let mut controls = ledger.get();
-        controls.joiners = controls.joiners.saturating_add(certified_emoji_joiners(cluster));
+        controls.joiners = controls
+            .joiners
+            .saturating_add(certified_emoji_joiners(cluster));
         controls.presentation_selectors = controls
             .presentation_selectors
             .saturating_add(usize::from(certified_emoji_presentation(cluster)));
+        controls.text_selectors = controls
+            .text_selectors
+            .saturating_add(usize::from(certified_text_presentation(cluster)));
         ledger.set(controls);
     }
     #[cfg(not(feature = "native-grapheme-stable"))]
@@ -3110,10 +3134,23 @@ struct CompletedCommandMetadata {
 pub(crate) enum NativeGraphemeLayout {
     StableWidth,
     InRowGrowth,
+    InRowRetraction,
+}
+
+#[cfg_attr(not(feature = "native-grapheme-stable"), allow(dead_code))]
+enum NativeRichInput {
+    Legacy(jterm_engine::native_graphemes::NativeGraphemeInput),
+    Retraction(
+        Box<
+            jterm_engine::frost_retraction::RetractionInput<native_retraction::OwnershipCheckpoint>,
+        >,
+    ),
 }
 
 struct NativeRichState {
-    input: jterm_engine::native_graphemes::NativeGraphemeInput,
+    input: NativeRichInput,
+    pending_refusal: Option<jterm_engine::frost_retraction::PlacementRefusal>,
+    pending_error: Option<jterm_engine::native_graphemes::AdmissionError>,
     scope: std::num::NonZeroU64,
     report: jterm_engine::native_graphemes::FeedReport,
     layout: NativeGraphemeLayout,
@@ -3121,6 +3158,8 @@ struct NativeRichState {
 pub struct TerminalState {
     native_rich: Option<Box<NativeRichState>>,
     native_rich_enabled: bool,
+    native_owner_incarnation: Option<std::num::NonZeroU64>,
+    native_owner_epoch: Option<u64>,
     /// Current admitted native input owner, independent of terminal resets.
     host_input_focused: bool,
     #[cfg(test)]
@@ -3413,6 +3452,8 @@ impl TerminalState {
         TerminalState {
             native_rich: None,
             native_rich_enabled: false,
+            native_owner_incarnation: None,
+            native_owner_epoch: None,
             host_input_focused: false,
             #[cfg(test)]
             replay_legacy_alternate: false,
@@ -4016,54 +4057,7 @@ impl TerminalState {
     }
 
     fn mark_command_echo_extent(&mut self, write_col: usize, write_col_end: usize) {
-        // A primary-screen lifecycle deliberately survives an alternate-screen
-        // detour, but the detour's cells and cursor coordinates never belong to
-        // that lifecycle's command/output rows.
-        if self.vt.screen.use_alt_buffer {
-            return;
-        }
-        let absolute_row = self.scrollback.len() + self.vt.screen.cursor_row;
-        let raw_row_id = self.vt.screen.grid.raw_row_id(self.vt.screen.cursor_row);
-        match self.current_zone_state {
-            ZoneState::CommandStarted(_, _) => {
-                self.current_command_extent_row = Some(
-                    self.current_command_extent_row
-                        .unwrap_or(absolute_row)
-                        .max(absolute_row),
-                );
-            }
-            ZoneState::OutputStarted(_, _, output_start) => {
-                match self.current_output_extent_row.cmp(&Some(absolute_row)) {
-                    std::cmp::Ordering::Less => {
-                        self.current_output_extent_row = Some(absolute_row);
-                        self.current_output_extent_col = Some(write_col_end);
-                        self.current_output_extent_row_id = raw_row_id;
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if self.current_output_extent_row_id != raw_row_id {
-                            self.current_output_extent_row_id = None;
-                        }
-                        self.current_output_extent_col = Some(
-                            self.current_output_extent_col
-                                .unwrap_or(write_col_end)
-                                .max(write_col_end),
-                        );
-                    }
-                    std::cmp::Ordering::Greater => {}
-                }
-                // Output may move left on its first physical row before
-                // painting (CR, BS, CUP, progress redraws). The cursor column
-                // at C is therefore only the initial lower bound.
-                if absolute_row == output_start {
-                    self.current_output_start_col = Some(
-                        self.current_output_start_col
-                            .unwrap_or(write_col)
-                            .min(write_col),
-                    );
-                }
-            }
-            ZoneState::Idle | ZoneState::PromptStarted(_) => {}
-        }
+        native_retraction::echo(self, write_col, write_col_end);
     }
 
     /// Record a direct printable-cell write while the shell is resting after
@@ -4071,52 +4065,7 @@ impl TerminalState {
     /// update an existing candidate but cannot start one, and alt-screen bytes
     /// are deliberately excluded.
     fn note_idle_background_cells(&mut self, col: usize, col_end: usize, has_visible_text: bool) {
-        if self.vt.screen.use_alt_buffer
-            || self.idle_prompt_input_dirty
-            || !matches!(self.current_zone_state, ZoneState::CommandStarted(_, _))
-        {
-            return;
-        }
-        let row = self
-            .scrollback
-            .len()
-            .saturating_add(self.vt.screen.cursor_row);
-        let row_id = self.vt.screen.grid.raw_row_id(self.vt.screen.cursor_row);
-        let Some(pending) = self.idle_background_output.as_mut() else {
-            return;
-        };
-        if !pending.anchor_started {
-            if has_visible_text {
-                pending.start_row = row;
-                pending.start_row_id = row_id;
-                pending.start_col = col;
-                pending.last_row = row;
-                pending.last_row_id = row_id;
-                pending.last_col_end = col_end;
-                pending.anchor_started = true;
-            }
-            return;
-        }
-        if row < pending.start_row {
-            pending.start_row = row;
-            pending.start_row_id = row_id;
-            pending.start_col = col;
-        } else if row == pending.start_row {
-            if pending.start_row_id != row_id {
-                pending.start_row_id = None;
-            }
-            pending.start_col = pending.start_col.min(col);
-        }
-        if row > pending.last_row {
-            pending.last_row = row;
-            pending.last_row_id = row_id;
-            pending.last_col_end = col_end;
-        } else if row == pending.last_row {
-            if pending.last_row_id != row_id {
-                pending.last_row_id = None;
-            }
-            pending.last_col_end = pending.last_col_end.max(col_end);
-        }
+        native_retraction::idle(self, col, col_end, has_visible_text);
     }
 
     fn idle_background_capture_active(&self) -> bool {
@@ -4901,6 +4850,7 @@ impl TerminalState {
     }
 
     fn invalidate_provenance_projection(&mut self) {
+        native_retraction::bump(self);
         self.projection_plan_cache = None;
         self.projected_viewport_cache = None;
         self.visible_cells_cache = None;
@@ -4940,18 +4890,7 @@ impl TerminalState {
     }
 
     fn unregister_finished_output_provenance(&mut self, zone_id: u64) {
-        let Some(provenance) = self.finished_output_provenance.remove(&zone_id) else {
-            return;
-        };
-        for row_id in provenance.row_ids {
-            if let Some(owners) = self.finished_output_owners.get_mut(&row_id) {
-                owners.retain(|owner| owner.zone_id != zone_id);
-                if owners.is_empty() {
-                    self.finished_output_owners.remove(&row_id);
-                }
-            }
-        }
-        self.invalidate_provenance_projection();
+        if native_retraction::unregister_zone(self, zone_id) { self.invalidate_provenance_projection(); }
     }
 
     fn invalidate_finished_output_span(&mut self, row_id: RawRowId, start: usize, end: usize) {
@@ -5389,6 +5328,7 @@ impl TerminalState {
     /// what makes retention meaningful. The in-progress zone clamps to row
     /// zero so a still-running command keeps producing a usable zone.
     fn bump_history_revision(&mut self) {
+        native_retraction::bump(self);
         self.history_revision = self.history_revision.wrapping_add(1).max(1);
         self.visible_cells_cache = None;
         self.projected_viewport_cache = None;
@@ -5407,6 +5347,7 @@ impl TerminalState {
     /// that prefix once the viewport is back at the bottom, so the app's request
     /// still lands without interrupting the read.
     fn erase_saved_lines(&mut self) {
+        native_retraction::bump(self);
         if self.vt.screen.use_alt_buffer && self.inline_cli_owner_active() {
             return;
         }
@@ -5821,6 +5762,7 @@ impl TerminalState {
     /// Everything removed is stashed in [`Self::cleared_blocks`] so
     /// [`Self::undo_clear_completed_blocks`] can rebuild it.
     pub fn clear_completed_blocks(&mut self) -> usize {
+        native_retraction::bump(self);
         let cleared = self.command_zones.len();
         if cleared == 0 {
             return 0;
@@ -5934,6 +5876,7 @@ impl TerminalState {
     /// alt-screen app owns the viewport the stash is kept instead, so undo
     /// still works after it exits (anvil's rule).
     pub fn undo_clear_completed_blocks(&mut self) -> usize {
+        native_retraction::bump(self);
         if self.vt.screen.use_alt_buffer {
             return 0;
         }
@@ -7125,6 +7068,7 @@ impl TerminalState {
 
     #[inline]
     fn mark_row_dirty(&mut self, row: usize) {
+        native_retraction::bump(self);
         if row < self.row_versions.len() {
             self.row_versions[row] = self.grid_version;
         }
@@ -7132,6 +7076,7 @@ impl TerminalState {
 
     #[inline]
     fn mark_rows_dirty(&mut self, start: usize, end: usize) {
+        native_retraction::bump(self);
         #[cfg(test)]
         region_ops_oracles::observe_dirty(self, start, end);
         for row in start..=end.min(self.row_versions.len().saturating_sub(1)) {
@@ -7321,8 +7266,17 @@ impl TerminalState {
         let Some(scope) = jterm_engine::native_graphemes::NativeGraphemeInput::fresh_scope() else {
             return false;
         };
+        if layout == NativeGraphemeLayout::InRowRetraction && !native_retraction::begin(self) {
+            return false;
+        }
         self.native_rich = Some(Box::new(NativeRichState {
-            input: Default::default(),
+            input: if layout == NativeGraphemeLayout::InRowRetraction {
+                NativeRichInput::Retraction(Default::default())
+            } else {
+                NativeRichInput::Legacy(Default::default())
+            },
+            pending_refusal: None,
+            pending_error: None,
             scope,
             report: Default::default(),
             layout,
@@ -7360,19 +7314,50 @@ impl TerminalState {
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
         if let Some(mut state) = self.native_rich.take() {
             let report = match state.layout {
-                NativeGraphemeLayout::StableWidth => NativeTerminal::feed_frost_graphemes(
-                    self,
-                    input,
-                    stream_start,
-                    &mut state.input,
-                    &mut state.scope,
-                ),
+                NativeGraphemeLayout::InRowRetraction => {
+                    let NativeRichInput::Retraction(retraction) = &mut state.input else {
+                        unreachable!("private profile/input invariant")
+                    };
+                    let report = jterm_engine::frost_retraction::feed(
+                        &mut native_retraction::Adapter(self),
+                        input,
+                        stream_start,
+                        retraction,
+                        &mut state.scope,
+                    );
+                    if state.pending_refusal.is_none() {
+                        state.pending_refusal = report.first_refusal;
+                    }
+                    if state.pending_error.is_none() {
+                        state.pending_error = report.first_error;
+                    }
+                    jterm_engine::native_graphemes::FeedReport {
+                        unsupported: report.unsupported,
+                        needs_placement: report.refused,
+                        scope_exhausted: report.scope_exhausted,
+                    }
+                }
+                NativeGraphemeLayout::StableWidth => {
+                    let NativeRichInput::Legacy(legacy) = &mut state.input else {
+                        unreachable!("private profile/input invariant")
+                    };
+                    NativeTerminal::feed_frost_graphemes(
+                        self,
+                        input,
+                        stream_start,
+                        legacy,
+                        &mut state.scope,
+                    )
+                }
                 NativeGraphemeLayout::InRowGrowth => {
+                    let NativeRichInput::Legacy(legacy) = &mut state.input else {
+                        unreachable!("private profile/input invariant")
+                    };
                     NativeTerminal::feed_frost_graphemes_in_row_growth(
                         self,
                         input,
                         stream_start,
-                        &mut state.input,
+                        legacy,
                         &mut state.scope,
                     )
                 }
@@ -7417,6 +7402,7 @@ impl TerminalState {
 
     /// RIS (ESC c): reset the terminal to its initial state.
     fn full_reset(&mut self) {
+        native_retraction::reset(self);
         use jterm_engine::synchronized_output::{SyncProfile, SynchronizedOutput};
 
         self.retire_native_wheel();
@@ -11534,10 +11520,13 @@ impl TerminalState {
             let requested = SelectedClipboardControls {
                 joiners: text.chars().filter(|c| *c == '\u{200d}').count(),
                 presentation_selectors: text.chars().filter(|c| *c == '\u{fe0f}').count(),
+                text_selectors: text.chars().filter(|c| *c == '\u{fe0e}').count(),
             };
             if requested == SelectedClipboardControls::default()
                 || requested.presentation_selectors > 0
                     && state.layout != NativeGraphemeLayout::InRowGrowth
+                || requested.text_selectors > 0
+                    && state.layout != NativeGraphemeLayout::InRowRetraction
             {
                 return true;
             }
@@ -11548,7 +11537,7 @@ impl TerminalState {
             if displayed != text || requested != ledger.get() {
                 return true;
             }
-            displayed.retain(|c| !matches!(c, '\u{200d}' | '\u{fe0f}'));
+            displayed.retain(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{fe0e}'));
             return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
         }
         true
@@ -11888,6 +11877,7 @@ impl TerminalState {
     }
 
     pub fn on_resize(&mut self, cols: usize, rows: usize) {
+        native_retraction::bump(self);
         if cols == 0 || rows == 0 {
             return;
         }
