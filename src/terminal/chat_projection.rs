@@ -1115,6 +1115,7 @@ mod tests {
             view_col_end: 10,
             raw_row,
             raw_col_start: 10,
+            raw_absolute_row: 0,
         };
         for col in [0, usize::MAX] {
             assert_eq!(span.view_to_raw(ViewportCell { row: 0, col }), None);

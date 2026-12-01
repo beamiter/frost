@@ -2088,13 +2088,30 @@ struct LineOriginSpan {
     raw_absolute_row: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OriginSpan {
     view_row: usize,
     view_col_start: usize,
     view_col_end: usize,
     raw_row: RawRowId,
     raw_col_start: usize,
+    // Dense source position at publication. The stable ID below must still
+    // match before this private lookup hint may read an annotation.
+    raw_absolute_row: usize,
+}
+
+// Keep the established scalar replay/debug representation unchanged. The
+// lookup hint is not a new external identity or coordinate contract.
+impl std::fmt::Debug for OriginSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginSpan")
+            .field("view_row", &self.view_row)
+            .field("view_col_start", &self.view_col_start)
+            .field("view_col_end", &self.view_col_end)
+            .field("raw_row", &self.raw_row)
+            .field("raw_col_start", &self.raw_col_start)
+            .finish()
+    }
 }
 
 impl OriginSpan {
@@ -7514,18 +7531,22 @@ impl TerminalState {
         self.scrollback.len().saturating_sub(self.scroll_offset)
     }
 
-    /// Stable identity of one currently retained absolute buffer row.
-    fn freeze_native_clusters(&self, provenance: &ProjectedProvenance, plan: Option<&ProjectionPlan>) -> std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>> {
+    /// Freeze text using every visible span's exact source, including rows
+    /// merged away by lazy reflow. No whole-history index/search is needed.
+    fn freeze_native_clusters(&self, provenance: &ProjectedProvenance, cells: RowView<'_>) -> std::sync::Arc<BTreeMap<(usize, usize), std::sync::Arc<str>>> {
         let mut texts = BTreeMap::new();
         if self.native_rich_enabled {
             for span in &provenance.origin_spans {
-                let absolute = provenance.row_sources.iter().flatten().find(|row| row.raw_row == span.raw_row).map(|row| row.raw_absolute_row)
-                    .or_else(|| plan.and_then(|plan| plan.raw_absolute_row(span.raw_row)));
-                let Some(absolute) = absolute else { continue; };
-                if self.raw_row_id_at_absolute(absolute) != Some(span.raw_row) { continue; }
-                for col in span.view_col_start..span.view_col_end {
-                    if let Some(cluster) = native_copy_cluster(&self.scrollback, &self.vt.screen.grid, absolute, span.raw_col_start + col - span.view_col_start) {
-                        texts.insert((span.view_row, col), std::sync::Arc::from(cluster));
+                let Some(view_row) = cells.get(span.view_row) else { continue; };
+                if !span.raw_row.is_tracked() || span.view_col_start >= span.view_col_end || span.view_col_end > view_row.len() { continue; }
+                let Some((source_id, source_columns)) = self.retained_raw_row(span.raw_absolute_row) else { continue; };
+                if source_id != span.raw_row { continue; }
+                let width = span.view_col_end - span.view_col_start;
+                let Some(source_end) = span.raw_col_start.checked_add(width) else { continue; };
+                if source_end > source_columns { continue; }
+                for offset in 0..width {
+                    if let Some(cluster) = native_copy_cluster(&self.scrollback, &self.vt.screen.grid, span.raw_absolute_row, span.raw_col_start + offset) {
+                        texts.insert((span.view_row, span.view_col_start + offset), std::sync::Arc::from(cluster));
                     }
                 }
             }
@@ -7533,6 +7554,7 @@ impl TerminalState {
         std::sync::Arc::new(texts)
     }
 
+    /// Stable identity of one currently retained absolute buffer row.
     pub fn raw_row_id_at_absolute(&self, absolute_row: usize) -> Option<RawRowId> {
         if absolute_row < self.scrollback.len() {
             self.scrollback
@@ -8871,6 +8893,7 @@ impl TerminalState {
                     view_col_end: cols,
                     raw_row: source.raw_row,
                     raw_col_start: 0,
+                    raw_absolute_row: source.raw_absolute_row,
                 });
             }
         }
@@ -8922,6 +8945,7 @@ impl TerminalState {
                 view_col_end: span.view_col_end,
                 raw_row: span.raw_row,
                 raw_col_start: span.raw_col_start,
+                raw_absolute_row: span.raw_absolute_row,
             }));
         }
         if history.last().is_some_and(|line| line.wrapped) {
@@ -8969,6 +8993,7 @@ impl TerminalState {
                     view_col_end: cols,
                     raw_row: row_source.raw_row,
                     raw_col_start: 0,
+                    raw_absolute_row: row_source.raw_absolute_row,
                 });
             }
         }
@@ -9103,7 +9128,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
-            native_clusters: self.freeze_native_clusters(&provenance, None),
+            native_clusters: self.freeze_native_clusters(&provenance, cells.view()),
             unavailable: None,
             canvas_head: false,
             chat_rows: std::sync::Arc::new(Vec::new()),
@@ -9263,6 +9288,7 @@ impl TerminalState {
                             view_col_end: view_end,
                             raw_row: origin.row,
                             raw_col_start: origin.col_start,
+                            raw_absolute_row: slice.source.absolute_row,
                         });
                     }
                 }
@@ -9551,7 +9577,7 @@ impl TerminalState {
             self.next_projected_view_revision = view_revision.checked_add(1).unwrap_or(0);
         }
         let viewport = std::sync::Arc::new(ProjectedViewport {
-            native_clusters: self.freeze_native_clusters(&materialized.provenance, Some(plan.as_ref())),
+            native_clusters: self.freeze_native_clusters(&materialized.provenance, RowView::Materialized(&materialized.cells)),
             unavailable: None,
             canvas_head: false,
             cells: std::sync::Arc::new(
@@ -9692,7 +9718,7 @@ impl TerminalState {
             );
             canvas.row_wrapped = std::sync::Arc::new(wrapped);
             canvas.row_kinds = std::sync::Arc::new(vec![ProjectedRowKind::Raw; canvas.cells.len()]);
-            canvas.native_clusters = self.freeze_native_clusters(&provenance, None);
+            canvas.native_clusters = self.freeze_native_clusters(&provenance, canvas.row_view());
             canvas.provenance = std::sync::Arc::new(provenance);
             canvas.raw_span_index = std::sync::Arc::new(spans);
             canvas.raw_row_index = std::sync::Arc::new(rows);
@@ -9742,7 +9768,7 @@ impl TerminalState {
         canvas.row_kinds = std::sync::Arc::new(materialized.row_kinds);
         canvas.chat_rows = std::sync::Arc::new(materialized.chat_rows);
         canvas.document_row_map = std::sync::Arc::new(materialized.document_row_map);
-        canvas.native_clusters = self.freeze_native_clusters(&materialized.provenance, Some(plan.as_ref()));
+        canvas.native_clusters = self.freeze_native_clusters(&materialized.provenance, canvas.row_view());
         canvas.provenance = std::sync::Arc::new(materialized.provenance);
         canvas.raw_span_index = std::sync::Arc::new(raw_span_index);
         canvas.raw_row_index = std::sync::Arc::new(raw_row_index);
@@ -23016,3 +23042,7 @@ mod native_grapheme_stable_oracles;
 #[cfg(all(test, feature = "native-grapheme-stable"))]
 #[path = "terminal/native_selection_clipboard_oracles.rs"]
 mod native_selection_clipboard_oracles;
+
+#[cfg(test)]
+#[path = "terminal/native_provenance_merge_oracles.rs"]
+mod native_provenance_merge_oracles;
