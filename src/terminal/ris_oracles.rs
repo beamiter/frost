@@ -130,11 +130,11 @@ fn ris_matches_frozen_host_reset() {
         // The old reset cleared mode 2026 but left publication suspended.
         // Preserve every other parity observation, including scrollback.
         if seed & 2 != 0 {
-            assert_eq!(
-                captured["sync_output_active"],
-                serde_json::Value::Bool(true)
+            assert_eq!(captured["sync_output_active"], "true");
+            captured.insert(
+                "sync_output_active".into(),
+                serde_json::Value::from("false"),
             );
-            captured.insert("sync_output_active".into(), serde_json::Value::Bool(false));
         }
         assert_eq!(
             parser_oracle_tests::snapshot(&mut actual),
