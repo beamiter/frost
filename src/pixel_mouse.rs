@@ -1,5 +1,23 @@
 use jterm_engine::mouse::MousePosition;
 
+/// Mouse mode and physical layout captured by a rendered widget callback.
+/// Cell reporting also needs this fence when DPI changes keep the same grid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CallbackIdentity {
+    pub generation: Option<u64>,
+    pub size: Option<(usize, usize, u16, u16)>,
+}
+
+impl CallbackIdentity {
+    pub fn is_current(
+        self,
+        generation: Option<u64>,
+        size: Option<(usize, usize, u16, u16)>,
+    ) -> bool {
+        self.generation.is_some() && self.generation == generation && self.size == size
+    }
+}
+
 /// Physical displacement inside the displayed cell and its true rendered pitch.
 /// Preserve the pointer delta before normalizing by a fractional cell width.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +146,24 @@ mod tests {
     fn offset(x: f64, y: f64, cw: f64, ch: f64, scale: f64) -> CellOffset {
         CellOffset::from_logical(x, y, cw, ch, scale).unwrap()
     }
+    #[test]
+    fn callbacks_retire_after_mouse_mode_or_same_grid_dpi_changes() {
+        let identity = CallbackIdentity {
+            generation: Some(7),
+            size: Some((80, 24, 640, 384)),
+        };
+        assert!(identity.is_current(Some(7), Some((80, 24, 640, 384))));
+        assert!(!identity.is_current(Some(8), Some((80, 24, 640, 384))));
+        assert!(!identity.is_current(Some(7), Some((80, 24, 960, 576))));
+        assert!(!identity.is_current(Some(7), None));
+        assert!(!identity.is_current(None, identity.size));
+        assert!(!CallbackIdentity {
+            generation: None,
+            size: None
+        }
+        .is_current(None, None));
+    }
+
     #[test]
     fn projected_live_cells_use_actual_rendered_pitch() {
         let view = PixelViewport {

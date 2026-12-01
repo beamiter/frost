@@ -5029,6 +5029,7 @@ enum Message {
     ProjectedMousePane(
         usize,
         ProjectionCallbackIdentity,
+        pixel_mouse::CallbackIdentity,
         MouseInput,
         pixel_mouse::ReportCoordinates,
     ),
@@ -22537,11 +22538,25 @@ impl Frost {
                 }
                 return self.update_message(*action);
             }
-            Message::ProjectedMousePane(session_id, key, input, coordinates) => {
+            Message::ProjectedMousePane(session_id, key, mouse_identity, input, coordinates) => {
                 let Some(index) = self.session_index_by_id(session_id) else {
                     return Task::none();
                 };
                 let session = &self.sessions[index];
+                if !mouse_identity.is_current(
+                    session.terminal.native_wheel_generation(),
+                    session.measured_pty_size,
+                ) {
+                    if matches!(input, MouseInput::AppMotion { .. }) {
+                        return Task::none();
+                    }
+                    cancel_terminal_mouse_gestures_for_pane(
+                        &mut self.terminal_mouse_gestures,
+                        &mut self.click_tracker,
+                        session_id,
+                    );
+                    return Task::none();
+                }
                 if projection_callback_is_current(&session.terminal, &session.projection, &key) {
                     return self.update_message(Message::MousePane(session_id, input, coordinates));
                 }
@@ -30099,6 +30114,10 @@ impl Frost {
             self.chat_input_ready(session_id),
         );
         let mouse_projection_key = ProjectionCallbackIdentity::capture(&sess.projection);
+        let mouse_identity = pixel_mouse::CallbackIdentity {
+            generation: sess.terminal.native_wheel_generation(),
+            size: sess.measured_pty_size,
+        };
         let pixel_mouse = sess.terminal.pixel_mouse_mode();
         let pixel_viewport = sess.pixel_mouse_viewport();
         let input_pixel_scale = self
@@ -30222,6 +30241,7 @@ impl Frost {
             Message::ProjectedMousePane(
                 session_id,
                 mouse_projection_key.clone(),
+                mouse_identity,
                 input,
                 coordinates,
             )
