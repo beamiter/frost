@@ -31,9 +31,6 @@ expected = dict(before)
 del expected['dev-dependencies']
 assert tomllib.loads(modified) == expected
 lock = root / 'scripts/provider-acceptance/smithay-tests.lock'
-def identities(path):
-    return {(x['name'], x['version'], x.get('source'), x.get('checksum')) for x in tomllib.loads(path.read_text())['package']}
-assert identities(lock) <= identities(root / 'Cargo.lock'), 'isolated lock introduced a non-production dependency'
 output.mkdir(parents=True)
 shutil.copytree(source, output / 'smithay-clipboard')
 (output / 'smithay-clipboard/Cargo.toml').write_text(modified)

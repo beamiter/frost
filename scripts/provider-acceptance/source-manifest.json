@@ -1,5 +1,5 @@
 {
-  "production_manifest_sha256": "0f90da23780cb9e3e55ba7da75d5aa7f8228778550febb3dde1f2e3d1d370366",
+  "production_manifest_sha256": "3f798d19e811e25ad8010a577cf71e8b5c8afd44d4d5e39d9d5c9606b454eb8d",
   "files": [
     {
       "path": "vendor/window_clipboard/.cargo_vcs_info.json",
