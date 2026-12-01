@@ -98,6 +98,14 @@ impl TaskComposer {
         !self.busy && Arc::ptr_eq(&self.epoch, reference)
     }
 
+    pub(crate) fn creation_failed(&mut self, error: &str) {
+        if self.busy {
+            self.busy = false;
+            self.notice = Some(error.to_owned());
+            self.retire_reference();
+        }
+    }
+
     pub(crate) fn edit(&mut self, reference: &Arc<()>, edit: ComposerEdit) {
         if !self.accepts(reference) {
             return;
@@ -466,15 +474,8 @@ impl crate::Frost {
     }
 
     pub(crate) fn task_composer_failed(&mut self, error: &str) {
-        if let Some(composer) = self
-            .task_panel
-            .composer
-            .as_mut()
-            .filter(|composer| composer.busy)
-        {
-            composer.busy = false;
-            composer.notice = Some(error.to_owned());
-            composer.retire_reference();
+        if let Some(composer) = self.task_panel.composer.as_mut() {
+            composer.creation_failed(error);
         }
     }
 }

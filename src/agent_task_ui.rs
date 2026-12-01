@@ -763,6 +763,39 @@ pub(crate) struct TaskPanel {
 }
 
 impl TaskPanel {
+    /// Resolve only the verified runtime outcome for this pending save. A
+    /// success return is the sole authorization for the caller's Created receipt.
+    #[cfg(feature = "eva-handoff-recovery")]
+    pub(crate) fn resolve_eva_save(
+        &mut self,
+        outcome: jterm_core::agent_task::EvaDraftOutcome,
+    ) -> Option<Result<(TaskId, String), String>> {
+        if !self
+            .pending_eva_save
+            .as_ref()
+            .is_some_and(|(id, _)| *id == outcome.task_id)
+        {
+            return None;
+        }
+        let (id, operation) = self.pending_eva_save.take().expect("matched Eva draft");
+        Some(match outcome.result {
+            Ok(()) => {
+                self.composer = None;
+                self.composer_open = false;
+                self.set_show_hidden(false);
+                self.clear_dashboard_filters();
+                self.select(Some(id));
+                Ok((id, operation))
+            }
+            Err(error) => {
+                if let Some(composer) = self.composer.as_mut() {
+                    composer.creation_failed(&error);
+                }
+                Err(error)
+            }
+        })
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             selected: None,
@@ -3144,6 +3177,178 @@ mod feedback_tests {
                 .contains("Agent session failed"));
             assert!(task_terminal_exit_feedback(&mut manager, "agent", code).is_none());
         }
+    }
+}
+
+// These exercise the production outcome reducer with the real task composer
+// and reporter board. Persistence, sockets and provider-call counts belong to
+// the process matrix; an Ok input here is an already-verified runtime outcome.
+#[cfg(all(test, feature = "eva-handoff-recovery"))]
+mod eva_saved_draft_tests {
+    use super::*;
+    use crate::agent_task_workspace::{ComposerEdit, TaskComposer};
+    use jterm_core::agent_task::EvaDraftOutcome;
+
+    fn handoff() -> companion_host::AgentHandoff {
+        companion_host::AgentHandoff {
+            operation_id: "op-save".into(),
+            context: companion_host::ContextRef {
+                host_id: "frost-save-test".into(),
+                pane_id: "pane-1".into(),
+                task_id: None,
+                project_id: Some("alpha".into()),
+                revision: 9,
+            },
+            title: "Review recovery".into(),
+            goal: "Keep the exact authored draft.\nDo not start its provider.".into(),
+        }
+    }
+
+    fn pending(id: TaskId) -> TaskPanel {
+        let mut panel = TaskPanel::new();
+        let mut composer =
+            TaskComposer::new("/work/alpha".into(), "/bin/sh".into(), AgentProvider::Codex);
+        composer.prefill_eva_handoff(handoff());
+        composer.validation = "cargo test --locked".into();
+        composer.busy = true;
+        panel.composer = Some(composer);
+        panel.composer_open = true;
+        panel.pending_eva_save = Some((id, "op-save".into()));
+        panel
+    }
+
+    fn fields(
+        composer: &TaskComposer,
+    ) -> (
+        String,
+        String,
+        String,
+        AgentProvider,
+        String,
+        String,
+        Option<String>,
+    ) {
+        (
+            composer.title.clone(),
+            composer.project.clone(),
+            composer.goal.text(),
+            composer.provider,
+            composer.validation.clone(),
+            composer.shell.clone(),
+            composer.eva_operation.clone(),
+        )
+    }
+
+    #[test]
+    fn failure_preserves_fields_and_old_reply_cannot_settle_retry() {
+        let first = TaskId::new();
+        let mut panel = pending(first);
+        let before = fields(panel.composer.as_ref().unwrap());
+        let stale_control = panel.composer.as_ref().unwrap().reference();
+        assert!(panel
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: TaskId::new(),
+                result: Ok(())
+            })
+            .is_none());
+        assert_eq!(panel.pending_eva_save.as_ref().unwrap().0, first);
+        assert!(
+            matches!(
+                panel.resolve_eva_save(EvaDraftOutcome {
+                    task_id: first,
+                    result: Err("persistence acknowledgement unavailable".into()),
+                }),
+                Some(Err(_))
+            ),
+            "failure cannot authorize a Created receipt"
+        );
+        assert!(panel.pending_eva_save.is_none());
+        assert!(panel.composer_open);
+        assert!(panel.selected.is_none());
+        let composer = panel.composer.as_mut().unwrap();
+        assert_eq!(fields(composer), before);
+        assert!(!composer.busy);
+        assert_eq!(
+            composer.notice.as_deref(),
+            Some("persistence acknowledgement unavailable")
+        );
+        assert!(!composer.accepts(&stale_control));
+        assert!(
+            composer.accepts(&composer.reference()),
+            "the retained draft is editable"
+        );
+
+        let retry = TaskId::new();
+        composer.busy = true;
+        composer.retire_reference();
+        panel.pending_eva_save = Some((retry, "op-save".into()));
+        for result in [Ok(()), Err("late failure".into())] {
+            assert!(panel
+                .resolve_eva_save(EvaDraftOutcome {
+                    task_id: first,
+                    result
+                })
+                .is_none());
+            assert_eq!(panel.pending_eva_save.as_ref().unwrap().0, retry);
+            assert_eq!(fields(panel.composer.as_ref().unwrap()), before);
+            assert!(panel.composer.as_ref().unwrap().busy);
+        }
+        assert!(matches!(panel.resolve_eva_save(EvaDraftOutcome {
+            task_id: retry,
+            result: Ok(()),
+        }), Some(Ok((id, _))) if id == retry));
+    }
+
+    #[test]
+    fn pending_guards_edits_and_success_can_report_created_only_once() {
+        let id = TaskId::new();
+        let mut panel = pending(id);
+        let mut board = companion_host::handoff::HandoffBoard::default();
+        board.observe(&companion_host::Reply::AgentHandoff { handoff: handoff() });
+        board.take().unwrap();
+        let composer = panel.composer.as_mut().unwrap();
+        let before = fields(composer);
+        let reference = composer.reference();
+        assert!(
+            !composer.accepts(&reference),
+            "Create is disabled while saving"
+        );
+        composer.edit(&reference, ComposerEdit::Project("/work/beta".into()));
+        assert_eq!(fields(composer), before);
+        assert!(composer.take_abandoned_eva(false).is_none());
+        assert_eq!(
+            board.linked_tasks().count(),
+            0,
+            "a pending save emits no Created"
+        );
+
+        let (saved_id, operation) = panel
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: id,
+                result: Ok(()),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_id, id);
+        assert_eq!(operation, "op-save");
+        assert!(board.created(&operation, &saved_id.to_string()).is_some());
+        assert!(panel.composer.is_none());
+        assert!(!panel.composer_open);
+        assert_eq!(panel.selected, Some(id));
+        assert!(panel.pending_eva_save.is_none());
+        assert!(panel
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: id,
+                result: Ok(())
+            })
+            .is_none());
+        assert!(board.created(&operation, &id.to_string()).is_none());
+        assert_eq!(board.linked_tasks().collect::<Vec<_>>(), [id.to_string()]);
+        board.observe(&companion_host::Reply::AgentHandoff { handoff: handoff() });
+        assert!(
+            board.take().is_none(),
+            "old operation replay cannot reopen the composer"
+        );
     }
 }
 

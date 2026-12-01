@@ -34885,32 +34885,16 @@ impl Frost {
         );
         #[cfg(feature = "eva-handoff-recovery")]
         for outcome in self.agent_runtime.take_eva_draft_outcomes() {
-            if self
-                .task_panel
-                .pending_eva_save
-                .as_ref()
-                .is_some_and(|(id, _)| *id == outcome.task_id)
-            {
-                let (id, operation) = self
-                    .task_panel
-                    .pending_eva_save
-                    .take()
-                    .expect("matched Eva draft");
-                match outcome.result {
-                    Ok(()) => {
+            if let Some(result) = self.task_panel.resolve_eva_save(outcome) {
+                match result {
+                    Ok((id, operation)) => {
                         self.eva_handoff_created(&operation, id);
-                        self.task_panel.composer = None;
-                        self.task_panel.composer_open = false;
-                        self.task_panel.set_show_hidden(false);
-                        self.task_panel.clear_dashboard_filters();
-                        self.task_panel.select(Some(id));
                         self.push_toast(
                             "Task created. Review the goal, then choose Start.",
                             ToastKind::Success,
                         );
                     }
                     Err(error) => {
-                        self.task_composer_failed(&error);
                         self.push_toast(error, ToastKind::Warning);
                     }
                 }
