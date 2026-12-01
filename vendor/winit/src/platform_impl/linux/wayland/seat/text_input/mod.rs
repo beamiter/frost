@@ -1,3 +1,6 @@
+mod commit_fence;
+
+use commit_fence::{CommitFence, PendingOwner};
 use std::ops::Deref;
 
 use sctk::globals::GlobalData;
@@ -63,6 +66,7 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
         let mut text_input_data = data.inner.lock().unwrap();
         match event {
             TextInputEvent::Enter { surface } => {
+                text_input_data.clear_pending();
                 let window_id = wayland::make_wid(&surface);
                 text_input_data.surface = Some(surface);
 
@@ -72,20 +76,21 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
                 };
 
                 if window.ime_allowed() {
-                    text_input.enable();
-                    text_input.set_content_type_by_purpose(window.ime_purpose());
-                    text_input.commit();
+                    text_input.commit_owner(true, || {
+                        text_input.enable();
+                        text_input.set_content_type_by_purpose(window.ime_purpose());
+                    });
                     state.events_sink.push_window_event(WindowEvent::Ime(Ime::Enabled), window_id);
                 }
 
                 window.text_input_entered(text_input);
             },
             TextInputEvent::Leave { surface } => {
+                text_input_data.clear_pending();
                 text_input_data.surface = None;
 
                 // Always issue a disable.
-                text_input.disable();
-                text_input.commit();
+                text_input.commit_owner(false, || text_input.disable());
 
                 let window_id = wayland::make_wid(&surface);
 
@@ -101,6 +106,7 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
                 state.events_sink.push_window_event(WindowEvent::Ime(Ime::Disabled), window_id);
             },
             TextInputEvent::PreeditString { text, cursor_begin, cursor_end } => {
+                text_input_data.prepare_pending(data.commits.generation());
                 let text = text.unwrap_or_default();
                 let cursor_begin = usize::try_from(cursor_begin)
                     .ok()
@@ -112,13 +118,23 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
                 text_input_data.pending_preedit = Some(Preedit { text, cursor_begin, cursor_end })
             },
             TextInputEvent::CommitString { text } => {
+                text_input_data.prepare_pending(data.commits.generation());
                 text_input_data.pending_preedit = None;
                 text_input_data.pending_commit = text;
             },
-            TextInputEvent::Done { .. } => {
+            TextInputEvent::Done { serial } => {
+                let owner = data.commits.batch_owner(serial);
+                if !owner.accepted || !text_input_data.pending_owner.matches(owner.generation) {
+                    text_input_data.clear_pending();
+                    return;
+                }
+                text_input_data.pending_owner.clear();
                 let window_id = match text_input_data.surface.as_ref() {
                     Some(surface) => wayland::make_wid(surface),
-                    None => return,
+                    None => {
+                        text_input_data.clear_pending();
+                        return;
+                    },
                 };
 
                 // Clear preedit, unless all we'll be doing next is sending a new preedit.
@@ -158,10 +174,28 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
 }
 
 pub trait ZwpTextInputV3Ext {
+    fn commit_state(&self, requests: impl FnOnce());
+    fn commit_owner(&self, enabled: bool, requests: impl FnOnce());
     fn set_content_type_by_purpose(&self, purpose: ImePurpose);
 }
 
 impl ZwpTextInputV3Ext for ZwpTextInputV3 {
+    fn commit_state(&self, requests: impl FnOnce()) {
+        let data = self.data::<TextInputData>().expect("native text input data");
+        data.commits.commit(None, || {
+            requests();
+            self.commit();
+        });
+    }
+
+    fn commit_owner(&self, enabled: bool, requests: impl FnOnce()) {
+        let data = self.data::<TextInputData>().expect("native text input data");
+        data.commits.commit(Some(enabled), || {
+            requests();
+            self.commit();
+        });
+    }
+
     fn set_content_type_by_purpose(&self, purpose: ImePurpose) {
         let (hint, purpose) = match purpose {
             ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
@@ -176,6 +210,7 @@ impl ZwpTextInputV3Ext for ZwpTextInputV3 {
 #[derive(Default)]
 pub struct TextInputData {
     inner: std::sync::Mutex<TextInputDataInner>,
+    commits: CommitFence,
 }
 
 #[derive(Default)]
@@ -188,6 +223,7 @@ pub struct TextInputDataInner {
 
     /// The preedit to submit on `done`.
     pending_preedit: Option<Preedit>,
+    pending_owner: PendingOwner,
 }
 
 /// The state of the preedit.
@@ -199,3 +235,18 @@ struct Preedit {
 
 delegate_dispatch!(WinitState: [ZwpTextInputManagerV3: GlobalData] => TextInputState);
 delegate_dispatch!(WinitState: [ZwpTextInputV3: TextInputData] => TextInputState);
+
+impl TextInputDataInner {
+    fn clear_pending(&mut self) {
+        self.pending_preedit = None;
+        self.pending_commit = None;
+        self.pending_owner.clear();
+    }
+
+    fn prepare_pending(&mut self, generation: u64) {
+        if self.pending_owner.begin(generation) {
+            self.pending_preedit = None;
+            self.pending_commit = None;
+        }
+    }
+}

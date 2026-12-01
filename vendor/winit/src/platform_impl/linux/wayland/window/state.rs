@@ -1022,13 +1022,14 @@ impl WindowState {
         let mut applied = false;
         for text_input in &self.text_inputs {
             applied = true;
-            if allowed {
-                text_input.enable();
-                text_input.set_content_type_by_purpose(self.ime_purpose);
-            } else {
-                text_input.disable();
-            }
-            text_input.commit();
+            text_input.commit_owner(allowed, || {
+                if allowed {
+                    text_input.enable();
+                    text_input.set_content_type_by_purpose(self.ime_purpose);
+                } else {
+                    text_input.disable();
+                }
+            });
         }
 
         applied
@@ -1042,8 +1043,7 @@ impl WindowState {
         let (x, y) = (position.x as i32, position.y as i32);
         let (width, height) = (size.width as i32, size.height as i32);
         for text_input in self.text_inputs.iter() {
-            text_input.set_cursor_rectangle(x, y, width, height);
-            text_input.commit();
+            text_input.commit_state(|| text_input.set_cursor_rectangle(x, y, width, height));
         }
     }
 
@@ -1052,8 +1052,7 @@ impl WindowState {
         self.ime_purpose = purpose;
 
         for text_input in &self.text_inputs {
-            text_input.set_content_type_by_purpose(purpose);
-            text_input.commit();
+            text_input.commit_state(|| text_input.set_content_type_by_purpose(purpose));
         }
     }
 
