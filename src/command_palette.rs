@@ -736,29 +736,29 @@ impl PaletteState {
                 action: PaletteAction::GreetCompanion,
             },
             PaletteItem {
-                name: "Ask Eva",
-                description: "Open the Eva work card",
+                name: jterm_core::keybindings::EvaAction::Ask.title(),
+                description: jterm_core::keybindings::EvaAction::Ask.description(),
                 binding: None,
                 shortcut: "",
                 action: PaletteAction::EvaAsk,
             },
             PaletteItem {
-                name: "Explain selection",
-                description: "Review the current terminal selection for one Eva message",
+                name: jterm_core::keybindings::EvaAction::ExplainSelection.title(),
+                description: jterm_core::keybindings::EvaAction::ExplainSelection.description(),
                 binding: None,
                 shortcut: "",
                 action: PaletteAction::EvaExplainSelection,
             },
             PaletteItem {
-                name: "Show needs you",
-                description: "Review tasks waiting for your input in Eva",
+                name: jterm_core::keybindings::EvaAction::NeedsYou.title(),
+                description: jterm_core::keybindings::EvaAction::NeedsYou.description(),
                 binding: None,
                 shortcut: "",
                 action: PaletteAction::EvaNeedsYou,
             },
             PaletteItem {
-                name: "Pause cloud",
-                description: "Switch Eva to local companion mode",
+                name: jterm_core::keybindings::EvaAction::PauseCloud.title(),
+                description: jterm_core::keybindings::EvaAction::PauseCloud.description(),
                 binding: None,
                 shortcut: "",
                 action: PaletteAction::EvaPauseCloud,
@@ -1071,9 +1071,9 @@ mod tests {
         palette.open();
         for (name, action) in [
             ("Ask Eva", PaletteAction::EvaAsk),
-            ("Explain selection", PaletteAction::EvaExplainSelection),
-            ("Show needs you", PaletteAction::EvaNeedsYou),
-            ("Pause cloud", PaletteAction::EvaPauseCloud),
+            ("Explain selection with Eva", PaletteAction::EvaExplainSelection),
+            ("Show what Eva needs from you", PaletteAction::EvaNeedsYou),
+            ("Pause Eva cloud", PaletteAction::EvaPauseCloud),
         ] {
             palette.set_query(name);
             assert!(palette
