@@ -334,9 +334,34 @@ struct PreviewPage {
     session: usize,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct NotebookPreview {
+    session: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl NotebookPreview {
+    fn visible_for(&self, active: Option<usize>) -> bool {
+        self.session.is_some() && self.session == active
+    }
+
+    fn close(&mut self) {
+        self.session = None;
+    }
+}
+
+struct HeldEscape {
+    dismiss_on_release: bool,
+}
+
 #[derive(Default)]
 struct PreviewPanel {
     page: Option<PreviewPage>,
+    keyboard_owner: Option<()>,
+    held_escape: Option<HeldEscape>,
+    #[cfg(target_os = "linux")]
+    notebook: NotebookPreview,
 }
 
 impl PreviewPanel {
@@ -379,6 +404,10 @@ struct TerminalApp {
 impl TerminalApp {
     fn chrome_font_size(&self) -> f32 {
         14.0
+    }
+    // This fixture opens the Files surface without the Eva work card.
+    fn reference_eva_dock(&self) -> Option<crate::glass_profile::Layout> {
+        None
     }
     fn set_sidebar_notice(&mut self, _: String, _: bool) {
         self.mutations += 1
@@ -857,10 +886,10 @@ fn navigation_drawer_preserves_pending_follow_preferences_and_right_page_across_
         assert!(!a.files_surface_visible());
         assert!(a.reference_inspector_drawer, "right drawer preference must survive presentation masking");
         let mut expected_open = true;
-        for width in [589.0, 590.0, 700.0, 1180.0, 1612.0, 540.0] {
+        for width in [587.0, 588.0, 700.0, 1180.0, 1612.0, 540.0] {
             a.win_size.width = width;
             a.reconcile_reference_navigation_drawer();
-            expected_open &= width < 590.0;
+            expected_open &= width < 588.0;
             assert_eq!(a.reference_navigation_drawer_visible(), expected_open);
             assert_eq!(a.reference_inspector_visible(), !expected_open);
             assert_eq!(a.sidebar_open, dock_preference);

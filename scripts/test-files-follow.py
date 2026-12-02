@@ -117,6 +117,7 @@ def build_harness():
         + "\n\n".join(item(source, name) for name in methods),
         "preview-boundary": "\n\n".join(item(preview, name) for name in (
             "pub(crate) fn is_visible_for(",
+            "pub(crate) fn release_keyboard(",
             "pub(crate) fn close(",
         )),
         "drawer-decisions": "\n\n".join(

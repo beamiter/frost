@@ -19096,6 +19096,11 @@ impl Frost {
                     return iced::clipboard::write(code);
                 }
             }
+            Message::Eva(eva_companion::Event::PlanCopy(kind, context)) => {
+                if let Some(value) = self.eva_plan_copy(kind, &context) {
+                    return iced::clipboard::write(value);
+                }
+            }
             Message::Eva(eva_companion::Event::EditAndResend(turn, revision, conversation)) => {
                 if self.eva_edit_failed_message(&turn, revision, &conversation) {
                     return iced::widget::operation::focus(iced::widget::Id::new(

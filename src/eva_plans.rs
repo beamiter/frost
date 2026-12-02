@@ -1,0 +1,990 @@
+//! Native Iced controls over the shared, context-bound plan work card.
+use super::{companion_button, Event as EvaEvent};
+use crate::Message;
+use companion_host::{
+    plan_work_card::{Action, DraftTask, PlanWorkCard, Proposal, Review, View},
+    ContextRef, SharedHost,
+};
+use iced::widget::{checkbox, column, container, pick_list, row, scrollable, text, text_input};
+use iced::{Element, Length};
+use std::time::Instant;
+
+const ROLES: [&str; 6] = [
+    "architect",
+    "research",
+    "coding",
+    "testing",
+    "review",
+    "optimization",
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Event {
+    Toggle,
+    Catalog,
+    SelectPlan(String),
+    Review(String),
+    SelectNode(String),
+    SelectProposal(String),
+    Bind {
+        plan_id: String,
+        node_id: String,
+        proposal_id: String,
+        proposal_digest: String,
+    },
+    Approve(String),
+    RetirementConsent {
+        plan_id: String,
+        digest: String,
+        value: bool,
+    },
+    Retire {
+        plan_id: String,
+        digest: String,
+    },
+    ToggleTransfer,
+    Destination(String),
+    Export {
+        plan_id: String,
+        receiver_address: String,
+    },
+    TransferCode(String),
+    Claim(String),
+    ToggleAuthor,
+    TaskId(String),
+    Role(String),
+    Goal(String),
+    Dependencies(String),
+    AddTask,
+    RemoveTask,
+    Save,
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Draft text and one-use transfer codes do not enter message diagnostics.
+        output.write_str("ProjectPlansEvent(..)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    ReceiverAddress,
+    Offer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Choice {
+    id: String,
+    label: String,
+}
+impl std::fmt::Display for Choice {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(&self.label)
+    }
+}
+
+pub(super) struct Plans {
+    model: PlanWorkCard,
+    context: Option<ContextRef>,
+    view: Option<View>,
+    signature: String,
+    available: bool,
+    open: bool,
+    transfer_open: bool,
+    author_open: bool,
+    selected_plan: Option<String>,
+    selected_node: Option<String>,
+    selected_proposal: Option<String>,
+    retirement_consent: bool,
+    destination: String,
+    transfer_code: String,
+    draft: Vec<DraftTask>,
+    task_id: String,
+    role: String,
+    goal: String,
+    dependencies: String,
+    saved_plan: Option<String>,
+    status: String,
+}
+impl Default for Plans {
+    fn default() -> Self {
+        Self {
+            model: PlanWorkCard::default(),
+            context: None,
+            view: None,
+            signature: String::new(),
+            available: false,
+            open: false,
+            transfer_open: false,
+            author_open: false,
+            selected_plan: None,
+            selected_node: None,
+            selected_proposal: None,
+            retirement_consent: false,
+            destination: String::new(),
+            transfer_code: String::new(),
+            draft: Vec::new(),
+            task_id: String::new(),
+            role: "coding".into(),
+            goal: String::new(),
+            dependencies: String::new(),
+            saved_plan: None,
+            status: String::new(),
+        }
+    }
+}
+
+impl Plans {
+    pub(super) fn clear_authority(&mut self) {
+        self.model = PlanWorkCard::default();
+        self.view = None;
+        self.signature.clear();
+        self.available = false;
+        self.selected_plan = None;
+        self.selected_node = None;
+        self.selected_proposal = None;
+        self.retirement_consent = false;
+        self.destination.clear();
+        self.transfer_code.clear();
+        self.transfer_open = false;
+        self.saved_plan = None;
+        self.status.clear();
+    }
+
+    fn adopt_scope(&mut self, context: Option<&ContextRef>) {
+        if self.context.as_ref() != context {
+            let open = self.open;
+            let same_author_scope =
+                self.context
+                    .as_ref()
+                    .zip(context)
+                    .is_some_and(|(old, next)| {
+                        old.host_id == next.host_id
+                            && old.pane_id == next.pane_id
+                            && old.project_id == next.project_id
+                    });
+            let author = same_author_scope.then(|| {
+                (
+                    std::mem::take(&mut self.draft),
+                    std::mem::take(&mut self.task_id),
+                    std::mem::take(&mut self.role),
+                    std::mem::take(&mut self.goal),
+                    std::mem::take(&mut self.dependencies),
+                    self.author_open,
+                )
+            });
+            *self = Self::default();
+            self.open = open;
+            self.context = context.cloned();
+            if let Some((draft, task_id, role, goal, dependencies, author_open)) = author {
+                self.draft = draft;
+                self.task_id = task_id;
+                self.role = role;
+                self.goal = goal;
+                self.dependencies = dependencies;
+                self.author_open = author_open;
+            }
+        }
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        host: &mut SharedHost,
+        context: Option<&ContextRef>,
+        now: Instant,
+        card_visible: bool,
+    ) -> bool {
+        let previous_scope = self.context.clone();
+        self.adopt_scope(context);
+        self.model.drain(host, context, now);
+        let available = PlanWorkCard::enabled(host)
+            && context.is_some_and(|context| context.project_id.is_some());
+        let mut changed = previous_scope.as_ref() != context || available != self.available;
+        self.available = available;
+        if !available {
+            changed |= self.view.take().is_some();
+            self.signature.clear();
+            return changed;
+        }
+        if !self.open || !card_visible {
+            return changed;
+        }
+        let next = context.and_then(|context| self.model.view(host, context));
+        let signature = serde_json::to_string(&next).expect("plan view serialization");
+        if signature == self.signature {
+            return changed;
+        }
+        self.signature = signature;
+        let previous_status = self.view.as_ref().map(|view| view.status.clone());
+        if let Some(view) = &next {
+            if view.saved_plan.is_some() && view.saved_plan != self.saved_plan {
+                self.saved_plan = view.saved_plan.clone();
+                self.selected_plan = view.saved_plan.clone();
+                self.draft.clear();
+                self.clear_editor();
+            }
+            if view.status == "Plan claimed. Review it in this pane."
+                && previous_status.as_deref() != Some(view.status.as_str())
+            {
+                self.transfer_code.clear();
+            }
+            if view.loaded
+                && self
+                    .selected_plan
+                    .as_ref()
+                    .is_some_and(|id| !view.rows.iter().any(|row| &row.plan_id == id))
+            {
+                self.selected_plan = None;
+                self.selected_node = None;
+                self.selected_proposal = None;
+                self.retirement_consent = false;
+            }
+        }
+        let previous_review = self.view.as_ref().and_then(|view| view.review.as_ref());
+        let next_review = next.as_ref().and_then(|view| view.review.as_ref());
+        if serde_json::to_string(&previous_review).ok() != serde_json::to_string(&next_review).ok()
+        {
+            self.retirement_consent = false;
+            self.selected_node = None;
+            self.selected_proposal = None;
+        }
+        self.view = next;
+        true
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.model.deadline()
+    }
+
+    pub(super) fn manages_proposal(&self, id: &str) -> bool {
+        self.model.manages_proposal(id)
+    }
+
+    pub(super) fn copy(&self, kind: CopyKind, context: &ContextRef) -> Option<String> {
+        if self.context.as_ref() != Some(context) || !self.available || !self.open {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        match kind {
+            CopyKind::ReceiverAddress => Some(view.receiver_address.clone()),
+            CopyKind::Offer => view
+                .transfer
+                .as_ref()
+                .filter(|offer| {
+                    self.review()
+                        .is_some_and(|review| review.plan_id == offer.plan_id)
+                })
+                .map(|offer| offer.code.clone()),
+        }
+    }
+
+    fn review(&self) -> Option<&Review> {
+        self.view
+            .as_ref()?
+            .review
+            .as_ref()
+            .filter(|review| Some(&review.plan_id) == self.selected_plan.as_ref())
+    }
+
+    fn proposal(&self) -> Option<&Proposal> {
+        self.view
+            .as_ref()?
+            .proposals
+            .iter()
+            .find(|proposal| Some(&proposal.proposal_id) == self.selected_proposal.as_ref())
+    }
+
+    fn clear_editor(&mut self) {
+        self.task_id.clear();
+        self.goal.clear();
+        self.dependencies.clear();
+    }
+
+    pub(super) fn update(&mut self, host: &mut SharedHost, context: &ContextRef, event: Event) {
+        if self.context.as_ref() != Some(context) || !self.available {
+            return;
+        }
+        if self.view.as_ref().is_some_and(|view| view.pending) && !matches!(event, Event::Toggle) {
+            return;
+        }
+        let mut action = None;
+        self.status.clear();
+        match event {
+            Event::Toggle => {
+                self.open = !self.open;
+                if self.open
+                    && self
+                        .view
+                        .as_ref()
+                        .is_none_or(|view| !view.loaded && !view.pending)
+                {
+                    action = Some(Action::Catalog);
+                }
+            }
+            Event::Catalog => action = Some(Action::Catalog),
+            Event::SelectPlan(id) => {
+                self.selected_plan = Some(id);
+                self.selected_node = None;
+                self.selected_proposal = None;
+                self.retirement_consent = false;
+            }
+            Event::Review(plan_id) => {
+                if self.selected_plan.as_ref() == Some(&plan_id) {
+                    action = Some(Action::Review { plan_id });
+                }
+            }
+            Event::SelectNode(id) => self.selected_node = Some(id),
+            Event::SelectProposal(id) => self.selected_proposal = Some(id),
+            Event::Bind {
+                plan_id,
+                node_id,
+                proposal_id,
+                proposal_digest,
+            } => {
+                if self
+                    .review()
+                    .is_some_and(|review| review.plan_id == plan_id)
+                    && self.selected_node.as_ref() == Some(&node_id)
+                    && self.proposal().is_some_and(|proposal| {
+                        proposal.proposal_id == proposal_id && proposal.digest == proposal_digest
+                    })
+                {
+                    action = Some(Action::Bind {
+                        plan_id,
+                        node_id,
+                        proposal_id,
+                        proposal_digest,
+                    });
+                }
+            }
+            Event::Approve(selection_id) => {
+                if self
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.binding.as_ref())
+                    .is_some_and(|binding| {
+                        binding.selection_id == selection_id
+                            && self
+                                .review()
+                                .is_some_and(|review| review.plan_id == binding.plan_id)
+                    })
+                {
+                    action = Some(Action::Approve { selection_id });
+                }
+            }
+            Event::RetirementConsent {
+                plan_id,
+                digest,
+                value,
+            } => {
+                if self.review().is_some_and(|review| {
+                    review.plan_id == plan_id && review.retirement_digest.as_ref() == Some(&digest)
+                }) {
+                    self.retirement_consent = value;
+                }
+            }
+            Event::Retire { plan_id, digest } => {
+                if self.retirement_consent
+                    && self.review().is_some_and(|review| {
+                        review.plan_id == plan_id
+                            && review.retirement_digest.as_ref() == Some(&digest)
+                    })
+                {
+                    action = Some(Action::Retire { plan_id, digest });
+                }
+                self.retirement_consent = false;
+            }
+            Event::ToggleTransfer => self.transfer_open = !self.transfer_open,
+            Event::Destination(value) => self.destination = bounded(value, 2048),
+            Event::Export {
+                plan_id,
+                receiver_address,
+            } => {
+                if self
+                    .review()
+                    .is_some_and(|review| review.plan_id == plan_id)
+                    && self.destination == receiver_address
+                {
+                    action = Some(Action::Export {
+                        plan_id,
+                        receiver_address,
+                    });
+                }
+            }
+            Event::TransferCode(value) => self.transfer_code = bounded(value, 128),
+            Event::Claim(code) => {
+                if self.transfer_code == code {
+                    action = Some(Action::Claim { code });
+                }
+            }
+            Event::ToggleAuthor => self.author_open = !self.author_open,
+            Event::TaskId(value) => self.task_id = bounded(value, 128),
+            Event::Role(value) if ROLES.contains(&value.as_str()) => self.role = value,
+            Event::Role(_) => {}
+            Event::Goal(value) => self.goal = bounded(value, 4096),
+            Event::Dependencies(value) => self.dependencies = bounded(value, 4096),
+            Event::AddTask => {
+                let id = self.task_id.trim();
+                let description = self.goal.trim();
+                if self.draft.len() >= 32
+                    || id.is_empty()
+                    || description.is_empty()
+                    || self.draft.iter().any(|task| task.id == id)
+                {
+                    self.status =
+                        "Give each task a unique ID and a goal, within the 32-task limit.".into();
+                } else {
+                    self.draft.push(DraftTask {
+                        id: id.into(),
+                        role: self.role.clone(),
+                        description: description.into(),
+                        dependencies: self
+                            .dependencies
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                    self.clear_editor();
+                }
+            }
+            Event::RemoveTask => {
+                self.draft.pop();
+            }
+            Event::Save => {
+                action = Some(Action::Create {
+                    tasks: self.draft.clone(),
+                })
+            }
+        }
+        if let Some(action) = action {
+            if let Err(error) = self.model.begin(host, context.clone(), action) {
+                self.status = error;
+            }
+        }
+        self.sync(host, Some(context), Instant::now(), true);
+    }
+
+    pub(super) fn element<'a>(&'a self, context: &'a ContextRef) -> Option<Element<'a, Message>> {
+        if !self.available || self.context.as_ref() != Some(context) {
+            return None;
+        }
+        let mut body = column![control(
+            if self.open {
+                "Close project plans"
+            } else {
+                "Project plans"
+            },
+            Event::Toggle,
+            context,
+            true
+        )]
+        .spacing(6);
+        if !self.open {
+            return Some(body.into());
+        }
+        let Some(view) = &self.view else {
+            return Some(body.into());
+        };
+        let enabled = !view.pending;
+        let plans = view
+            .rows
+            .iter()
+            .map(|row| Choice {
+                id: row.plan_id.clone(),
+                label: format!("{} · {} · {}", row.label, row.state, row.plan_id),
+            })
+            .collect();
+        body = body
+            .push(control("Refresh plans", Event::Catalog, context, enabled))
+            .push(picker(
+                "Saved plan",
+                plans,
+                self.selected_plan.as_deref(),
+                Event::SelectPlan,
+                context,
+                enabled,
+            ))
+            .push(control(
+                "Review plan",
+                Event::Review(self.selected_plan.clone().unwrap_or_default()),
+                context,
+                enabled
+                    && self
+                        .selected_plan
+                        .as_ref()
+                        .is_some_and(|id| view.rows.iter().any(|row| &row.plan_id == id)),
+            ));
+        let status = if !self.status.is_empty() {
+            self.status.as_str()
+        } else if view.loaded && view.rows.is_empty() && view.status.is_empty() {
+            "No saved plans in this project."
+        } else {
+            view.status.as_str()
+        };
+        if !status.is_empty() {
+            body = body.push(text(status).size(11));
+        }
+        let review = self.review();
+        let binding = view
+            .binding
+            .as_ref()
+            .filter(|binding| review.is_some_and(|review| review.plan_id == binding.plan_id));
+        if let Some(review) = review {
+            let mut graph = column![text("Plan review").size(12)].spacing(5);
+            for node in &review.nodes {
+                graph = graph.push(text(format!("{} · {}", node.node_id, node.state)).size(12));
+                if let Some(task) = review.graph["tasks"].as_array().and_then(|tasks| {
+                    tasks
+                        .iter()
+                        .find(|task| task["id"].as_str() == Some(node.node_id.as_str()))
+                }) {
+                    if let Some(description) = task["description"].as_str() {
+                        graph = graph.push(text(description).size(11));
+                    }
+                    if let Some(role) = task["role"].as_str() {
+                        graph = graph.push(text(role).size(11));
+                    }
+                    if let Some(dependencies) = task["dependencies"]
+                        .as_array()
+                        .filter(|rows| !rows.is_empty())
+                    {
+                        graph = graph.push(
+                            text(format!(
+                                "Depends on {}",
+                                dependencies
+                                    .iter()
+                                    .filter_map(|value| value.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ))
+                            .size(11),
+                        );
+                    }
+                }
+                if let Some(proof) = &node.proof {
+                    graph = graph.push(
+                        text(serde_json::to_string_pretty(proof).expect("plan evidence"))
+                            .font(iced::Font::MONOSPACE)
+                            .size(10),
+                    );
+                }
+            }
+            body = body.push(scrollable(graph).height(160));
+            if let Some(binding) = binding {
+                body = body
+                    .push(text(format!("Bound to {}", binding.node_id)).size(12))
+                    .push(scrollable(text(&binding.text).size(11)).height(90))
+                    .push(control(
+                        "Approve task for this node",
+                        Event::Approve(binding.selection_id.clone()),
+                        context,
+                        enabled,
+                    ));
+            } else {
+                let nodes = review
+                    .nodes
+                    .iter()
+                    .filter(|node| node.state == "ready")
+                    .map(|node| Choice {
+                        id: node.node_id.clone(),
+                        label: node.node_id.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                if !nodes.is_empty() && !view.proposals.is_empty() {
+                    let choose = enabled && view.binding.is_none();
+                    body = body.push(picker(
+                        "Ready plan node",
+                        nodes,
+                        self.selected_node.as_deref(),
+                        Event::SelectNode,
+                        context,
+                        choose,
+                    ));
+                    let proposals = view
+                        .proposals
+                        .iter()
+                        .map(|proposal| Choice {
+                            id: proposal.proposal_id.clone(),
+                            label: proposal.title.clone(),
+                        })
+                        .collect();
+                    body = body.push(picker(
+                        "Eva task suggestion",
+                        proposals,
+                        self.selected_proposal.as_deref(),
+                        Event::SelectProposal,
+                        context,
+                        choose,
+                    ));
+                    if let Some(proposal) = self.proposal() {
+                        body = body.push(scrollable(text(&proposal.text).size(11)).height(90));
+                    }
+                    body = body.push(control(
+                        "Bind suggestion",
+                        Event::Bind {
+                            plan_id: review.plan_id.clone(),
+                            node_id: self.selected_node.clone().unwrap_or_default(),
+                            proposal_id: self
+                                .proposal()
+                                .map_or_else(String::new, |proposal| proposal.proposal_id.clone()),
+                            proposal_digest: self
+                                .proposal()
+                                .map_or_else(String::new, |proposal| proposal.digest.clone()),
+                        },
+                        context,
+                        choose && self.selected_node.is_some() && self.proposal().is_some(),
+                    ));
+                }
+            }
+            if let Some(digest) = review
+                .retirement_digest
+                .as_ref()
+                .filter(|_| binding.is_none())
+            {
+                let scope = context.clone();
+                let plan_id = review.plan_id.clone();
+                let observed_digest = digest.clone();
+                let consent = checkbox(self.retirement_consent)
+                    .label("Confirm retirement of reviewed plan")
+                    .on_toggle_maybe(enabled.then_some(move |value| {
+                        message(
+                            Event::RetirementConsent {
+                                plan_id: plan_id.clone(),
+                                digest: observed_digest.clone(),
+                                value,
+                            },
+                            &scope,
+                        )
+                    }));
+                body = body
+                    .push(crate::widget_identity_scope::scope_key(
+                        (context.clone(), review.plan_id.clone(), digest.clone()),
+                        consent,
+                    ))
+                    .push(control(
+                        "Retire plan",
+                        Event::Retire {
+                            plan_id: review.plan_id.clone(),
+                            digest: digest.clone(),
+                        },
+                        context,
+                        enabled && self.retirement_consent,
+                    ));
+            }
+        }
+        body = body.push(control(
+            if self.transfer_open {
+                "Close plan transfer"
+            } else {
+                "Transfer plan control"
+            },
+            Event::ToggleTransfer,
+            context,
+            enabled,
+        ));
+        if self.transfer_open {
+            body = body
+                .push(text("Plan receiver address").size(11))
+                .push(
+                    text(&view.receiver_address)
+                        .font(iced::Font::MONOSPACE)
+                        .size(10),
+                )
+                .push(copy_control(
+                    "Copy receiver address",
+                    CopyKind::ReceiverAddress,
+                    context,
+                    enabled,
+                ))
+                .push(input(
+                    "Destination pane address",
+                    &self.destination,
+                    Event::Destination,
+                    context,
+                    enabled,
+                ))
+                .push(control(
+                    "Create plan transfer code",
+                    Event::Export {
+                        plan_id: review.map_or_else(String::new, |review| review.plan_id.clone()),
+                        receiver_address: self.destination.clone(),
+                    },
+                    context,
+                    enabled && review.is_some() && !self.destination.trim().is_empty(),
+                ));
+            if let Some(offer) = view
+                .transfer
+                .as_ref()
+                .filter(|offer| review.is_some_and(|review| review.plan_id == offer.plan_id))
+            {
+                body = body
+                    .push(text("Plan transfer offer code").size(11))
+                    .push(text(&offer.code).font(iced::Font::MONOSPACE).size(11))
+                    .push(copy_control(
+                        "Copy transfer code",
+                        CopyKind::Offer,
+                        context,
+                        enabled,
+                    ));
+            }
+            body = body
+                .push(input(
+                    "Plan transfer code",
+                    &self.transfer_code,
+                    Event::TransferCode,
+                    context,
+                    enabled,
+                ))
+                .push(control(
+                    "Claim plan",
+                    Event::Claim(self.transfer_code.clone()),
+                    context,
+                    enabled && !self.transfer_code.trim().is_empty(),
+                ));
+        }
+        body = body.push(control(
+            if self.author_open {
+                "Close plan author"
+            } else {
+                "Author a plan"
+            },
+            Event::ToggleAuthor,
+            context,
+            enabled,
+        ));
+        if self.author_open {
+            for task in &self.draft {
+                body = body.push(
+                    text(format!(
+                        "{} · {} · {}",
+                        task.id, task.role, task.description
+                    ))
+                    .size(11),
+                );
+                if !task.dependencies.is_empty() {
+                    body = body.push(
+                        text(format!("Depends on {}", task.dependencies.join(", "))).size(11),
+                    );
+                }
+            }
+            let roles = ROLES
+                .iter()
+                .map(|role| Choice {
+                    id: (*role).into(),
+                    label: (*role).into(),
+                })
+                .collect();
+            body = body
+                .push(input(
+                    "Plan task ID",
+                    &self.task_id,
+                    Event::TaskId,
+                    context,
+                    enabled,
+                ))
+                .push(picker(
+                    "Plan task role",
+                    roles,
+                    Some(&self.role),
+                    Event::Role,
+                    context,
+                    enabled,
+                ))
+                .push(input(
+                    "Plan task goal",
+                    &self.goal,
+                    Event::Goal,
+                    context,
+                    enabled,
+                ))
+                .push(input(
+                    "Plan dependencies",
+                    &self.dependencies,
+                    Event::Dependencies,
+                    context,
+                    enabled,
+                ))
+                .push(
+                    row![
+                        control(
+                            "Add task",
+                            Event::AddTask,
+                            context,
+                            enabled
+                                && self.draft.len() < 32
+                                && !self.task_id.trim().is_empty()
+                                && !self.goal.trim().is_empty()
+                        ),
+                        control(
+                            "Remove last task",
+                            Event::RemoveTask,
+                            context,
+                            enabled && !self.draft.is_empty()
+                        )
+                    ]
+                    .spacing(5)
+                    .wrap(),
+                );
+            let unfinished = [&self.task_id, &self.goal, &self.dependencies]
+                .iter()
+                .any(|value| !value.trim().is_empty());
+            body = body.push(control(
+                "Save plan",
+                Event::Save,
+                context,
+                enabled && view.loaded && !self.draft.is_empty() && !unfinished,
+            ));
+        }
+        Some(container(body).width(Length::Fill).into())
+    }
+}
+
+fn bounded(value: String, bytes: usize) -> String {
+    if value.len() <= bytes {
+        return value;
+    }
+    let end = value
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= bytes)
+        .last()
+        .unwrap_or(0);
+    value[..end].into()
+}
+fn message(event: Event, context: &ContextRef) -> Message {
+    Message::Eva(EvaEvent::Plans(event, context.clone()))
+}
+fn control<'a>(
+    label: &'a str,
+    event: Event,
+    context: &ContextRef,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let identity = (context.clone(), event.clone());
+    crate::widget_identity_scope::scope_key(
+        identity,
+        companion_button(text(label)).on_press_maybe(enabled.then(|| message(event, context))),
+    )
+}
+fn copy_control<'a>(
+    label: &'a str,
+    kind: CopyKind,
+    context: &ContextRef,
+    enabled: bool,
+) -> Element<'a, Message> {
+    crate::widget_identity_scope::scope_key(
+        (context.clone(), kind),
+        companion_button(text(label)).on_press_maybe(
+            enabled.then(|| Message::Eva(EvaEvent::PlanCopy(kind, context.clone()))),
+        ),
+    )
+}
+fn input<'a>(
+    label: &'a str,
+    value: &'a str,
+    event: fn(String) -> Event,
+    context: &ContextRef,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let scope = context.clone();
+    let content = column![
+        text(label).size(11),
+        text_input("", value)
+            .size(12)
+            .on_input_maybe(enabled.then_some(move |value| message(event(value), &scope)))
+    ]
+    .spacing(3);
+    crate::widget_identity_scope::scope_key((context.clone(), label.to_owned()), content)
+}
+fn picker<'a>(
+    label: &'a str,
+    choices: Vec<Choice>,
+    selected: Option<&str>,
+    event: fn(String) -> Event,
+    context: &ContextRef,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let selected = choices
+        .iter()
+        .find(|choice| Some(choice.id.as_str()) == selected)
+        .cloned();
+    if !enabled {
+        return crate::widget_identity_scope::scope_key(
+            (context.clone(), label.to_owned()),
+            column![
+                text(label).size(11),
+                text(selected.map_or_else(|| "Choose".to_owned(), |choice| choice.label)).size(12)
+            ]
+            .spacing(3),
+        );
+    }
+    let scope = context.clone();
+    let content = column![
+        text(label).size(11),
+        pick_list(choices, selected, move |choice: Choice| message(
+            event(choice.id),
+            &scope
+        ))
+        .placeholder("Choose")
+        .text_size(12)
+    ]
+    .spacing(3);
+    crate::widget_identity_scope::scope_key((context.clone(), label.to_owned()), content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn context(revision: u64) -> ContextRef {
+        ContextRef {
+            host_id: "frost".into(),
+            pane_id: "pane-1".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision,
+        }
+    }
+    #[test]
+    fn scope_revision_change_clears_transfer_and_approval_inputs() {
+        let mut plans = Plans::default();
+        plans.adopt_scope(Some(&context(1)));
+        plans.open = true;
+        plans.destination = "old receiver".into();
+        plans.transfer_code = "old code".into();
+        plans.selected_plan = Some("old plan".into());
+        plans.selected_node = Some("old node".into());
+        plans.retirement_consent = true;
+        plans.task_id = "unsent".into();
+        plans.goal = "Keep this draft goal".into();
+        plans.draft.push(DraftTask {
+            id: "old".into(),
+            role: "coding".into(),
+            description: "old scope".into(),
+            dependencies: vec![],
+        });
+        plans.clear_authority();
+        plans.adopt_scope(Some(&context(2)));
+        assert!(plans.open);
+        assert!(plans.destination.is_empty() && plans.transfer_code.is_empty());
+        assert!(plans.selected_plan.is_none() && plans.selected_node.is_none());
+        assert!(!plans.retirement_consent);
+        assert_eq!(plans.draft.len(), 1);
+        assert_eq!(plans.task_id, "unsent");
+        assert_eq!(plans.goal, "Keep this draft goal");
+        assert!(plans.copy(CopyKind::ReceiverAddress, &context(1)).is_none());
+        let mut other = context(3);
+        other.project_id = Some("other-project".into());
+        plans.adopt_scope(Some(&other));
+        assert!(plans.draft.is_empty() && plans.task_id.is_empty() && plans.goal.is_empty());
+    }
+    #[test]
+    fn bounded_editor_keeps_utf8_and_omits_capabilities_from_diagnostics() {
+        assert_eq!(bounded("a中文".into(), 5), "a中");
+        assert!(
+            !format!("{:?}", Event::TransferCode("private-code".into())).contains("private-code")
+        );
+    }
+}

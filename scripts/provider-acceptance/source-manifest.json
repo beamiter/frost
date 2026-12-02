@@ -1,7 +1,7 @@
 {
-  "production_manifest_sha256": "24bb5c0b70be32201852cef06fa8a3932ba0184cfaf6e169d3fe0e472ccc6d7e",
+  "production_manifest_sha256": "624c9a0f52dc0e90bda27eb42ee8c277e926f86c14ca5f0b371d0346349b544b",
   "lockfiles": {
-    "Cargo.lock": "5ae7e2862d0a4d1e69e845de9f22990a117f004d8e27a4d67f0005cd272b1384",
+    "Cargo.lock": "612a93499d1477c7046acfc1438b9a6457a1351d9d91339153f893359c3e1e3f",
     "scripts/provider-acceptance/Cargo.lock": "b91f71826abe2ed3085412e729571e93107a22615cc342dce83f7358668d2784",
     "scripts/provider-acceptance/smithay-tests.lock": "fce7dcbb4ea30d43891f872f22df720f07ed174dc5b0f3e6d2d8dfcdb2228711"
   },
@@ -719,8 +719,12 @@
       "sha256": "c1e9a253d23827036950ec58fb78f4d3b326b2f57cdff7381f0c0cef8015bea9"
     },
     {
+      "path": "vendor/winit/src/platform_impl/linux/wayland/seat/text_input/commit_fence.rs",
+      "sha256": "20f77423169f6052073be21af0e20d6e4749b8ad6abdc37fb44385bd67162c19"
+    },
+    {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/text_input/mod.rs",
-      "sha256": "197f1b241915f4d579649e187b653efb7f1bfac9405821f2a2e0eef88e5375c2"
+      "sha256": "04a1809f47f6fad661e16b61c32be14e9b846c748805c57d9f86a8c81f97c599"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/touch/mod.rs",
@@ -764,7 +768,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/window/state.rs",
-      "sha256": "d09f9c19235a36d0a0068eb82428a27e3a4f318f31925368e573310ae791030a"
+      "sha256": "9887e478ffad0f638ac94ecbcfe1d1ca4bf446cca58a61483f4ce53c668b22fb"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/x11/activation.rs",
