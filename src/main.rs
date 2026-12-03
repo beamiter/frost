@@ -94,6 +94,7 @@ mod paste_feedback;
 mod persistence;
 mod pixel_mouse;
 mod preview_navigation;
+mod preview_syntax;
 mod pty;
 #[cfg(all(test, unix))]
 mod readline_preservation_tests;
