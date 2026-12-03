@@ -33,8 +33,11 @@ assert 'font_zoom::Group::Content' in function(main, 'pane_header')
 router = main.split('            Message::FontWheel(group, delta) => {', 1)[1].split('            Message::SummaryActivate', 1)[0]
 assert 'self.active' not in router and 'sidebar_files_focused' not in router
 assert 'self.adjust_font_size(steps)' in router and 'self.set_chrome_font_size' in router
-mouse = main.split('// Ctrl+wheel belongs exclusively', 1)[1].split('            MouseInput::ScrollTo', 1)[0]
-assert 'self.adjust_font_size(' not in mouse
+mouse = function(main, 'handle_mouse')
+wheel = function(main, 'dispatch_app_wheel')
+assert '.dispatch_app_wheel(' in mouse
+assert re.search(r'if\s+ctrl\s*\{\s*return true;\s*\}', wheel)
+assert 'self.adjust_font_size(' not in mouse and 'self.adjust_font_size(' not in wheel
 chrome = function(main, 'set_chrome_font_size')
 assert 'self.metrics.grid_size' in chrome and 'self.relayout()' in chrome
 assert 'self.config.font_size =' not in chrome and 'Metrics::' not in chrome
