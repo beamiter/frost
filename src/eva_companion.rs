@@ -204,6 +204,7 @@ pub(crate) enum Event {
     MemoryGlobal(bool),
     MemoryKey(String),
     MemoryValue(String),
+    MemoryKind(String),
     MemorySave(u64),
     MemoryConfidence(String),
     MemoryHalfLife(String),
@@ -437,6 +438,13 @@ pub(crate) struct Eva {
     memory_context: Option<shared::ContextRef>,
     memory_entries: Vec<shared::MemoryManagementEntry>,
     memory_review: Option<(shared::ContextRef, shared::MemoryReview)>,
+    memory_kind: shared::MemoryManagementKind,
+    memory_review_kind: Option<shared::MemoryManagementKind>,
+    memory_typed_pending: Option<(
+        shared::ContextRef,
+        shared::MemoryChange,
+        shared::MemoryManagementKind,
+    )>,
     memory_status: String,
     memory_paused: bool,
     memory_next: Option<i64>,
@@ -584,6 +592,9 @@ impl Eva {
             memory_context: None,
             memory_entries: vec![],
             memory_review: None,
+            memory_kind: shared::MemoryManagementKind::Note,
+            memory_review_kind: None,
+            memory_typed_pending: None,
             memory_status: "No memory write receipt".into(),
             memory_paused: false,
             memory_next: None,
@@ -665,6 +676,8 @@ impl Eva {
             self.context = None;
             self.conversation_requested = None;
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             self.retirement_armed = None;
             if self.closing {
                 self.send(Request::Withdraw);
@@ -879,9 +892,28 @@ impl Eva {
                 } if self.context.as_ref() == Some(&context) => {
                     self.scope_review = Some((context, scope, review_id, digest));
                 }
-                shared::Reply::MemoryReview { context, review }
-                    if self.memory_context.as_ref() == Some(&context) =>
+                shared::Reply::MemoryTypedReview {
+                    context,
+                    kind,
+                    review,
+                } if self.context.as_ref() == Some(&context)
+                    && self.memory_context.as_ref() == Some(&context)
+                    && self.memory_typed_pending.as_ref().is_some_and(|pending| {
+                        pending.0 == context && pending.1 == review.change && pending.2 == kind
+                    }) =>
                 {
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = Some(kind);
+                    self.memory_review = Some((context, review));
+                    self.memory_status =
+                        "Review the exact kind and change before approving.".into();
+                }
+                shared::Reply::MemoryReview { context, review }
+                    if self.memory_context.as_ref() == Some(&context)
+                        && self.memory_typed_pending.is_none() =>
+                {
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                     self.memory_review = Some((context, review));
                     self.memory_status = "Review required — not saved yet".into();
                 }
@@ -898,6 +930,8 @@ impl Eva {
                 shared::Reply::MemoryResult { status, .. } => {
                     self.memory_status = status;
                     self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                     if let (Some(context), Some(scope)) =
                         (self.context.clone(), self.memory_scope())
                     {
@@ -965,6 +999,8 @@ impl Eva {
             self.context = None;
             self.project_switch.observe_context(None);
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             return;
         };
         let pane_id = format!("pane-{pane}");
@@ -989,6 +1025,8 @@ impl Eva {
             self.context = Some(context.clone());
             self.project_switch.observe_context(Some(&context));
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             self.memory_context = None;
             self.memory_next = None;
             self.memory_entries.clear();
@@ -1087,6 +1125,8 @@ impl Eva {
         self.scope_review = None;
         self.managed_scope = None;
         self.memory_review = None;
+        self.memory_typed_pending = None;
+        self.memory_review_kind = None;
         self.memory_entries.clear();
         self.memory_context = None;
     }
@@ -1135,6 +1175,8 @@ impl Eva {
         if let Some(context) = self.context.clone() {
             self.memory_context = Some(context.clone());
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             self.send(Request::MemoryPropose { context, change });
             self.memory_status = "Proposal sent; not saved".into();
         }
@@ -1444,6 +1486,8 @@ impl Eva {
                 self.managed_scope = None;
                 self.memory_entries.clear();
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
             }
             Event::StoredScopeDiscover(after) => self.send(Request::MemoryScopes { after }),
             Event::ScopeDiscover(after) => self.send(Request::TaskScopes { after }),
@@ -1454,6 +1498,8 @@ impl Eva {
                 self.scope_review = None;
                 self.memory_entries.clear();
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
             }
             Event::ScopeReview(scope, rev) => {
                 if let Some(context) = self.context.clone().filter(|c| c.revision == rev) {
@@ -1474,6 +1520,8 @@ impl Eva {
                     self.managed_scope = Some(scope.clone());
                     self.scope_review = None;
                     self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                     self.memory_entries.clear();
                     self.memory_context = Some(context.clone());
                     self.send(Request::MemoryList {
@@ -1634,6 +1682,8 @@ impl Eva {
                         None => Err("Choose the current task/project or explicitly choose Global."),
                         Some(scope) => {
                             self.memory_review = None;
+                            self.memory_typed_pending = None;
+                            self.memory_review_kind = None;
                             self.memory_context = Some(context.clone());
                             self.host.request_voice_text_review(&context, scope)
                         }
@@ -1729,9 +1779,27 @@ impl Eva {
                 self.managed_scope = None;
                 self.memory_entries.clear();
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
             }
             Event::MemoryKey(v) => self.memory_key = v.chars().take(128).collect(),
             Event::MemoryValue(v) => self.memory_value = v.chars().take(1024).collect(),
+            Event::MemoryKind(label) => {
+                if self.host.gate.memory_typed_supported() {
+                    if let Some(kind) = [
+                        shared::MemoryManagementKind::Note,
+                        shared::MemoryManagementKind::Preference,
+                        shared::MemoryManagementKind::ProjectKnowledge,
+                        shared::MemoryManagementKind::Experience,
+                        shared::MemoryManagementKind::Procedure,
+                    ]
+                    .into_iter()
+                    .find(|kind| work_card::memory_kind_label(*kind) == label)
+                    {
+                        self.memory_kind = kind;
+                    }
+                }
+            }
             Event::MemoryMore => {
                 if let (Some(context), Some(scope), Some(before)) =
                     (self.context.clone(), self.memory_scope(), self.memory_next)
@@ -1763,19 +1831,53 @@ impl Eva {
                 }
                 if let Some(scope) = self.memory_scope() {
                     if !self.memory_key.trim().is_empty() && !self.memory_value.trim().is_empty() {
-                        let existing = self
-                            .memory_entries
-                            .iter()
-                            .map(|row| &row.entry)
-                            .find(|entry| entry.key == self.memory_key && entry.scope == scope);
-                        self.propose(shared::MemoryChange::Put {
+                        let existing = self.memory_entries.iter().find(|row| {
+                            row.entry.key == self.memory_key && row.entry.scope == scope
+                        });
+                        let kind = match existing {
+                            Some(row) => match row.metadata.as_ref() {
+                                Some(metadata) => metadata.kind,
+                                None if self.memory_kind == shared::MemoryManagementKind::Note => {
+                                    shared::MemoryManagementKind::Note
+                                }
+                                None => {
+                                    self.memory_status =
+                                        "Refresh the memory metadata before editing its kind."
+                                            .into();
+                                    return;
+                                }
+                            },
+                            None => self.memory_kind,
+                        };
+                        let change = shared::MemoryChange::Put {
                             scope,
                             key: self.memory_key.clone(),
                             value: self.memory_value.clone(),
                             source_event_id: format!("frost-memory-{}", uuid::Uuid::new_v4()),
-                            expected_revision: existing.map(|entry| entry.revision),
-                            expires_at: existing.and_then(|entry| entry.expires_at),
-                        });
+                            expected_revision: existing.map(|row| row.entry.revision),
+                            expires_at: existing.and_then(|row| row.entry.expires_at),
+                        };
+                        if kind == shared::MemoryManagementKind::Note {
+                            self.propose(change);
+                        } else if self.host.gate.memory_typed_supported() {
+                            let context = self.context.clone().expect("validated context");
+                            self.memory_context = Some(context.clone());
+                            self.memory_review = None;
+                            self.memory_typed_pending = None;
+                            self.memory_review_kind = None;
+                            self.memory_typed_pending =
+                                Some((context.clone(), change.clone(), kind));
+                            self.send(Request::MemoryProposeTyped {
+                                context,
+                                change,
+                                kind,
+                            });
+                            self.memory_status =
+                                "Proposal sent; review required before saving.".into();
+                        } else {
+                            self.memory_status =
+                                "Update the Eva coordinator to save typed memories.".into();
+                        }
                     }
                 }
             }
@@ -4238,6 +4340,18 @@ impl Frost {
                     text_input("Explicit preference / fact", &eva.memory_value)
                         .on_input(|v| Message::Eva(Event::MemoryValue(v))),
                 )
+                .push(text("Memory kind for new entries; edits retain their saved kind").size(12))
+                .push(pick_list(
+                    if eva.host.gate.memory_typed_supported() {
+                        [shared::MemoryManagementKind::Note, shared::MemoryManagementKind::Preference,
+                            shared::MemoryManagementKind::ProjectKnowledge, shared::MemoryManagementKind::Experience,
+                            shared::MemoryManagementKind::Procedure].map(|kind| work_card::memory_kind_label(kind).to_string()).to_vec()
+                    } else {
+                        vec![work_card::memory_kind_label(shared::MemoryManagementKind::Note).to_string()]
+                    },
+                    Some(work_card::memory_kind_label(eva.memory_kind).to_string()),
+                    |kind| Message::Eva(Event::MemoryKind(kind)),
+                ))
                 .push(
                     companion_button(text("Propose save / edit…"))
                         .on_press(Message::Eva(Event::MemorySave(context_revision))),
@@ -4298,7 +4412,10 @@ impl Frost {
                         text(format!(
                             "Review source {} · {} · digest {}",
                             context.pane_id,
-                            work_card::memory_review_text(review),
+                            match eva.memory_review_kind {
+                                Some(kind) => work_card::typed_memory_review_text(kind, review),
+                                None => work_card::memory_review_text(review),
+                            },
                             review.digest
                         ))
                         .size(12)
