@@ -159,11 +159,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Extract the alternate-screen probe from the locked core archive
+        id: alternate_probe
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
           tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
       - name: Exercise X11 production input
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
         run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
       - name: Verify X11 alternate screen and replies on a hidden Shell tab
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -180,7 +182,7 @@ jobs:
         timeout-minutes: 10
         env:
           FROST_SMOKE_WAYLAND_DEBUG: "1"
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
         run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
       - name: Exercise X11 restart and recovery
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
