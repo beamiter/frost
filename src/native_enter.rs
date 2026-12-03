@@ -86,7 +86,17 @@ impl NativeEnterOwnership {
             // absorb a fresh press appended after its real physical release.
             return true;
         }
-        self.claim_pressed();
+        // Text input may report captured keystrokes from the same native
+        // batch before delivering its next Enter to the subscription.
+        if matches!(
+            event,
+            iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                ..
+            }
+        ) {
+            self.claim_pressed();
+        }
         false
     }
 
@@ -526,6 +536,32 @@ mod tests {
             assert!(state.pending.is_empty());
             assert!(state.pending_owned.is_empty());
         }
+    }
+
+    #[test]
+    fn captured_query_text_does_not_claim_the_next_enter_in_the_batch() {
+        let id = Id::unique();
+        let mut tracker = NativeEnterOwnership {
+            focused: Some(id),
+            ..NativeEnterOwnership::default()
+        };
+        let state = tracker.windows.entry(id).or_default();
+        state.native.transition(MAIN, true, false, true);
+        state.pending.insert(MAIN, 1);
+        let key = iced::keyboard::Key::Character("t".into());
+        let event = iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced_winit::conversion::physical_key(PhysicalKey::Code(KeyCode::KeyT)),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: Some("t".into()),
+            repeat: false,
+        };
+        assert!(!tracker.acknowledge_captured(id, &event));
+        let state = tracker.windows.get_mut(&id).unwrap();
+        assert!(state.native.owned.is_empty());
+        assert!(!state.acknowledge(MAIN));
     }
 
     #[test]
