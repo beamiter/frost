@@ -56,6 +56,10 @@ impl ImageBudget {
         let bytes = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;
+        #[allow(
+            deprecated,
+            reason = "Keep the atomic API available to pre-1.100 toolchains"
+        )]
         let acquired =
             self.0
                 .current
