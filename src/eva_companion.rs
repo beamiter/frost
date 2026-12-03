@@ -202,6 +202,9 @@ pub(crate) enum Event {
     MemoryKey(String),
     MemoryValue(String),
     MemorySave(u64),
+    MemoryConfidence(String),
+    MemoryHalfLife(String),
+    MemoryAssess(i64, u64, u64),
     MemoryDelete(i64, u64, u64),
     MemoryClear(u64),
     MemoryApprove(u64, String, u64),
@@ -418,6 +421,8 @@ pub(crate) struct Eva {
     memory_global: bool,
     memory_key: String,
     memory_value: String,
+    memory_confidence: String,
+    memory_half_life_days: String,
     memory_context: Option<shared::ContextRef>,
     memory_entries: Vec<shared::MemoryManagementEntry>,
     memory_review: Option<(shared::ContextRef, shared::MemoryReview)>,
@@ -555,6 +560,8 @@ impl Eva {
             memory_global: false,
             memory_key: String::new(),
             memory_value: String::new(),
+            memory_confidence: String::new(),
+            memory_half_life_days: String::new(),
             memory_context: None,
             memory_entries: vec![],
             memory_review: None,
@@ -1693,6 +1700,39 @@ impl Eva {
                             expires_at: existing.and_then(|entry| entry.expires_at),
                         });
                     }
+                }
+            }
+            Event::MemoryConfidence(value) => {
+                self.memory_confidence = value.chars().take(4).collect();
+            }
+            Event::MemoryHalfLife(value) => {
+                self.memory_half_life_days = value.chars().take(12).collect();
+            }
+            Event::MemoryAssess(id, revision, expected) => {
+                if self
+                    .context
+                    .as_ref()
+                    .is_none_or(|context| context.revision != expected)
+                    || !self.host.gate.memory_confidence_supported()
+                {
+                    return;
+                }
+                let Some(entry) = self
+                    .memory_entries
+                    .iter()
+                    .map(|row| &row.entry)
+                    .find(|entry| entry.id == id && entry.revision == revision)
+                else {
+                    self.memory_status = "Reload the memory before assessing it.".into();
+                    return;
+                };
+                match work_card::memory_confidence_change(
+                    entry,
+                    &self.memory_confidence,
+                    &self.memory_half_life_days,
+                ) {
+                    Ok(change) => self.propose(change),
+                    Err(reason) => self.memory_status = reason.into(),
                 }
             }
             Event::MemoryDelete(id, expected_revision, expected) => {
@@ -3979,6 +4019,18 @@ impl Frost {
                         .on_press(Message::Eva(Event::MemorySave(context_revision))),
                 )
                 .push(text(eva.memory_status.clone()).size(12));
+            controls = controls
+                .push(
+                    text_input("Confidence 0–1000 (empty clears)", &eva.memory_confidence)
+                        .on_input(|value| Message::Eva(Event::MemoryConfidence(value))),
+                )
+                .push(
+                    text_input(
+                        "Confidence half-life in days (optional)",
+                        &eva.memory_half_life_days,
+                    )
+                    .on_input(|value| Message::Eva(Event::MemoryHalfLife(value))),
+                );
             for memory in eva.memory_entries.iter().take(64) {
                 let entry = &memory.entry;
                 controls = controls.push(
@@ -3989,6 +4041,16 @@ impl Frost {
                         ))
                         .size(12)
                         .width(Length::Fill),
+                        companion_button(text("Confidence…")).on_press_maybe(
+                            eva.host
+                                .gate
+                                .memory_confidence_supported()
+                                .then_some(Message::Eva(Event::MemoryAssess(
+                                    entry.id,
+                                    entry.revision,
+                                    context_revision
+                                )))
+                        ),
                         companion_button(text("Delete…")).on_press(Message::Eva(
                             Event::MemoryDelete(entry.id, entry.revision, context_revision)
                         ))
@@ -4010,8 +4072,10 @@ impl Frost {
                 controls = controls
                     .push(
                         text(format!(
-                            "Review source {} · {:?} · digest {}",
-                            context.pane_id, review.change, review.digest
+                            "Review source {} · {} · digest {}",
+                            context.pane_id,
+                            work_card::memory_review_text(review),
+                            review.digest
                         ))
                         .size(12)
                         .width(Length::Fill),
@@ -4493,6 +4557,7 @@ mod tests {
         let review = shared::MemoryReview {
             id: 1,
             digest: "exact".into(),
+            target: None,
             generation: 1,
             change: shared::MemoryChange::Clear {
                 scope: shared::MemoryScope::Task("task-1".into()),
