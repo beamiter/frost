@@ -31637,13 +31637,9 @@ impl Frost {
         let body: Element<'_, Message> = body.into();
         let palette_over_card =
             !self.config_panel_open && self.palette.is_open && self.reference_eva_full_width();
+        // Keep palette/search precedence while settings wait for the selected canvas.
         let body: Element<'_, Message> = if self.config_panel_open {
-            let overlay = if self.theme_editor.is_some() {
-                self.theme_editor_view()
-            } else {
-                self.config_panel()
-            };
-            stack![body, overlay].into()
+            body
         } else if self.palette.is_open {
             if palette_over_card {
                 body
@@ -31699,6 +31695,17 @@ impl Frost {
         };
         let body: Element<'_, Message> = if let Some(card) = self.ai_suggestion_card() {
             stack![body, card].into()
+        } else {
+            body
+        };
+        // Settings cover the selected terminal, chat or task without replacing it.
+        let body: Element<'_, Message> = if self.config_panel_open {
+            let overlay = if self.theme_editor.is_some() {
+                self.theme_editor_view()
+            } else {
+                self.config_panel()
+            };
+            stack![body, overlay].into()
         } else {
             body
         };
@@ -51926,6 +51933,31 @@ expect(b'.')
                     .find("self.handle_keybinding(&key, modifiers, retreat_before_key)")
                     .unwrap()
         );
+    }
+
+    #[test]
+    fn settings_overlay_follows_workspace_canvas_selection_and_precedes_help() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+        let view = source
+            .split_once("    fn view(&self)")
+            .unwrap()
+            .1
+            .split_once("    fn search_bar(")
+            .unwrap()
+            .0;
+        let selected_canvas = view
+            .find("let body: Element<'_, Message> = if self.ai_chats.is_open")
+            .unwrap();
+        let settings = view
+            .rfind("let body: Element<'_, Message> = if self.config_panel_open")
+            .unwrap();
+        let help = view
+            .find("let body: Element<'_, Message> = if self.help_open")
+            .unwrap();
+        assert!(selected_canvas < settings && settings < help);
+        assert!(view[..selected_canvas].contains(
+            "if self.config_panel_open {\n            body\n        } else if self.palette.is_open"
+        ));
     }
 
     #[test]
