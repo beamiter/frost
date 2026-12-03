@@ -35,6 +35,7 @@ code = '#![allow(dead_code)]\nuse smallvec::SmallVec;\n'
 # Use the same engine cell types as the live terminal, never a test-only copy.
 shared_start = source.index('pub use jterm_engine::{')
 code += source[shared_start:source.index(';', shared_start) + 1] + '\n'
+code += 'use jterm_engine::HyperlinkId;\n'
 code += 'use jterm_engine::grid::{RegionDirection, RegionWrapPolicy, StyleFlags, SearchLine}; use jterm_engine::WrapMargin; use jterm_engine::parser::{Parser, ParserLimits, ParserProfile};\n'
 code += 'use jterm_engine::retained_history::{RetainedHistory, RetainedRow};\n'
 code += 'use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, sync::atomic::{AtomicU64, Ordering}};\n'

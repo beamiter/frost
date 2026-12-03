@@ -107,7 +107,7 @@ impl TerminalState {
                 _ => {}
             }
         } else {
-            self.handle_nf_escape(&intermediates, final_byte);
+            self.handle_nf_escape(intermediates, final_byte);
         }
     }
 }
@@ -174,9 +174,7 @@ fn frost_control_commands_match_frozen_native_state_and_ordered_effects() {
             let mut e = seed(bits);
             // A sequence preserves save/restore and designation dependencies,
             // while comparing state and every synchronous hook after each event.
-            for byte in [
-                b'7', b'0', b'B', b'8', b'H', b'=', b'>', b'<', b'E', b'D', b'M', b'c',
-            ] {
+            for byte in *b"70B8H=><EDMc" {
                 let actual = capture(|| {
                     a.apply_frost_state_command(FrostStateCommand::escape(intermediates, byte))
                 });

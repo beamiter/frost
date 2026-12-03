@@ -39906,7 +39906,7 @@ fn keypad_position(
         }
         _ => return None,
     };
-    let num_locked = keypad_num_lock.unwrap_or_else(|| {
+    let num_locked = keypad_num_lock.unwrap_or({
         matches!(keypad, KeypadKey::Digit(_) | KeypadKey::Decimal)
             && matches!(key, keyboard::Key::Character(_))
     });
@@ -48956,7 +48956,8 @@ expect(b'.')
             ),
             b"7"
         );
-        let keys: [(Code, Key, &str, &[u8], &[u8]); 3] = [
+        type KeypadCase = (Code, Key, &'static str, &'static [u8], &'static [u8]);
+        let keys: [KeypadCase; 3] = [
             (
                 Code::NumpadComma,
                 Key::Character(".".into()),

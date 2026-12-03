@@ -2055,10 +2055,17 @@ impl Ide {
             return Task::none();
         };
         self.modifiers = modifiers;
-        if self.form.is_some() {
+        if let Some(form) = &self.form {
             if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                 self.form = None;
                 self.invalidate_input();
+            } else if form.kind == FormKind::QuickOpen
+                && key == keyboard::Key::Named(keyboard::key::Named::Enter)
+                && !self.native_enter.lock().ime_composing()
+            {
+                // Keep keyboard selection and submission in the same event stream.
+                // A widget submit can overtake queued subscription navigation.
+                self.submit();
             }
             return Task::none();
         }
@@ -2983,7 +2990,7 @@ impl Ide {
         )
         .id(INPUT_ID)
         .on_input(Message::FormInput)
-        .on_submit(Message::SubmitForm)
+        .on_submit_maybe((!quick).then_some(Message::SubmitForm))
         .size(15)
         .padding(8);
         let mut dialog_body = column![

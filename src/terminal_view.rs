@@ -1108,6 +1108,9 @@ impl Metrics {
     }
 }
 
+type MouseHandler<'a, Message> =
+    Box<dyn Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a>;
+
 /// A custom widget that renders a terminal grid snapshot using the advanced
 /// renderer (quads for backgrounds/cursor, real text shaping for glyphs).
 pub struct TermWidget<'a, Message> {
@@ -1179,8 +1182,7 @@ pub struct TermWidget<'a, Message> {
     shift: bool,
     alt: bool,
     ctrl: bool,
-    on_mouse:
-        Option<Box<dyn Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a>>,
+    on_mouse: Option<MouseHandler<'a, Message>>,
     pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
     pixel_scale: Option<f64>,
     on_summary: Option<Box<dyn Fn(SummaryActivation) -> Message + 'a>>,
@@ -4688,7 +4690,7 @@ impl<Message> TermWidget<'_, Message> {
                     && !blink_hidden
                     && !concealed;
 
-                if printable && cluster.is_some() {
+                if let Some(cluster) = cluster.filter(|_| printable) {
                     emit_run(
                         renderer,
                         &mut run_text,
@@ -4709,7 +4711,7 @@ impl<Message> TermWidget<'_, Message> {
                     if let Some(cluster_clip) = clip.intersection(&cell_bounds) {
                         renderer.fill_text(
                             Text {
-                                content: cluster.unwrap().to_owned(),
+                                content: cluster.to_owned(),
                                 bounds: Size::new(cw * span, ch),
                                 size: Pixels(font_size),
                                 line_height: text::LineHeight::Absolute(Pixels(ch)),

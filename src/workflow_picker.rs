@@ -542,6 +542,45 @@ impl WorkflowOverlay {
     }
 }
 
+fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = template[i + 2..].find("}}") {
+                    let end = i + 2 + rel_end;
+                    let name = template[i + 2..end].trim();
+                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                        out.push_str(value);
+                        i = end + 2;
+                        continue;
+                    }
+                    out.push_str(&template[i..end + 2]);
+                    i = end + 2;
+                    continue;
+                }
+            } else if let Some(rel_end) = template[i + 1..].find('}') {
+                let end = i + 1 + rel_end;
+                let name = template[i + 1..end].trim();
+                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                    out.push_str(value);
+                    i = end + 1;
+                    continue;
+                }
+                out.push_str(&template[i..=end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().expect("UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,43 +1157,4 @@ mod tests {
         form.set_value(1, "prod".to_string());
         assert_eq!(form.live_command_preview(), "deploy api --env prod --tag ");
     }
-}
-
-fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                if let Some(rel_end) = template[i + 2..].find("}}") {
-                    let end = i + 2 + rel_end;
-                    let name = template[i + 2..end].trim();
-                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                        out.push_str(value);
-                        i = end + 2;
-                        continue;
-                    }
-                    out.push_str(&template[i..end + 2]);
-                    i = end + 2;
-                    continue;
-                }
-            } else if let Some(rel_end) = template[i + 1..].find('}') {
-                let end = i + 1 + rel_end;
-                let name = template[i + 1..end].trim();
-                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                    out.push_str(value);
-                    i = end + 1;
-                    continue;
-                }
-                out.push_str(&template[i..=end]);
-                i = end + 1;
-                continue;
-            }
-        }
-        let ch = template[i..].chars().next().expect("UTF-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }

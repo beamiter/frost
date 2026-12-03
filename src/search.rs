@@ -196,7 +196,7 @@ impl SearchState {
                 self.matches.iter().position(same_hit)
             }
         });
-        self.current_match_index = retained.unwrap_or_else(|| {
+        self.current_match_index = retained.unwrap_or({
             if preserve_match || self.current_match_index >= self.matches.len() {
                 0
             } else {

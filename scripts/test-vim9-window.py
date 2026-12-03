@@ -214,6 +214,7 @@ def main() -> None:
             'buffer_tabs = true\nstatus_bar = true\n'
             'project_panel = true\ntool_panel = true\n'
         )
+        (frost_config / 'config.toml').chmod(0o600)
         (state / 'existing-workspace.bin').write_bytes(b'shell-state-must-remain-untouched\x00\xff')
         (data / 'existing-data.bin').write_bytes(b'existing-terminal-data\x00')
         before_state, before_data = snapshot(state), snapshot(data)

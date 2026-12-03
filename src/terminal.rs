@@ -1,3 +1,7 @@
+#[cfg(test)]
+use jterm_engine::screen::Charset;
+#[cfg(test)]
+pub use jterm_engine::HyperlinkId;
 #[path = "terminal/native_retraction.rs"]
 mod native_retraction;
 use jterm_core::screen_replay::{CapturedExecutionSource, RunningExecutionSource};
@@ -6,7 +10,7 @@ use jterm_engine::command_blocks::{ShellMarkerClock, ShellMarkerPosition};
 use jterm_engine::grid::{RegionDirection, StyleFlags};
 use jterm_engine::protocol_state::{ProtocolState, TerminalModes};
 use jterm_engine::retained_history::RetainedHistory;
-use jterm_engine::screen::{Charset, ScreenState, VerticalMotion};
+use jterm_engine::screen::{ScreenState, VerticalMotion};
 use jterm_engine::titles::FrostTitleState;
 use jterm_engine::FrostHyperlinkTable;
 mod visible_rows;
@@ -73,8 +77,7 @@ use jterm_engine::parser::{
 };
 use jterm_engine::WrapMargin;
 pub use jterm_engine::{
-    Color, CursorShape, HyperlinkId, RawRowId, ScrollbackLine, TerminalCell, TerminalGrid,
-    UnderlineStyle,
+    Color, CursorShape, RawRowId, ScrollbackLine, TerminalCell, TerminalGrid, UnderlineStyle,
 };
 
 use crate::kitty_graphics::{
@@ -2597,6 +2600,7 @@ impl InlineTextSelection {
         Some((start_col, end_col))
     }
 
+    #[cfg(test)]
     fn copy(&self) -> Option<String> {
         self.copy_counted(None, false)
     }
@@ -3245,6 +3249,7 @@ struct CompletedCommandMetadata {
     completion_provenance: crate::block_mode::CompletionProvenance,
 }
 
+#[cfg_attr(not(any(test, feature = "native-grapheme-stable")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeGraphemeLayout {
     StableWidth,
@@ -3256,7 +3261,7 @@ pub(crate) enum NativeGraphemeLayout {
 
 #[cfg_attr(not(feature = "native-grapheme-stable"), allow(dead_code))]
 enum NativeRichInput {
-    Legacy(jterm_engine::native_graphemes::NativeGraphemeInput),
+    Legacy(Box<jterm_engine::native_graphemes::NativeGraphemeInput>),
     Retraction(
         Box<
             jterm_engine::frost_retraction::RetractionInput<native_retraction::OwnershipCheckpoint>,
@@ -3720,8 +3725,6 @@ impl TerminalState {
             }
         })
     }
-
-    /// Terminator for unsolicited OSC output (no query to echo).
 
     pub fn foreground_override(&self) -> Option<(u8, u8, u8)> {
         self.colors.foreground_override()
@@ -7368,10 +7371,12 @@ impl TerminalState {
     }
 
     /// Enable stable-width native graphemes before any scalar output.
+    #[cfg(test)]
     pub fn enable_native_grapheme_model(&mut self) -> bool {
         self.enable_native_grapheme_layout(NativeGraphemeLayout::StableWidth)
     }
 
+    #[cfg_attr(not(any(test, feature = "native-grapheme-stable")), allow(dead_code))]
     pub(crate) fn enable_native_grapheme_layout(&mut self, layout: NativeGraphemeLayout) -> bool {
         if self.native_rich_enabled {
             return self
@@ -7408,6 +7413,7 @@ impl TerminalState {
         true
     }
     /// Bounded source-row copy, independent of the unchanged UI selection path.
+    #[cfg(test)]
     pub fn native_grapheme_copy_columns(
         &self,
         absolute: usize,
@@ -11613,6 +11619,7 @@ impl TerminalState {
         jterm_engine::selection::extended_token_span(line, start_col)
     }
 
+    #[cfg(test)]
     fn copy_projected_selection(&self) -> Option<String> {
         self.copy_projected_selection_counted(None)
     }

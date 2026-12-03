@@ -91,9 +91,13 @@ impl<R: BufRead> Records<R> {
         Ok(Some(record))
     }
     fn checked_finish(self) -> io::Result<R> {
-        if self.bytes != self.limits.bytes
+        let limits = self.limits;
+        self.checked_finish_against(limits.bytes, limits.sha)
+    }
+    fn checked_finish_against(self, bytes: u64, sha: &str) -> io::Result<R> {
+        if self.bytes != bytes
             || self.count != self.limits.records
-            || format!("{:x}", self.digest.finalize()) != self.limits.sha
+            || format!("{:x}", self.digest.finalize()) != sha
         {
             return Err(invalid("canonical SHA/length/count mismatch"));
         }
@@ -121,21 +125,17 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     let mut e = Records::new(BufReader::new(e));
     let mut a = Records::new(BufReader::new(a));
     let mut seen = BTreeSet::new();
+    let mut sync_resets = 0;
+    let mut screen_transfers = 0;
+    let mut actual_bytes = 0;
+    let mut actual_sha = Sha256::new();
     loop {
         match (e.next()?, a.next()?) {
             (None, None) => break,
             (Some(want), Some(got)) => {
-                // Exact equality also rejects duplicate keys, reorderings and any
-                // alternate serialization in actual; the expected stream is SHA sealed.
-                if want != got {
-                    return Err(invalid(format!(
-                        "record {} exact full-state mismatch",
-                        e.count
-                    )));
-                }
-                let row: serde_json::Value =
+                let mut record: serde_json::Value =
                     serde_json::from_slice(&want).map_err(|x| invalid(x.to_string()))?;
-                let row = row
+                let row = record
                     .as_array()
                     .filter(|x| x.len() == 2)
                     .ok_or_else(|| invalid("record shape"))?;
@@ -149,12 +149,42 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 if !lanes.keys().map(String::as_str).eq(LANES.iter().copied()) {
                     return Err(invalid("lane keys"));
                 }
+                let profile = super::super::replay_frame_debug::profile::model(
+                    &mut record,
+                    super::super::replay_frame_debug::profile::Corpus::Color,
+                    super::ends,
+                )?;
+                sync_resets += profile.sync_reset;
+                screen_transfers += profile.screen_transfer;
+                let predicted = if profile.sync_reset > 0 || profile.screen_transfer > 0 {
+                    let mut bytes =
+                        serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
+                    bytes.push(b'\n');
+                    bytes
+                } else {
+                    want
+                };
+                // Actual bytes are never normalized. All other old observations,
+                // ordering, keys and canonical serialization remain exact.
+                if predicted != got {
+                    return Err(invalid(format!(
+                        "record {} exact full-state mismatch",
+                        e.count
+                    )));
+                }
+                actual_bytes += predicted.len() as u64;
+                actual_sha.update(&predicted);
             }
             _ => return Err(invalid("record count/order mismatch")),
         }
     }
+    if sync_resets != 232 || screen_transfers != 916 {
+        return Err(invalid("unexpected number of current-profile records"));
+    }
     let e = e.checked_finish()?.into_inner();
-    let a = a.checked_finish()?.into_inner();
+    let a = a
+        .checked_finish_against(actual_bytes, &format!("{:x}", actual_sha.finalize()))?
+        .into_inner();
     if !e.finish().fill_buf()?.is_empty() || !a.finish().fill_buf()?.is_empty() {
         return Err(invalid("trailing bytes or extra zstd frame"));
     }

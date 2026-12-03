@@ -182,6 +182,8 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     let mut a = Records::new(BufReader::new(a));
     let mut seen = BTreeSet::new();
     let mut modeled = 0;
+    let mut sync_resets = 0;
+    let mut screen_transfers = 0;
     let mut actual_bytes = 0u64;
     let mut actual_sha = Sha256::new();
     loop {
@@ -204,15 +206,26 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 if !lanes.keys().map(String::as_str).eq(LANES.iter().copied()) {
                     return Err(invalid("lane keys"));
                 }
-                let predicted = if model_rectangular_probe(&mut record)? {
-                    modeled += 1;
-                    let mut bytes =
-                        serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
-                    bytes.push(b'\n');
-                    bytes
-                } else {
-                    want
-                };
+                let rectangular = model_rectangular_probe(&mut record)?;
+                let profile = super::super::replay_frame_debug::profile::model(
+                    &mut record,
+                    super::super::replay_frame_debug::profile::Corpus::Title,
+                    super::ends,
+                )?;
+                sync_resets += profile.sync_reset;
+                screen_transfers += profile.screen_transfer;
+                let predicted =
+                    if rectangular || profile.sync_reset > 0 || profile.screen_transfer > 0 {
+                        if rectangular {
+                            modeled += 1;
+                        }
+                        let mut bytes =
+                            serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
+                        bytes.push(b'\n');
+                        bytes
+                    } else {
+                        want
+                    };
                 if predicted != got {
                     return Err(invalid(format!(
                         "record {} exact full-state mismatch",
@@ -227,6 +240,9 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     }
     if modeled != 86 {
         return Err(invalid("unexpected number of rectangular probe records"));
+    }
+    if sync_resets != 80 || screen_transfers != 536 {
+        return Err(invalid("unexpected number of current-profile records"));
     }
     let e = e.checked_finish()?.into_inner();
     let a = a

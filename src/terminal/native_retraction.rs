@@ -24,11 +24,9 @@ pub(super) fn begin(t: &mut TerminalState) -> bool {
     true
 }
 pub(super) fn reset(t: &mut TerminalState) {
-    if t.native_owner_incarnation.is_some() {
-        if !begin(t) {
-            t.native_owner_incarnation = None;
-            t.native_owner_epoch = None;
-        }
+    if t.native_owner_incarnation.is_some() && !begin(t) {
+        t.native_owner_incarnation = None;
+        t.native_owner_epoch = None;
     }
 }
 fn zone_key(z: &ZoneState) -> (u8, usize, usize, usize) {

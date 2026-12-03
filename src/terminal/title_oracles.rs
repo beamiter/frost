@@ -161,6 +161,10 @@ fn full_snapshot(t: &TerminalState) -> BTreeMap<String, Value> {
         current_command_truncated,
         captured_output_bytes,
     );
+    out.insert(
+        "projection_plan_cache".into(),
+        super::replay_frame_debug::projection_plan_lane(&t.projection_plan_cache),
+    );
     for (name, g) in [
         ("grid", &t.vt.screen.grid),
         ("alt_grid", &t.vt.screen.alt_grid),
@@ -227,11 +231,15 @@ fn full_snapshot(t: &TerminalState) -> BTreeMap<String, Value> {
     out.insert(
         "kitty_graphics".into(),
         t.kitty_graphics
-            .title_oracle_snapshot(t.vt.screen.use_alt_buffer),
+            .title_oracle_legacy_snapshot(if t.vt.screen.use_alt_buffer {
+                t.vt.screen.grid.row_ids()
+            } else {
+                t.vt.screen.alt_grid.row_ids()
+            }),
     );
     out.insert("cleared_blocks".into(),t.cleared_blocks.as_ref().map(|s| {
         let mut p=s.provenance.iter().collect::<Vec<_>>();p.sort_by_key(|(id,_)|**id);
-        json!({"scrollback":scrollback_lane(&s.scrollback),"grid_rows":scrollback_lane(&s.grid_rows),"zones":zones(&s.zones),"provenance":lane(p),"captured_output_bytes":s.captured_output_bytes,"placements":lane(&s.placements),"images":lane(&s.images)})
+        json!({"scrollback":scrollback_lane(&s.scrollback),"grid_rows":scrollback_lane(&s.grid_rows),"zones":zones(&s.zones),"provenance":lane(p),"captured_output_bytes":s.captured_output_bytes,"placements":crate::kitty_graphics::title_oracle_placements(&s.placements),"images":lane(&s.images)})
     }).unwrap_or(Value::Null));
     out
 }

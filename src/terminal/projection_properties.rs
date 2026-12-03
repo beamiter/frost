@@ -1785,7 +1785,7 @@ fn independent_copy_models_keep_normal_tail_empty_and_block_pair_atomic() {
             expected
         );
         assert_eq!(
-            live_grid_expected_text(&[cells.clone()], &[false], (0, 1), (0, 1), mode),
+            live_grid_expected_text(std::slice::from_ref(&cells), &[false], (0, 1), (0, 1), mode),
             expected
         );
     }

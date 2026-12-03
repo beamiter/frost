@@ -1,3 +1,5 @@
+// This harness exercises admission and release, leaving app probes unused.
+#[allow(dead_code)]
 #[path = "../src/image_budget.rs"]
 mod image_budget;
 use std::future::Future;

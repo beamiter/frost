@@ -1181,6 +1181,61 @@ impl Default for KittyGraphicsState {
 // DRAFT append to src/kitty_graphics.rs under cfg(test), after source lock review.
 // No mutation, drain, decode, elapsed-time call, or hashing.
 #[cfg(test)]
+struct LegacyPlacement<'a>(&'a KittyPlacement);
+
+#[cfg(test)]
+impl std::fmt::Debug for LegacyPlacement<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = self.0;
+        f.debug_struct("KittyPlacement")
+            .field("image_id", &p.image_id)
+            .field("placement_id", &p.placement_id)
+            .field("col", &p.col)
+            .field("row", &p.row)
+            .field("buffer_row", &p.buffer_row)
+            .field("cols", &p.cols)
+            .field("rows", &p.rows)
+            .field("src_x", &p.src_x)
+            .field("src_y", &p.src_y)
+            .field("src_width", &p.src_width)
+            .field("src_height", &p.src_height)
+            .field("z_index", &p.z_index)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+struct LegacyPlacementRequest<'a>(&'a PlacementRequest);
+
+#[cfg(test)]
+impl std::fmt::Debug for LegacyPlacementRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = self.0;
+        f.debug_struct("PlacementRequest")
+            .field("placement_id", &p.placement_id)
+            .field("col", &p.col)
+            .field("row", &p.row)
+            .field("buffer_row", &p.buffer_row)
+            .field("cols", &p.cols)
+            .field("rows", &p.rows)
+            .field("src_x", &p.src_x)
+            .field("src_y", &p.src_y)
+            .field("src_width", &p.src_width)
+            .field("src_height", &p.src_height)
+            .field("z", &p.z)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn title_oracle_placements(placements: &[KittyPlacement]) -> String {
+    format!(
+        "{:?}",
+        placements.iter().map(LegacyPlacement).collect::<Vec<_>>()
+    )
+}
+
+#[cfg(test)]
 impl KittyGraphicsState {
     /// Additional typed ownership control, not a replacement for the complete
     /// assembler/placement/response-target lanes in the sealed observer.
@@ -1218,6 +1273,66 @@ impl KittyGraphicsState {
                     .map(|image| (id, image.clone()))
             })
             .collect()
+    }
+
+    pub(crate) fn title_oracle_legacy_snapshot(
+        &self,
+        alternate_grid: &[RawRowId],
+    ) -> serde_json::Value {
+        // The sealed seeds contain both screens. The original image map had
+        // one ID domain; fail rather than collapse two current images with
+        // the same ID into one legacy observation.
+        let mut images = self
+            .images
+            .iter()
+            .map(|((id, _), image)| (id, image))
+            .collect::<Vec<_>>();
+        images.sort_by_key(|(id, _)| **id);
+        assert!(
+            images.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "legacy oracle requires unambiguous image IDs"
+        );
+        for placement in &self.placements {
+            assert!(
+                self.get_image_on(placement.image_id, placement.is_on_screen(true))
+                    .is_some(),
+                "every observed placement retains its screen-owned pixels"
+            );
+            if let Some(anchor) = placement.alternate_rows() {
+                assert!(!anchor.is_empty());
+                assert_eq!(
+                    alternate_anchor_row(alternate_grid, anchor),
+                    Some(placement.row as usize),
+                    "alternate image row anchors must resolve to their rendered row"
+                );
+            }
+        }
+        for request in self.pending_placements.values() {
+            if let Some(anchor) = &request.alternate_rows {
+                assert!(!anchor.is_empty());
+                assert_eq!(
+                    alternate_anchor_row(alternate_grid, anchor),
+                    Some(request.row as usize),
+                    "pending image anchors must resolve to their requested row"
+                );
+            }
+        }
+        let mut pending = self
+            .pending_placements
+            .iter()
+            .map(|(id, p)| (id, LegacyPlacementRequest(p)))
+            .collect::<Vec<_>>();
+        pending.sort_by_key(|(id, _)| **id);
+        let mut snapshot = self.title_oracle_snapshot(false);
+        snapshot["images"] = format!("{images:?}").into();
+        snapshot["placements"] = title_oracle_placements(&self.placements).into();
+        snapshot["pending_placements"] = format!("{pending:?}").into();
+        snapshot["access_order"] = serde_json::json!(self
+            .access_order
+            .iter()
+            .map(|&(id, _)| id)
+            .collect::<Vec<_>>());
+        snapshot
     }
 
     pub(crate) fn title_oracle_snapshot(&self, alternate: bool) -> serde_json::Value {

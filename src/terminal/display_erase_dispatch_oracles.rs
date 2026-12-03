@@ -1,6 +1,8 @@
 //! Frozen Frost J admission and host callbacks, independent of engine planning.
 use super::*;
 impl TerminalState {
+    // Preserve the independently frozen dispatch shape.
+    #[allow(clippy::single_match)]
     fn frozen_display_erase_dispatch(
         &mut self,
         params: &[u16],
