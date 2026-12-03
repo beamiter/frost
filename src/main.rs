@@ -52,6 +52,7 @@ mod glass_layout;
 mod glass_profile;
 mod glass_shell_tokens;
 mod history_picker;
+mod hosted_repair_ui;
 mod image_drop;
 mod immersive_command;
 mod inspector_layout;
@@ -4864,6 +4865,7 @@ enum Message {
     TaskCancelDiscardSavedDrafts(std::sync::Arc<()>),
     TaskDiscardSavedDrafts(std::sync::Arc<()>),
     TaskApprovalDeny(agent_task::TaskId, agent_task::ApprovalId),
+    TaskRepair(hosted_repair_ui::Reference, hosted_repair_ui::Action),
     TaskDiffOpen(agent_task::TaskId),
     TaskDiffClose(std::sync::Arc<()>),
     TaskValidationStart(agent_task::TaskId),
@@ -18850,6 +18852,14 @@ impl Frost {
         } else {
             (self.update_message(message), false)
         };
+        if self
+            .task_panel
+            .hosted_repair
+            .target()
+            .is_some_and(|id| !self.task_inspector_visible(id))
+        {
+            self.task_panel.hosted_repair.deactivate();
+        }
         let previous_input_dock = self.input_dock_hold;
         let input_hold = self.sync_input_dock_hold().map(|generation| {
             Task::perform(
@@ -21124,6 +21134,9 @@ impl Frost {
                         ToastKind::Info,
                     );
                 }
+            }
+            Message::TaskRepair(reference, action) => {
+                self.task_repair_action(reference, action);
             }
             Message::TaskDiffOpen(task_id) => {
                 if !self.task_inspector_visible(task_id) {
@@ -35272,6 +35285,12 @@ impl Frost {
             || report.budget_exhausted
             || !report.completions.is_empty()
             || !outcomes.is_empty();
+        let repair_view = selected.and_then(|id| self.agent_runtime.hosted_repair_view(id));
+        let revision = selected.and_then(|id| self.agent_runtime.snapshot_revision(id));
+        changed |= self
+            .task_panel
+            .hosted_repair
+            .sync(selected, revision, repair_view.as_ref());
         for outcome in outcomes {
             self.task_panel
                 .resolve_hosted_follow_up(&outcome.receipt, outcome.result.is_ok());
@@ -35310,6 +35329,109 @@ impl Frost {
             self.push_toast(message, ToastKind::Info);
         }
         changed
+    }
+
+    fn task_repair_action(
+        &mut self,
+        reference: hosted_repair_ui::Reference,
+        action: hosted_repair_ui::Action,
+    ) {
+        use hosted_repair_ui::Action;
+        let target = reference.target;
+        if !self.task_inspector_visible(target) {
+            return;
+        }
+        self.agent_runtime.select_hosted_view(Some(target));
+        let Some(view) = self.agent_runtime.hosted_repair_view(target) else {
+            return;
+        };
+        let revision = self.agent_runtime.snapshot_revision(target);
+        if !self
+            .task_panel
+            .hosted_repair
+            .accepts(&reference, revision, &view)
+        {
+            return;
+        }
+        self.task_panel
+            .hosted_repair
+            .sync(Some(target), revision, Some(&view));
+        if view.busy {
+            return;
+        }
+        let selected = self.task_panel.hosted_repair.source;
+        let source_matches = selected
+            .and_then(|id| self.agent_runtime.conversation_id(id))
+            .zip(view.review.as_ref())
+            .is_some_and(|(source, review)| *source == review.evidence.source);
+        let no_error = view.error.is_none() && self.task_panel.hosted_repair.error.is_none();
+        match action {
+            Action::Source(source)
+                if view.pending_operation.is_none()
+                    && source != target
+                    && view.candidates.iter().any(|(id, _)| *id == source) =>
+            {
+                self.task_panel.hosted_repair.choose(source);
+                return;
+            }
+            Action::ApplyConsent(yes) if view.can_review && source_matches && no_error => {
+                self.task_panel.hosted_repair.apply_consent = yes;
+                return;
+            }
+            Action::ResolveConsent(yes)
+                if view.pending_operation.is_some() && view.resolution.is_some() && no_error =>
+            {
+                self.task_panel.hosted_repair.resolve_consent = yes;
+                return;
+            }
+            _ => {}
+        }
+        let request = match action {
+            Action::Preview if view.can_review => {
+                selected.map(|source| (0, Some(source), String::new()))
+            }
+            Action::Apply
+                if view.can_review
+                    && source_matches
+                    && no_error
+                    && self.task_panel.hosted_repair.apply_consent =>
+            {
+                view.review.map(|r| (1, None, r.digest))
+            }
+            Action::ReviewResolution if view.pending_operation.is_some() => {
+                Some((2, None, String::new()))
+            }
+            Action::Resolve
+                if view.pending_operation.is_some()
+                    && no_error
+                    && self.task_panel.hosted_repair.resolve_consent =>
+            {
+                view.resolution.map(|r| (3, None, r.digest))
+            }
+            _ => None,
+        };
+        let Some((kind, source, digest)) = request else {
+            return;
+        };
+        self.task_panel.hosted_repair.begin();
+        let result = match kind {
+            0 => self
+                .agent_runtime
+                .review_hosted_repair(target, source.expect("selected source")),
+            1 => self.agent_runtime.apply_hosted_repair(target, &digest),
+            2 => self.agent_runtime.review_hosted_repair_resolution(target),
+            _ => self.agent_runtime.resolve_hosted_repair(target, &digest),
+        };
+        if let Err(error) = result {
+            self.task_panel.hosted_repair.failed(error.to_string());
+        }
+        let fresh = self.agent_runtime.hosted_repair_view(target);
+        self.task_panel.hosted_repair.sync(
+            Some(target),
+            self.agent_runtime.snapshot_revision(target),
+            fresh.as_ref(),
+        );
+        self.task_panel.request_prompt_poll();
     }
 
     fn task_terminal_index(
@@ -36846,6 +36968,25 @@ impl Frost {
                         .height(160.0),
                 );
             }
+        }
+
+        if let Some(repair) = self.agent_runtime.hosted_repair_view(task.id) {
+            let revision = self.agent_runtime.snapshot_revision(task.id);
+            let source_matches = self
+                .task_panel
+                .hosted_repair
+                .source
+                .and_then(|source| self.agent_runtime.conversation_id(source))
+                .zip(repair.review.as_ref())
+                .is_some_and(|(source, review)| *source == review.evidence.source);
+            card = card.push(hosted_repair_ui::view(
+                &self.task_panel.hosted_repair,
+                task.id,
+                revision,
+                repair,
+                self.chrome_font_size(),
+                source_matches,
+            ));
         }
 
         // Review / validation / completion actions once the provider has

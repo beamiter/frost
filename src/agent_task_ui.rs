@@ -714,6 +714,7 @@ impl std::fmt::Display for TaskRepositoryChoice {
 
 pub(crate) struct TaskPanel {
     pub(crate) selected: Option<TaskId>,
+    pub(crate) hosted_repair: crate::hosted_repair_ui::State,
     /// Narrow docks show either the list or inspector; wide docks show both.
     /// The selected identity and its draft remain independent of this view.
     pub(crate) inspector_open: bool,
@@ -799,6 +800,7 @@ impl TaskPanel {
     pub(crate) fn new() -> Self {
         Self {
             selected: None,
+            hosted_repair: crate::hosted_repair_ui::State::default(),
             inspector_open: false,
             show_hidden: false,
             input_focused: false,
@@ -993,6 +995,9 @@ impl TaskPanel {
     }
 
     pub(crate) fn select(&mut self, task_id: Option<TaskId>) {
+        if task_id != self.selected {
+            self.hosted_repair.retire();
+        }
         self.close_diff();
         // Remove the destination before parking the current draft, so moving
         // between retained drafts never temporarily exceeds the budget.

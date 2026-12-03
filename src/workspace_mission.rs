@@ -1224,6 +1224,7 @@ mod tests {
             current: None,
             validation: None,
             validation_current: false,
+            can_review_repair: false,
             validation_status: "Failed".into(),
             validation_output: "receipt log".into(),
             validation_output_truncated: false,
