@@ -37,6 +37,10 @@ class ExactObservationTests(unittest.TestCase):
             self.assertEqual(locate_find_input(self.frame([rectangle], (68, 126, 255), inset)), rectangle)
         self.assertRaises(AssertionError, locate_find_input, self.frame([rectangle], (30, 80, 220)))
 
+    def test_current_popup_accent_and_radius_preserve_exact_geometry(self):
+        rectangle = (10, 10, 220, 28)
+        self.assertEqual(locate_find_input(self.frame([rectangle], (62, 108, 255), 6)), rectangle)
+
     def test_missing_ambiguous_wrong_width_and_truncated_frames_are_rejected(self):
         for frame in (self.frame([]), self.frame([(10, 10, 220, 28), (280, 40, 220, 28)]),
                       self.frame([(10, 10, 207, 28)]), self.frame([(10, 10, 220, 28)])[:-1],

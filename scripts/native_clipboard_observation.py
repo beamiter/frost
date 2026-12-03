@@ -27,8 +27,9 @@ def locate_find_input(ppm):
         neutral = 112 <= red <= 224 and max(red, green, blue) - min(red, green, blue) <= 8
         # Current Iced focused input uses the exact accent-blue border. Keep
         # the independent 220px rectangle and unique-control checks unchanged.
-        focused = all(abs(actual - expected) <= 2 for actual, expected in
-                      zip((red, green, blue), (68, 126, 255)))
+        focused = any(all(abs(actual - channel) <= 2 for actual, channel in
+                          zip((red, green, blue), accent))
+                      for accent in ((68, 126, 255), (62, 108, 255)))
         return neutral or focused
 
     runs = {}
@@ -39,8 +40,9 @@ def locate_find_input(ppm):
             if selected and start is None:
                 start = x
             if not selected and start is not None:
-                # Rounded/antialiased corners remove one pixel at either end.
-                if x - start in (216, 218):
+                # Current popup radius6 removes six flat-edge pixels per end;
+                # retain the prior Iced one/two-pixel corner observations.
+                if x - start in (208, 216, 218):
                     runs.setdefault((start, x - 1), []).append(y)
                 start = None
     rectangles = set()
