@@ -553,6 +553,12 @@ impl Window {
             #[cfg(wayland_platform)] Self::Wayland(_) => false,
         }
     }
+    pub fn native_x11_surface(&self) -> Option<(u64, bool)> {
+        match self {
+            #[cfg(x11_platform)] Self::X(window) => Some(window.native_x11_surface()),
+            #[cfg(wayland_platform)] Self::Wayland(_) => None,
+        }
+    }
     pub fn defer_native_frame(&self) -> bool {
         match self {
             #[cfg(x11_platform)] Self::X(window) => window.defer_native_frame(),

@@ -27,11 +27,22 @@ fn verify(text: &str, width: usize, bytes: &[u8], partition: usize) -> TerminalS
         t.native_grapheme_copy_columns(0, 0..width + 1, 64).unwrap(),
         format!("{text}X")
     );
-    t.selection = Some(Selection { anchor: (0, 0), active: (0, width), mode: SelectionMode::Normal });
-    assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
-        #[cfg(feature = "native-grapheme-stable")]
-        assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
-    t.selection = Some(Selection { anchor: (0, 0), active: (0, width - 1), mode: SelectionMode::Block });
+    t.selection = Some(Selection {
+        anchor: (0, 0),
+        active: (0, width),
+        mode: SelectionMode::Normal,
+    });
+    assert_eq!(
+        t.copy_selection().as_deref(),
+        Some(format!("{text}X").as_str())
+    );
+    #[cfg(feature = "native-grapheme-stable")]
+    assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
+    t.selection = Some(Selection {
+        anchor: (0, 0),
+        active: (0, width - 1),
+        mode: SelectionMode::Block,
+    });
     assert_eq!(t.copy_selection().as_deref(), Some(text));
     if width == 2 {
         assert_eq!(t.native_grapheme_copy_columns(0, 1..2, 64).unwrap(), "");
@@ -184,17 +195,40 @@ fn actual_ui_copy_live_rectangle_and_frozen_inline_annotation() {
         let mut t = TerminalState::new(12, 4);
         assert!(t.enable_native_grapheme_model());
         t.process_input(format!("{text}X").as_bytes());
-        t.selection = Some(Selection { anchor: (0, 0), active: (0, width), mode: SelectionMode::Normal });
-        assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
+        t.selection = Some(Selection {
+            anchor: (0, 0),
+            active: (0, width),
+            mode: SelectionMode::Normal,
+        });
+        assert_eq!(
+            t.copy_selection().as_deref(),
+            Some(format!("{text}X").as_str())
+        );
         #[cfg(feature = "native-grapheme-stable")]
         assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
-        t.selection = Some(Selection { anchor: (0, width - 1), active: (0, width - 1), mode: SelectionMode::Block });
+        t.selection = Some(Selection {
+            anchor: (0, width - 1),
+            active: (0, width - 1),
+            mode: SelectionMode::Block,
+        });
         assert_eq!(t.copy_selection().as_deref(), Some(text));
         let viewport = t.get_projected_viewport(true);
-        let frozen = InlineTextSelection { viewport: viewport.as_ref().clone(), range: Selection { anchor: (0, 0), active: (0, width), mode: SelectionMode::Normal }, dragging: false };
+        let frozen = InlineTextSelection {
+            viewport: viewport.as_ref().clone(),
+            range: Selection {
+                anchor: (0, 0),
+                active: (0, width),
+                mode: SelectionMode::Normal,
+            },
+            dragging: false,
+        };
         assert_eq!(frozen.copy().as_deref(), Some(format!("{text}X").as_str()));
         t.process_input(b"\rREPLACED");
-        assert_eq!(frozen.copy().as_deref(), Some(format!("{text}X").as_str()), "frozen rows must retain original annotation after source overwrite");
+        assert_eq!(
+            frozen.copy().as_deref(),
+            Some(format!("{text}X").as_str()),
+            "frozen rows must retain original annotation after source overwrite"
+        );
         let fresh = t.get_projected_viewport(true);
         assert!(fresh.native_clusters.is_empty());
     }
@@ -211,14 +245,32 @@ fn actual_projected_copy_uses_original_clusters_and_keeps_stale_plan_guard() {
         let mut state = ProjectionViewState::new();
         let view = t.get_projected_viewport_with_state(true, &policy, &mut state);
         assert_eq!(view.mode, ProjectionMode::Transformed);
-        let (row, col) = view.cells().iter().enumerate().find_map(|(r,cells)| cells.iter().enumerate().find_map(|(i,c)| (c.character == text.chars().next().unwrap() && cells.get(i+width).is_some_and(|x| x.character == 'X')).then_some(i)).map(|c|(r,c))).unwrap();
-        t.start_selection_in_projection(&view, (row,col), SelectionMode::Normal);
-        t.update_selection_in_projection(&view, (row,col+width));
-        assert_eq!(t.copy_selection().as_deref(), Some(format!("{text}X").as_str()));
+        let (row, col) = view
+            .cells()
+            .iter()
+            .enumerate()
+            .find_map(|(r, cells)| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, c)| {
+                        (c.character == text.chars().next().unwrap()
+                            && cells.get(i + width).is_some_and(|x| x.character == 'X'))
+                        .then_some(i)
+                    })
+                    .map(|c| (r, c))
+            })
+            .unwrap();
+        t.start_selection_in_projection(&view, (row, col), SelectionMode::Normal);
+        t.update_selection_in_projection(&view, (row, col + width));
+        assert_eq!(
+            t.copy_selection().as_deref(),
+            Some(format!("{text}X").as_str())
+        );
         #[cfg(feature = "native-grapheme-stable")]
         assert!(!t.selection_clipboard_is_unsafe(&t.copy_selection().unwrap()));
-        t.start_selection_in_projection(&view, (row,col+width-1), SelectionMode::Block);
-        t.update_selection_in_projection(&view, (row,col+width-1));
+        t.start_selection_in_projection(&view, (row, col + width - 1), SelectionMode::Block);
+        t.update_selection_in_projection(&view, (row, col + width - 1));
         assert_eq!(t.copy_selection().as_deref(), Some(text));
         // Keep the established source-revision refusal rather than reading a
         // fresh annotation through an old projected selection.
@@ -235,16 +287,38 @@ fn explicit_reversible_width_preserves_contracted_copy_and_literal_cpr_at_every_
         let text = "A☕\u{fe0e}Z";
         let pieces: Vec<&[u8]> = match partition {
             0 => vec![text.as_bytes()],
-            1 => text.char_indices().map(|(at, ch)| &text.as_bytes()[at..at + ch.len_utf8()]).collect(),
+            1 => text
+                .char_indices()
+                .map(|(at, ch)| &text.as_bytes()[at..at + ch.len_utf8()])
+                .collect(),
             _ => text.as_bytes().chunks(1).collect(),
         };
-        for piece in pieces { terminal.process_input(piece); }
-        assert_eq!(terminal.native_rich.as_ref().unwrap().report, Default::default());
-        assert_eq!(terminal.native_grapheme_copy_columns(0, 0..3, 64).unwrap(), text);
-        assert_eq!(terminal.native_grapheme_copy_columns(0, 1..2, 64).unwrap(), "☕\u{fe0e}");
-        terminal.selection = Some(Selection { anchor: (0, 0), active: (0, 2), mode: SelectionMode::Normal });
+        for piece in pieces {
+            terminal.process_input(piece);
+        }
+        assert_eq!(
+            terminal.native_rich.as_ref().unwrap().report,
+            Default::default()
+        );
+        assert_eq!(
+            terminal.native_grapheme_copy_columns(0, 0..3, 64).unwrap(),
+            text
+        );
+        assert_eq!(
+            terminal.native_grapheme_copy_columns(0, 1..2, 64).unwrap(),
+            "☕\u{fe0e}"
+        );
+        terminal.selection = Some(Selection {
+            anchor: (0, 0),
+            active: (0, 2),
+            mode: SelectionMode::Normal,
+        });
         assert_eq!(terminal.copy_selection().as_deref(), Some(text));
-        assert!(!terminal.selection_clipboard_is_unsafe(text));
+        assert_eq!(
+            terminal.selection_clipboard_is_unsafe(text),
+            !cfg!(feature = "native-grapheme-stable"),
+            "the contracted selection requires compiled-in clipboard certification"
+        );
         terminal.process_input(b"\x1b[6n");
         assert_eq!(terminal.output_buffer, b"\x1b[1;4R");
         assert!(!terminal.enable_native_grapheme_layout(NativeGraphemeLayout::InRowGrowth));
@@ -274,7 +348,10 @@ fn released_retraction_route_restores_the_original_styled_tail() {
     assert_eq!(state.report, Default::default());
     assert!(state.pending_refusal.is_none());
     assert_eq!(*terminal.vt.screen.grid.get(0, 2), original_tail);
-    assert_eq!(terminal.native_grapheme_copy_columns(0, 1..3, 64).unwrap(), "☕\u{fe0e}Q");
+    assert_eq!(
+        terminal.native_grapheme_copy_columns(0, 1..3, 64).unwrap(),
+        "☕\u{fe0e}Q"
+    );
     terminal.process_input(b"\x1b[6n");
     assert_eq!(terminal.output_buffer, b"\x1b[1;3R");
 }

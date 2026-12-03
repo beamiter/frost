@@ -452,7 +452,14 @@ impl Frost {
                 if let Some(task) = task {
                     if let Some(view) = self.agent_runtime.shared_snapshot(task.id) {
                         body = body
-                            .push(field("Provider session", view.phase.label(), size))
+                            .push(field(
+                                "Provider session",
+                                crate::agent_task_workspace::presentation_session(
+                                    view.phase.label(),
+                                    row.facts.interrupted,
+                                ),
+                                size,
+                            ))
                             .push(field(
                                 "Reported usage",
                                 &view

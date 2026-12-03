@@ -333,6 +333,10 @@ jobs:
           cargo test -p iced_tiny_skia --lib shadow_damage --locked -- --test-threads=1
           cargo test --all-targets --locked --no-fail-fast
 
+      - name: Run opt-in native grapheme and clipboard oracles
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --features native-grapheme-stable --bin frost -- terminal::native_
+
   release-build:
     name: Release build
     runs-on: ubuntu-24.04

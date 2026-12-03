@@ -15721,11 +15721,19 @@ impl Frost {
         Task::none()
     }
 
-    fn copy_terminal_selection_to_primary(&mut self, source_id: usize, text: Option<String>) -> Task<Message> {
+    fn copy_terminal_selection_to_primary(
+        &mut self,
+        source_id: usize,
+        text: Option<String>,
+    ) -> Task<Message> {
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Task::none();
         };
-        if self.session_index_by_id(source_id).and_then(|index| self.sessions.get(index)).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
+        if self
+            .session_index_by_id(source_id)
+            .and_then(|index| self.sessions.get(index))
+            .is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text))
+        {
             self.push_toast(
                 "Selection not copied: it contains control or visual-spoofing characters"
                     .to_string(),
@@ -16895,7 +16903,11 @@ impl Frost {
             .and_then(|session| session.terminal.copy_selection())
             .filter(|text| !text.is_empty());
         if let Some(text) = text {
-            if self.sessions.get(self.active).is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text)) {
+            if self
+                .sessions
+                .get(self.active)
+                .is_none_or(|session| session.terminal.selection_clipboard_is_unsafe(&text))
+            {
                 self.push_toast(
                     "Selection not copied: it contains control or visual-spoofing characters"
                         .to_string(),
@@ -18598,6 +18610,7 @@ impl Frost {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.check_eva_native_x11_source();
         let message = match message {
             Message::NativeWindowEvent(id, message) => {
                 if observer::role(self.owner_window, id, self.observers.contains_key(&id))
@@ -18619,6 +18632,7 @@ impl Frost {
                 if matches!(*message, Message::NativeWindowClosed) {
                     #[cfg(target_os = "linux")]
                     self.clear_eva_wayland_owner();
+                    self.abandon_eva_native_x11_source();
                     self.owner_window = None;
                     return self.exit_flushing_durable_state();
                 }
@@ -35809,6 +35823,11 @@ impl Frost {
         );
         let scope = self.task_dashboard_scope();
         let dashboard = self.task_panel.dashboard_from_scope(&scope);
+        let has_interrupted = scope.rows.iter().any(|row| {
+            self.agent_runtime
+                .workspace_row(row.id)
+                .is_some_and(|row| row.facts.interrupted)
+        });
         let split =
             agent_task_ui::task_workspace_has_columns(self.dock_width, self.chrome_font_size());
         let selected_task = self
@@ -35875,7 +35894,13 @@ impl Frost {
                     DashboardAttentionKind::Input => "Input",
                     DashboardAttentionKind::Validation => "Validation",
                     DashboardAttentionKind::Review => "Review",
-                    DashboardAttentionKind::Failed => "Failed",
+                    DashboardAttentionKind::Failed => {
+                        if has_interrupted {
+                            "Failed / unconfirmed"
+                        } else {
+                            "Failed"
+                        }
+                    }
                 };
                 let count = attention_counts.get(kind);
                 attention = attention.push(tooltip(
@@ -35982,10 +36007,18 @@ impl Frost {
             ] {
                 filters = filters.push(
                     button(
-                        text(agent_task_ui::dashboard_filter_label(
-                            view,
-                            &dashboard.counts,
-                        ))
+                        text(
+                            if has_interrupted && view == agent_task::DashboardView::Finished {
+                                format!(
+                                    "Finished / unconfirmed {}",
+                                    dashboard.counts.done
+                                        + dashboard.counts.failed
+                                        + dashboard.counts.cancelled
+                                )
+                            } else {
+                                agent_task_ui::dashboard_filter_label(view, &dashboard.counts)
+                            },
+                        )
                         .size(self.chrome_font_size()),
                     )
                     .style(self.tab_btn_style(
@@ -36182,7 +36215,12 @@ impl Frost {
                 text(format!(
                     "{} · {} · {}",
                     crate::review_text::bound_provider_label(task.provider.display_name()),
-                    task.status.label(),
+                    agent_task_workspace::presentation_status(
+                        task.status,
+                        self.agent_runtime
+                            .workspace_row(task.id)
+                            .is_some_and(|row| row.facts.interrupted)
+                    ),
                     agent_sessions::age(task.updated_at_ms),
                 ))
                 .size((self.chrome_font_size() - 1.0).max(9.0)),
@@ -36190,7 +36228,13 @@ impl Frost {
                     .size((self.chrome_font_size() - 2.0).max(9.0)),
             ]
             .spacing(3);
-            let guidance = agent_task::TaskGuidance::from_task(task, summary.activity);
+            let guidance = agent_task_workspace::presentation_guidance(
+                task,
+                summary.activity,
+                self.agent_runtime
+                    .workspace_row(task.id)
+                    .is_some_and(|row| row.facts.interrupted),
+            );
             row_content = row_content.push(
                 text(format!("Next: {}", guidance.title))
                     .size((self.chrome_font_size() - 1.0).max(9.0)),
@@ -36346,6 +36390,10 @@ impl Frost {
     fn task_card(&self, task: &agent_task::AgentTask) -> Element<'_, Message> {
         use agent_task::{TaskRuntimeKind, TaskStatus, TaskValidationStatus};
 
+        let interrupted = self
+            .agent_runtime
+            .workspace_row(task.id)
+            .is_some_and(|row| row.facts.interrupted);
         let mut card = column![].spacing(6);
         card = card.push(
             text(crate::review_text::visible_bounded(&task.title, 200))
@@ -36355,7 +36403,7 @@ impl Frost {
             text(format!(
                 "{} · {} · {}",
                 task.provider.display_name(),
-                task.status.label(),
+                agent_task_workspace::presentation_status(task.status, interrupted),
                 task.runtime_kind.label()
             ))
             .size(self.chrome_font_size())
@@ -36399,11 +36447,13 @@ impl Frost {
                 has_active_agent_stream: stream_active,
                 native_preparing: preparing,
             },
+            interrupted,
             self.chrome_font_size(),
         ));
         let mut evidence = column![].spacing(6);
         evidence = evidence.push(agent_task_workspace::inspector_view(
             task,
+            interrupted,
             self.chrome_font_size(),
         ));
         // A hidden task offers Restore and read-only evidence, never another
@@ -36417,9 +36467,12 @@ impl Frost {
         let snapshot = self.agent_runtime.shared_snapshot(task.id);
         if let Some(snapshot) = snapshot.as_deref() {
             evidence = evidence.push(
-                text(format!("Native session: {}", snapshot.phase.label()))
-                    .size(self.chrome_font_size())
-                    .style(text::secondary),
+                text(format!(
+                    "Native session: {}",
+                    agent_task_workspace::presentation_session(snapshot.phase.label(), interrupted)
+                ))
+                .size(self.chrome_font_size())
+                .style(text::secondary),
             );
             if task.provider == agent_task::AgentProvider::Codex {
                 let mut history_actions =
@@ -41693,16 +41746,23 @@ expect(b'.')
             .split_once("    fn sync_terminal_ime_owner(")
             .unwrap()
             .1
-            .split_once("    fn terminal_input_active(")
+            .split_once("    fn sync_terminal_focus_owner(")
             .unwrap()
             .0;
+        let compact: String = sync.split_whitespace().collect();
         for required in [
             "self.focused",
             "self.terminal_input_active()",
+            "self.sessions.get(self.active)",
             "session.view_attachment.input_owner()",
-            "clear_preedit",
+            "self.terminal_ime.sync(owner)",
+            "session.terminal.clear_preedit()",
+            "iced_winit::ime_control::reset(window)",
         ] {
-            assert!(sync.contains(required));
+            assert!(
+                compact.contains(required),
+                "missing live IME ownership guard: {required}"
+            );
         }
         let keys = source
             .split_once("            Message::WindowKey(id, event, native_keyboard) => {")
@@ -42123,16 +42183,25 @@ expect(b'.')
     fn chat_rejected_press_returns_before_clipboard_selection_and_app_input() {
         let source = include_str!("main.rs");
         let handler = source
-            .split_once("    fn handle_mouse(&mut self,")
+            .split_once("    fn handle_mouse(")
             .unwrap()
             .1
             .split_once("    fn ")
             .unwrap()
             .0;
+        let handler: String = handler.split_whitespace().collect();
         let gate = handler.find("reject_chat_press(").unwrap();
-        let early_return = gate + handler[gate..].find("return Task::none();").unwrap();
+        let next_phase = gate
+            + handler[gate..]
+                .find("ifletMouseInput::Press{block:Some(action),")
+                .unwrap();
+        // Require the rejection's own return, not a later unrelated guard.
+        let early_return = gate
+            + handler[gate..next_phase]
+                .find("returnTask::none();")
+                .unwrap();
         for side_effect in [
-            "self.block_menu =",
+            "self.block_menu=",
             "self.click_tracker.update(",
             "select_line_in_projection",
             "iced::clipboard::read_primary()",
@@ -42524,14 +42593,27 @@ expect(b'.')
     fn settings_save_feedback_uses_existing_dirty_state_and_retry_tick() {
         let source = include_str!("main.rs");
         let settings = source
-            .split_once("        let footer = text(format!(")
+            .split_once("    fn config_panel(")
             .unwrap()
-            .1;
-        assert!(settings
-            .split_once("        let content = column![")
+            .1
+            .split_once("    /// Custom-theme editor overlay")
             .unwrap()
-            .0
-            .contains("config_save_feedback(self.config_dirty, self.config_write_blocked)"));
+            .0;
+        // The live status is calculated before the footer, then interpolated
+        // into the footer that the visible content actually includes.
+        let compact: String = settings.split_whitespace().collect();
+        let feedback = compact
+            .find(
+                "letsave_status=config_save_feedback(self.config_dirty,self.config_write_blocked);",
+            )
+            .unwrap();
+        let footer = compact
+            .find(r#"letfooter=text(format!("{save_status}"#)
+            .unwrap();
+        let content = compact.find("letcontent=column![").unwrap();
+        assert!(feedback < footer && footer < content);
+        let fields = compact[content..].split_once(']').unwrap().0;
+        assert!(fields.contains(",footer,"));
         let subscription = source.split_once("    fn subscription(&self)").unwrap().1;
         assert!(subscription.contains(
             "iced::time::every(std::time::Duration::from_millis(1500)).map(|_| Message::ConfigTick)"
@@ -42727,7 +42809,10 @@ expect(b'.')
         assert!(full.contains("self.organism.reset_watch();"));
         assert!(full.contains("self.organism.cancel_live_greeting();"));
         assert!(full.contains("self.refresh_active_context_caches();"));
-        assert!(!full.contains("self.reveal_current_search_match();"), "context refresh must not navigate the reader");
+        assert!(
+            !full.contains("self.reveal_current_search_match();"),
+            "context refresh must not navigate the reader"
+        );
         for cache in [
             "self.links_cache_key = None;",
             "self.recompute_search();",
@@ -53481,7 +53566,10 @@ mod native_stable_startup_tests {
         for (profile, layout) in [
             ("stable-width-v1", NativeGraphemeLayout::StableWidth),
             ("in-row-growth-v1", NativeGraphemeLayout::InRowGrowth),
-            ("in-row-retraction-v1", NativeGraphemeLayout::InRowRetraction),
+            (
+                "in-row-retraction-v1",
+                NativeGraphemeLayout::InRowRetraction,
+            ),
             ("reversible-width-v1", NativeGraphemeLayout::ReversibleWidth),
             ("reversible-wrap-v1", NativeGraphemeLayout::ReversibleWrap),
         ] {

@@ -1071,7 +1071,10 @@ mod tests {
         palette.open();
         for (name, action) in [
             ("Ask Eva", PaletteAction::EvaAsk),
-            ("Explain selection with Eva", PaletteAction::EvaExplainSelection),
+            (
+                "Explain selection with Eva",
+                PaletteAction::EvaExplainSelection,
+            ),
             ("Show what Eva needs from you", PaletteAction::EvaNeedsYou),
             ("Pause Eva cloud", PaletteAction::EvaPauseCloud),
         ] {

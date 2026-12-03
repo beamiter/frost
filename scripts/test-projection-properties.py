@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,13 +35,16 @@ code = '#![allow(dead_code)]\nuse smallvec::SmallVec;\n'
 # Use the same engine cell types as the live terminal, never a test-only copy.
 shared_start = source.index('pub use jterm_engine::{')
 code += source[shared_start:source.index(';', shared_start) + 1] + '\n'
-code += 'use jterm_engine::grid::{RegionDirection, RegionWrapPolicy};\n'
+code += 'use jterm_engine::grid::{RegionDirection, RegionWrapPolicy, StyleFlags, SearchLine}; use jterm_engine::WrapMargin; use jterm_engine::parser::{Parser, ParserLimits, ParserProfile};\n'
 code += 'use jterm_engine::retained_history::{RetainedHistory, RetainedRow};\n'
 code += 'use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, sync::atomic::{AtomicU64, Ordering}};\n'
 code += '#[path = ' + json.dumps(str(ROOT / 'src/terminal/visible_rows.rs')) + '] mod visible_rows; use visible_rows::{VisibleRows, RowView};\n'
 code += item('thread_local!') + '\n'
 code += 'const MAX_TERMINAL_COLS: usize = 1024; const MAX_TERMINAL_ROWS: usize = 512;\n'
-types = between('fn fresh_raw_row_id() -> RawRowId {', '#[derive(Clone, Debug, PartialEq, Eq)]\nstruct ProjectedViewportCacheKey')
+layout_start = source.rfind('#[derive', 0, source.index('struct RawRowLayout {'))
+assert layout_start >= 0
+types = source[layout_start:source.index('#[derive(Clone, Debug, PartialEq, Eq)]\nstruct ProjectedViewportCacheKey')]
+
 # The native canvas suite needs the full TerminalState/parser. Its registration
 # sits between production viewport items but belongs to the normal app tests.
 canvas_tests = '#[cfg(test)]\n#[path = "terminal/canvas_tests.rs"]\nmod canvas_tests;\n'
@@ -70,21 +74,28 @@ for marker in ['pub enum ChatRole {', 'pub struct ChatRow {']:
     code += chat[start:chat.index(marker)] + declaration + '\n'
 code += '}\n'
 code += '''
-struct TerminalState { scrollback: RetainedHistory<ScrollbackLine>, grid: TerminalGrid }
+struct TerminalState { scrollback: RetainedHistory<ScrollbackLine>, vt: jterm_engine::native_terminal::NativeTerminal }
 impl TerminalState {
     fn new(cols: usize, rows: usize) -> Self {
-        Self { scrollback: RetainedHistory::default(), grid: TerminalGrid::new(rows, cols) }
+        let mut screen = jterm_engine::screen::ScreenState::new_frost_legacy(rows, cols);
+        screen.enable_extended_rendition();
+        Self { scrollback: RetainedHistory::default(), vt: jterm_engine::native_terminal::NativeTerminal::adopt(
+            jterm_engine::native_terminal::NativeProfile::FrostLegacy, screen,
+            jterm_engine::protocol_state::ProtocolState::with_modes(jterm_engine::native_reset::frost_initial_modes()),
+            Parser::with_bounded_profile(ParserLimits {pending_bytes: 1 << 20, kitty_recovery_bytes: jterm_engine::kitty_graphics::MAX_CONTROL_BYTES}, ParserProfile::FrostLegacyV1).expect("fixed Frost parser limits are valid")) }
     }
 '''
 for method in ['identity_projection_plan', 'projected_row_real_column_bounds', 'materialize_projection_plan', 'materialize_projection_plan_with_margin', 'projection_indexes']:
     code += item('fn ' + method + '(') + '\n'
 code += '}\n'
-code += '#[path = ' + json.dumps(str(ROOT / 'src/terminal/projection_properties.rs')) + '] mod projection_properties;\n'
+code += '#[cfg(test)]\n#[path = ' + json.dumps(str(ROOT / 'src/terminal/projection_properties.rs')) + '] mod projection_properties;\n'
 # Verify the production caller still retains the original admission guards.
-caller = item('fn copy_projected_selection(')
+caller = item('fn copy_projected_selection_counted(')
 assert 'projection_plan_key_matches_current_source(plan_key)' in caller
 assert 'plan.plan_revision != selection.plan_revision' in caller
-assert 'copy_projected_cells(plan, selection, &self.scrollback, &self.grid)' in caller
+assert 'copy_projected_cells_with_clusters(' in caller
+for evidence in ['&self.scrollback', '&self.vt.screen.grid', 'self.native_rich_enabled', 'self.native_wrap_growth_enabled', 'ledger']:
+    assert evidence in caller, evidence
 with tempfile.TemporaryDirectory(prefix='frost-projection-') as temp:
     path = Path(temp)
     (path / 'src').mkdir()
@@ -100,7 +111,29 @@ smallvec = "=1.15.2"
 opt-level = 1
 '''.replace('[dependencies]\n', '[dependencies]\n' + next(line for line in (ROOT / 'Cargo.toml').read_text().splitlines() if line.startswith('jterm_engine = ')) + '\n'))
     command = [os.environ.get('CARGO', 'cargo'), 'test', '--manifest-path', str(path / 'Cargo.toml'), '-j', '1', '--', '--nocapture']
-    subprocess.run(command, check=True)
+    subprocess.run(command[:-2] + [os.environ['FROST_PROJECTION_TEST'], '--', '--exact', '--nocapture'] if os.environ.get('FROST_PROJECTION_TEST') else command, check=True)
+    if os.environ.get('FROST_PROJECTION_TEST'):
+        audit = Path(os.environ['FROST_PROJECTION_REPORT_DIR']) if os.environ.get('FROST_PROJECTION_REPORT_DIR') else None
+        if audit:
+            audit.mkdir(parents=True, exist_ok=True)
+            (audit / 'current-kernel.rs').write_text(code)
+        selected = command[:-2] + [os.environ['FROST_PROJECTION_TEST'], '--', '--exact', '--nocapture']
+        # These counterfactual kernels must fail the same positive named oracle,
+        # leaving the independent model and literal counterexamples untouched.
+        atomic = 'if selection.mode == SelectionMode::Block {\n                wide_atomic_selection_columns'
+        assert code.count(atomic) == 1
+        for name, replacement in [('strict-column-block', 'if false {\n                wide_atomic_selection_columns'),
+                                  ('normal-expanded-like-block', 'if true {\n                wide_atomic_selection_columns')]:
+            library.write_text(code.replace(atomic, replacement, 1))
+            result = subprocess.run(selected, capture_output=True, text=True)
+            if audit:
+                (audit / (name + '.rs')).write_text(library.read_text())
+                (audit / (name + '.log')).write_text(result.stdout + result.stderr)
+            assert result.returncode != 0 and 'test result: FAILED' in result.stdout, (name,result.stdout,result.stderr)
+            assert os.environ['FROST_PROJECTION_TEST'] + ' ... FAILED' in result.stdout
+            print('Compiled selection-policy mutant rejected by the same named oracle: ' + name)
+        print('Targeted current named projection oracle and selection-policy negative controls passed.')
+        sys.exit(0)
     # The independent tagged-cell/text oracle must reject real kernel regressions,
     # not just compile the extracted declarations. Mutate only the temporary crate;
     # production source, properties, corpus and expected values stay untouched.
@@ -109,8 +142,8 @@ opt-level = 1
          'col: self.raw_col_start + cell.col - self.view_col_start,',
          'col: self.raw_col_start,'),
         ('copied-wide-continuation',
-         'if !cell.flags.wide_continuation() {\n                        result.push(cell.character);',
-         'if true {\n                        result.push(cell.character);'),
+         'if !cell.flags.wide_continuation() {\n                        if let Some(text) = rich',
+         'if true {\n                        if let Some(text) = rich'),
     ]
     for name, original, mutated in mutants:
         assert code.count(original) == 1 and original != mutated, name

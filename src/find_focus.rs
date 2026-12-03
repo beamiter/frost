@@ -513,7 +513,12 @@ mod tests {
             .unwrap()
             .0;
         assert!(update.contains("let mut post_update_task = Task::none();"));
-        assert!(update.contains("self.recompute_links();\n        self.refresh_kitty_handles();\n        post_update_task"));
+        let compact: String = update.split_whitespace().collect();
+        assert!(compact.contains("self.recompute_links();self.refresh_kitty_handles();"));
+        // Both the ordinary return and the image-budget wakeup batch retain
+        // the exact focus task produced by the control handlers above.
+        assert!(compact.ends_with("post_update_task}"));
+        assert!(compact.contains("returnTask::batch([post_update_task,Task::perform("));
 
         let reveal = source
             .split_once("    fn reveal_hidden_search_match(")

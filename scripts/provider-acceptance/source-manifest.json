@@ -680,7 +680,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/mod.rs",
-      "sha256": "70d651ea3ac6523b0aedb2c3a2dc4c69dbc6058f8fbf75d65b37ededbee7133f"
+      "sha256": "83aa8e0dbc45cfaa27197fe7bc4a6984a333433f413b04cc2852ddba68557b60"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/event_loop/mod.rs",
@@ -892,7 +892,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/x11/window.rs",
-      "sha256": "82759e0ce102a7527fdad4758913e31faee8178e0c44dc5b16f39c256a86be75"
+      "sha256": "607e3697f2c8acee1f8c00ba75a4bc23e5dbdd0f75dad6d41366d4803e21687c"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/x11/xdisplay.rs",
@@ -1192,7 +1192,7 @@
     },
     {
       "path": "vendor/winit/src/window.rs",
-      "sha256": "13ca3474c3959245891736a4869431ac50c2801b4583ffea33d89f481207d5dd"
+      "sha256": "42c32e6abf84c712c350d23c5aec54841f0c61d4da0cf709f5c69cea39a93dc3"
     },
     {
       "path": "vendor/winit/tests/send_objects.rs",

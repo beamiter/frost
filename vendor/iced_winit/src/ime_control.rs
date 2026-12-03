@@ -35,3 +35,10 @@ pub fn reset(id: Id) -> bool {
     window.set_ime_allowed(true);
     true
 }
+
+/// Snapshot the actual registered Iced window, without keeping a closed window alive.
+/// Identity changes if a registry entry is replaced, even when its XID repeats.
+pub fn native_x11_source(id: Id) -> Option<(usize, Option<(u64, bool)>)> {
+    let window = WINDOWS.get()?.lock().unwrap().get(&id)?.upgrade()?;
+    Some((Arc::as_ptr(&window) as usize, window.native_x11_surface()))
+}

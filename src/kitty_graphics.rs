@@ -1182,12 +1182,50 @@ impl Default for KittyGraphicsState {
 // No mutation, drain, decode, elapsed-time call, or hashing.
 #[cfg(test)]
 impl KittyGraphicsState {
-    pub(crate) fn title_oracle_snapshot(&self) -> serde_json::Value {
-        // The sealed parser/title corpus covers primary graphics.
+    /// Additional typed ownership control, not a replacement for the complete
+    /// assembler/placement/response-target lanes in the sealed observer.
+    pub(crate) fn oracle_pending_transfer_state(
+        &self,
+    ) -> (bool, usize, Vec<(u32, bool)>, Option<u32>) {
+        let mut placements: Vec<_> = self
+            .pending_placements
+            .iter()
+            .map(|(id, request)| (*id, request.alternate_rows.is_some()))
+            .collect();
+        placements.sort_unstable();
+        (
+            self.assembler.has_pending(),
+            self.assembler.pending_bytes(),
+            placements,
+            self.chunked_target.and_then(|target| target.image_id),
+        )
+    }
+
+    pub(crate) fn title_oracle_images_for_placements(
+        &self,
+        placements: &[KittyPlacement],
+    ) -> Vec<(u32, KittyImage)> {
+        // The archived placement, not the terminal's current screen, owns each
+        // payload. Preserve distinct same-number images from both screens.
+        let owners: std::collections::BTreeSet<_> = placements
+            .iter()
+            .map(|p| (p.image_id, p.is_on_screen(true)))
+            .collect();
+        owners
+            .into_iter()
+            .filter_map(|(id, alternate)| {
+                self.get_image_on(id, alternate)
+                    .map(|image| (id, image.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn title_oracle_snapshot(&self, alternate: bool) -> serde_json::Value {
+        // Observe the actual owning screen; odd corpus seeds upload on alternate.
         let mut images = self
             .images
             .iter()
-            .filter_map(|((id, alt), image)| (!alt).then_some((id, image)))
+            .filter_map(|((id, alt), image)| (*alt == alternate).then_some((id, image)))
             .collect::<Vec<_>>();
         images.sort_by_key(|(id, _)| **id);
         let mut pending = self.pending_placements.iter().collect::<Vec<_>>();
@@ -1221,7 +1259,7 @@ impl KittyGraphicsState {
             "total_decoded":self.total_decoded,
             "total_bytes_processed":self.total_bytes_processed,
             "total_image_memory":self.total_image_memory,
-            "access_order":self.access_order.iter().filter_map(|&(id, alt)| (!alt).then_some(id)).collect::<Vec<_>>(),
+            "access_order":self.access_order.iter().filter_map(|&(id, alt)| (alt == alternate).then_some(id)).collect::<Vec<_>>(),
         })
     }
 }
@@ -1943,5 +1981,66 @@ mod tests {
         assert!(!response.contains('\u{fffd}'));
         assert!(!response.contains('\u{202e}'));
         assert!(!response.contains("failed"));
+    }
+}
+
+#[cfg(test)]
+mod title_oracle_screen_tests {
+    use super::*;
+
+    #[test]
+    fn observer_keeps_same_numeric_id_in_its_real_screen() {
+        let mut graphics = KittyGraphicsState::new();
+        graphics
+            .parse_graphics_payload_at(b"Ga=T,f=32,s=1,v=1,i=41;AQIDBA==", 0, 0)
+            .unwrap();
+        let anchors = [RawRowId::new(1)];
+        graphics
+            .parse_graphics_payload_at_position(
+                b"Ga=T,f=32,s=1,v=1,i=41;BQYHCA==",
+                PlacementPosition {
+                    col: 0,
+                    row: 0,
+                    buffer_row: 0,
+                    alternate_rows: Some(&anchors),
+                },
+            )
+            .unwrap();
+        let primary = graphics.title_oracle_snapshot(false);
+        let alternate = graphics.title_oracle_snapshot(true);
+        assert!(primary["images"]
+            .as_str()
+            .unwrap()
+            .contains("data: [1, 2, 3, 4]"));
+        assert!(!primary["images"]
+            .as_str()
+            .unwrap()
+            .contains("data: [5, 6, 7, 8]"));
+        assert!(alternate["images"]
+            .as_str()
+            .unwrap()
+            .contains("data: [5, 6, 7, 8]"));
+        assert!(!alternate["images"]
+            .as_str()
+            .unwrap()
+            .contains("data: [1, 2, 3, 4]"));
+        assert_eq!(primary["access_order"], serde_json::json!([41]));
+        assert_eq!(alternate["access_order"], serde_json::json!([41]));
+
+        let placements = graphics.get_placements();
+        let alternate_only: Vec<_> = placements
+            .iter()
+            .filter(|p| p.is_on_screen(true))
+            .cloned()
+            .collect();
+        let archived = graphics.title_oracle_images_for_placements(&alternate_only);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].1.data, [5, 6, 7, 8]);
+        let mut both = placements.to_vec();
+        both.extend_from_slice(placements);
+        let archived = graphics.title_oracle_images_for_placements(&both);
+        assert_eq!(archived.len(), 2);
+        assert_eq!(archived[0].1.data, [1, 2, 3, 4]);
+        assert_eq!(archived[1].1.data, [5, 6, 7, 8]);
     }
 }

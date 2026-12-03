@@ -483,7 +483,45 @@ impl crate::Frost {
     }
 }
 
-pub(crate) fn inspector_view(task: &AgentTask, size: f32) -> Element<'static, Message> {
+/// Typed runtime interruption is an unknown result, not an observed failure.
+/// The durable TaskStatus and all action gates remain unchanged.
+pub(crate) fn presentation_status(
+    status: crate::agent_task::TaskStatus,
+    interrupted: bool,
+) -> &'static str {
+    if interrupted && status != crate::agent_task::TaskStatus::Archived {
+        jterm_core::agent_workspace::WorkspaceAttention::Interrupted.label()
+    } else {
+        status.label()
+    }
+}
+
+pub(crate) fn presentation_session(phase: &str, interrupted: bool) -> &str {
+    if interrupted {
+        jterm_core::agent_workspace::WorkspaceAttention::Interrupted.label()
+    } else {
+        phase
+    }
+}
+
+pub(crate) fn presentation_guidance(
+    task: &AgentTask,
+    activity: crate::agent_task::DashboardActivity,
+    interrupted: bool,
+) -> crate::agent_task::TaskGuidance {
+    let mut guidance = crate::agent_task::TaskGuidance::from_task(task, activity);
+    if interrupted && task.status != crate::agent_task::TaskStatus::Archived {
+        guidance.title = "Review the unconfirmed result";
+        guidance.detail = "The host stopped before the outcome could be confirmed. Inspect the preserved worktree and evidence before choosing a recovery action. No operation was repeated.";
+    }
+    guidance
+}
+
+pub(crate) fn inspector_view(
+    task: &AgentTask,
+    interrupted: bool,
+    size: f32,
+) -> Element<'static, Message> {
     let inspector = crate::agent_task::TaskInspector::from_task(task);
     let mut body = column![text("Task details").size(size + 1.0)].spacing(4);
     for field in inspector.fields {
@@ -492,7 +530,18 @@ pub(crate) fn inspector_view(task: &AgentTask, size: f32) -> Element<'static, Me
         if field.label == "Next step" {
             continue;
         }
-        body = body.push(text(format!("{}: {}", field.label, field.value)).size(size - 1.0));
+        body = body.push(
+            text(format!(
+                "{}: {}",
+                field.label,
+                if field.label == "State" {
+                    presentation_status(task.status, interrupted).to_owned()
+                } else {
+                    field.value
+                }
+            ))
+            .size(size - 1.0),
+        );
     }
     if let Some(goal) = inspector.goal {
         body = body
@@ -508,9 +557,10 @@ pub(crate) fn inspector_view(task: &AgentTask, size: f32) -> Element<'static, Me
 pub(crate) fn guidance_view(
     task: &AgentTask,
     activity: crate::agent_task::DashboardActivity,
+    interrupted: bool,
     size: f32,
 ) -> Element<'static, Message> {
-    let guidance = crate::agent_task::TaskGuidance::from_task(task, activity);
+    let guidance = presentation_guidance(task, activity, interrupted);
     let mut body = column![
         text(format!("Next step · {}", guidance.title)).size(size + 1.0),
         text(guidance.detail).size(size).style(text::secondary),
@@ -649,6 +699,30 @@ pub(crate) fn history_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_status_preserves_ordinary_failures_and_archive() {
+        use crate::agent_task::TaskStatus;
+        assert_eq!(
+            presentation_status(TaskStatus::Failed, true),
+            "Result unconfirmed"
+        );
+        assert_eq!(presentation_status(TaskStatus::Failed, false), "Failed");
+        assert_eq!(
+            presentation_status(TaskStatus::Archived, true),
+            TaskStatus::Archived.label()
+        );
+    }
+
+    #[test]
+    fn interrupted_session_phase_is_unconfirmed_without_changing_normal_failure() {
+        assert_eq!(presentation_session("Failed", true), "Result unconfirmed");
+        assert_eq!(presentation_session("Failed", false), "Failed");
+        assert_eq!(
+            presentation_session("Waiting for approval", false),
+            "Waiting for approval"
+        );
+    }
 
     fn draft() -> TaskComposer {
         let mut composer = TaskComposer::new(

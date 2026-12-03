@@ -1217,7 +1217,10 @@ impl<'a, Message> TermWidget<'a, Message> {
     }
 
     /// Frozen annotation owner must be the same viewport as `grid`.
-    pub(crate) fn native_projection(mut self, viewport: &'a crate::terminal::ProjectedViewport) -> Self {
+    pub(crate) fn native_projection(
+        mut self,
+        viewport: &'a crate::terminal::ProjectedViewport,
+    ) -> Self {
         self.grid = viewport.row_view();
         self.native_projection = viewport.has_native_clusters().then_some(viewport);
         self
@@ -4677,24 +4680,53 @@ impl<Message> TermWidget<'_, Message> {
                     }
                 }
 
-                let cluster = self.native_projection.and_then(|view| view.native_cluster_text(row_idx, col_idx));
-                let printable = (glyph != ' ' || cluster.is_some()) && glyph != '\0' && !blink_hidden && !concealed;
+                let cluster = self
+                    .native_projection
+                    .and_then(|view| view.native_cluster_text(row_idx, col_idx));
+                let printable = (glyph != ' ' || cluster.is_some())
+                    && glyph != '\0'
+                    && !blink_hidden
+                    && !concealed;
 
                 if printable && cluster.is_some() {
-                    emit_run(renderer, &mut run_text, &mut run_len, run_start, run_fg, run_font);
+                    emit_run(
+                        renderer,
+                        &mut run_text,
+                        &mut run_len,
+                        run_start,
+                        run_fg,
+                        run_font,
+                    );
                     // One advanced-shaped unit at its authoritative head; no
                     // tail emission, run batching, or shaper-driven cell advance.
                     // Clip overhang to its fixed one/two-cell ownership span.
-                    let cell_bounds = Rectangle { x, y, width: cw * span, height: ch };
+                    let cell_bounds = Rectangle {
+                        x,
+                        y,
+                        width: cw * span,
+                        height: ch,
+                    };
                     if let Some(cluster_clip) = clip.intersection(&cell_bounds) {
-                        renderer.fill_text(Text {
-                            content: cluster.unwrap().to_owned(), bounds: Size::new(cw * span, ch),
-                            size: Pixels(font_size), line_height: text::LineHeight::Absolute(Pixels(ch)),
-                            font: glyph_font,
-                            align_x: if is_wide { text::Alignment::Center } else { text::Alignment::Left },
-                            align_y: iced::alignment::Vertical::Center,
-                            shaping: text::Shaping::Advanced, wrapping: text::Wrapping::None,
-                        }, Point::new(if is_wide { x + cw * span / 2.0 } else { x }, y + ch / 2.0), fg, cluster_clip);
+                        renderer.fill_text(
+                            Text {
+                                content: cluster.unwrap().to_owned(),
+                                bounds: Size::new(cw * span, ch),
+                                size: Pixels(font_size),
+                                line_height: text::LineHeight::Absolute(Pixels(ch)),
+                                font: glyph_font,
+                                align_x: if is_wide {
+                                    text::Alignment::Center
+                                } else {
+                                    text::Alignment::Left
+                                },
+                                align_y: iced::alignment::Vertical::Center,
+                                shaping: text::Shaping::Advanced,
+                                wrapping: text::Wrapping::None,
+                            },
+                            Point::new(if is_wide { x + cw * span / 2.0 } else { x }, y + ch / 2.0),
+                            fg,
+                            cluster_clip,
+                        );
                     }
                 } else if printable && !is_wide {
                     if glyph_joins_run(self.metrics, glyph, glyph_font, font) {
@@ -8926,56 +8958,187 @@ mod p06_frozen_cluster_renderer_tests {
     use crate::terminal::TerminalState;
     use crate::test_renderer::{software_renderer, HeadlessRenderer};
     use iced::advanced::graphics::{text::Text as PaintedText, Viewport};
-    fn draw(view: &crate::terminal::ProjectedViewport, annotated: bool, available: bool, retained: bool) -> (Vec<PaintedText>, tiny_skia::Pixmap) {
+    fn draw(
+        view: &crate::terminal::ProjectedViewport,
+        annotated: bool,
+        available: bool,
+        retained: bool,
+    ) -> (Vec<PaintedText>, tiny_skia::Pixmap) {
         let theme = Theme::default();
-        let mut widget: TermWidget<'_, ()> = TermWidget::new(view.row_view(), (0,0), false, CursorShape::Block, false, &theme, Metrics::new(24.,1.,4.,false), iced::Font::MONOSPACE, None,None,None,None,Vec::new(),0,0)
-            .projection_available(available).paint_retained_projection(retained).blink_on(false);
-        if annotated { widget = widget.native_projection(view); }
+        let mut widget: TermWidget<'_, ()> = TermWidget::new(
+            view.row_view(),
+            (0, 0),
+            false,
+            CursorShape::Block,
+            false,
+            &theme,
+            Metrics::new(24., 1., 4., false),
+            iced::Font::MONOSPACE,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            0,
+            0,
+        )
+        .projection_available(available)
+        .paint_retained_projection(retained)
+        .blink_on(false);
+        if annotated {
+            widget = widget.native_projection(view);
+        }
         let mut renderer = software_renderer();
         let tree = Tree::new(&widget as &dyn Widget<(), iced::Theme, HeadlessRenderer>);
-        let node = iced::advanced::layout::Node::new(Size::new(260.,80.));
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(260.,80.));
-        <TermWidget<'_, ()> as Widget<(),iced::Theme,HeadlessRenderer>>::draw(&widget, &tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(), Layout::new(&node), mouse::Cursor::Unavailable, &bounds);
-        let texts = renderer.layers().iter().flat_map(|layer|layer.text.iter().flat_map(|item|item.as_slice().iter().cloned())).collect();
-        let mut pixels = tiny_skia::Pixmap::new(260,80).unwrap();
-        let mut mask = tiny_skia::Mask::new(260,80).unwrap();
-        renderer.draw(&mut pixels.as_mut(), &mut mask, &Viewport::with_physical_size(Size::new(260,80),1.), &[bounds], Color::TRANSPARENT);
-        (texts,pixels)
+        let node = iced::advanced::layout::Node::new(Size::new(260., 80.));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(260., 80.));
+        <TermWidget<'_, ()> as Widget<(), iced::Theme, HeadlessRenderer>>::draw(
+            &widget,
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &bounds,
+        );
+        let texts = renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .text
+                    .iter()
+                    .flat_map(|item| item.as_slice().iter().cloned())
+            })
+            .collect();
+        let mut pixels = tiny_skia::Pixmap::new(260, 80).unwrap();
+        let mut mask = tiny_skia::Mask::new(260, 80).unwrap();
+        renderer.draw(
+            &mut pixels.as_mut(),
+            &mut mask,
+            &Viewport::with_physical_size(Size::new(260, 80), 1.),
+            &[bounds],
+            Color::TRANSPARENT,
+        );
+        (texts, pixels)
     }
     fn cached(texts: &[PaintedText]) -> Vec<(&str, Rectangle, Rectangle, text::Shaping)> {
-        texts.iter().filter_map(|t|if let PaintedText::Cached { content,bounds,clip_bounds,shaping,.. }=t { Some((content.as_str(),*bounds,*clip_bounds,*shaping)) } else {None}).collect()
+        texts
+            .iter()
+            .filter_map(|t| {
+                if let PaintedText::Cached {
+                    content,
+                    bounds,
+                    clip_bounds,
+                    shaping,
+                    ..
+                } = t
+                {
+                    Some((content.as_str(), *bounds, *clip_bounds, *shaping))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
     #[test]
     fn stable_clusters_reach_actual_iced_shaper_once_with_fixed_head_tail_geometry() {
-        for (name,text,width) in [("combining","e\u{301}",1usize),("zwj","👩\u{200d}💻",2),("skin","👍🏽",2)] {
-            let mut terminal=TerminalState::new(12,2); assert!(terminal.enable_native_grapheme_model()); terminal.process_input(format!("{text}X").as_bytes());
-            let view=terminal.get_projected_viewport(true);
-            let (texts,pixels)=draw(&view,true,true,false); let calls=cached(&texts);
-            let cluster:Vec<_>=calls.iter().filter(|(content,..)|*content==text).collect();assert_eq!(cluster.len(),1);
-            let (_,bounds,clip,shaping)=cluster[0];assert_eq!(*shaping,text::Shaping::Advanced);assert!((bounds.width-14.4*width as f32).abs()<0.01);assert!((clip.width-14.4*width as f32).abs()<0.01);assert_eq!(clip.x,4.);
-            let x=calls.iter().find(|(content,..)|*content=="X").unwrap();assert!((x.1.x-(4.+14.4*width as f32)).abs()<0.01);
-            assert_eq!(calls.iter().filter(|(content,..)|!content.is_empty()).count(),2,"no scalar or tail duplicate emission");
-            let (legacy,_)=draw(&view,false,true,false);assert!(!cached(&legacy).iter().any(|(content,..)|*content==text));
-            let (blocked,_)=draw(&view,true,false,false);assert!(blocked.is_empty(),"stale gate must suppress all draw calls");
+        for (name, text, width) in [
+            ("combining", "e\u{301}", 1usize),
+            ("zwj", "👩\u{200d}💻", 2),
+            ("skin", "👍🏽", 2),
+        ] {
+            let mut terminal = TerminalState::new(12, 2);
+            assert!(terminal.enable_native_grapheme_model());
+            terminal.process_input(format!("{text}X").as_bytes());
+            let view = terminal.get_projected_viewport(true);
+            let (texts, pixels) = draw(&view, true, true, false);
+            let calls = cached(&texts);
+            let cluster: Vec<_> = calls
+                .iter()
+                .filter(|(content, ..)| *content == text)
+                .collect();
+            assert_eq!(cluster.len(), 1);
+            let (_, bounds, clip, shaping) = cluster[0];
+            assert_eq!(*shaping, text::Shaping::Advanced);
+            assert!((bounds.width - 14.4 * width as f32).abs() < 0.01);
+            assert!((clip.width - 14.4 * width as f32).abs() < 0.01);
+            assert_eq!(clip.x, 4.);
+            let x = calls.iter().find(|(content, ..)| *content == "X").unwrap();
+            assert!((x.1.x - (4. + 14.4 * width as f32)).abs() < 0.01);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(content, ..)| !content.is_empty())
+                    .count(),
+                2,
+                "no scalar or tail duplicate emission"
+            );
+            let (legacy, _) = draw(&view, false, true, false);
+            assert!(!cached(&legacy).iter().any(|(content, ..)| *content == text));
+            let (blocked, _) = draw(&view, true, false, false);
+            assert!(
+                blocked.is_empty(),
+                "stale gate must suppress all draw calls"
+            );
             terminal.process_input(b"\rREPLACED");
-            let (held,_)=draw(&view,true,false,true);assert!(cached(&held).iter().any(|(content,..)|*content==text),"retained frame consumes its own frozen annotation");
-            assert!(pixels.data().chunks_exact(4).any(|p|p[3]>0));
-            if let Some(out)=std::env::var_os("FROST_P06_RENDER_OUT") { let out=std::path::PathBuf::from(out);std::fs::create_dir_all(&out).unwrap();image::save_buffer(out.join(format!("{name}.png")), pixels.data(), 260, 80, image::ColorType::Rgba8).unwrap(); }
+            let (held, _) = draw(&view, true, false, true);
+            assert!(
+                cached(&held).iter().any(|(content, ..)| *content == text),
+                "retained frame consumes its own frozen annotation"
+            );
+            assert!(pixels.data().chunks_exact(4).any(|p| p[3] > 0));
+            if let Some(out) = std::env::var_os("FROST_P06_RENDER_OUT") {
+                let out = std::path::PathBuf::from(out);
+                std::fs::create_dir_all(&out).unwrap();
+                image::save_buffer(
+                    out.join(format!("{name}.png")),
+                    pixels.data(),
+                    260,
+                    80,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
             println!("FROST_P06_RENDER fixture={name} cluster_calls=1 span={width} advanced=true next_x={} stale_blocked=true held_original=true",x.1.x);
         }
     }
     #[test]
     fn cluster_paint_keeps_conceal_blink_color_and_default_scalar_boundaries() {
         for (name, prefix) in [("conceal", "\x1b[8m"), ("blink", "\x1b[5m")] {
-            let mut t = TerminalState::new(12,2); assert!(t.enable_native_grapheme_model());
+            let mut t = TerminalState::new(12, 2);
+            assert!(t.enable_native_grapheme_model());
             t.process_input(format!("{prefix}e\u{301}\x1b[0mX").as_bytes());
-            let view=t.get_projected_viewport(true);let(texts,_)=draw(&view,true,true,false);
-            assert!(!cached(&texts).iter().any(|(text,..)|*text=="e\u{301}"),"{name} must hide whole original cluster");
-            assert!(cached(&texts).iter().any(|(text,..)|*text=="X"));
+            let view = t.get_projected_viewport(true);
+            let (texts, _) = draw(&view, true, true, false);
+            assert!(
+                !cached(&texts).iter().any(|(text, ..)| *text == "e\u{301}"),
+                "{name} must hide whole original cluster"
+            );
+            assert!(cached(&texts).iter().any(|(text, ..)| *text == "X"));
         }
-        let mut t=TerminalState::new(12,2);assert!(t.enable_native_grapheme_model());t.process_input("\x1b[31;4me\u{301}\x1b[0mX".as_bytes());let view=t.get_projected_viewport(true);let(texts,_)=draw(&view,true,true,false);
-        let color=texts.iter().find_map(|t|if let PaintedText::Cached {content,color,..}=t { (content=="e\u{301}").then_some(*color) }else{None}).unwrap();assert!(color.r>color.g && color.r>color.b);
-        let mut legacy=TerminalState::new(12,2);legacy.process_input("e\u{301}X".as_bytes());let view=legacy.get_projected_viewport(true);assert!(!view.has_native_clusters());let(texts,_)=draw(&view,true,true,false);assert!(!cached(&texts).iter().any(|(text,..)|*text=="e\u{301}"));
+        let mut t = TerminalState::new(12, 2);
+        assert!(t.enable_native_grapheme_model());
+        t.process_input("\x1b[31;4me\u{301}\x1b[0mX".as_bytes());
+        let view = t.get_projected_viewport(true);
+        let (texts, _) = draw(&view, true, true, false);
+        let color = texts
+            .iter()
+            .find_map(|t| {
+                if let PaintedText::Cached { content, color, .. } = t {
+                    (content == "e\u{301}").then_some(*color)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(color.r > color.g && color.r > color.b);
+        let mut legacy = TerminalState::new(12, 2);
+        legacy.process_input("e\u{301}X".as_bytes());
+        let view = legacy.get_projected_viewport(true);
+        assert!(!view.has_native_clusters());
+        let (texts, _) = draw(&view, true, true, false);
+        assert!(!cached(&texts).iter().any(|(text, ..)| *text == "e\u{301}"));
     }
-
 }

@@ -132,26 +132,51 @@ impl SearchState {
         preserve_match: bool,
     ) -> bool {
         let criteria_changed = self.results_session_id != Some(session_id)
-            || self.results_criteria.as_ref().is_none_or(|(query, regex, case)| query != &self.query || *regex != self.use_regex || *case != self.case_sensitive);
+            || self
+                .results_criteria
+                .as_ref()
+                .is_none_or(|(query, regex, case)| {
+                    query != &self.query || *regex != self.use_regex || *case != self.case_sensitive
+                });
         let selected = self.current_match_anchor.filter(|(_, found)| {
-            !criteria_changed &&
-            preserve_match
+            !criteria_changed
+                && preserve_match
                 && self.results_session_id == Some(session_id)
                 && self.current_match() == Some(*found)
         });
-        let mut window = (!self.query.is_empty()).then(|| terminal.retained_find_window(MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES));
+        let mut window = (!self.query.is_empty()).then(|| {
+            terminal.retained_find_window(MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES)
+        });
         let visited = std::cell::Cell::new(0usize);
         let (mut matches, error) = if let Some(window) = &window {
-            SearchEngine::search_lines(terminal.retained_find_lines(window).inspect(|_| visited.set(visited.get() + 1)), &self.query, self.use_regex, self.case_sensitive, &mut self.regex_cache)
+            SearchEngine::search_lines(
+                terminal
+                    .retained_find_lines(window)
+                    .inspect(|_| visited.set(visited.get() + 1)),
+                &self.query,
+                self.use_regex,
+                self.case_sensitive,
+                &mut self.regex_cache,
+            )
         } else {
-            SearchEngine::search_lines(std::iter::empty(), &self.query, self.use_regex, self.case_sensitive, &mut self.regex_cache)
+            SearchEngine::search_lines(
+                std::iter::empty(),
+                &self.query,
+                self.use_regex,
+                self.case_sensitive,
+                &mut self.regex_cache,
+            )
         };
         if let Some(window) = &mut window {
-            for found in &mut matches { found.line += window.start; }
+            for found in &mut matches {
+                found.line += window.start;
+            }
             window.rows_visited = visited.get();
         }
         self.coverage = window;
-        if criteria_changed { self.results_criteria = Some((self.query.clone(), self.use_regex, self.case_sensitive)); }
+        if criteria_changed {
+            self.results_criteria = Some((self.query.clone(), self.use_regex, self.case_sensitive));
+        }
         self.matches = matches;
         self.results_session_id = Some(session_id);
         self.set_error_message(error);
@@ -207,7 +232,11 @@ impl SearchState {
             }
         }
         if self.navigation_pending {
-            self.current_match_index = if previous { self.matches.len().saturating_sub(1) } else { 0 };
+            self.current_match_index = if previous {
+                self.matches.len().saturating_sub(1)
+            } else {
+                0
+            };
             self.navigation_pending = false;
         } else if previous {
             self.prev_match();
@@ -226,10 +255,18 @@ impl SearchState {
     }
 
     #[cfg(test)]
-    pub(crate) fn regex_memo_identity(&self) -> Option<usize> { self.regex_cache.as_ref().map(|cache| cache.pattern.as_ptr() as usize) }
+    pub(crate) fn regex_memo_identity(&self) -> Option<usize> {
+        self.regex_cache
+            .as_ref()
+            .map(|cache| cache.pattern.as_ptr() as usize)
+    }
 
-    pub(crate) fn preview_without_navigation(&mut self) { self.navigation_pending = true; }
-    pub(crate) fn mark_revealed(&mut self) { self.navigation_pending = false; }
+    pub(crate) fn preview_without_navigation(&mut self) {
+        self.navigation_pending = true;
+    }
+    pub(crate) fn mark_revealed(&mut self) {
+        self.navigation_pending = false;
+    }
 
     pub(crate) fn invalidate_results(&mut self) {
         self.matches.clear();
@@ -242,11 +279,28 @@ impl SearchState {
     }
 
     pub(crate) fn coverage_status(&self, ordinary: String) -> String {
-        if !self.query.is_empty() && self.results_session_id.is_none() && self.error_message.is_none() { return "Search source unavailable".into(); }
-        let Some(coverage) = self.coverage.as_ref().filter(|coverage| coverage.partial()) else { return ordinary; };
-        if self.error_message.is_some() && self.matches.is_empty() { return ordinary; }
-        let base = if self.matches.is_empty() && !self.query.is_empty() { "No matches in search scope".to_string() } else { ordinary };
-        format!("{base} · Partial: latest {} of {} rows", coverage.rows(), coverage.total_rows)
+        if !self.query.is_empty()
+            && self.results_session_id.is_none()
+            && self.error_message.is_none()
+        {
+            return "Search source unavailable".into();
+        }
+        let Some(coverage) = self.coverage.as_ref().filter(|coverage| coverage.partial()) else {
+            return ordinary;
+        };
+        if self.error_message.is_some() && self.matches.is_empty() {
+            return ordinary;
+        }
+        let base = if self.matches.is_empty() && !self.query.is_empty() {
+            "No matches in search scope".to_string()
+        } else {
+            ordinary
+        };
+        format!(
+            "{base} · Partial: latest {} of {} rows",
+            coverage.rows(),
+            coverage.total_rows
+        )
     }
 
     /// 创建新的搜索状态

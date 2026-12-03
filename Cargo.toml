@@ -13,6 +13,7 @@ keywords = ["terminal", "terminal-emulator", "iced", "gpu", "linux"]
 categories = ["command-line-utilities"]
 
 [features]
+default = ["eva-handoff-recovery"]
 # Experimental stable-width original-cluster model/copy/paint. Runtime opt-in also required.
 native-grapheme-stable = ["dep:unicode-segmentation", "dep:unicode-width"]
 # Explicit native QA probes and content-free image-budget diagnostics; off by default.

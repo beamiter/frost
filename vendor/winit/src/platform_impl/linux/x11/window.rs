@@ -1882,6 +1882,10 @@ impl UnownedWindow {
     pub fn native_frame_feedback_requested(&self) -> bool {
         self.frame_feedback.lock().unwrap().as_ref().is_some_and(|f| f.needs_frame())
     }
+    /// Read only this native client and server-originated map/unmap state.
+    pub fn native_x11_surface(&self) -> (u64, bool) {
+        (self.xwindow as u64, self.native_mapped.load(Ordering::Acquire))
+    }
     pub fn defer_native_frame(&self) -> bool {
         // A redraw queued before UnmapNotify can still reach the shell.
         if !self.native_mapped.load(Ordering::Acquire) {

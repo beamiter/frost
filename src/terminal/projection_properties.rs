@@ -575,12 +575,32 @@ fn dense_collapse_text(
             wrapped,
         } = row
         {
+            // A rectangular selection treats a visible wide pair atomically.
+            // Compute the independent model from its frozen dense source row,
+            // never from the production selection helper or replacement cells.
+            let mut rectangle_left = anchor.1.min(active.1);
+            let mut rectangle_right = anchor.1.max(active.1);
+            let cells = &original[*source_row];
+            if mode == SelectionMode::Block {
+                if (*start..*end).contains(&rectangle_left)
+                    && cells[rectangle_left].flags.wide_continuation()
+                    && rectangle_left > *start
+                    && cells[rectangle_left - 1].flags.wide()
+                {
+                    rectangle_left -= 1;
+                }
+                if (*start..*end).contains(&rectangle_right)
+                    && cells[rectangle_right].flags.wide()
+                    && rectangle_right + 1 < *end
+                    && cells[rectangle_right + 1].flags.wide_continuation()
+                {
+                    rectangle_right += 1;
+                }
+            }
             let text: String = (*start..*end)
                 .filter(|&col| match mode {
                     SelectionMode::Normal => (first..=last).contains(&(index, col)),
-                    SelectionMode::Block => {
-                        (anchor.1.min(active.1)..=anchor.1.max(active.1)).contains(&col)
-                    }
+                    SelectionMode::Block => (rectangle_left..=rectangle_right).contains(&col),
                 })
                 .filter_map(|col| {
                     let cell = original[*source_row][col];
@@ -1010,6 +1030,7 @@ fn partial_collapse_dense_model_matches_literal_counterexamples() {
         &[
             ((0, 0), (0, 7), SelectionMode::Normal, "A\nBCD🙂"),
             ((0, 7), (0, 7), SelectionMode::Normal, ""),
+            ((0, 7), (0, 7), SelectionMode::Block, "🙂"),
         ],
     );
 }
@@ -1482,7 +1503,17 @@ fn eager_selected_text(
             let selected = match mode {
                 SelectionMode::Normal => (first..=last).contains(&(row, col)),
                 SelectionMode::Block => {
-                    (anchor.1.min(active.1)..=anchor.1.max(active.1)).contains(&col)
+                    let rectangle = anchor.1.min(active.1)..=anchor.1.max(active.1);
+                    // Independent token membership: a selected visible tail
+                    // also selects its own wide head in this frozen row.
+                    rectangle.contains(&col)
+                        || tokens.get(col).is_some_and(|(_, head)| {
+                            head.flags.wide()
+                                && tokens
+                                    .get(col + 1)
+                                    .is_some_and(|(_, tail)| tail.flags.wide_continuation())
+                                && rectangle.contains(&(col + 1))
+                        })
                 }
             };
             if !selected {
@@ -1659,9 +1690,10 @@ fn partial_history_selection_keeps_blank_rows_and_soft_wraps_distinct() {
     for (anchor, active, mode, expected) in [
         ((0, 2), (3, 0), SelectionMode::Normal, "C中D\n   \nE"),
         ((3, 0), (0, 2), SelectionMode::Normal, "C中D\n   \nE"),
-        ((0, 1), (3, 2), SelectionMode::Block, "BC\nD\n  \n"),
-        ((3, 2), (0, 1), SelectionMode::Block, "BC\nD\n  \n"),
+        ((0, 1), (3, 2), SelectionMode::Block, "BC\n中D\n  \n"),
+        ((3, 2), (0, 1), SelectionMode::Block, "BC\n中D\n  \n"),
         ((1, 1), (1, 1), SelectionMode::Normal, ""),
+        ((1, 1), (1, 1), SelectionMode::Block, "中"),
         ((2, 1), (2, 2), SelectionMode::Normal, "  "),
         ((3, 1), (3, 2), SelectionMode::Normal, ""),
     ] {
@@ -1703,7 +1735,13 @@ fn live_grid_expected_text(
             let selected = match mode {
                 SelectionMode::Normal => (first..=last).contains(&(row, col)),
                 SelectionMode::Block => {
-                    (anchor.1.min(active.1)..=anchor.1.max(active.1)).contains(&col)
+                    let rectangle = anchor.1.min(active.1)..=anchor.1.max(active.1);
+                    rectangle.contains(&col)
+                        || cell.flags.wide()
+                            && cells
+                                .get(col + 1)
+                                .is_some_and(|tail| tail.flags.wide_continuation())
+                            && rectangle.contains(&(col + 1))
                 }
             };
             if selected && !cell.flags.wide_continuation() {
@@ -1715,6 +1753,42 @@ fn live_grid_expected_text(
         }
     }
     output
+}
+
+#[test]
+fn independent_copy_models_keep_normal_tail_empty_and_block_pair_atomic() {
+    let mut head = TerminalCell {
+        character: '中',
+        ..Default::default()
+    };
+    head.flags.set_wide(true);
+    let mut tail = TerminalCell::default();
+    tail.flags.set_wide_continuation(true);
+    let cells = vec![
+        head,
+        tail,
+        TerminalCell {
+            character: 'D',
+            ..Default::default()
+        },
+    ];
+    let id = ScrollbackLine::compress_frost_legacy(&cells, false).raw_row_id();
+    let tokens: Vec<Token> = cells
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(col, cell)| (RawCellOrigin { row: id, col }, cell))
+        .collect();
+    for (mode, expected) in [(SelectionMode::Normal, ""), (SelectionMode::Block, "中")] {
+        assert_eq!(
+            eager_selected_text(&[(tokens.clone(), false)], 3, (0, 1), (0, 1), mode),
+            expected
+        );
+        assert_eq!(
+            live_grid_expected_text(&[cells.clone()], &[false], (0, 1), (0, 1), mode),
+            expected
+        );
+    }
 }
 
 #[test]

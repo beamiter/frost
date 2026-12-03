@@ -4,6 +4,8 @@
 use crate::eva_native_trace::{self as native_trace, Metric, Motion};
 use crate::eva_task_attention::{self as task_attention, Item as AttentionItem};
 use crate::{Frost, Message};
+#[path = "eva_x11_owner.rs"]
+mod x11_owner;
 use companion_host::{self as shared, atlas, Placement, Rect, Request};
 use iced::widget::{
     button, canvas, checkbox, column, container, pick_list, row, scrollable, text, text_editor,
@@ -316,6 +318,7 @@ fn selection_matches(
         && preview.2 == evidence.source_event_id
 }
 pub(crate) struct Eva {
+    x11_owner: Option<x11_owner::Owner>,
     host: shared::SharedHost,
     wake: Wake,
     submission: Arc<Submission>,
@@ -433,14 +436,29 @@ impl Eva {
         };
         let tx = wake.signal.clone();
         // Frost can open its own task composer for an approved handoff.
-        let host = shared::SharedHost::from_env_delegating(
-            "frost",
-            shared::RetirementCapability::NativePresented,
-            move || {
-                tx.send_modify(|n| *n = n.wrapping_add(1));
-            },
-        );
+        let (host, x11_owner) = if x11_owner::requested() {
+            let (host, startup) = shared::SharedHost::from_env_delegating_pending_x11(
+                "frost",
+                shared::RetirementCapability::NativePresented,
+                move || {
+                    tx.send_modify(|n| *n = n.wrapping_add(1));
+                },
+            );
+            (host, Some(x11_owner::Owner::new(startup)))
+        } else {
+            (
+                shared::SharedHost::from_env_delegating(
+                    "frost",
+                    shared::RetirementCapability::NativePresented,
+                    move || {
+                        tx.send_modify(|n| *n = n.wrapping_add(1));
+                    },
+                ),
+                None,
+            )
+        };
         Self {
+            x11_owner,
             host,
             wake,
             submission: Arc::new(Submission::default()),
@@ -1595,7 +1613,9 @@ impl Eva {
             // Proposals change nothing until the user approves the exact text shown.
             Event::ProposalApprove(id) => {
                 if self.plans.manages_proposal(&id) || self.host.proposals.is_plan_bound(&id) {
-                    self.host.proposals.local_status("Approve this suggestion from its bound plan node.");
+                    self.host
+                        .proposals
+                        .local_status("Approve this suggestion from its bound plan node.");
                 } else {
                     self.host.approve_proposal(&id);
                 }
@@ -1831,6 +1851,9 @@ impl Eva {
             && (self.force_close || self.host.gate.withdrawal_accepted())
     }
     pub fn close(&mut self) {
+        if let Some(owner) = self.x11_owner.as_mut() {
+            owner.cancel();
+        }
         #[cfg(target_os = "linux")]
         self.wayland_owner.clear();
         self.closed = true;
@@ -1889,18 +1912,33 @@ impl Eva {
             }));
         }
         if let Some(at) = self.plans.deadline() {
-            subscriptions.push(iced::Subscription::run_with((self.wake.id, at, "project-plans"), |key| {
-                let (_, at, _) = *key;
-                iced::futures::stream::once(async move {
-                    tokio::time::sleep_until(at.into()).await;
-                    Message::Eva(Event::Wake)
-                })
-            }));
+            subscriptions.push(iced::Subscription::run_with(
+                (self.wake.id, at, "project-plans"),
+                |key| {
+                    let (_, at, _) = *key;
+                    iced::futures::stream::once(async move {
+                        tokio::time::sleep_until(at.into()).await;
+                        Message::Eva(Event::Wake)
+                    })
+                },
+            ));
         }
         #[cfg(target_os = "linux")]
         if let Some(at) = self.wayland_owner.retry_at() {
             subscriptions.push(iced::Subscription::run_with(
                 (self.wake.id, at, "owner-registration"),
+                |key| {
+                    let (_, at, _) = *key;
+                    iced::futures::stream::once(async move {
+                        tokio::time::sleep_until(at.into()).await;
+                        Message::Eva(Event::Wake)
+                    })
+                },
+            ));
+        }
+        if let Some(at) = self.x11_owner.as_ref().and_then(|owner| owner.wake_at()) {
+            subscriptions.push(iced::Subscription::run_with(
+                (self.wake.id, at, "native-x11-startup"),
                 |key| {
                     let (_, at, _) = *key;
                     iced::futures::stream::once(async move {
@@ -1919,6 +1957,24 @@ impl Drop for Eva {
     }
 }
 impl Frost {
+    /// Runs before every reducer, so replacement cannot send a new UI request.
+    pub(crate) fn check_eva_native_x11_source(&mut self) {
+        if let Some(eva) = self.eva.as_mut() {
+            if !eva.closed && !eva.closing {
+                if let Some(owner) = eva.x11_owner.as_mut() {
+                    owner.poll(&mut eva.host, self.owner_window);
+                }
+            }
+        }
+    }
+    pub(crate) fn abandon_eva_native_x11_source(&mut self) {
+        if let Some(eva) = self.eva.as_mut() {
+            if let Some(owner) = eva.x11_owner.as_mut() {
+                owner.cancel();
+                eva.host.abandon_native_surface();
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn register_eva_wayland_owner(&mut self) -> iced::Task<Message> {
         let Some(eva) = self.eva.as_mut() else {
@@ -1977,9 +2033,14 @@ impl Frost {
         }
     }
 
-    pub(crate) fn eva_plan_copy(&self, kind: plans::CopyKind, context: &shared::ContextRef) -> Option<String> {
+    pub(crate) fn eva_plan_copy(
+        &self,
+        kind: plans::CopyKind,
+        context: &shared::ContextRef,
+    ) -> Option<String> {
         let eva = self.eva.as_ref().filter(|eva| {
-            eva.details_open && eva.host.gate.admits_work_card()
+            eva.details_open
+                && eva.host.gate.admits_work_card()
                 && eva.context.as_ref() == Some(context)
         })?;
         eva.plans.copy(kind, context)
@@ -2770,7 +2831,12 @@ impl Frost {
             });
         }
         eva.cached = frame;
-        handoff || advanced || plan_changed || slot_changed || frame_changed || eva.needs_native_draw()
+        handoff
+            || advanced
+            || plan_changed
+            || slot_changed
+            || frame_changed
+            || eva.needs_native_draw()
     }
     pub(crate) fn eva_navigation_avatar(&self) -> Element<'_, Message> {
         let Some(eva) = self.eva.as_ref() else {
@@ -3257,13 +3323,24 @@ impl Frost {
         if shared::plan_work_card::PlanWorkCard::enabled(&eva.host) {
             if let Some(context) = eva.context.as_ref() {
                 card = card
-                    .push(text(format!("Current pane project: {}", context.project_id.as_deref().unwrap_or("none"))).size(11))
+                    .push(
+                        text(format!(
+                            "Current pane project: {}",
+                            context.project_id.as_deref().unwrap_or("none")
+                        ))
+                        .size(11),
+                    )
                     .push(text("Plan project ID").size(11))
-                    .push(text_input("", &eva.project_draft)
-                        .on_input(|value| Message::Eva(Event::ProjectDraft(value))))
-                    .push(companion_button(text("Assign named project"))
-                        .on_press_maybe((!eva.project_draft.trim().is_empty())
-                            .then_some(Message::Eva(Event::ProjectAssign(context.revision)))));
+                    .push(
+                        text_input("", &eva.project_draft)
+                            .on_input(|value| Message::Eva(Event::ProjectDraft(value))),
+                    )
+                    .push(
+                        companion_button(text("Assign named project")).on_press_maybe(
+                            (!eva.project_draft.trim().is_empty())
+                                .then_some(Message::Eva(Event::ProjectAssign(context.revision))),
+                        ),
+                    );
                 if let Some(plans) = eva.plans.element(context) {
                     card = card.push(plans);
                 }
@@ -3274,13 +3351,14 @@ impl Frost {
                 || eva.host.proposals.is_plan_bound(&proposal.proposal_id);
             card = card.push(text(shared::proposal::card_text(proposal)).size(12));
             if plan_bound {
-                card = card.push(text("Use the bound plan node to approve this suggestion.").size(11));
+                card =
+                    card.push(text("Use the bound plan node to approve this suggestion.").size(11));
             }
             card = card.push(
                 row![
-                    companion_button(text("Approve")).on_press_maybe((!plan_bound).then_some(Message::Eva(
-                        Event::ProposalApprove(proposal.proposal_id.clone())
-                    ))),
+                    companion_button(text("Approve")).on_press_maybe((!plan_bound).then_some(
+                        Message::Eva(Event::ProposalApprove(proposal.proposal_id.clone()))
+                    )),
                     companion_button(text("Decline")).on_press(Message::Eva(
                         Event::ProposalDecline(proposal.proposal_id.clone())
                     )),

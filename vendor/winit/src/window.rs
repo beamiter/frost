@@ -647,6 +647,14 @@ impl Window {
         { false }
     }
 
+    /// Actual X11 native client and trusted toolkit map state; other backends return None.
+    pub fn native_x11_surface(&self) -> Option<(u64, bool)> {
+        #[cfg(x11_platform)]
+        { return self.window.maybe_wait_on_main(|w| w.native_x11_surface()); }
+        #[cfg(not(x11_platform))]
+        { None }
+    }
+
     /// Defer presentation for an unmapped X11 window or while the previous
     /// evidence frame awaits feedback. Mapping or feedback wakes the next draw.
     /// Call before consuming UI input/deltas or acquiring a surface texture.

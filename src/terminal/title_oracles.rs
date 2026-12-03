@@ -226,7 +226,8 @@ fn full_snapshot(t: &TerminalState) -> BTreeMap<String, Value> {
     );
     out.insert(
         "kitty_graphics".into(),
-        t.kitty_graphics.title_oracle_snapshot(),
+        t.kitty_graphics
+            .title_oracle_snapshot(t.vt.screen.use_alt_buffer),
     );
     out.insert("cleared_blocks".into(),t.cleared_blocks.as_ref().map(|s| {
         let mut p=s.provenance.iter().collect::<Vec<_>>();p.sort_by_key(|(id,_)|**id);
@@ -406,9 +407,7 @@ fn seed(which: usize) -> ObservedSeed {
             placements: t.kitty_graphics.get_placements().to_vec(),
             images: t
                 .kitty_graphics
-                .get_image(41)
-                .map(|i| vec![(41, i.clone())])
-                .unwrap_or_default(),
+                .title_oracle_images_for_placements(t.kitty_graphics.get_placements()),
         });
     }
     ObservedSeed {

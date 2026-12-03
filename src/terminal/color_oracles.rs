@@ -227,7 +227,8 @@ fn full_snapshot(t: &TerminalState) -> BTreeMap<String, Value> {
     );
     out.insert(
         "kitty_graphics".into(),
-        t.kitty_graphics.title_oracle_snapshot(),
+        t.kitty_graphics
+            .title_oracle_snapshot(t.vt.screen.use_alt_buffer),
     );
     out.insert("cleared_blocks".into(),t.cleared_blocks.as_ref().map(|s| {
         let mut p=s.provenance.iter().collect::<Vec<_>>();p.sort_by_key(|(id,_)|**id);
@@ -434,9 +435,7 @@ fn seed(which: usize) -> ObservedSeed {
             placements: t.kitty_graphics.get_placements().to_vec(),
             images: t
                 .kitty_graphics
-                .get_image(41)
-                .map(|i| vec![(41, i.clone())])
-                .unwrap_or_default(),
+                .title_oracle_images_for_placements(t.kitty_graphics.get_placements()),
         });
     }
     ObservedSeed {
@@ -587,4 +586,122 @@ fn frozen_original_color_full_state() {
     color_replay_transport::compare(&fixture.join("frost-color-original.jsonl.zst"), &actual)
         .unwrap_or_else(|e| panic!("golden failed: {e}; retained {}", scratch.display()));
     std::fs::remove_dir_all(scratch).unwrap();
+}
+
+// Current shared alternate-screen ownership contract. This independent literal
+// control does not alter the original color corpus or any expected record.
+#[test]
+fn pending_graphics_cannot_resume_in_a_different_screen_owner() {
+    const HEAD: &[u8] = b"\x1b_Ga=T,f=32,s=1,v=1,i=42,m=1;AQID\x1b\\";
+    const TAIL: &[u8] = b"\x1b_Gm=0;BA==\x1b\\";
+    let empty = || (false, 0, Vec::new(), None);
+    for mode in [47, 1047, 1049] {
+        for started_alternate in [false, true] {
+            let transition = format!("\x1b[?{mode}{}", if started_alternate { 'l' } else { 'h' });
+            for cut in 0..=transition.len() {
+                let mut terminal = TerminalState::new(6, 5);
+                terminal.process_batch(b"\x1b_Ga=T,f=32,s=1,v=1,i=41;AQIDBA==\x1b\\");
+                if started_alternate {
+                    terminal.process_batch(b"\x1b[?47h");
+                }
+                terminal.process_batch(HEAD);
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    (true, 4, vec![(42, started_alternate)], Some(42))
+                );
+                terminal.process_batch(&transition.as_bytes()[..cut]);
+                terminal.process_batch(&transition.as_bytes()[cut..]);
+                assert_eq!(terminal.vt.screen.use_alt_buffer, !started_alternate);
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    empty(),
+                    "mode={mode} started_alternate={started_alternate} cut={cut}"
+                );
+                // A late continuation has no authority to recreate the retired
+                // transfer on either the old owner or the newly active screen.
+                terminal.process_batch(TAIL);
+                assert!(terminal.kitty_graphics.get_image_on(42, false).is_none());
+                assert!(terminal.kitty_graphics.get_image_on(42, true).is_none());
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    empty()
+                );
+                assert_eq!(
+                    terminal
+                        .kitty_graphics
+                        .get_image_on(41, false)
+                        .unwrap()
+                        .data,
+                    [1, 2, 3, 4]
+                );
+                // Explicit new work on the new owner remains supported.
+                terminal.process_batch(HEAD);
+                terminal.process_batch(TAIL);
+                assert_eq!(
+                    terminal
+                        .kitty_graphics
+                        .get_image_on(42, !started_alternate)
+                        .unwrap()
+                        .data,
+                    [1, 2, 3, 4]
+                );
+                assert!(terminal
+                    .kitty_graphics
+                    .get_image_on(42, started_alternate)
+                    .is_none());
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_graphics_survive_noop_mode_set_and_every_head_tail_fragment() {
+    const HEAD: &[u8] = b"\x1b_Ga=T,f=32,s=1,v=1,i=42,m=1;AQID\x1b\\";
+    const TAIL: &[u8] = b"\x1b_Gm=0;BA==\x1b\\";
+    for alternate in [false, true] {
+        for head_cut in 0..=HEAD.len() {
+            for tail_cut in 0..=TAIL.len() {
+                let mut terminal = TerminalState::new(6, 5);
+                if alternate {
+                    terminal.process_batch(b"\x1b[?47h");
+                }
+                terminal.process_batch(&HEAD[..head_cut]);
+                terminal.process_batch(&HEAD[head_cut..]);
+                let pending = (true, 4, vec![(42, alternate)], Some(42));
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    pending
+                );
+                // Repeating an already-current mode does not change ownership.
+                terminal.process_batch(if alternate {
+                    b"\x1b[?47h"
+                } else {
+                    b"\x1b[?47l"
+                });
+                assert_eq!(
+                    terminal.kitty_graphics.oracle_pending_transfer_state(),
+                    pending
+                );
+                terminal.process_batch(&TAIL[..tail_cut]);
+                terminal.process_batch(&TAIL[tail_cut..]);
+                assert_eq!(
+                    terminal
+                        .kitty_graphics
+                        .get_image_on(42, alternate)
+                        .unwrap()
+                        .data,
+                    [1, 2, 3, 4],
+                    "alternate={alternate} head_cut={head_cut} tail_cut={tail_cut}"
+                );
+                assert!(terminal
+                    .kitty_graphics
+                    .get_image_on(42, !alternate)
+                    .is_none());
+            }
+        }
+    }
 }
