@@ -186,6 +186,9 @@ pub(crate) enum Event {
     SelectionReview(u64, String),
     SelectionApprove(String, u64, bool),
     SelectionCancel,
+    WorkspaceQuestion(String, String),
+    WorkspaceSend(String),
+    WorkspaceCancel(String),
     ProjectDraft(String),
     ProjectAssign(u64),
     MemoryProject(bool),
@@ -322,7 +325,7 @@ fn selection_matches(
 }
 pub(crate) struct Eva {
     x11_owner: Option<x11_owner::Owner>,
-    host: shared::SharedHost,
+    pub(crate) host: shared::SharedHost,
     wake: Wake,
     submission: Arc<Submission>,
     registration: Option<iced_winit::presentation_observer::Registration>,
@@ -355,7 +358,7 @@ pub(crate) struct Eva {
     running_task: Option<(usize, bool)>,
     task_ids: std::collections::BTreeMap<usize, u64>,
     task_active: std::collections::BTreeSet<usize>,
-    context: Option<shared::ContextRef>,
+    pub(crate) context: Option<shared::ContextRef>,
     context_revision: u64,
     #[cfg(not(feature = "eva-handoff-recovery"))]
     task_projects: std::collections::HashMap<jterm_core::agent_task::TaskId, String>,
@@ -379,7 +382,7 @@ pub(crate) struct Eva {
     history_text: (u64, String),
     /// Local voice-text request error, shown until the status changes.
     voice_text_error: Option<(String, u64)>,
-    dialogue_status: DialogueStatus,
+    pub(crate) dialogue_status: DialogueStatus,
     work_card_withdrawal: u64,
     conversation_requested: Option<shared::ContextRef>,
     conversation_id: Option<String>,
@@ -404,6 +407,14 @@ pub(crate) struct Eva {
     projects: std::collections::BTreeMap<String, String>,
     project_draft: String,
     memory_project: bool,
+    pub(crate) workspace_source: Option<crate::eva_workspace_materials::Proof>,
+    workspace_review: Option<shared::workspace_review::Review>,
+    pub(crate) workspace_generation: u64,
+    pub(crate) workspace_checking: bool,
+    workspace_question: String,
+    workspace_turn: Option<String>,
+    workspace_text: String,
+    workspace_notice: Option<String>,
     selection_captured_at: u64,
     selection_preview: Option<(shared::ContextRef, String, String)>,
     selection_review: Option<shared::SelectionEvidence>,
@@ -543,6 +554,14 @@ impl Eva {
             projects: Default::default(),
             project_draft: String::new(),
             memory_project: false,
+            workspace_source: None,
+            workspace_review: None,
+            workspace_generation: 0,
+            workspace_checking: false,
+            workspace_question: String::new(),
+            workspace_turn: None,
+            workspace_text: String::new(),
+            workspace_notice: None,
             selection_captured_at: 0,
             selection_preview: None,
             selection_review: None,
@@ -811,15 +830,35 @@ impl Eva {
                 }
             }
         }
-        while let Some(shared::Reply::ContextAccessReview { evidence }) =
-            self.host.take_context_access()
+        if self
+            .workspace_review
+            .as_ref()
+            .is_some_and(|review| Instant::now() >= review.deadline())
         {
-            if self
-                .selection_preview
-                .as_ref()
-                .is_some_and(|preview| selection_matches(self.context.as_ref(), preview, &evidence))
-            {
-                self.selection_review = Some(evidence);
+            self.discard_workspace();
+            self.workspace_notice = Some("Materials review expired. Review again.".into());
+        }
+        while let Some(reply) = self.host.take_context_access() {
+            match reply {
+                shared::Reply::ContextAccessReview { evidence } => {
+                    if self.selection_preview.as_ref().is_some_and(|preview| {
+                        selection_matches(self.context.as_ref(), preview, &evidence)
+                    }) {
+                        self.selection_review = Some(evidence);
+                    }
+                }
+                reply => {
+                    if let Some(review) = self.workspace_review.as_mut() {
+                        match review.advance(reply) {
+                            Ok(Some(request)) => self.send(request),
+                            Ok(None) => {}
+                            Err(reason) => {
+                                self.discard_workspace();
+                                self.workspace_notice = Some(reason.into());
+                            }
+                        }
+                    }
+                }
             }
         }
         while let Some(reply) = self.host.take_memory() {
@@ -999,7 +1038,7 @@ impl Eva {
         let (turn, origin) = self.dialogue.as_ref()?;
         let current = self.context.as_ref().filter(|current| *current == origin)?;
         let conversation = self.conversation_id.as_deref()?;
-        if self.dialogue_status.pending() {
+        if self.dialogue_status.pending() || self.workspace_turn.as_deref() == Some(turn) {
             return None;
         }
         let input = self
@@ -1015,7 +1054,20 @@ impl Eva {
             && self.selection_approved.is_none()
     }
 
+    pub(crate) fn discard_workspace(&mut self) {
+        self.workspace_generation = self.workspace_generation.saturating_add(1);
+        self.workspace_checking = false;
+        if let Some(review) = self.workspace_review.take() {
+            if self.host.gate.admits_work_card() {
+                self.send(review.cancel());
+            }
+        }
+        self.workspace_source = None;
+        self.workspace_question.clear();
+        self.workspace_text.clear();
+    }
     fn clear_consents(&mut self) {
+        self.discard_workspace();
         self.plans.clear_authority();
         self.clear_dialogue_scope();
         self.attention_review = None;
@@ -1101,6 +1153,7 @@ impl Eva {
             self.conversation_transfer.clear();
         }
         if matches!(action, New | Clear | Pause | RevokeSelection) {
+            self.discard_workspace();
             self.selection_preview = None;
             self.selection_review = None;
             self.selection_approved = None;
@@ -1153,6 +1206,27 @@ impl Eva {
 
     fn interaction(&mut self, event: Event) {
         match event {
+            Event::WorkspaceQuestion(packet, value) => {
+                if !self.workspace_checking
+                    && self
+                        .workspace_review
+                        .as_ref()
+                        .is_some_and(|review| review.packet_id() == packet)
+                    && value.len() <= 8192
+                {
+                    self.workspace_question = value;
+                }
+            }
+            Event::WorkspaceCancel(packet) => {
+                if self
+                    .workspace_review
+                    .as_ref()
+                    .is_some_and(|review| review.packet_id() == packet)
+                {
+                    self.discard_workspace();
+                }
+            }
+            Event::WorkspaceSend(_) => {}
             Event::Plans(event, context) => {
                 self.plans.sync(
                     &mut self.host,
@@ -1250,6 +1324,7 @@ impl Eva {
                                 Some(Request::ConversationTransferRevoke { context })
                             }
                             Event::ConversationTransferImport(_) => {
+                                self.discard_workspace();
                                 self.conversation_transfer.import(context)
                             }
                             _ => unreachable!("transfer events only"),
@@ -1497,6 +1572,8 @@ impl Eva {
                                 std::mem::take(&mut self.dialogue_reply),
                             ));
                         }
+                        self.discard_workspace();
+                        self.workspace_turn = None;
                         self.dialogue_has_private_source = self.selection_approved.is_some()
                             || self.conversation_selection_until.is_some()
                             || !self.memory_retrieval.is_empty()
@@ -1784,6 +1861,7 @@ impl Eva {
         }
     }
     pub fn request_close(&mut self) {
+        self.discard_workspace();
         if !self.closing {
             #[cfg(target_os = "linux")]
             self.wayland_owner.clear();
@@ -1950,6 +2028,22 @@ impl Eva {
                     Message::Eva(Event::Wake)
                 })
             }));
+        }
+        if let Some(at) = self
+            .workspace_review
+            .as_ref()
+            .map(|review| review.deadline())
+        {
+            subscriptions.push(iced::Subscription::run_with(
+                (self.wake.id, at, "workspace-review"),
+                |key| {
+                    let (_, at, _) = *key;
+                    iced::futures::stream::once(async move {
+                        tokio::time::sleep_until(at.into()).await;
+                        Message::Eva(Event::Wake)
+                    })
+                },
+            ));
         }
         if let Some(at) = self.plans.deadline() {
             subscriptions.push(iced::Subscription::run_with(
@@ -2343,6 +2437,96 @@ impl Frost {
         }
     }
 
+    pub(crate) fn finish_workspace_eva(
+        &mut self,
+        context: shared::ContextRef,
+        source: jterm_core::agent_workspace::ConversationId,
+        submit: Option<String>,
+        generation: u64,
+        result: Result<crate::eva_workspace_materials::Proof, String>,
+    ) {
+        if self.workspace_selected_row().as_ref().map(|row| &row.id) != Some(&source) {
+            if let Some(eva) = self
+                .eva
+                .as_mut()
+                .filter(|eva| eva.workspace_generation == generation)
+            {
+                eva.discard_workspace();
+            }
+            return;
+        }
+        let Some(eva) = self.eva.as_mut().filter(|eva| {
+            eva.context.as_ref() == Some(&context)
+                && eva.workspace_generation == generation
+                && eva.host.gate.admits_work_card()
+        }) else {
+            return;
+        };
+        eva.workspace_checking = false;
+        let proof = match result {
+            Ok(proof) => proof,
+            Err(reason) => {
+                eva.discard_workspace();
+                eva.workspace_notice = Some(reason);
+                return;
+            }
+        };
+        if let Some(packet_id) = submit {
+            if eva
+                .workspace_review
+                .as_ref()
+                .is_none_or(|review| review.packet_id() != packet_id)
+                || eva.workspace_source.as_ref() != Some(&proof)
+                || eva.dialogue_status.pending()
+                || eva.workspace_question.trim().is_empty()
+            {
+                eva.discard_workspace();
+                return;
+            }
+            let Some(review) = eva
+                .workspace_review
+                .take()
+                .filter(|review| review.ready(&context, review.packet_id(), Instant::now()))
+            else {
+                return;
+            };
+            let text = std::mem::take(&mut eva.workspace_question);
+            let turn = format!("frost-{}", uuid::Uuid::new_v4());
+            match review.submit(turn.clone(), text.clone()) {
+                Ok(request) => {
+                    eva.workspace_source = None;
+                    eva.workspace_text.clear();
+                    eva.workspace_turn = Some(turn.clone());
+                    eva.dialogue = Some((turn.clone(), context.clone()));
+                    eva.dialogue_status = DialogueStatus::PREPARING;
+                    eva.dialogue_reply.clear();
+                    eva.dialogue_has_private_source = true;
+                    eva.dialogue_save.begin(&turn, &context, &text);
+                    eva.send(request);
+                }
+                Err(error) => eva.workspace_notice = Some(error.to_string()),
+            }
+        } else {
+            eva.discard_workspace();
+            match shared::workspace_review::Review::begin(
+                proof.packet.clone(),
+                context,
+                Instant::now(),
+            ) {
+                Ok((review, request)) => {
+                    eva.workspace_text =
+                        crate::eva_workspace_materials::preview_text(&proof.packet);
+                    eva.workspace_source = Some(proof);
+                    eva.workspace_review = Some(review);
+                    eva.workspace_notice = None;
+                    eva.details_open = true;
+                    eva.send(request);
+                }
+                Err(error) => eva.workspace_notice = Some(error.to_string()),
+            }
+        }
+    }
+
     pub(crate) fn eva_event(&mut self, event: Event) {
         if matches!(event, Event::KeepOpen(_)) && self.eva_closing() {
             self.native_enter_ownership.lock().claim_held();
@@ -2435,6 +2619,7 @@ impl Frost {
                         eva.submission.trace.arm(Metric::Click, 1);
                         eva.submission.trace.arm(Metric::CardOpened, 1);
                     } else {
+                        eva.discard_workspace();
                         eva.submission.trace.close_card();
                         eva.attention_first = false;
                     }
@@ -2954,6 +3139,45 @@ impl Frost {
         }
         if !eva.details_open {
             return container(card).padding(12).width(Length::Fill).into();
+        }
+        if let Some(review) = eva.workspace_review.as_ref() {
+            let ready = eva
+                .context
+                .as_ref()
+                .is_some_and(|context| review.ready(context, review.packet_id(), Instant::now()));
+            card = card
+                .push(text("Review saved project materials").size(13))
+                .push(scrollable(text(&eva.workspace_text).size(12)).height(Length::Fixed(260.0)))
+                .push(
+                    text_input("Question about these materials", &eva.workspace_question)
+                        .on_input_maybe((!eva.workspace_checking).then_some(|text| {
+                            Message::Eva(Event::WorkspaceQuestion(
+                                review.packet_id().to_owned(),
+                                text,
+                            ))
+                        })),
+                )
+                .push(
+                    row![
+                        companion_button(text("Send reviewed materials")).on_press_maybe(
+                            (ready
+                                && !eva.workspace_checking
+                                && !eva.workspace_question.trim().is_empty()
+                                && !eva.dialogue_status.pending())
+                            .then_some(Message::Eva(Event::WorkspaceSend(
+                                review.packet_id().to_owned()
+                            )))
+                        ),
+                        companion_button(text("Cancel material review")).on_press(Message::Eva(
+                            Event::WorkspaceCancel(review.packet_id().to_owned())
+                        ))
+                    ]
+                    .spacing(4)
+                    .wrap(),
+                );
+        }
+        if let Some(notice) = &eva.workspace_notice {
+            card = card.push(text(notice).size(12));
         }
         let mut controls = column![].spacing(6);
         if let Some(owner) = owner {
@@ -4294,6 +4518,50 @@ impl canvas::Program<Message> for Glyphs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_controls_bind_the_exact_packet_and_retire_on_scope_change() {
+        let context = shared::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane-1".into(),
+            task_id: None,
+            project_id: Some("mission:test".into()),
+            revision: 4,
+        };
+        let packet = shared::WorkspaceContextPacket {
+            schema_version: 1,
+            project_id: "mission:test".into(),
+            conversation: "jterm:task:v1:[\"host\",\"frost\",\"task\"]".into(),
+            revision: 1,
+            goal: "Exact source".into(),
+            completed: String::new(),
+            remaining: String::new(),
+            constraints: String::new(),
+            materials: Vec::new(),
+        };
+        let (review, _) =
+            shared::workspace_review::Review::begin(packet, context.clone(), Instant::now())
+                .unwrap();
+        let packet_id = review.packet_id().to_owned();
+        let mut eva = Eva::new();
+        eva.context = Some(context);
+        eva.workspace_review = Some(review);
+        eva.interaction(Event::WorkspaceQuestion(
+            "older-packet".into(),
+            "Wrong question".into(),
+        ));
+        assert!(eva.workspace_question.is_empty());
+        eva.interaction(Event::WorkspaceQuestion(
+            packet_id.clone(),
+            "Review this source".into(),
+        ));
+        assert_eq!(eva.workspace_question, "Review this source");
+        eva.interaction(Event::WorkspaceCancel("older-packet".into()));
+        assert!(eva.workspace_review.is_some());
+        eva.clear_consents();
+        assert!(eva.workspace_review.is_none());
+        assert!(eva.workspace_question.is_empty());
+    }
 
     #[test]
     fn retry_draft_and_failure_status_retire_with_the_exact_conversation() {

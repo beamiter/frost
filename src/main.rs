@@ -42,6 +42,7 @@ mod eva_handoff_tests;
 mod eva_native_trace;
 mod eva_task_attention;
 mod eva_trace_widget;
+mod eva_workspace_materials;
 mod file_preview;
 mod find_focus;
 mod fold_preview;
@@ -4891,6 +4892,13 @@ enum Message {
     WorkspaceSearchMore,
     WorkspaceSearchClose,
     WorkspaceEvidenceOpen,
+    EvaWorkspacePrepared(
+        companion_host::ContextRef,
+        jterm_core::agent_workspace::ConversationId,
+        Option<String>,
+        u64,
+        Result<eva_workspace_materials::Proof, String>,
+    ),
     WorkspaceContext(
         jterm_core::agent_workspace::ConversationId,
         workspace_inspector::ContextAction,
@@ -19125,6 +19133,16 @@ impl Frost {
             Message::Eva(eva_companion::Event::ProjectConversationReturn(revision)) => {
                 self.eva_return_project_conversation(revision);
             }
+            Message::Eva(eva_companion::Event::WorkspaceSend(packet)) => {
+                if let Some(source) = self
+                    .eva
+                    .as_ref()
+                    .and_then(|eva| eva.workspace_source.as_ref())
+                    .map(|proof| proof.source.clone())
+                {
+                    return self.review_workspace_with_eva(source, Some(packet));
+                }
+            }
             Message::Eva(event) => self.eva_event(event),
             Message::ReferenceToolsToggle => {
                 self.native_enter_ownership.lock().claim_held();
@@ -20618,6 +20636,12 @@ impl Frost {
                 self.workspace_remote_action(generation, action)
             }
             Message::WorkspaceMission(action) => return self.workspace_mission_action(action),
+            Message::WorkspaceContext(id, workspace_inspector::ContextAction::ReviewEva) => {
+                return self.review_workspace_with_eva(id, None)
+            }
+            Message::EvaWorkspacePrepared(context, source, submit, generation, result) => {
+                self.finish_workspace_eva(context, source, submit, generation, result)
+            }
             Message::WorkspaceContext(id, action) => self.workspace_context_action(id, action),
             Message::WorkspaceContextEdit(id, key, action) => {
                 self.workspace_context_edit(id, key, action)

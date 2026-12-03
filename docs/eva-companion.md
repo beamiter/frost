@@ -294,3 +294,16 @@ request its confidence review. Leave both fields empty to clear the assessment.
 The review includes the exact memory body, revision, source and assessment.
 Approve that displayed change separately. The source details show the original
 assessment and the coordinator's decayed value when available.
+
+## Saved project materials
+
+Assign the saved Workspace Mission ID as Eva's current project, then select a
+native task linked to that Mission. In its Handoff context panel, save the
+fields and materials and choose **Review with Eva**. Eva presents the complete
+saved packet with its source references and excerpt coverage. Enter a question
+and choose **Send reviewed materials**, or cancel the review.
+
+The Workspace owner rechecks the saved revision, source anchors, task run and
+Mission membership before the explicit send. Changes require another review.
+The materials are shared for that request only. The coordinator must negotiate
+`WorkspaceContextV1`.

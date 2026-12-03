@@ -63,6 +63,7 @@ impl ContextInputs {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ContextAction {
+    ReviewEva,
     Save,
     Refresh,
     AddNote,
@@ -172,6 +173,7 @@ impl Frost {
             return;
         }
         match action {
+            ContextAction::ReviewEva => {}
             ContextAction::Save => self.agent_sessions.context.save(),
             ContextAction::Refresh => self.agent_sessions.context.reload(),
             ContextAction::AddNote => self.agent_sessions.context.add_note(),
@@ -669,6 +671,9 @@ impl Frost {
             && !context.loading()
             && !context.saving()
             && !context.building();
+        body = body.push(button(text("Review with Eva").size(size)).on_press_maybe(
+            (ready && draft.revision > 0).then(|| action(ContextAction::ReviewEva)),
+        ));
         let mut providers = row![].spacing(4);
         for (provider, label) in [
             ("codex", "Codex"),
