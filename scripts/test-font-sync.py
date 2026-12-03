@@ -180,6 +180,8 @@ replacements = {
     'app-methods': '\n'.join(function(source, name) for source, name in
                             [(main, 'effective_font_size'), (main, 'chrome_font_size'),
                              (native_shell, 'reference_layout'),
+                             (native_shell, 'reference_eva_dock'),
+                             ((ROOT / 'src/eva_companion.rs').read_text(), 'eva_work_card_open'),
                              (native_shell, 'reference_input_metrics'),
                              (native_shell, 'live_input_metrics'),
                              (native_shell, 'held_input_metrics'),

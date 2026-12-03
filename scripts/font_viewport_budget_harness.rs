@@ -65,7 +65,9 @@ mod native_input_surface {
     @dock-metrics@
 }
 @input-hold-type@
+struct Eva { details_open: bool }
 struct Frost {
+    eva: Option<Eva>,
     input_dock_hold: Option<InputDockHold>, input_dock_hold_generation: u64,
     win_size: Size,
     sidebar_open: bool,
@@ -95,7 +97,7 @@ mod font_viewport_budget {
         } }
     }
     fn app(content: f32, chrome: f32, width: f32, height: f32) -> Frost {
-        let mut value=Frost { input_dock_hold: None, input_dock_hold_generation: 0, win_size: Size { width, height }, sidebar_open: true,
+        let mut value=Frost { eva: None, input_dock_hold: None, input_dock_hold_generation: 0, win_size: Size { width, height }, sidebar_open: true,
             reference_inspector_open: true,
             config: Config { font_size: content, chrome_font_size: Some(chrome), line_spacing: 1.0, padding: 2.0, chat: false, sidebar_width: None, inspector_width: None },
             mono: iced::Font::Measured, metrics: Metrics::new(1.0,1.0,0.0,true),
@@ -105,6 +107,16 @@ mod font_viewport_budget {
         value.apply_metrics(); value
     }
     fn close(a: f32, b: f32) { assert!((a-b).abs() < 0.001, "{a} != {b}"); }
+    #[test]
+    fn open_eva_card_reserves_space_only_at_an_admissible_font_width() {
+        let mut a = app(14.0, 14.0, 1600.0, 960.0);
+        a.eva = Some(Eva { details_open: true });
+        assert!(a.reference_eva_dock().is_some());
+        a.config.font_size = 72.0;
+        a.apply_metrics();
+        assert!(a.reference_eva_dock().is_none());
+    }
+
     #[test]
     fn measured_and_fallback_metrics_keep_scaled_content_rows() {
         for font in [iced::Font::Measured, iced::Font::Missing] {
