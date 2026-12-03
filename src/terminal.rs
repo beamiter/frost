@@ -11738,11 +11738,12 @@ impl TerminalState {
     /// Only controls carried by the exact visible selected annotations are
     /// eligible. The ordinary clipboard and command guards use their own rules.
     pub(crate) fn selection_clipboard_is_unsafe(&self, text: &str) -> bool {
-        if !crate::block_mode::clipboard_multiline_is_unsafe(text) {
-            return false;
-        }
+        let unsafe_text = crate::block_mode::clipboard_multiline_is_unsafe(text);
         #[cfg(feature = "native-grapheme-stable")]
         if let Some(state) = &self.native_rich {
+            if !unsafe_text {
+                return false;
+            }
             let requested = SelectedClipboardControls {
                 joiners: text.chars().filter(|c| *c == '\u{200d}').count(),
                 presentation_selectors: text.chars().filter(|c| *c == '\u{fe0f}').count(),
@@ -11784,7 +11785,7 @@ impl TerminalState {
             displayed.retain(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{fe0e}'));
             return crate::block_mode::clipboard_multiline_is_unsafe(&displayed);
         }
-        true
+        unsafe_text
     }
 
     fn copy_displayed_selection(&self) -> Option<String> {

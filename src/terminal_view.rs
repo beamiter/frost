@@ -9090,7 +9090,7 @@ mod p06_frozen_cluster_renderer_tests {
                 cached(&held).iter().any(|(content, ..)| *content == text),
                 "retained frame consumes its own frozen annotation"
             );
-            assert!(pixels.data().chunks_exact(4).any(|p| p[3] > 0));
+            assert!(pixels.data().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
             if let Some(out) = std::env::var_os("FROST_P06_RENDER_OUT") {
                 let out = std::path::PathBuf::from(out);
                 std::fs::create_dir_all(&out).unwrap();
