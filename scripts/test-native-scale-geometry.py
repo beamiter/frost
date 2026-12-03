@@ -42,6 +42,15 @@ class ExactGeometry(unittest.TestCase):
         self.assertGreater(narrow['grid'][0], records[3]['shell']['cols'])
         g.assert_sequence(records)
 
+    def test_actual_eva_dock_requires_the_production_minimum_terminal_width(self):
+        wide = g.expected(self.probe, 2000, 873, eva_open=True)
+        closed = g.expected(self.probe, 2000, 873)
+        self.assertEqual(wide['inspector_width'], 360)
+        self.assertEqual(closed['inspector_width'], 0)
+        self.assertLess(wide['grid'][0], closed['grid'][0])
+        narrow = g.expected(self.probe, 636, 423, eva_open=True)
+        self.assertEqual(narrow['inspector_width'], 0)
+
     def test_wrong_grid_shell_reset_or_missing_pixels_rejected(self):
         mutations = [lambda r: r[2]['shell'].update(cols=r[2]['shell']['cols'] + 1),
                      lambda r: r[2]['shell'].update(rows=r[2]['shell']['rows'] - 1),

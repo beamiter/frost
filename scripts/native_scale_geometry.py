@@ -89,7 +89,7 @@ def build_probe(output, deps=None, rustc=None):
     deps = Path(deps or Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'release/deps').resolve()
     rustc = str(rustc or shutil.which('rustc') or 'rustc')
     sources = {name: (ROOT / name).read_text() for name in
-               ('src/main.rs', 'src/native_shell.rs', 'src/terminal_view.rs',
+               ('src/main.rs', 'src/native_shell.rs', 'src/eva_companion.rs', 'src/terminal_view.rs',
                 'src/glass_native_viewport.rs', 'src/terminal.rs', 'src/ui_typography.rs',
                 'src/native_input_surface.rs', 'src/terminal/chat_projection.rs',
                 'src/glass_layout.rs', 'src/glass_shell_tokens.rs', 'src/glass_profile.rs')}
@@ -105,6 +105,8 @@ def build_probe(output, deps=None, rustc=None):
     font_end = terminal.index('/// A missing named font', font_start)
     methods = '\n'.join(item(sources[name], signature) for name, signature in (
         ('src/native_shell.rs', 'pub(crate) fn reference_layout('),
+        ('src/native_shell.rs', 'fn reference_eva_dock('),
+        ('src/eva_companion.rs', 'pub(crate) fn eva_work_card_open('),
         ('src/native_shell.rs', 'pub(crate) fn reference_input_metrics('),
         ('src/native_shell.rs', 'fn live_input_metrics('),
         ('src/native_shell.rs', 'pub(crate) fn reference_native_budget('),
@@ -173,7 +175,8 @@ def build_probe(output, deps=None, rustc=None):
 
 
 def expected(probe, width, height, *, font_family='DejaVu Sans Mono', font_size=14,
-             line_spacing=1, padding=2, reading_bar=True, recovery=False, environ=None):
+             line_spacing=1, padding=2, reading_bar=True, recovery=False, environ=None,
+             eva_open=False):
     values = (width, height, font_size, line_spacing, padding)
     require(all(math.isfinite(value) and value > 0 for value in values[:4]) and
             math.isfinite(padding) and padding >= 0,
@@ -182,6 +185,8 @@ def expected(probe, width, height, *, font_family='DejaVu Sans Mono', font_size=
                if os.environ.get('FROST_SCALE_PROBE_RUNTIME_WRAPPER') else [])
     command += [str(probe), str(width), str(height), font_family, str(font_size),
                str(line_spacing), str(padding), str(int(reading_bar)), str(int(recovery))]
+    if eva_open:
+        command.append('1')
     result = json.loads(subprocess.check_output(command, text=True, env=environ))
     require(result['metrics']['mono_advance_exact'], 'Named font could not be independently measured by production shaper')
     return result

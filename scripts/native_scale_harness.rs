@@ -47,6 +47,7 @@ impl Config {
 #[derive(Clone, Copy)]
 struct Size { width: f32, height: f32 }
 struct Recovery { active: bool }
+struct Eva { details_open: bool }
 impl Recovery {
     fn visible(&self) -> bool { self.active }
     @banner@
@@ -63,6 +64,7 @@ struct Frost {
     active: usize,
     sessions: Vec<Session>,
     vim9_tabs: HashMap<usize, ()>,
+    eva: Option<Eva>,
 }
 impl Frost {
     fn effective_font_size(&self) -> f32 { self.font_size }
@@ -74,7 +76,7 @@ impl Frost {
 }
 fn main() {
     let a: Vec<_> = std::env::args().collect();
-    assert_eq!(a.len(), 9);
+    assert!(matches!(a.len(), 9 | 10));
     let num = |i: usize| a[i].parse::<f32>().unwrap();
     let family: &'static str = Box::leak(a[3].clone().into_boxed_str());
     let m = Metrics::with_font(iced::Font::with_name(family), num(4), num(5), num(6), true);
@@ -85,6 +87,7 @@ fn main() {
         startup_recovery: Recovery { active: a[8] == "1" },
         config: Config { sidebar_width: None, inspector_width: None }, metrics: m,
         active: 0, vim9_tabs: HashMap::new(),
+        eva: a.get(9).filter(|value| value.as_str() == "1").map(|_| Eva { details_open: true }),
         sessions: vec![Session { id: 1, cursor: (1,0), projection: Projection {
             rows: vec![ChatRow { role: chat_mode::ChatRole::Composer }, ChatRow { role: chat_mode::ChatRole::Composer }],
             kinds: vec![terminal::ProjectedRowKind::Raw, terminal::ProjectedRowKind::Raw],
