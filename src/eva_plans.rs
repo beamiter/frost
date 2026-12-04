@@ -3,8 +3,8 @@ use super::{companion_button, Event as EvaEvent};
 use crate::Message;
 use companion_host::{
     plan_work_card::{
-        Action, DraftTask, PlanRecoveryCode, PlanWorkCard, Proposal, ReportReleaseApproval,
-        ReportRetentionView, Review, View,
+        Action, DraftTask, PlanRecoveryCode, PlanWorkCard, Proposal, ReportRecoveryCode,
+        ReportReleaseApproval, ReportRetentionView, Review, View,
     },
     ContextRef, SharedHost,
 };
@@ -31,6 +31,16 @@ pub(crate) enum Event {
     ListReports,
     SelectReport(String),
     ReadReport(String),
+    ExportReportRecovery(String),
+    CancelReportRecovery(String),
+    ReportRecoveryInput(String),
+    ClaimReportRecovery(String),
+    ReportRecoveryOfferText {
+        plan_id: String,
+        report_digest: String,
+        code: String,
+        action: text_editor::Action,
+    },
     PreviewReportRelease(String),
     ReportReleaseConsent {
         plan_id: String,
@@ -143,6 +153,9 @@ pub(super) struct Plans {
     selected_report: Option<String>,
     report_content: text_editor::Content,
     report_snapshot: Option<(String, Arc<str>)>,
+    report_recovery_code: String,
+    report_recovery_content: text_editor::Content,
+    report_recovery_snapshot: Option<(String, String, String)>,
     release_consent: bool,
     release_key: Option<(String, String, String)>,
     selected_plan: Option<String>,
@@ -180,6 +193,9 @@ impl Default for Plans {
             selected_report: None,
             report_content: text_editor::Content::new(),
             report_snapshot: None,
+            report_recovery_code: String::new(),
+            report_recovery_content: text_editor::Content::new(),
+            report_recovery_snapshot: None,
             release_consent: false,
             release_key: None,
             selected_plan: None,
@@ -317,6 +333,8 @@ impl Plans {
                         &reports.status,
                         reports.release_supported,
                         &reports.release_approval,
+                        reports.recovery_supported,
+                        &reports.recovery_offer,
                         reports.report.as_ref().map(|report| &report.plan_id),
                     )
                 }),
@@ -416,6 +434,28 @@ impl Plans {
             self.retention_consent = false;
         }
         self.view = next;
+        let report_recovery = self
+            .view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .filter(|reports| reports.recovery_supported);
+        if report_recovery.is_none() {
+            self.clear_report_recovery();
+        } else {
+            let offer = report_recovery.and_then(|reports| reports.recovery_offer.as_ref());
+            let snapshot = offer.map(|offer| {
+                (
+                    offer.plan_id.clone(),
+                    offer.report_digest.clone(),
+                    offer.code.clone(),
+                )
+            });
+            if self.report_recovery_snapshot != snapshot {
+                self.report_recovery_content =
+                    text_editor::Content::with_text(offer.map_or("", |offer| offer.code.as_str()));
+                self.report_recovery_snapshot = snapshot;
+            }
+        }
         let recovery = self
             .view
             .as_ref()
@@ -521,12 +561,48 @@ impl Plans {
     }
 
     fn clear_reports(&mut self) {
+        self.clear_report_recovery();
         self.reports_open = false;
         self.selected_report = None;
         self.report_content = text_editor::Content::new();
         self.report_snapshot = None;
         self.release_key = None;
         self.release_consent = false;
+    }
+
+    fn clear_report_recovery(&mut self) {
+        self.report_recovery_code.clear();
+        self.report_recovery_content = text_editor::Content::new();
+        self.report_recovery_snapshot = None;
+    }
+
+    fn report_recovery_supported(&self) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .is_some_and(|reports| reports.recovery_supported)
+    }
+
+    fn report_recovery_candidate(&self, plan_id: &str) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .is_some_and(|reports| {
+                reports.recovery_supported
+                    && reports.loaded
+                    && reports.rows.iter().any(|row| row.plan_id == plan_id)
+            })
+    }
+
+    fn report_recovery_offer(&self) -> Option<&ReportRecoveryCode> {
+        let reports = self.view.as_ref()?.retained_reports.as_ref()?;
+        let offer = reports.recovery_offer.as_ref()?;
+        (self.selected_report.as_ref() == Some(&offer.plan_id)
+            && self.report_recovery_candidate(&offer.plan_id)
+            && reports.rows.iter().any(|row| {
+                row.plan_id == offer.plan_id && row.report_digest == offer.report_digest
+            }))
+        .then_some(offer)
     }
 
     fn release_candidate(&self, plan_id: &str) -> bool {
@@ -612,6 +688,50 @@ impl Plans {
                     && self.report_available(&plan_id)
                 {
                     action = Some(Action::ReadReport { plan_id });
+                }
+            }
+            Event::ExportReportRecovery(plan_id) => {
+                if self.selected_report.as_ref() == Some(&plan_id)
+                    && self.report_recovery_candidate(&plan_id)
+                {
+                    action = Some(Action::ExportReportRecovery { plan_id });
+                }
+            }
+            Event::CancelReportRecovery(plan_id) => {
+                if self
+                    .report_recovery_offer()
+                    .is_some_and(|offer| offer.plan_id == plan_id)
+                {
+                    action = Some(Action::CancelReportRecovery { plan_id });
+                }
+            }
+            Event::ReportRecoveryInput(code) => {
+                if self.report_recovery_supported() {
+                    self.report_recovery_code = bounded(code, 32);
+                }
+            }
+            Event::ClaimReportRecovery(code) => {
+                if self.report_recovery_supported()
+                    && context.project_id.is_some()
+                    && code == self.report_recovery_code
+                    && valid_recovery_code(&code)
+                {
+                    action = Some(Action::ClaimReportRecovery { code });
+                }
+            }
+            Event::ReportRecoveryOfferText {
+                plan_id,
+                report_digest,
+                code,
+                action,
+            } => {
+                if self.report_recovery_offer().is_some_and(|offer| {
+                    offer.plan_id == plan_id
+                        && offer.report_digest == report_digest
+                        && offer.code == code
+                }) && !action.is_edit()
+                {
+                    self.report_recovery_content.perform(action);
                 }
             }
             Event::PreviewReportRelease(plan_id) => {
@@ -1113,6 +1233,81 @@ impl Plans {
                                 enabled && self.release_consent,
                             ));
                     }
+                }
+                if reports.recovery_supported {
+                    body = body
+                        .push(text("Report access recovery").size(12))
+                        .push(text("Use this code after the original window disconnects.").size(11))
+                        .push(control(
+                            "Create report recovery code",
+                            Event::ExportReportRecovery(
+                                self.selected_report.clone().unwrap_or_default(),
+                            ),
+                            context,
+                            enabled
+                                && self
+                                    .selected_report
+                                    .as_ref()
+                                    .is_some_and(|id| self.report_recovery_candidate(id)),
+                        ));
+                    if let Some(offer) = self.report_recovery_offer() {
+                        let editor = text_editor(&self.report_recovery_content)
+                            .font(iced::Font::MONOSPACE)
+                            .size(13)
+                            .height(48);
+                        let editor = if enabled {
+                            let scope = context.clone();
+                            let plan_id = offer.plan_id.clone();
+                            let report_digest = offer.report_digest.clone();
+                            let code = offer.code.clone();
+                            editor.on_action(move |action| {
+                                message(
+                                    Event::ReportRecoveryOfferText {
+                                        plan_id: plan_id.clone(),
+                                        report_digest: report_digest.clone(),
+                                        code: code.clone(),
+                                        action,
+                                    },
+                                    &scope,
+                                )
+                            })
+                        } else {
+                            editor
+                        };
+                        body = body
+                            .push(text("Saved report access recovery code").size(11))
+                            .push(crate::widget_identity_scope::scope_key(
+                                (
+                                    context.clone(),
+                                    offer.plan_id.clone(),
+                                    offer.report_digest.clone(),
+                                    offer.code.clone(),
+                                ),
+                                editor,
+                            ))
+                            .push(control(
+                                "Cancel report recovery code",
+                                Event::CancelReportRecovery(offer.plan_id.clone()),
+                                context,
+                                enabled,
+                            ));
+                    }
+                    body = body
+                        .push(input(
+                            "Report access recovery code",
+                            &self.report_recovery_code,
+                            Event::ReportRecoveryInput,
+                            context,
+                            enabled,
+                        ))
+                        .push(control(
+                            "Recover report access",
+                            Event::ClaimReportRecovery(self.report_recovery_code.clone()),
+                            context,
+                            enabled
+                                && context.project_id.is_some()
+                                && valid_recovery_code(&self.report_recovery_code),
+                        ));
                 }
                 if reports.loaded && reports.rows.is_empty() && reports.status.is_empty() {
                     body = body.push(text("No retained reports in this pane.").size(11));
@@ -1735,6 +1930,7 @@ mod tests {
         plans.retention_consent = true;
         plans.release_consent = true;
         plans.recovery_code = "a".repeat(32);
+        plans.report_recovery_code = "b".repeat(32);
         plans.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.task_id = "unsent".into();
@@ -1754,6 +1950,7 @@ mod tests {
         assert!(!plans.retention_consent && plans.retention_key.is_none());
         assert!(!plans.release_consent && plans.release_key.is_none());
         assert!(plans.recovery_code.is_empty() && plans.recovery_snapshot.is_none());
+        assert!(plans.report_recovery_code.is_empty() && plans.report_recovery_snapshot.is_none());
         assert_eq!(plans.draft.len(), 1);
         assert_eq!(plans.task_id, "unsent");
         assert_eq!(plans.goal, "Keep this draft goal");
