@@ -3,8 +3,8 @@ use super::{companion_button, Event as EvaEvent};
 use crate::Message;
 use companion_host::{
     plan_work_card::{
-        Action, DraftTask, PlanWorkCard, Proposal, ReportReleaseApproval, ReportRetentionView,
-        Review, View,
+        Action, DraftTask, PlanRecoveryCode, PlanWorkCard, Proposal, ReportReleaseApproval,
+        ReportRetentionView, Review, View,
     },
     ContextRef, SharedHost,
 };
@@ -87,6 +87,16 @@ pub(crate) enum Event {
     TransferCode(String),
     Claim(String),
     ToggleAuthor,
+    ToggleRecovery,
+    ExportRecovery(String),
+    CancelRecovery(String),
+    RecoveryCode(String),
+    ClaimRecovery(String),
+    RecoveryOfferText {
+        plan_id: String,
+        code: String,
+        action: text_editor::Action,
+    },
     TaskId(String),
     Role(String),
     Goal(String),
@@ -143,6 +153,10 @@ pub(super) struct Plans {
     retention_key: Option<(String, String, String)>,
     destination: String,
     transfer_code: String,
+    recovery_open: bool,
+    recovery_code: String,
+    recovery_offer_content: text_editor::Content,
+    recovery_snapshot: Option<(String, String)>,
     draft: Vec<DraftTask>,
     task_id: String,
     role: String,
@@ -176,6 +190,10 @@ impl Default for Plans {
             retention_key: None,
             destination: String::new(),
             transfer_code: String::new(),
+            recovery_open: false,
+            recovery_code: String::new(),
+            recovery_offer_content: text_editor::Content::new(),
+            recovery_snapshot: None,
             draft: Vec::new(),
             task_id: String::new(),
             role: "coding".into(),
@@ -204,6 +222,7 @@ impl Plans {
         self.transfer_open = false;
         self.saved_plan = None;
         self.status.clear();
+        self.clear_recovery();
         self.clear_reports();
     }
 
@@ -263,6 +282,7 @@ impl Plans {
             self.clear_reports();
             self.retention_consent = false;
             self.retention_key = None;
+            self.clear_recovery();
             return changed;
         }
         if !self.open || !card_visible {
@@ -289,6 +309,7 @@ impl Plans {
                 &view.receiver_address,
                 &view.transfer,
                 &view.report_retention,
+                &view.plan_recovery,
                 view.retained_reports.as_ref().map(|reports| {
                     (
                         reports.loaded,
@@ -395,6 +416,21 @@ impl Plans {
             self.retention_consent = false;
         }
         self.view = next;
+        let recovery = self
+            .view
+            .as_ref()
+            .and_then(|view| view.plan_recovery.as_ref());
+        if recovery.is_none() {
+            self.clear_recovery();
+        } else {
+            let offer = recovery.and_then(|recovery| recovery.offer.as_ref());
+            let snapshot = offer.map(|offer| (offer.plan_id.clone(), offer.code.clone()));
+            if self.recovery_snapshot != snapshot {
+                self.recovery_offer_content =
+                    text_editor::Content::with_text(offer.map_or("", |offer| offer.code.as_str()));
+                self.recovery_snapshot = snapshot;
+            }
+        }
         let release_key = self.release_approval().map(|approval| {
             (
                 approval.plan_id.clone(),
@@ -464,6 +500,24 @@ impl Plans {
         self.task_id.clear();
         self.goal.clear();
         self.dependencies.clear();
+    }
+
+    fn clear_recovery(&mut self) {
+        self.recovery_open = false;
+        self.recovery_code.clear();
+        self.recovery_offer_content = text_editor::Content::new();
+        self.recovery_snapshot = None;
+    }
+
+    fn recovery_offer(&self) -> Option<&PlanRecoveryCode> {
+        let review = self.review()?;
+        self.view
+            .as_ref()?
+            .plan_recovery
+            .as_ref()?
+            .offer
+            .as_ref()
+            .filter(|offer| offer.plan_id == review.plan_id)
     }
 
     fn clear_reports(&mut self) {
@@ -798,6 +852,53 @@ impl Plans {
                 }
             }
             Event::ToggleAuthor => self.author_open = !self.author_open,
+            Event::ToggleRecovery => self.recovery_open = !self.recovery_open,
+            Event::ExportRecovery(plan_id) => {
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.plan_recovery.is_some())
+                    && self
+                        .review()
+                        .is_some_and(|review| review.plan_id == plan_id)
+                {
+                    action = Some(Action::ExportRecovery { plan_id });
+                }
+            }
+            Event::CancelRecovery(plan_id) => {
+                if self
+                    .recovery_offer()
+                    .is_some_and(|offer| offer.plan_id == plan_id)
+                {
+                    action = Some(Action::CancelRecovery { plan_id });
+                }
+            }
+            Event::RecoveryCode(code) => self.recovery_code = bounded(code, 32),
+            Event::ClaimRecovery(code) => {
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.plan_recovery.is_some())
+                    && context.project_id.is_some()
+                    && code == self.recovery_code
+                    && valid_recovery_code(&code)
+                {
+                    action = Some(Action::ClaimRecovery { code });
+                }
+            }
+            Event::RecoveryOfferText {
+                plan_id,
+                code,
+                action,
+            } => {
+                if self
+                    .recovery_offer()
+                    .is_some_and(|offer| offer.plan_id == plan_id && offer.code == code)
+                    && !action.is_edit()
+                {
+                    self.recovery_offer_content.perform(action);
+                }
+            }
             Event::TaskId(value) => self.task_id = bounded(value, 128),
             Event::Role(value) if ROLES.contains(&value.as_str()) => self.role = value,
             Event::Role(_) => {}
@@ -1267,6 +1368,81 @@ impl Plans {
                 }
             }
         }
+        if view.plan_recovery.is_some() {
+            body = body.push(control(
+                if self.recovery_open {
+                    "Close plan recovery"
+                } else {
+                    "Plan recovery"
+                },
+                Event::ToggleRecovery,
+                context,
+                enabled,
+            ));
+            if self.recovery_open {
+                body = body
+                    .push(text("Use this code after the owning pane disconnects.").size(11))
+                    .push(control(
+                        "Create recovery code",
+                        Event::ExportRecovery(
+                            review.map_or_else(String::new, |review| review.plan_id.clone()),
+                        ),
+                        context,
+                        enabled && review.is_some(),
+                    ));
+                if let Some(offer) = self.recovery_offer() {
+                    let editor = text_editor(&self.recovery_offer_content)
+                        .font(iced::Font::MONOSPACE)
+                        .size(13)
+                        .height(48);
+                    let editor = if enabled {
+                        let scope = context.clone();
+                        let plan_id = offer.plan_id.clone();
+                        let code = offer.code.clone();
+                        editor.on_action(move |action| {
+                            message(
+                                Event::RecoveryOfferText {
+                                    plan_id: plan_id.clone(),
+                                    code: code.clone(),
+                                    action,
+                                },
+                                &scope,
+                            )
+                        })
+                    } else {
+                        editor
+                    };
+                    body = body
+                        .push(text("Saved recovery code").size(11))
+                        .push(crate::widget_identity_scope::scope_key(
+                            (context.clone(), offer.plan_id.clone(), offer.code.clone()),
+                            editor,
+                        ))
+                        .push(control(
+                            "Cancel recovery code",
+                            Event::CancelRecovery(offer.plan_id.clone()),
+                            context,
+                            enabled,
+                        ));
+                }
+                body = body
+                    .push(input(
+                        "Recovery code",
+                        &self.recovery_code,
+                        Event::RecoveryCode,
+                        context,
+                        enabled,
+                    ))
+                    .push(control(
+                        "Recover plan",
+                        Event::ClaimRecovery(self.recovery_code.clone()),
+                        context,
+                        enabled
+                            && context.project_id.is_some()
+                            && valid_recovery_code(&self.recovery_code),
+                    ));
+            }
+        }
         body = body.push(control(
             if self.transfer_open {
                 "Close plan transfer"
@@ -1446,6 +1622,13 @@ fn bounded(value: String, bytes: usize) -> String {
         .unwrap_or(0);
     value[..end].into()
 }
+
+fn valid_recovery_code(code: &str) -> bool {
+    code.len() == 32
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 fn message(event: Event, context: &ContextRef) -> Message {
     Message::Eva(EvaEvent::Plans(event, context.clone()))
 }
@@ -1551,6 +1734,7 @@ mod tests {
         plans.retirement_consent = true;
         plans.retention_consent = true;
         plans.release_consent = true;
+        plans.recovery_code = "a".repeat(32);
         plans.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.task_id = "unsent".into();
@@ -1569,6 +1753,7 @@ mod tests {
         assert!(!plans.retirement_consent);
         assert!(!plans.retention_consent && plans.retention_key.is_none());
         assert!(!plans.release_consent && plans.release_key.is_none());
+        assert!(plans.recovery_code.is_empty() && plans.recovery_snapshot.is_none());
         assert_eq!(plans.draft.len(), 1);
         assert_eq!(plans.task_id, "unsent");
         assert_eq!(plans.goal, "Keep this draft goal");
