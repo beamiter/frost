@@ -62,6 +62,10 @@ pub(crate) enum Event {
     Review(String),
     SelectNode(String),
     SelectProposal(String),
+    ProposeRepair {
+        plan_id: String,
+        node_id: String,
+    },
     PrepareNode {
         plan_id: String,
         node_id: String,
@@ -555,6 +559,23 @@ impl Plans {
             })
     }
 
+    fn can_repair(&self, context: &ContextRef, plan_id: &str, node_id: &str) -> bool {
+        self.available
+            && self.open
+            && self.context.as_ref() == Some(context)
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.loaded && !view.pending && view.repair_supported)
+            && self.review().is_some_and(|review| {
+                review.plan_id == plan_id
+                    && review
+                        .nodes
+                        .iter()
+                        .any(|node| node.node_id == node_id && review.can_propose_repair(node))
+            })
+    }
+
     fn proposal(&self) -> Option<&Proposal> {
         self.view
             .as_ref()?
@@ -897,6 +918,11 @@ impl Plans {
             }
             Event::SelectNode(id) => self.selected_node = Some(id),
             Event::SelectProposal(id) => self.selected_proposal = Some(id),
+            Event::ProposeRepair { plan_id, node_id } => {
+                if self.can_repair(context, &plan_id, &node_id) {
+                    action = Some(Action::ProposeRepair { plan_id, node_id });
+                }
+            }
             Event::PrepareNode { plan_id, node_id } => {
                 if self.can_prepare(context, &plan_id, &node_id) {
                     action = Some(Action::PrepareNode { plan_id, node_id });
@@ -1453,6 +1479,17 @@ impl Plans {
                 graph = graph.push(text(format!("{} · {}", node.node_id, node.state)).size(12));
                 if let Some(label) = review.prepared_goal_label(node) {
                     graph = graph.push(text(label).size(11));
+                }
+                if view.repair_supported && review.can_propose_repair(node) {
+                    graph = graph.push(control(
+                        "Prepare repair proposal",
+                        Event::ProposeRepair {
+                            plan_id: review.plan_id.clone(),
+                            node_id: node.node_id.clone(),
+                        },
+                        context,
+                        enabled && self.can_repair(context, &review.plan_id, &node.node_id),
+                    ));
                 }
                 if let Some(task) = review.graph["tasks"].as_array().and_then(|tasks| {
                     tasks
@@ -2184,6 +2221,7 @@ mod tests {
             loaded: true,
             pending: false,
             preparation_supported: true,
+            repair_supported: true,
             status: String::new(),
             saved_plan: None,
             review: Some(Review {
@@ -2224,5 +2262,72 @@ mod tests {
         plans.view.as_mut().unwrap().pending = false;
         plans.open = false;
         assert!(!plans.can_prepare(&scope, "plan", "ready"));
+    }
+    #[test]
+    fn repair_requires_current_review_capability_and_explicit_separate_action() {
+        let scope = context(1);
+        let mut plans = Plans::default();
+        plans.adopt_scope(Some(&scope));
+        plans.available = true;
+        plans.open = true;
+        plans.selected_plan = Some("plan".into());
+        plans.selected_node = Some("ready".into());
+        plans.view = Some(View {
+            project_id: "project".into(),
+            rows: vec![],
+            loaded: true,
+            pending: false,
+            preparation_supported: true,
+            repair_supported: true,
+            status: String::new(),
+            saved_plan: None,
+            review: Some(Review {
+                plan_id: "plan".into(),
+                graph: serde_json::json!({"tasks":[]}),
+                nodes: vec![companion_host::PlanNodeView {
+                    node_id: "ready".into(),
+                    operation_id: None,
+                    state: "ready".into(),
+                    proof: None,
+                }],
+                prepared_goal_checks: vec![],
+                retirement_digest: None,
+            }),
+            proposals: vec![],
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            plan_recovery: None,
+            retained_reports: None,
+            report_retention: None,
+        });
+        assert!(!plans.can_repair(&scope, "plan", "ready"));
+        let node = &mut plans.view.as_mut().unwrap().review.as_mut().unwrap().nodes[0];
+        node.state = "failed".into();
+        node.operation_id = Some("operation".into());
+        node.proof = Some(companion_host::PlanOperationProof {
+            origin: scope.clone(),
+            task_id: Some("task".into()),
+            owner_state: "running".into(),
+            report_revision: 1,
+            receipt: None,
+        });
+        assert!(plans.can_repair(&scope, "plan", "ready"));
+        assert!(
+            plans.draft.is_empty()
+                && plans.saved_plan.is_none()
+                && plans.view.as_ref().unwrap().binding.is_none()
+        );
+        assert!(!plans.can_repair(&context(2), "plan", "ready"));
+        assert!(!plans.can_repair(&scope, "other-plan", "ready"));
+        assert!(!plans.can_repair(&scope, "plan", "other-node"));
+        plans.view.as_mut().unwrap().pending = true;
+        assert!(!plans.can_repair(&scope, "plan", "ready"));
+        plans.view.as_mut().unwrap().pending = false;
+        plans.view.as_mut().unwrap().repair_supported = false;
+        assert!(!plans.can_repair(&scope, "plan", "ready"));
+        plans.view.as_mut().unwrap().repair_supported = true;
+        plans.open = false;
+        assert!(!plans.can_repair(&scope, "plan", "ready"));
     }
 }
