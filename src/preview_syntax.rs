@@ -619,8 +619,8 @@ pub(crate) fn tokenize_line(line: &str, lang: Language, in_block_comment: &mut b
             }
         }
         if let Some((open, close)) = block_comment {
-            if rest.starts_with(open) {
-                if let Some(pos) = rest[open.len()..].find(close) {
+            if let Some(stripped) = rest.strip_prefix(open) {
+                if let Some(pos) = stripped.find(close) {
                     let end = i + open.len() + pos + close.len();
                     out.push(Token {
                         range: i..end,
