@@ -3,7 +3,8 @@ use super::{companion_button, Event as EvaEvent};
 use crate::Message;
 use companion_host::{
     plan_work_card::{
-        Action, DraftTask, PlanWorkCard, Proposal, ReportRetentionView, Review, View,
+        Action, DraftTask, PlanWorkCard, Proposal, ReportReleaseApproval, ReportRetentionView,
+        Review, View,
     },
     ContextRef, SharedHost,
 };
@@ -30,6 +31,17 @@ pub(crate) enum Event {
     ListReports,
     SelectReport(String),
     ReadReport(String),
+    PreviewReportRelease(String),
+    ReportReleaseConsent {
+        plan_id: String,
+        report_digest: String,
+        release_digest: String,
+        value: bool,
+    },
+    ReleaseReport {
+        plan_id: String,
+        release_digest: String,
+    },
     ReportText {
         plan_id: String,
         action: text_editor::Action,
@@ -121,6 +133,8 @@ pub(super) struct Plans {
     selected_report: Option<String>,
     report_content: text_editor::Content,
     report_snapshot: Option<(String, Arc<str>)>,
+    release_consent: bool,
+    release_key: Option<(String, String, String)>,
     selected_plan: Option<String>,
     selected_node: Option<String>,
     selected_proposal: Option<String>,
@@ -152,6 +166,8 @@ impl Default for Plans {
             selected_report: None,
             report_content: text_editor::Content::new(),
             report_snapshot: None,
+            release_consent: false,
+            release_key: None,
             selected_plan: None,
             selected_node: None,
             selected_proposal: None,
@@ -278,6 +294,8 @@ impl Plans {
                         reports.loaded,
                         &reports.rows,
                         &reports.status,
+                        reports.release_supported,
+                        &reports.release_approval,
                         reports.report.as_ref().map(|report| &report.plan_id),
                     )
                 }),
@@ -377,6 +395,17 @@ impl Plans {
             self.retention_consent = false;
         }
         self.view = next;
+        let release_key = self.release_approval().map(|approval| {
+            (
+                approval.plan_id.clone(),
+                approval.report_digest.clone(),
+                approval.release_digest.clone(),
+            )
+        });
+        if self.release_key != release_key {
+            self.release_key = release_key;
+            self.release_consent = false;
+        }
         true
     }
 
@@ -442,6 +471,30 @@ impl Plans {
         self.selected_report = None;
         self.report_content = text_editor::Content::new();
         self.report_snapshot = None;
+        self.release_key = None;
+        self.release_consent = false;
+    }
+
+    fn release_candidate(&self, plan_id: &str) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .is_some_and(|reports| {
+                reports.release_supported
+                    && reports.loaded
+                    && reports.rows.iter().any(|row| row.plan_id == plan_id)
+            })
+    }
+
+    fn release_approval(&self) -> Option<&ReportReleaseApproval> {
+        let reports = self.view.as_ref()?.retained_reports.as_ref()?;
+        let approval = reports.release_approval.as_ref()?;
+        (self.selected_report.as_ref() == Some(&approval.plan_id)
+            && self.release_candidate(&approval.plan_id)
+            && reports.rows.iter().any(|row| {
+                row.plan_id == approval.plan_id && row.report_digest == approval.report_digest
+            }))
+        .then_some(approval)
     }
 
     fn report_available(&self, plan_id: &str) -> bool {
@@ -489,13 +542,69 @@ impl Plans {
                     action = Some(Action::ListReports);
                 }
             }
-            Event::SelectReport(id) => self.selected_report = Some(id),
+            Event::SelectReport(id) => {
+                self.selected_report = Some(id);
+                self.release_consent = false;
+                self.release_key = self.release_approval().map(|approval| {
+                    (
+                        approval.plan_id.clone(),
+                        approval.report_digest.clone(),
+                        approval.release_digest.clone(),
+                    )
+                });
+            }
             Event::ReadReport(plan_id) => {
                 if self.selected_report.as_ref() == Some(&plan_id)
                     && self.report_available(&plan_id)
                 {
                     action = Some(Action::ReadReport { plan_id });
                 }
+            }
+            Event::PreviewReportRelease(plan_id) => {
+                if self.selected_report.as_ref() == Some(&plan_id)
+                    && self.release_candidate(&plan_id)
+                {
+                    action = Some(Action::PreviewReportRelease { plan_id });
+                }
+            }
+            Event::ReportReleaseConsent {
+                plan_id,
+                report_digest,
+                release_digest,
+                value,
+            } => {
+                if self.release_approval().is_some_and(|approval| {
+                    approval.plan_id == plan_id
+                        && approval.report_digest == report_digest
+                        && approval.release_digest == release_digest
+                }) && self.release_key.as_ref()
+                    == Some(&(plan_id, report_digest, release_digest))
+                {
+                    self.release_consent = value;
+                }
+            }
+            Event::ReleaseReport {
+                plan_id,
+                release_digest,
+            } => {
+                if self.release_consent
+                    && self.release_approval().is_some_and(|approval| {
+                        approval.plan_id == plan_id
+                            && approval.release_digest == release_digest
+                            && self.release_key.as_ref()
+                                == Some(&(
+                                    approval.plan_id.clone(),
+                                    approval.report_digest.clone(),
+                                    approval.release_digest.clone(),
+                                ))
+                    })
+                {
+                    action = Some(Action::ReleaseReport {
+                        plan_id,
+                        release_digest,
+                    });
+                }
+                self.release_consent = false;
             }
             Event::ReportText { plan_id, action } => {
                 if self
@@ -846,6 +955,64 @@ impl Plans {
                                 .as_ref()
                                 .is_some_and(|id| self.report_available(id)),
                     ));
+                if reports.release_supported {
+                    body = body.push(control(
+                        "Preview access release",
+                        Event::PreviewReportRelease(
+                            self.selected_report.clone().unwrap_or_default(),
+                        ),
+                        context,
+                        enabled
+                            && self
+                                .selected_report
+                                .as_ref()
+                                .is_some_and(|id| self.release_candidate(id)),
+                    ));
+                    if let Some(approval) = self.release_approval() {
+                        let scope = context.clone();
+                        let plan_id = approval.plan_id.clone();
+                        let report_digest = approval.report_digest.clone();
+                        let release_digest = approval.release_digest.clone();
+                        let consent = checkbox(self.release_consent)
+                            .label("Confirm release of report access")
+                            .on_toggle_maybe(enabled.then_some(move |value| {
+                                message(
+                                    Event::ReportReleaseConsent {
+                                        plan_id: plan_id.clone(),
+                                        report_digest: report_digest.clone(),
+                                        release_digest: release_digest.clone(),
+                                        value,
+                                    },
+                                    &scope,
+                                )
+                            }));
+                        body = body
+                            .push(text("Report SHA-256").size(11))
+                            .push(
+                                text(&approval.report_digest)
+                                    .font(iced::Font::MONOSPACE)
+                                    .size(10),
+                            )
+                            .push(crate::widget_identity_scope::scope_key(
+                                (
+                                    context.clone(),
+                                    approval.plan_id.clone(),
+                                    approval.report_digest.clone(),
+                                    approval.release_digest.clone(),
+                                ),
+                                consent,
+                            ))
+                            .push(control(
+                                "Release access",
+                                Event::ReleaseReport {
+                                    plan_id: approval.plan_id.clone(),
+                                    release_digest: approval.release_digest.clone(),
+                                },
+                                context,
+                                enabled && self.release_consent,
+                            ));
+                    }
+                }
                 if reports.loaded && reports.rows.is_empty() && reports.status.is_empty() {
                     body = body.push(text("No retained reports in this pane.").size(11));
                 } else if !reports.status.is_empty() {
@@ -1383,6 +1550,8 @@ mod tests {
         plans.selected_node = Some("old node".into());
         plans.retirement_consent = true;
         plans.retention_consent = true;
+        plans.release_consent = true;
+        plans.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.task_id = "unsent".into();
         plans.goal = "Keep this draft goal".into();
@@ -1399,6 +1568,7 @@ mod tests {
         assert!(plans.selected_plan.is_none() && plans.selected_node.is_none());
         assert!(!plans.retirement_consent);
         assert!(!plans.retention_consent && plans.retention_key.is_none());
+        assert!(!plans.release_consent && plans.release_key.is_none());
         assert_eq!(plans.draft.len(), 1);
         assert_eq!(plans.task_id, "unsent");
         assert_eq!(plans.goal, "Keep this draft goal");
