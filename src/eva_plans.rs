@@ -65,6 +65,7 @@ pub(crate) enum Event {
     ProposeRepair {
         plan_id: String,
         node_id: String,
+        review: String,
     },
     PrepareNode {
         plan_id: String,
@@ -576,6 +577,22 @@ impl Plans {
             })
     }
 
+    fn repair_action(
+        &self,
+        context: &ContextRef,
+        plan_id: &str,
+        node_id: &str,
+        reviewed: &str,
+    ) -> Option<Action> {
+        let review = self.review()?;
+        (self.can_repair(context, plan_id, node_id)
+            && serde_json::to_string(review).ok()? == reviewed)
+            .then(|| Action::ProposeRepair {
+                plan_id: plan_id.into(),
+                node_id: node_id.into(),
+            })
+    }
+
     fn proposal(&self) -> Option<&Proposal> {
         self.view
             .as_ref()?
@@ -918,10 +935,12 @@ impl Plans {
             }
             Event::SelectNode(id) => self.selected_node = Some(id),
             Event::SelectProposal(id) => self.selected_proposal = Some(id),
-            Event::ProposeRepair { plan_id, node_id } => {
-                if self.can_repair(context, &plan_id, &node_id) {
-                    action = Some(Action::ProposeRepair { plan_id, node_id });
-                }
+            Event::ProposeRepair {
+                plan_id,
+                node_id,
+                review,
+            } => {
+                action = self.repair_action(context, &plan_id, &node_id, &review);
             }
             Event::PrepareNode { plan_id, node_id } => {
                 if self.can_prepare(context, &plan_id, &node_id) {
@@ -1475,10 +1494,20 @@ impl Plans {
             .filter(|binding| review.is_some_and(|review| review.plan_id == binding.plan_id));
         if let Some(review) = review {
             let mut graph = column![text("Plan review").size(12)].spacing(5);
+            let repair_review = serde_json::to_string(review).expect("plan repair review");
             for node in &review.nodes {
                 graph = graph.push(text(format!("{} · {}", node.node_id, node.state)).size(12));
                 if let Some(label) = review.prepared_goal_label(node) {
                     graph = graph.push(text(label).size(11));
+                }
+                if let Some(failure) = review.repair_failure(node) {
+                    graph = graph.push(
+                        text(format!(
+                            "Validation attempt {} failed (exit {})",
+                            failure.validation_attempt, failure.exit_code
+                        ))
+                        .size(11),
+                    );
                 }
                 if view.repair_supported && review.can_propose_repair(node) {
                     graph = graph.push(control(
@@ -1486,6 +1515,7 @@ impl Plans {
                         Event::ProposeRepair {
                             plan_id: review.plan_id.clone(),
                             node_id: node.node_id.clone(),
+                            review: repair_review.clone(),
                         },
                         context,
                         enabled && self.can_repair(context, &review.plan_id, &node.node_id),
@@ -2234,6 +2264,7 @@ mod tests {
                     proof: None,
                 }],
                 prepared_goal_checks: vec![],
+                repair_failures: None,
                 retirement_digest: None,
             }),
             proposals: vec![],
@@ -2291,6 +2322,7 @@ mod tests {
                     proof: None,
                 }],
                 prepared_goal_checks: vec![],
+                repair_failures: None,
                 retirement_digest: None,
             }),
             proposals: vec![],
@@ -2327,6 +2359,46 @@ mod tests {
         plans.view.as_mut().unwrap().repair_supported = false;
         assert!(!plans.can_repair(&scope, "plan", "ready"));
         plans.view.as_mut().unwrap().repair_supported = true;
+        plans.view.as_mut().unwrap().review.as_mut().unwrap().repair_failures = Some(serde_json::from_value(serde_json::json!([{
+            "node_id":"ready","operation_id":"operation","repair_digest":"a".repeat(64),"validation_attempt":1,"exit_code":7
+        }])).unwrap());
+        let first = serde_json::to_string(plans.review().unwrap()).unwrap();
+        assert!(
+            matches!(plans.repair_action(&scope, "plan", "ready", &first), Some(Action::ProposeRepair { plan_id, node_id }) if plan_id == "plan" && node_id == "ready")
+        );
+        let failure = &mut plans
+            .view
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap()
+            .repair_failures
+            .as_mut()
+            .unwrap()[0];
+        failure.validation_attempt = 2;
+        failure.repair_digest = "b".repeat(64);
+        assert!(
+            plans
+                .repair_action(&scope, "plan", "ready", &first)
+                .is_none(),
+            "queued old click cannot prepare against refreshed evidence"
+        );
+        let current = serde_json::to_string(plans.review().unwrap()).unwrap();
+        assert!(plans
+            .repair_action(&scope, "plan", "ready", &current)
+            .is_some());
+        plans
+            .view
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap()
+            .repair_failures = Some(vec![]);
+        assert!(plans
+            .repair_action(&scope, "plan", "ready", &current)
+            .is_none());
         plans.open = false;
         assert!(!plans.can_repair(&scope, "plan", "ready"));
     }
