@@ -36,7 +36,15 @@ def check_split_core_pin(root, cargo, manifest):
 
     packaging = root/'packaging'
     origin = json.loads((packaging/'jterm-core-origin.json').read_text())
-    assert (packaging/'jterm-core-revision').read_text().strip() == origin['published_core_commit'] == revision
+    assert (packaging/'jterm-core-revision').read_text().strip() == origin['published_core_commit']
+    production = packaging/'jterm-core-production.json'
+    if production.is_file():
+        receipt = json.loads(production.read_text())
+        assert receipt['repository'] == core_url and receipt['revision'] == revision
+        assert re.fullmatch(r'[0-9a-f]{40}', receipt['tree'])
+        assert re.fullmatch(r'sha256-[A-Za-z0-9+/]{43}=', receipt['source_nar_sha256'])
+    else:
+        assert origin['published_core_commit'] == revision
     archive = packaging/'jterm-core-src.tar.gz'
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert checksum == origin['archive_sha256']

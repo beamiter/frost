@@ -2869,6 +2869,14 @@ impl Frost {
                     agent_state(task.status),
                     agent_validation(task.validation.status),
                 );
+                if let Some(progress) = self.agent_runtime.hosted_native_task_progress(task.id) {
+                    eva.host.agent_task_progress(
+                        &id,
+                        &progress.runtime_epoch.to_string(),
+                        progress.cursor.epoch.get(),
+                        progress.cursor.sequence,
+                    );
+                }
             }
         }
         handled
