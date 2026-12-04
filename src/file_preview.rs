@@ -1203,9 +1203,11 @@ impl Frost {
         if let Some(notebook) = self.file_preview.notebook.view(active) {
             return notebook;
         }
-        let Some(page) = self.file_preview.page.as_ref().filter(|page| {
-            Some(page.session) == active && page.target.is_current(&self.sidebar)
-        }) else {
+        let Some(page) =
+            self.file_preview.page.as_ref().filter(|page| {
+                Some(page.session) == active && page.target.is_current(&self.sidebar)
+            })
+        else {
             return self.sidebar_files_view();
         };
         let event = |action| Message::FilePreviewAction(page.token, action);
@@ -1243,7 +1245,8 @@ impl Frost {
         let mut body = column![header].spacing(6).padding(10);
         if matches!(page.phase, Phase::Confirm) {
             let exact = page.target.base.join(&page.target.relative);
-            let mut disclosure = column![
+            let mut disclosure =
+                column![
                 text("Confirm that the terminal reference belongs to this computer before reading.")
                     .size(chrome_size),
                 text(display_path(&exact))
@@ -1251,7 +1254,7 @@ impl Frost {
                     .font(iced::Font::MONOSPACE)
                     .color(Color::from_rgb8(216, 228, 248)),
             ]
-            .spacing(8);
+                .spacing(8);
             if let Some(location) = page.target.location {
                 disclosure = disclosure.push(
                     text(location_label(location.line, location.column))
@@ -1387,8 +1390,11 @@ impl Frost {
                         let navigation = row![
                             line_input,
                             control("Go", false).on_press(event(Action::Jump)),
-                            control(if page.find_open { "Hide find" } else { "Find" }, page.find_open)
-                                .on_press(event(Action::ToggleFind)),
+                            control(
+                                if page.find_open { "Hide find" } else { "Find" },
+                                page.find_open
+                            )
+                            .on_press(event(Action::ToggleFind)),
                         ]
                         .spacing(4)
                         .wrap();
@@ -1475,32 +1481,32 @@ impl Frost {
                         .spacing(4)
                         .wrap();
                         let image = iced::widget::image(handle.clone());
-                        let image_body: Element<'_, Message> = if let Some(scale) = page.zoom.scale()
-                        {
-                            let scale = scale / self.scale_factor();
-                            scrollable(
-                                image
-                                    .width(*width as f32 * scale)
-                                    .height(*height as f32 * scale),
-                            )
-                            .id(image_scroll_id(page.view_token, page.zoom))
-                            .direction(both_axes())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .into()
-                        } else {
-                            container(
-                                image
-                                    .width(Length::Fill)
-                                    .height(Length::Fill)
-                                    .content_fit(iced::ContentFit::ScaleDown),
-                            )
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .center_x(Length::Fill)
-                            .center_y(Length::Fill)
-                            .into()
-                        };
+                        let image_body: Element<'_, Message> =
+                            if let Some(scale) = page.zoom.scale() {
+                                let scale = scale / self.scale_factor();
+                                scrollable(
+                                    image
+                                        .width(*width as f32 * scale)
+                                        .height(*height as f32 * scale),
+                                )
+                                .id(image_scroll_id(page.view_token, page.zoom))
+                                .direction(both_axes())
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .into()
+                            } else {
+                                container(
+                                    image
+                                        .width(Length::Fill)
+                                        .height(Length::Fill)
+                                        .content_fit(iced::ContentFit::ScaleDown),
+                                )
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .center_x(Length::Fill)
+                                .center_y(Length::Fill)
+                                .into()
+                            };
                         let stage: Element<'_, Message> = if page.checkerboard {
                             stack![
                                 canvas(CheckerboardCanvas)
@@ -1537,7 +1543,10 @@ impl Frost {
         let mut content = column![].spacing(6).padding(8);
         for block in blocks {
             match block {
-                MdBlock::Heading { level, text: heading } => {
+                MdBlock::Heading {
+                    level,
+                    text: heading,
+                } => {
                     let size = match level {
                         1 => chrome_size + 4.5,
                         2 => chrome_size + 2.5,

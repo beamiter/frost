@@ -2393,7 +2393,6 @@ mod host_feature_tests {
         assert!(!valid_host_features(&features));
     }
 
-
     #[test]
     fn notice_feature_extends_the_ordered_chain_only() {
         use HostFeature::*;
