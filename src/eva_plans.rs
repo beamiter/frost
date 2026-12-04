@@ -5,9 +5,11 @@ use companion_host::{
     plan_work_card::{Action, DraftTask, PlanWorkCard, Proposal, Review, View},
     ContextRef, SharedHost,
 };
-use iced::widget::{checkbox, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{
+    checkbox, column, container, pick_list, row, scrollable, text, text_editor, text_input,
+};
 use iced::{Element, Length};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 const ROLES: [&str; 6] = [
     "architect",
@@ -18,10 +20,18 @@ const ROLES: [&str; 6] = [
     "optimization",
 ];
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Event {
     Toggle,
     Catalog,
+    ToggleReports,
+    ListReports,
+    SelectReport(String),
+    ReadReport(String),
+    ReportText {
+        plan_id: String,
+        action: text_editor::Action,
+    },
     SelectPlan(String),
     Review(String),
     SelectNode(String),
@@ -93,6 +103,10 @@ pub(super) struct Plans {
     open: bool,
     transfer_open: bool,
     author_open: bool,
+    reports_open: bool,
+    selected_report: Option<String>,
+    report_content: text_editor::Content,
+    report_snapshot: Option<(String, Arc<str>)>,
     selected_plan: Option<String>,
     selected_node: Option<String>,
     selected_proposal: Option<String>,
@@ -118,6 +132,10 @@ impl Default for Plans {
             open: false,
             transfer_open: false,
             author_open: false,
+            reports_open: false,
+            selected_report: None,
+            report_content: text_editor::Content::new(),
+            report_snapshot: None,
             selected_plan: None,
             selected_node: None,
             selected_proposal: None,
@@ -150,6 +168,7 @@ impl Plans {
         self.transfer_open = false;
         self.saved_plan = None;
         self.status.clear();
+        self.clear_reports();
     }
 
     fn adopt_scope(&mut self, context: Option<&ContextRef>) {
@@ -205,17 +224,76 @@ impl Plans {
         if !available {
             changed |= self.view.take().is_some();
             self.signature.clear();
+            self.clear_reports();
             return changed;
         }
         if !self.open || !card_visible {
             return changed;
         }
         let next = context.and_then(|context| self.model.view(host, context));
-        let signature = serde_json::to_string(&next).expect("plan view serialization");
-        if signature == self.signature {
+        let next_report = next
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .and_then(|reports| reports.report.as_ref());
+        let report_changed = self.report_snapshot.as_ref().map(|(id, text)| (id, text))
+            != next_report.map(|report| (&report.plan_id, &report.text));
+        let signature = serde_json::to_string(&next.as_ref().map(|view| {
+            (
+                &view.project_id,
+                &view.rows,
+                view.loaded,
+                view.pending,
+                &view.status,
+                &view.saved_plan,
+                &view.review,
+                &view.proposals,
+                &view.binding,
+                &view.receiver_address,
+                &view.transfer,
+                view.retained_reports.as_ref().map(|reports| {
+                    (
+                        reports.loaded,
+                        &reports.rows,
+                        &reports.status,
+                        reports.report.as_ref().map(|report| &report.plan_id),
+                    )
+                }),
+            )
+        }))
+        .expect("plan view metadata serialization");
+        if signature == self.signature && !report_changed {
             return changed;
         }
         self.signature = signature;
+        if next
+            .as_ref()
+            .is_none_or(|view| view.retained_reports.is_none())
+        {
+            self.clear_reports();
+        } else {
+            if let Some(reports) = next
+                .as_ref()
+                .and_then(|view| view.retained_reports.as_ref())
+            {
+                if reports.loaded
+                    && self
+                        .selected_report
+                        .as_ref()
+                        .is_some_and(|id| !reports.rows.iter().any(|row| &row.plan_id == id))
+                {
+                    self.selected_report = None;
+                }
+            }
+            if report_changed {
+                if let Some(report) = next_report {
+                    self.report_content = text_editor::Content::with_text(report.text.as_ref());
+                    self.report_snapshot = Some((report.plan_id.clone(), Arc::clone(&report.text)));
+                } else {
+                    self.report_content = text_editor::Content::new();
+                    self.report_snapshot = None;
+                }
+            }
+        }
         let previous_status = self.view.as_ref().map(|view| view.status.clone());
         if let Some(view) = &next {
             if view.saved_plan.is_some() && view.saved_plan != self.saved_plan {
@@ -301,6 +379,26 @@ impl Plans {
         self.dependencies.clear();
     }
 
+    fn clear_reports(&mut self) {
+        self.reports_open = false;
+        self.selected_report = None;
+        self.report_content = text_editor::Content::new();
+        self.report_snapshot = None;
+    }
+
+    fn report_available(&self, plan_id: &str) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|view| view.retained_reports.as_ref())
+            .is_some_and(|reports| {
+                reports.loaded
+                    && reports
+                        .rows
+                        .iter()
+                        .any(|row| row.plan_id == plan_id && row.available)
+            })
+    }
+
     pub(super) fn update(&mut self, host: &mut SharedHost, context: &ContextRef, event: Event) {
         if self.context.as_ref() != Some(context) || !self.available {
             return;
@@ -323,6 +421,34 @@ impl Plans {
                 }
             }
             Event::Catalog => action = Some(Action::Catalog),
+            Event::ToggleReports => self.reports_open = !self.reports_open,
+            Event::ListReports => {
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.retained_reports.is_some())
+                {
+                    action = Some(Action::ListReports);
+                }
+            }
+            Event::SelectReport(id) => self.selected_report = Some(id),
+            Event::ReadReport(plan_id) => {
+                if self.selected_report.as_ref() == Some(&plan_id)
+                    && self.report_available(&plan_id)
+                {
+                    action = Some(Action::ReadReport { plan_id });
+                }
+            }
+            Event::ReportText { plan_id, action } => {
+                if self
+                    .report_snapshot
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &plan_id)
+                    && !action.is_edit()
+                {
+                    self.report_content.perform(action);
+                }
+            }
             Event::SelectPlan(id) => {
                 self.selected_plan = Some(id);
                 self.selected_node = None;
@@ -526,6 +652,90 @@ impl Plans {
         };
         if !status.is_empty() {
             body = body.push(text(status).size(11));
+        }
+        if let Some(reports) = &view.retained_reports {
+            body = body.push(control(
+                if self.reports_open {
+                    "Close retained reports"
+                } else {
+                    "Retained reports"
+                },
+                Event::ToggleReports,
+                context,
+                enabled,
+            ));
+            if self.reports_open {
+                let choices = reports
+                    .rows
+                    .iter()
+                    .map(|report| Choice {
+                        id: report.plan_id.clone(),
+                        label: if report.available {
+                            report.plan_id.clone()
+                        } else {
+                            format!("{} · unavailable", report.plan_id)
+                        },
+                    })
+                    .collect();
+                body = body
+                    .push(control(
+                        "Load retained reports",
+                        Event::ListReports,
+                        context,
+                        enabled,
+                    ))
+                    .push(picker(
+                        "Retained plan report",
+                        choices,
+                        self.selected_report.as_deref(),
+                        Event::SelectReport,
+                        context,
+                        enabled && reports.loaded,
+                    ))
+                    .push(control(
+                        "Read retained report",
+                        Event::ReadReport(self.selected_report.clone().unwrap_or_default()),
+                        context,
+                        enabled
+                            && self
+                                .selected_report
+                                .as_ref()
+                                .is_some_and(|id| self.report_available(id)),
+                    ));
+                if reports.loaded && reports.rows.is_empty() && reports.status.is_empty() {
+                    body = body.push(text("No retained reports in this pane.").size(11));
+                } else if !reports.status.is_empty() {
+                    body = body.push(text(&reports.status).size(11));
+                }
+                if let Some(report) = &reports.report {
+                    let editor = text_editor(&self.report_content)
+                        .placeholder("Retained report contents")
+                        .font(iced::Font::MONOSPACE)
+                        .size(11)
+                        .height(240);
+                    let editor = if enabled {
+                        let scope = context.clone();
+                        let plan_id = report.plan_id.clone();
+                        editor.on_action(move |action| {
+                            message(
+                                Event::ReportText {
+                                    plan_id: plan_id.clone(),
+                                    action,
+                                },
+                                &scope,
+                            )
+                        })
+                    } else {
+                        editor
+                    };
+                    body = body
+                        .push(text(format!("Report {}", report.plan_id)).size(12))
+                        .push(crate::widget_identity_scope::scope_key(
+                            (context.clone(), report.plan_id.clone()),
+                            editor,
+                        ));
+                }
+            }
         }
         let review = self.review();
         let binding = view
