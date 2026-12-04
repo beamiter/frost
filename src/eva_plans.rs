@@ -2,6 +2,7 @@
 use super::{companion_button, Event as EvaEvent};
 use crate::Message;
 use companion_host::{
+    plan_draft::{self, PlanDraft},
     plan_work_card::{
         Action, DraftTask, PlanRecoveryCode, PlanWorkCard, Proposal, ReportRecoveryCode,
         ReportReleaseApproval, ReportRetentionView, Review, View,
@@ -12,6 +13,7 @@ use iced::widget::{
     checkbox, column, container, pick_list, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Element, Length};
+use jterm_core::review_input::contains_noncontrol_visual_spoofing;
 use std::{sync::Arc, time::Instant};
 
 const ROLES: [&str; 6] = [
@@ -107,6 +109,9 @@ pub(crate) enum Event {
         code: String,
         action: text_editor::Action,
     },
+    DraftGoal(String),
+    DraftWithEva,
+    LoadDraft,
     TaskId(String),
     Role(String),
     Goal(String),
@@ -170,6 +175,8 @@ pub(super) struct Plans {
     recovery_code: String,
     recovery_offer_content: text_editor::Content,
     recovery_snapshot: Option<(String, String)>,
+    draft_goal: String,
+    pub(super) model_draft: Option<PlanDraft>,
     draft: Vec<DraftTask>,
     task_id: String,
     role: String,
@@ -210,6 +217,8 @@ impl Default for Plans {
             recovery_code: String::new(),
             recovery_offer_content: text_editor::Content::new(),
             recovery_snapshot: None,
+            draft_goal: String::new(),
+            model_draft: None,
             draft: Vec::new(),
             task_id: String::new(),
             role: "coding".into(),
@@ -238,6 +247,7 @@ impl Plans {
         self.transfer_open = false;
         self.saved_plan = None;
         self.status.clear();
+        self.model_draft = None;
         self.clear_recovery();
         self.clear_reports();
     }
@@ -294,6 +304,7 @@ impl Plans {
         self.available = available;
         if !available {
             changed |= self.view.take().is_some();
+            changed |= self.model_draft.take().is_some();
             self.signature.clear();
             self.clear_reports();
             self.retention_consent = false;
@@ -638,6 +649,51 @@ impl Plans {
                         .iter()
                         .any(|row| row.plan_id == plan_id && row.available)
             })
+    }
+
+    pub(super) fn draft_prompt(&self, context: &ContextRef) -> Result<String, String> {
+        if self.context.as_ref() != Some(context)
+            || !self.available
+            || !self.open
+            || !self.author_open
+            || self.view.as_ref().is_none_or(|view| view.pending)
+        {
+            return Err("Open the current project's plan editor before drafting.".into());
+        }
+        plan_draft::prompt(&self.draft_goal, contains_noncontrol_visual_spoofing)
+    }
+
+    pub(super) fn draft_error(&mut self, error: String) {
+        self.status = error;
+    }
+
+    fn load_draft(&mut self, context: &ContextRef) -> Result<(), &'static str> {
+        let proposal = self
+            .model_draft
+            .as_ref()
+            .and_then(|draft| draft.view(context))
+            .filter(|draft| !draft.pending && !draft.tasks.is_empty())
+            .ok_or("Review a completed draft in the current project first.")?;
+        if self.draft.len() + proposal.tasks.len() > 32
+            || proposal
+                .tasks
+                .iter()
+                .any(|task| self.draft.iter().any(|existing| existing.id == task.id))
+        {
+            return Err("Keep the combined draft within 32 tasks and give each task a unique ID.");
+        }
+        let mut tasks = self.draft.clone();
+        tasks.extend_from_slice(&proposal.tasks);
+        if serde_json::json!({ "schema_version": 1, "tasks": &tasks })
+            .to_string()
+            .len()
+            > 16 * 1024
+        {
+            return Err("Keep the combined draft within 16 KiB.");
+        }
+        self.draft = tasks;
+        self.model_draft = None;
+        Ok(())
     }
 
     pub(super) fn update(&mut self, host: &mut SharedHost, context: &ContextRef, event: Event) {
@@ -1019,6 +1075,14 @@ impl Plans {
                     self.recovery_offer_content.perform(action);
                 }
             }
+            Event::DraftGoal(value) => self.draft_goal = bounded(value, 4096),
+            Event::DraftWithEva => {}
+            Event::LoadDraft if self.author_open => {
+                self.status = self.load_draft(context).map_or_else(str::to_owned, |()| {
+                    "Draft loaded for editing. Save the plan when ready.".into()
+                });
+            }
+            Event::LoadDraft => {}
             Event::TaskId(value) => self.task_id = bounded(value, 128),
             Event::Role(value) if ROLES.contains(&value.as_str()) => self.role = value,
             Event::Role(_) => {}
@@ -1067,7 +1131,11 @@ impl Plans {
         self.sync(host, Some(context), Instant::now(), true);
     }
 
-    pub(super) fn element<'a>(&'a self, context: &'a ContextRef) -> Option<Element<'a, Message>> {
+    pub(super) fn element<'a>(
+        &'a self,
+        context: &'a ContextRef,
+        dialogue_pending: bool,
+    ) -> Option<Element<'a, Message>> {
         if !self.available || self.context.as_ref() != Some(context) {
             return None;
         }
@@ -1719,6 +1787,49 @@ impl Plans {
             enabled,
         ));
         if self.author_open {
+            body = body
+                .push(input(
+                    "Describe the plan you want",
+                    &self.draft_goal,
+                    Event::DraftGoal,
+                    context,
+                    enabled && !dialogue_pending,
+                ))
+                .push(control(
+                    "Draft with Eva",
+                    Event::DraftWithEva,
+                    context,
+                    enabled && !dialogue_pending && !self.draft_goal.trim().is_empty(),
+                ));
+            if let Some(preview) = self
+                .model_draft
+                .as_ref()
+                .and_then(|draft| draft.view(context))
+            {
+                body = body.push(text(preview.status).size(11));
+                for task in &preview.tasks {
+                    body = body.push(
+                        text(format!(
+                            "{} · {} · {}",
+                            task.id, task.role, task.description
+                        ))
+                        .size(11),
+                    );
+                    if !task.dependencies.is_empty() {
+                        body = body.push(
+                            text(format!("Depends on {}", task.dependencies.join(", "))).size(11),
+                        );
+                    }
+                }
+                if !preview.tasks.is_empty() {
+                    body = body.push(control(
+                        "Load draft for editing",
+                        Event::LoadDraft,
+                        context,
+                        enabled,
+                    ));
+                }
+            }
             for task in &self.draft {
                 body = body.push(
                     text(format!(
@@ -1966,5 +2077,36 @@ mod tests {
         assert!(
             !format!("{:?}", Event::TransferCode("private-code".into())).contains("private-code")
         );
+    }
+
+    #[test]
+    fn generated_plan_stays_in_preview_until_loaded_into_the_current_builder() {
+        let mut plans = Plans::default();
+        let scope = context(1);
+        plans.adopt_scope(Some(&scope));
+        plans.draft.push(DraftTask {
+            id: "manual".into(),
+            role: "coding".into(),
+            description: "Keep the existing authored task".into(),
+            dependencies: vec![],
+        });
+        let mut draft = PlanDraft::pending(scope.clone(), "turn".into());
+        assert_eq!(
+            draft.finish(
+                &scope,
+                "turn",
+                Some(r#"{"tasks":[{"id":"review","role":"review","description":"Inspect the artifact","dependencies":[]}]}"#),
+                contains_noncontrol_visual_spoofing,
+            ),
+            Some("Dependency draft ready for review."),
+        );
+        plans.model_draft = Some(draft);
+        assert!(plans.load_draft(&context(2)).is_err());
+        assert_eq!(plans.draft.len(), 1);
+        plans.load_draft(&scope).unwrap();
+        assert_eq!(plans.draft[0].id, "manual");
+        assert_eq!(plans.draft[1].id, "review");
+        assert!(plans.saved_plan.is_none() && plans.model_draft.is_none());
+        assert!(plans.load_draft(&scope).is_err());
     }
 }

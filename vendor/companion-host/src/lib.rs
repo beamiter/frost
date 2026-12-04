@@ -6,6 +6,7 @@ pub mod handoff;
 pub mod history;
 pub mod notice;
 pub mod owner_diagnostics;
+pub mod plan_draft;
 mod plan_messages;
 pub mod proposal;
 mod provider_card;

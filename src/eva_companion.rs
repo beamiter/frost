@@ -15,6 +15,7 @@ use iced::{Color, Element, Length, Point, Rectangle};
 use jterm_core::agent_workspace::WorkspacePresentation;
 use shared::{
     conversation_switch::ProjectConversationSwitch,
+    plan_draft::PlanDraft,
     provider::{CloudMode, ModelRole},
     work_card::{self, ConversationTransferView, DialogueState, DialogueStatus, ReplyPart},
 };
@@ -390,6 +391,8 @@ pub(crate) struct Eva {
     project_switch: ProjectConversationSwitch,
     plans: plans::Plans,
     conversation_paused: bool,
+    conversation_selection_pending: bool,
+    conversation_selection_turn: Option<String>,
     conversation_selection_until: Option<Instant>,
     conversation_history: Option<(usize, Vec<shared::HistorySource>, Vec<String>)>,
     conversation_history_expanded: bool,
@@ -544,6 +547,8 @@ impl Eva {
             attention_review: None,
             proactivity_open: false,
             conversation_paused: false,
+            conversation_selection_pending: false,
+            conversation_selection_turn: None,
             conversation_selection_until: None,
             conversation_history: None,
             conversation_history_expanded: false,
@@ -719,6 +724,8 @@ impl Eva {
                 self.selection_review = None;
                 self.selection_approved = None;
                 self.conversation_source = None;
+                self.conversation_selection_pending = false;
+                self.conversation_selection_turn = None;
                 self.conversation_selection_until = None;
                 self.conversation_history = None;
                 self.conversation_history_expanded = false;
@@ -774,11 +781,11 @@ impl Eva {
                 self.project_switch.acknowledge(&context, &conversation_id);
                 self.conversation_id = Some(conversation_id);
                 self.conversation_paused = paused;
-                self.conversation_selection_until =
-                    selection_expires_in_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-                if self.conversation_selection_until.is_none() {
-                    self.conversation_source = None;
-                }
+                self.observe_conversation_selection(
+                    turn_id.as_deref(),
+                    selection_expires_in_ms,
+                    Instant::now(),
+                );
                 if let Some(history) = self.conversation_history.as_mut() {
                     if turn_id.is_none() || paused {
                         *history = Default::default();
@@ -828,8 +835,16 @@ impl Eva {
                         .as_ref()
                         .is_some_and(|(id, origin)| id == &turn_id && origin == &context)
                 {
-                    self.dialogue_save
-                        .observe(&turn_id, &context, &status, reply.as_deref());
+                    let draft = self
+                        .plans
+                        .model_draft
+                        .as_mut()
+                        .filter(|draft| draft.matches(&context, &turn_id));
+                    let generated = status == "generated";
+                    if draft.is_none() {
+                        self.dialogue_save
+                            .observe(&turn_id, &context, &status, reply.as_deref());
+                    }
                     self.dialogue_status = DialogueStatus::from_wire(&status);
                     if self.dialogue_status.state == DialogueState::Cancelled {
                         self.submission.trace.arm(Metric::Cancel, 1);
@@ -838,7 +853,23 @@ impl Eva {
                         self.conversation_history = None;
                         self.conversation_history_expanded = false;
                     }
-                    if let Some(reply) = reply {
+                    if let Some(draft) = draft {
+                        if !self.dialogue_status.pending() {
+                            if self.dialogue_status.state == DialogueState::Cancelled {
+                                draft.cancel(&context, &turn_id);
+                            } else {
+                                draft.finish(
+                                    &context,
+                                    &turn_id,
+                                    reply.as_deref().filter(|_| generated),
+                                    jterm_core::review_input::contains_noncontrol_visual_spoofing,
+                                );
+                            }
+                            if let Some(preview) = draft.view(&context) {
+                                self.dialogue_reply = preview.status.into();
+                            }
+                        }
+                    } else if let Some(reply) = reply {
                         self.dialogue_reply = reply;
                     }
                 }
@@ -1066,11 +1097,72 @@ impl Eva {
         self.conversation_id = None;
         self.conversation_requested = None;
         self.dialogue = None;
+        self.plans.model_draft = None;
         self.dialogue_save.clear();
         self.dialogue_reply.clear();
         self.earlier_replies.clear();
         self.expanded_code.clear();
         self.dialogue_status = DialogueStatus::READY;
+    }
+
+    fn archive_reply(&mut self, context: &shared::ContextRef) {
+        if let Some((previous, _)) = self.dialogue.as_ref().filter(|(_, origin)| {
+            origin == context
+                && !self.dialogue_has_private_source
+                && !self.dialogue_reply.is_empty()
+        }) {
+            if self.earlier_replies.len() == 8 {
+                if let Some((expired, _)) = self.earlier_replies.pop_front() {
+                    self.expanded_code.retain(|(turn, _)| turn != &expired);
+                }
+            }
+            self.earlier_replies
+                .push_back((previous.clone(), std::mem::take(&mut self.dialogue_reply)));
+        }
+        self.expanded_code.retain(|(turn, _)| {
+            self.earlier_replies
+                .iter()
+                .any(|(previous, _)| previous == turn)
+        });
+    }
+
+    fn draft_plan(&mut self, context: shared::ContextRef) -> Result<(), String> {
+        if self.dialogue_status.pending() {
+            return Err(
+                "Wait for Eva to finish the current request before drafting a plan.".into(),
+            );
+        }
+        if self.conversation_selection_pending
+            || self
+                .conversation_selection_until
+                .is_some_and(|until| until > Instant::now())
+        {
+            return Err("Stop sharing selected text before drafting a plan.".into());
+        }
+        let prompt = self.plans.draft_prompt(&context)?;
+        let turn_id = format!("frost-{}", uuid::Uuid::new_v4());
+        let request = self.host.provider_card.dialogue(
+            ModelRole::Work,
+            turn_id.clone(),
+            context.clone(),
+            prompt,
+            None,
+        )?;
+        self.archive_reply(&context);
+        self.discard_workspace();
+        self.retire_retry_draft();
+        self.workspace_turn = None;
+        self.dialogue_save.clear();
+        self.dialogue_reply.clear();
+        self.conversation_history = None;
+        self.conversation_history_expanded = false;
+        self.dialogue_has_private_source = true;
+        self.dialogue_status = DialogueStatus::PREPARING;
+        self.dialogue = Some((turn_id.clone(), context.clone()));
+        self.plans.model_draft = Some(PlanDraft::pending(context, turn_id));
+        self.plans.draft_error(String::new());
+        self.send(request);
+        Ok(())
     }
 
     fn failed_message(&self) -> Option<(&str, &str, &str)> {
@@ -1116,6 +1208,8 @@ impl Eva {
         self.selection_approved = None;
         self.conversation_source = None;
         self.conversation_paused = false;
+        self.conversation_selection_pending = false;
+        self.conversation_selection_turn = None;
         self.conversation_selection_until = None;
         self.conversation_history = None;
         self.conversation_history_expanded = false;
@@ -1201,6 +1295,8 @@ impl Eva {
             self.selection_review = None;
             self.selection_approved = None;
             self.conversation_source = None;
+            self.conversation_selection_pending = false;
+            self.conversation_selection_turn = None;
             self.conversation_selection_until = None;
             self.conversation_history = None;
             self.conversation_history_expanded = false;
@@ -1213,6 +1309,31 @@ impl Eva {
         }
         if action == New {
             self.draft = text_editor::Content::new();
+        }
+    }
+
+    fn observe_conversation_selection(
+        &mut self,
+        turn: Option<&str>,
+        expires_in_ms: Option<u64>,
+        now: Instant,
+    ) {
+        self.conversation_selection_until = expires_in_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| now + Duration::from_millis(ms));
+        // An Inspect or grant reply has no turn ID and can predate a newer
+        // grant request. A later ordinary message supplies an ordered receipt.
+        if self.conversation_selection_until.is_some()
+            && self
+                .conversation_selection_turn
+                .as_deref()
+                .is_some_and(|expected| turn == Some(expected))
+        {
+            self.conversation_selection_pending = false;
+            self.conversation_selection_turn = None;
+        }
+        if self.conversation_selection_until.is_none() && !self.conversation_selection_pending {
+            self.conversation_source = None;
         }
     }
 
@@ -1278,7 +1399,13 @@ impl Eva {
                     self.details_open,
                 );
                 if self.details_open && self.context.as_ref() == Some(&context) {
-                    self.plans.update(&mut self.host, &context, event);
+                    if event == plans::Event::DraftWithEva {
+                        if let Err(error) = self.draft_plan(context) {
+                            self.plans.draft_error(error);
+                        }
+                    } else {
+                        self.plans.update(&mut self.host, &context, event);
+                    }
                 }
             }
             Event::PlanCopy(_, _) => {}
@@ -1433,6 +1560,8 @@ impl Eva {
                     let context = evidence.context.clone();
                     let request = if reuse && self.host.gate.conversation_supported() {
                         self.conversation_source = Some(evidence.clone());
+                        self.conversation_selection_pending = true;
+                        self.conversation_selection_turn = None;
                         Request::ConversationSelectionGrant {
                             context,
                             consent_id: id,
@@ -1606,20 +1735,9 @@ impl Eva {
                                 return;
                             }
                         };
-                        if let Some((previous, _)) = self.dialogue.as_ref().filter(|(_, origin)| {
-                            origin == &context
-                                && !self.dialogue_has_private_source
-                                && !self.dialogue_reply.is_empty()
-                        }) {
-                            if self.earlier_replies.len() == 8 {
-                                if let Some((expired, _)) = self.earlier_replies.pop_front() {
-                                    self.expanded_code.retain(|(turn, _)| turn != &expired);
-                                }
-                            }
-                            self.earlier_replies.push_back((
-                                previous.clone(),
-                                std::mem::take(&mut self.dialogue_reply),
-                            ));
+                        self.archive_reply(&context);
+                        if self.conversation_selection_pending {
+                            self.conversation_selection_turn = Some(turn_id.clone());
                         }
                         self.discard_workspace();
                         self.workspace_turn = None;
@@ -1627,11 +1745,6 @@ impl Eva {
                             || self.conversation_selection_until.is_some()
                             || !self.memory_retrieval.is_empty()
                             || !self.host.gate.conversation_supported();
-                        self.expanded_code.retain(|(turn, _)| {
-                            self.earlier_replies
-                                .iter()
-                                .any(|(previous, _)| previous == turn)
-                        });
                         self.dialogue = Some((turn_id.clone(), context.clone()));
                         self.conversation_history = Some(Default::default());
                         self.conversation_history_expanded = false;
@@ -1763,8 +1876,12 @@ impl Eva {
             }
             Event::GoalStop(goal_id) => self.host.cancel_goal(&goal_id),
             Event::CancelDialogue(expected) => {
-                if let Some((turn_id, _)) = self.dialogue.as_ref().filter(|(id, _)| id == &expected)
+                if let Some((turn_id, context)) =
+                    self.dialogue.as_ref().filter(|(id, _)| id == &expected)
                 {
+                    if let Some(draft) = self.plans.model_draft.as_mut() {
+                        draft.cancel(context, turn_id);
+                    }
                     self.conversation_history = None;
                     self.conversation_history_expanded = false;
                     self.send(Request::DialogueCancel {
@@ -3514,11 +3631,13 @@ impl Frost {
                 );
                 if reuse_selection {
                     card = card
-                        .push(text("Selected text is included in follow-up messages.").size(11))
-                        .push(
-                            companion_button(text("Stop sharing selected text"))
-                                .on_press(control(RevokeSelection)),
-                        );
+                        .push(text("Selected text is included in follow-up messages.").size(11));
+                }
+                if reuse_selection || eva.conversation_selection_pending {
+                    card = card.push(
+                        companion_button(text("Stop sharing selected text"))
+                            .on_press(control(RevokeSelection)),
+                    );
                 }
             }
             let active = eva
@@ -3714,7 +3833,7 @@ impl Frost {
                                 .then_some(Message::Eva(Event::ProjectAssign(context.revision))),
                         ),
                     );
-                if let Some(plans) = eva.plans.element(context) {
+                if let Some(plans) = eva.plans.element(context, eva.dialogue_status.pending()) {
                     card = card.push(plans);
                 }
             }
@@ -4697,6 +4816,31 @@ mod tests {
         eva.clear_consents();
         assert!(eva.workspace_review.is_none());
         assert!(eva.workspace_question.is_empty());
+    }
+
+    #[test]
+    fn plan_draft_waits_for_pending_and_active_conversation_selection_grants() {
+        let context = shared::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane-1".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 4,
+        };
+        let mut eva = Eva::new();
+        let now = Instant::now();
+        let blocked = "Stop sharing selected text before drafting a plan.";
+        eva.conversation_selection_pending = true;
+        eva.conversation_selection_turn = Some("current-send".into());
+        eva.observe_conversation_selection(Some("older-send"), Some(30_000), now);
+        eva.observe_conversation_selection(None, None, now);
+        assert_eq!(eva.draft_plan(context.clone()).unwrap_err(), blocked);
+        eva.observe_conversation_selection(Some("current-send"), Some(30_000), now);
+        assert!(!eva.conversation_selection_pending);
+        assert_eq!(eva.draft_plan(context.clone()).unwrap_err(), blocked);
+        eva.conversation_control(context.clone(), shared::ConversationAction::RevokeSelection);
+        assert_ne!(eva.draft_plan(context).unwrap_err(), blocked);
+        assert!(eva.plans.model_draft.is_none());
     }
 
     #[test]
