@@ -2,7 +2,9 @@
 use super::{companion_button, Event as EvaEvent};
 use crate::Message;
 use companion_host::{
-    plan_work_card::{Action, DraftTask, PlanWorkCard, Proposal, Review, View},
+    plan_work_card::{
+        Action, DraftTask, PlanWorkCard, Proposal, ReportRetentionView, Review, View,
+    },
     ContextRef, SharedHost,
 };
 use iced::widget::{
@@ -51,6 +53,18 @@ pub(crate) enum Event {
     Retire {
         plan_id: String,
         digest: String,
+    },
+    SealReport(String),
+    PreviewReportRetention(String),
+    ReportRetentionConsent {
+        plan_id: String,
+        report_digest: String,
+        retention_digest: String,
+        value: bool,
+    },
+    RetireRetainingReport {
+        plan_id: String,
+        retention_digest: String,
     },
     ToggleTransfer,
     Destination(String),
@@ -111,6 +125,8 @@ pub(super) struct Plans {
     selected_node: Option<String>,
     selected_proposal: Option<String>,
     retirement_consent: bool,
+    retention_consent: bool,
+    retention_key: Option<(String, String, String)>,
     destination: String,
     transfer_code: String,
     draft: Vec<DraftTask>,
@@ -140,6 +156,8 @@ impl Default for Plans {
             selected_node: None,
             selected_proposal: None,
             retirement_consent: false,
+            retention_consent: false,
+            retention_key: None,
             destination: String::new(),
             transfer_code: String::new(),
             draft: Vec::new(),
@@ -163,6 +181,8 @@ impl Plans {
         self.selected_node = None;
         self.selected_proposal = None;
         self.retirement_consent = false;
+        self.retention_consent = false;
+        self.retention_key = None;
         self.destination.clear();
         self.transfer_code.clear();
         self.transfer_open = false;
@@ -225,6 +245,8 @@ impl Plans {
             changed |= self.view.take().is_some();
             self.signature.clear();
             self.clear_reports();
+            self.retention_consent = false;
+            self.retention_key = None;
             return changed;
         }
         if !self.open || !card_visible {
@@ -250,6 +272,7 @@ impl Plans {
                 &view.binding,
                 &view.receiver_address,
                 &view.transfer,
+                &view.report_retention,
                 view.retained_reports.as_ref().map(|reports| {
                     (
                         reports.loaded,
@@ -324,8 +347,34 @@ impl Plans {
         if serde_json::to_string(&previous_review).ok() != serde_json::to_string(&next_review).ok()
         {
             self.retirement_consent = false;
+            self.retention_consent = false;
             self.selected_node = None;
             self.selected_proposal = None;
+        }
+        let retention_key = next
+            .as_ref()
+            .and_then(|view| {
+                view.report_retention.as_ref().filter(|retention| {
+                    retention.can_preview
+                        && self.selected_plan.as_ref() == Some(&retention.plan_id)
+                        && view
+                            .review
+                            .as_ref()
+                            .is_some_and(|review| review.plan_id == retention.plan_id)
+                })
+            })
+            .and_then(|retention| {
+                retention.approval.as_ref().map(|approval| {
+                    (
+                        retention.plan_id.clone(),
+                        approval.report_digest.clone(),
+                        approval.retention_digest.clone(),
+                    )
+                })
+            });
+        if self.retention_key != retention_key {
+            self.retention_key = retention_key;
+            self.retention_consent = false;
         }
         self.view = next;
         true
@@ -371,6 +420,15 @@ impl Plans {
             .proposals
             .iter()
             .find(|proposal| Some(&proposal.proposal_id) == self.selected_proposal.as_ref())
+    }
+
+    fn report_retention(&self) -> Option<&ReportRetentionView> {
+        let review = self.review()?;
+        self.view
+            .as_ref()?
+            .report_retention
+            .as_ref()
+            .filter(|retention| retention.plan_id == review.plan_id)
     }
 
     fn clear_editor(&mut self) {
@@ -454,6 +512,19 @@ impl Plans {
                 self.selected_node = None;
                 self.selected_proposal = None;
                 self.retirement_consent = false;
+                self.retention_consent = false;
+                self.retention_key = self
+                    .report_retention()
+                    .filter(|retention| retention.can_preview)
+                    .and_then(|retention| {
+                        retention.approval.as_ref().map(|approval| {
+                            (
+                                retention.plan_id.clone(),
+                                approval.report_digest.clone(),
+                                approval.retention_digest.clone(),
+                            )
+                        })
+                    });
             }
             Event::Review(plan_id) => {
                 if self.selected_plan.as_ref() == Some(&plan_id) {
@@ -520,6 +591,79 @@ impl Plans {
                     action = Some(Action::Retire { plan_id, digest });
                 }
                 self.retirement_consent = false;
+            }
+            Event::SealReport(plan_id) => {
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.binding.is_none())
+                    && self
+                        .report_retention()
+                        .is_some_and(|retention| retention.plan_id == plan_id && retention.can_seal)
+                {
+                    action = Some(Action::SealReport { plan_id });
+                }
+            }
+            Event::PreviewReportRetention(plan_id) => {
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.binding.is_none())
+                    && self.report_retention().is_some_and(|retention| {
+                        retention.plan_id == plan_id && retention.can_preview
+                    })
+                {
+                    action = Some(Action::PreviewReportRetention { plan_id });
+                }
+            }
+            Event::ReportRetentionConsent {
+                plan_id,
+                report_digest,
+                retention_digest,
+                value,
+            } => {
+                if self.report_retention().is_some_and(|retention| {
+                    retention.can_preview
+                        && retention.plan_id == plan_id
+                        && retention.approval.as_ref().is_some_and(|approval| {
+                            approval.report_digest == report_digest
+                                && approval.retention_digest == retention_digest
+                        })
+                }) && self.retention_key.as_ref()
+                    == Some(&(plan_id, report_digest, retention_digest))
+                {
+                    self.retention_consent = value;
+                }
+            }
+            Event::RetireRetainingReport {
+                plan_id,
+                retention_digest,
+            } => {
+                if self.retention_consent
+                    && self
+                        .view
+                        .as_ref()
+                        .is_some_and(|view| view.binding.is_none())
+                    && self.report_retention().is_some_and(|retention| {
+                        retention.can_preview
+                            && retention.plan_id == plan_id
+                            && retention.approval.as_ref().is_some_and(|approval| {
+                                approval.retention_digest == retention_digest
+                                    && self.retention_key.as_ref()
+                                        == Some(&(
+                                            retention.plan_id.clone(),
+                                            approval.report_digest.clone(),
+                                            approval.retention_digest.clone(),
+                                        ))
+                            })
+                    })
+                {
+                    action = Some(Action::RetireRetainingReport {
+                        plan_id,
+                        retention_digest,
+                    });
+                }
+                self.retention_consent = false;
             }
             Event::ToggleTransfer => self.transfer_open = !self.transfer_open,
             Event::Destination(value) => self.destination = bounded(value, 2048),
@@ -884,6 +1028,77 @@ impl Plans {
                         enabled && self.retirement_consent,
                     ));
             }
+            if let Some(retention) = self.report_retention() {
+                body = body.push(
+                    row![
+                        control(
+                            "Seal report",
+                            Event::SealReport(retention.plan_id.clone()),
+                            context,
+                            enabled && binding.is_none() && retention.can_seal
+                        ),
+                        control(
+                            "Preview report retention",
+                            Event::PreviewReportRetention(retention.plan_id.clone()),
+                            context,
+                            enabled && binding.is_none() && retention.can_preview
+                        ),
+                    ]
+                    .spacing(5)
+                    .wrap(),
+                );
+                if let Some(approval) = &retention.approval {
+                    let scope = context.clone();
+                    let plan_id = retention.plan_id.clone();
+                    let report_digest = approval.report_digest.clone();
+                    let retention_digest = approval.retention_digest.clone();
+                    let consent = checkbox(self.retention_consent)
+                        .label("Confirm report retention")
+                        .on_toggle_maybe(
+                            (enabled && binding.is_none() && retention.can_preview).then_some(
+                                move |value| {
+                                    message(
+                                        Event::ReportRetentionConsent {
+                                            plan_id: plan_id.clone(),
+                                            report_digest: report_digest.clone(),
+                                            retention_digest: retention_digest.clone(),
+                                            value,
+                                        },
+                                        &scope,
+                                    )
+                                },
+                            ),
+                        );
+                    body = body
+                        .push(text("Report SHA-256").size(11))
+                        .push(
+                            text(&approval.report_digest)
+                                .font(iced::Font::MONOSPACE)
+                                .size(10),
+                        )
+                        .push(crate::widget_identity_scope::scope_key(
+                            (
+                                context.clone(),
+                                retention.plan_id.clone(),
+                                approval.report_digest.clone(),
+                                approval.retention_digest.clone(),
+                            ),
+                            consent,
+                        ))
+                        .push(control(
+                            "Retire and retain report",
+                            Event::RetireRetainingReport {
+                                plan_id: retention.plan_id.clone(),
+                                retention_digest: approval.retention_digest.clone(),
+                            },
+                            context,
+                            enabled
+                                && binding.is_none()
+                                && retention.can_preview
+                                && self.retention_consent,
+                        ));
+                }
+            }
         }
         body = body.push(control(
             if self.transfer_open {
@@ -1167,6 +1382,8 @@ mod tests {
         plans.selected_plan = Some("old plan".into());
         plans.selected_node = Some("old node".into());
         plans.retirement_consent = true;
+        plans.retention_consent = true;
+        plans.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         plans.task_id = "unsent".into();
         plans.goal = "Keep this draft goal".into();
         plans.draft.push(DraftTask {
@@ -1181,6 +1398,7 @@ mod tests {
         assert!(plans.destination.is_empty() && plans.transfer_code.is_empty());
         assert!(plans.selected_plan.is_none() && plans.selected_node.is_none());
         assert!(!plans.retirement_consent);
+        assert!(!plans.retention_consent && plans.retention_key.is_none());
         assert_eq!(plans.draft.len(), 1);
         assert_eq!(plans.task_id, "unsent");
         assert_eq!(plans.goal, "Keep this draft goal");
