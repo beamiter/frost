@@ -62,6 +62,10 @@ pub(crate) enum Event {
     Review(String),
     SelectNode(String),
     SelectProposal(String),
+    PrepareNode {
+        plan_id: String,
+        node_id: String,
+    },
     Bind {
         plan_id: String,
         node_id: String,
@@ -333,6 +337,7 @@ impl Plans {
                 &view.review,
                 &view.proposals,
                 &view.binding,
+                view.preparation_supported,
                 &view.receiver_address,
                 &view.transfer,
                 &view.report_retention,
@@ -528,6 +533,26 @@ impl Plans {
             .review
             .as_ref()
             .filter(|review| Some(&review.plan_id) == self.selected_plan.as_ref())
+    }
+
+    fn can_prepare(&self, context: &ContextRef, plan_id: &str, node_id: &str) -> bool {
+        self.available
+            && self.open
+            && self.context.as_ref() == Some(context)
+            && self.view.as_ref().is_some_and(|view| {
+                view.loaded
+                    && !view.pending
+                    && view.preparation_supported
+                    && view.binding.as_ref().is_none_or(|binding| binding.prepared)
+            })
+            && self.selected_node.as_deref() == Some(node_id)
+            && self.review().is_some_and(|review| {
+                review.plan_id == plan_id
+                    && review
+                        .nodes
+                        .iter()
+                        .any(|node| node.node_id == node_id && node.state == "ready")
+            })
     }
 
     fn proposal(&self) -> Option<&Proposal> {
@@ -872,6 +897,11 @@ impl Plans {
             }
             Event::SelectNode(id) => self.selected_node = Some(id),
             Event::SelectProposal(id) => self.selected_proposal = Some(id),
+            Event::PrepareNode { plan_id, node_id } => {
+                if self.can_prepare(context, &plan_id, &node_id) {
+                    action = Some(Action::PrepareNode { plan_id, node_id });
+                }
+            }
             Event::Bind {
                 plan_id,
                 node_id,
@@ -1458,9 +1488,55 @@ impl Plans {
                 }
             }
             body = body.push(scrollable(graph).height(160));
+            let nodes = review
+                .nodes
+                .iter()
+                .filter(|node| node.state == "ready")
+                .map(|node| Choice {
+                    id: node.node_id.clone(),
+                    label: node.node_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            let has_nodes = !nodes.is_empty();
+            if has_nodes
+                && (view.preparation_supported && binding.is_none_or(|binding| binding.prepared)
+                    || binding.is_none() && !view.proposals.is_empty())
+            {
+                body = body.push(picker(
+                    "Ready plan node",
+                    nodes,
+                    self.selected_node.as_deref(),
+                    Event::SelectNode,
+                    context,
+                    enabled,
+                ));
+                if view.preparation_supported {
+                    let node_id = self.selected_node.clone().unwrap_or_default();
+                    body = body.push(control(
+                        "Prepare task draft",
+                        Event::PrepareNode {
+                            plan_id: review.plan_id.clone(),
+                            node_id: node_id.clone(),
+                        },
+                        context,
+                        enabled && self.can_prepare(context, &review.plan_id, &node_id),
+                    ));
+                }
+            }
             if let Some(binding) = binding {
                 body = body
-                    .push(text(format!("Bound to {}", binding.node_id)).size(12))
+                    .push(
+                        text(format!(
+                            "{} {}",
+                            if binding.prepared {
+                                "Prepared task draft for"
+                            } else {
+                                "Bound to"
+                            },
+                            binding.node_id
+                        ))
+                        .size(12),
+                    )
                     .push(scrollable(text(&binding.text).size(11)).height(90))
                     .push(control(
                         "Approve task for this node",
@@ -1468,61 +1544,42 @@ impl Plans {
                         context,
                         enabled,
                     ));
-            } else {
-                let nodes = review
-                    .nodes
+            } else if has_nodes && !view.proposals.is_empty() {
+                let choose = enabled;
+                let proposals = view
+                    .proposals
                     .iter()
-                    .filter(|node| node.state == "ready")
-                    .map(|node| Choice {
-                        id: node.node_id.clone(),
-                        label: node.node_id.clone(),
+                    .map(|proposal| Choice {
+                        id: proposal.proposal_id.clone(),
+                        label: proposal.title.clone(),
                     })
-                    .collect::<Vec<_>>();
-                if !nodes.is_empty() && !view.proposals.is_empty() {
-                    let choose = enabled && view.binding.is_none();
-                    body = body.push(picker(
-                        "Ready plan node",
-                        nodes,
-                        self.selected_node.as_deref(),
-                        Event::SelectNode,
-                        context,
-                        choose,
-                    ));
-                    let proposals = view
-                        .proposals
-                        .iter()
-                        .map(|proposal| Choice {
-                            id: proposal.proposal_id.clone(),
-                            label: proposal.title.clone(),
-                        })
-                        .collect();
-                    body = body.push(picker(
-                        "Eva task suggestion",
-                        proposals,
-                        self.selected_proposal.as_deref(),
-                        Event::SelectProposal,
-                        context,
-                        choose,
-                    ));
-                    if let Some(proposal) = self.proposal() {
-                        body = body.push(scrollable(text(&proposal.text).size(11)).height(90));
-                    }
-                    body = body.push(control(
-                        "Bind suggestion",
-                        Event::Bind {
-                            plan_id: review.plan_id.clone(),
-                            node_id: self.selected_node.clone().unwrap_or_default(),
-                            proposal_id: self
-                                .proposal()
-                                .map_or_else(String::new, |proposal| proposal.proposal_id.clone()),
-                            proposal_digest: self
-                                .proposal()
-                                .map_or_else(String::new, |proposal| proposal.digest.clone()),
-                        },
-                        context,
-                        choose && self.selected_node.is_some() && self.proposal().is_some(),
-                    ));
+                    .collect();
+                body = body.push(picker(
+                    "Eva task suggestion",
+                    proposals,
+                    self.selected_proposal.as_deref(),
+                    Event::SelectProposal,
+                    context,
+                    choose,
+                ));
+                if let Some(proposal) = self.proposal() {
+                    body = body.push(scrollable(text(&proposal.text).size(11)).height(90));
                 }
+                body = body.push(control(
+                    "Bind suggestion",
+                    Event::Bind {
+                        plan_id: review.plan_id.clone(),
+                        node_id: self.selected_node.clone().unwrap_or_default(),
+                        proposal_id: self
+                            .proposal()
+                            .map_or_else(String::new, |proposal| proposal.proposal_id.clone()),
+                        proposal_digest: self
+                            .proposal()
+                            .map_or_else(String::new, |proposal| proposal.digest.clone()),
+                    },
+                    context,
+                    choose && self.selected_node.is_some() && self.proposal().is_some(),
+                ));
             }
             if let Some(digest) = review
                 .retirement_digest
@@ -2108,5 +2165,60 @@ mod tests {
         assert_eq!(plans.draft[1].id, "review");
         assert!(plans.saved_plan.is_none() && plans.model_draft.is_none());
         assert!(plans.load_draft(&scope).is_err());
+    }
+    #[test]
+    fn preparation_is_explicit_current_ready_only_and_does_not_author_a_task() {
+        let scope = context(1);
+        let mut plans = Plans::default();
+        plans.adopt_scope(Some(&scope));
+        plans.available = true;
+        plans.open = true;
+        plans.selected_plan = Some("plan".into());
+        plans.selected_node = Some("ready".into());
+        plans.view = Some(View {
+            project_id: "project".into(),
+            rows: vec![],
+            loaded: true,
+            pending: false,
+            preparation_supported: true,
+            status: String::new(),
+            saved_plan: None,
+            review: Some(Review {
+                plan_id: "plan".into(),
+                graph: serde_json::json!({"tasks":[]}),
+                nodes: vec![companion_host::PlanNodeView {
+                    node_id: "ready".into(),
+                    operation_id: None,
+                    state: "ready".into(),
+                    proof: None,
+                }],
+                retirement_digest: None,
+            }),
+            proposals: vec![],
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            plan_recovery: None,
+            retained_reports: None,
+            report_retention: None,
+        });
+        assert!(plans.can_prepare(&scope, "plan", "ready"));
+        assert!(plans.draft.is_empty() && plans.saved_plan.is_none());
+        assert!(!plans.can_prepare(&context(2), "plan", "ready"));
+        assert!(!plans.can_prepare(&scope, "other-plan", "ready"));
+        assert!(!plans.can_prepare(&scope, "plan", "other-node"));
+        for state in ["blocked", "in_flight", "completed", "failed", "unknown"] {
+            plans.view.as_mut().unwrap().review.as_mut().unwrap().nodes[0].state = state.into();
+            assert!(!plans.can_prepare(&scope, "plan", "ready"));
+        }
+        plans.view.as_mut().unwrap().review.as_mut().unwrap().nodes[0].state = "ready".into();
+        plans.view.as_mut().unwrap().preparation_supported = false;
+        assert!(!plans.can_prepare(&scope, "plan", "ready"));
+        plans.view.as_mut().unwrap().preparation_supported = true;
+        plans.view.as_mut().unwrap().pending = true;
+        assert!(!plans.can_prepare(&scope, "plan", "ready"));
+        plans.view.as_mut().unwrap().pending = false;
+        plans.open = false;
+        assert!(!plans.can_prepare(&scope, "plan", "ready"));
     }
 }
