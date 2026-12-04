@@ -202,6 +202,7 @@ pub(crate) enum Event {
     ArchiveProject(bool),
     MemoryList,
     MemoryMore,
+    MemoryReportSource(i64, u64, u64),
     MemoryGlobal(bool),
     MemoryKey(String),
     MemoryValue(String),
@@ -1939,6 +1940,31 @@ impl Eva {
                         query: String::new(),
                         before_id: None,
                     });
+                }
+            }
+            Event::MemoryReportSource(id, revision, expected) => {
+                let Some(context) = self
+                    .context
+                    .as_ref()
+                    .filter(|context| context.revision == expected)
+                else {
+                    return;
+                };
+                let Some(row) = self
+                    .memory_entries
+                    .iter()
+                    .find(|row| row.entry.id == id && row.entry.revision == revision)
+                else {
+                    self.memory_status = "The selected memory changed. Reload its scope.".into();
+                    return;
+                };
+                if let Err(reason) = self.plans.model.open_memory_report_source(
+                    &mut self.host,
+                    context,
+                    row,
+                    Instant::now(),
+                ) {
+                    self.memory_status = reason;
                 }
             }
             Event::MemorySave(expected) => {
@@ -4536,6 +4562,39 @@ impl Frost {
                 );
                 for line in work_card::memory_detail_lines(memory) {
                     controls = controls.push(text(line).size(11).width(Length::Fill));
+                }
+                if let Some(context) = eva.context.as_ref() {
+                    if eva
+                        .plans
+                        .model
+                        .can_open_memory_report_source(&eva.host, context, memory)
+                    {
+                        controls =
+                            controls.push(companion_button(text("Open report source")).on_press(
+                                Message::Eva(Event::MemoryReportSource(
+                                    entry.id,
+                                    entry.revision,
+                                    context_revision,
+                                )),
+                            ));
+                    }
+                    if let Some(source) = eva
+                        .plans
+                        .model
+                        .memory_report_source_view(&eva.host, context, memory)
+                    {
+                        if !source.status.is_empty() {
+                            controls = controls.push(text(&source.status).size(11));
+                        }
+                        if let Some(report) = source.text.as_deref() {
+                            controls = controls.push(
+                                scrollable(
+                                    text(report).font(self.mono).size(11).width(Length::Fill),
+                                )
+                                .height(Length::Fixed(220.0)),
+                            );
+                        }
+                    }
                 }
             }
             if eva.memory_next.is_some() {

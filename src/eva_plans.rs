@@ -159,7 +159,7 @@ impl std::fmt::Display for Choice {
 }
 
 pub(super) struct Plans {
-    model: PlanWorkCard,
+    pub(super) model: PlanWorkCard,
     context: Option<ContextRef>,
     view: Option<View>,
     signature: String,
@@ -309,11 +309,14 @@ impl Plans {
         card_visible: bool,
     ) -> bool {
         let previous_scope = self.context.clone();
+        let previous_source = self.model.memory_report_source_revision();
         self.adopt_scope(context);
         self.model.drain(host, context, now);
         let available = PlanWorkCard::enabled(host)
             && context.is_some_and(|context| context.project_id.is_some());
-        let mut changed = previous_scope.as_ref() != context || available != self.available;
+        let mut changed = previous_scope.as_ref() != context
+            || available != self.available
+            || previous_source != self.model.memory_report_source_revision();
         self.available = available;
         if !available {
             changed |= self.view.take().is_some();
