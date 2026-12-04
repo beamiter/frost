@@ -92,6 +92,19 @@ def edited_buffer(state_path: Path, expected_file: Path, expected_text: list[str
                     for buffer in state['buffers']))
 
 
+def input_readiness(sample: dict, expected_file: Path) -> bool:
+    """Observe the authenticated producer and its native frame without sending a key."""
+    render = sample.get('render', {})
+    return (sample.get('connected') is True and type(sample.get('render_protocol')) is int
+            and sample['render_protocol'] > 0 and sample.get('current') == str(expected_file)
+            and sample.get('mode') == 'n' and sample.get('modified') == 0
+            and render.get('supported') is True
+            and type(render.get('rows')) is int and render['rows'] > 0
+            and type(render.get('columns')) is int and render['columns'] > 0
+            and render['rows'] == sample.get('screen_rows')
+            and render['columns'] == sample.get('screen_columns'))
+
+
 def x11_input_state() -> dict:
     """Read the server's focus and held keys without injecting any input."""
     lib = C.CDLL(ctypes.util.find_library('X11') or 'libX11.so.6')
@@ -262,12 +275,24 @@ def main() -> None:
         vimrc = (
             'set nocompatible nomore noswapfile\nset shortmess+=I\n'
             'set errorformat=%f:%l:%c:%m\n'
+            'set notermguicolors\n'
+            'highlight FrostNativeReady guifg=#19c3a7 ctermfg=196\n'
+            'autocmd BufEnter * syntax match FrostNativeReady /^original$/\n'
             f'autocmd VimEnter * call writefile(["ready"], {vim_string(ready)})\n'
             f'autocmd ModeChanged * call writefile([v:event.new_mode], {vim_string(mode)})\n'
             f'autocmd BufEnter * call writefile([expand("%:p")], {vim_string(current)})\n'
             f'autocmd TextChanged,TextChangedI,BufWritePost * call writefile([string(&modified)], {vim_string(modified)})\n'
             # Channel callbacks can move the actual cursor without immediately
             # firing CursorMoved. Sample Vim's real position independently.
+            'function! FrostInputRender() abort\n'
+            "  let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})\n"
+            '  if empty(scripts) | return {} | endif\n'
+            "  let info = getscriptinfo({'sid': scripts[-1].sid})\n"
+            "  let encoded = get(get(info[0], 'variables', {}), 'previousRender', '')\n"
+            '  if empty(encoded) | return {} | endif\n'
+            '  let frame = json_decode(encoded)\n'
+            "  return {'supported': frame.supported, 'rows': frame.rows, 'columns': frame.columns}\n"
+            'endfunction\n'
             'let g:frost_fixture_sample_seq = 0\n'
             'function! FrostRecordCursor(timer)\n'
             '  let g:frost_fixture_sample_seq += 1\n'
@@ -279,7 +304,7 @@ def main() -> None:
             # This independent sample distinguishes missing text input from a
             # TextChanged observation that did not fire. It changes no editor
             # state and never consumes or manufactures a key.
-            f'  call writefile([json_encode({{"version": v:versionlong, "mode": mode(1), "state": state("mSa"), "buffer": bufnr(), "window": win_getid(), "current": expand("%:p"), "line": line("."), "column": col("."), "modified": &modified, "changedtick": b:changedtick, "text": getline(1, min([line("$"), 100])), "buffers": map(getbufinfo({{"buflisted": 1}}), {{_, info -> {{"number": info.bufnr, "name": info.name}}}}), "errmsg": v:errmsg, "cmdline": getcmdline()}})], {vim_string(diagnostic_temporary)})\n'
+            f'  call writefile([json_encode({{"sample_seq": g:frost_fixture_sample_seq, "connected": get(g:, "jterm_vim9_connected", v:false), "render_protocol": get(g:, "jterm_vim9_render_protocol", 0), "render": FrostInputRender(), "screen_rows": &lines, "screen_columns": &columns, "version": v:versionlong, "mode": mode(1), "state": state("mSa"), "buffer": bufnr(), "window": win_getid(), "current": expand("%:p"), "line": line("."), "column": col("."), "modified": &modified, "changedtick": b:changedtick, "text": getline(1, min([line("$"), 100])), "buffers": map(getbufinfo({{"buflisted": 1}}), {{_, info -> {{"number": info.bufnr, "name": info.name}}}}), "errmsg": v:errmsg, "cmdline": getcmdline()}})], {vim_string(diagnostic_temporary)})\n'
             f'  call rename({vim_string(diagnostic_temporary)}, {vim_string(diagnostic_state)})\n'
             'endfunction\n'
             "autocmd VimEnter * call timer_start(40, function('FrostRecordCursor'), {'repeat': -1})\n"
@@ -331,7 +356,42 @@ def main() -> None:
                 window = int(wait(visible_window, 'waiting for the visible WGPU window', 30))
                 xdo('windowsize', '--sync', str(window), '1200', '700')
                 xdo('windowfocus', '--sync', str(window))
-                time.sleep(0.3)
+                def visible_native_marker():
+                    # GUI-only RGB differs from its cterm fallback, witnessing
+                    # the host-painted native frame rather than producer state.
+                    image = subprocess.check_output(['import', '-window', str(window), '-depth', '8', 'ppm:-'],
+                                                    env=env, timeout=5)
+                    header = image.split(b'\n', 3)
+                    require(len(header) == 4 and header[0] == b'P6' and header[2] == b'255', 'Invalid native readiness image')
+                    width, height = map(int, header[1].split())
+                    require(0 < width <= 4096 and 0 < height <= 4096 and len(header[3]) == width * height * 3,
+                            'Invalid native readiness geometry')
+                    pixels = header[3]
+                    at = pixels.find(bytes((0x19, 0xc3, 0xa7)))
+                    while at >= 0:
+                        if at % 3 == 0:
+                            return True
+                        at = pixels.find(bytes((0x19, 0xc3, 0xa7)), at + 1)
+                    return False
+
+                previous_readiness = None
+                def ready_for_input():
+                    nonlocal previous_readiness
+                    try:
+                        sample = json.loads(diagnostic_state.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        return False
+                    if not input_readiness(sample, first) or x11_input_state()['focus_window'] != window:
+                        previous_readiness = None
+                        return False
+                    witness = (sample['sample_seq'], sample['screen_rows'], sample['screen_columns'])
+                    before = previous_readiness
+                    previous_readiness = witness
+                    return witness if before and witness[0] > before[0] and witness[1:] == before[1:] and visible_native_marker() else False
+                witness = wait(ready_for_input, 'authenticated native frame and focused first-input readiness')
+                trace('first_input_ready', sample_seq=witness[0], rows=witness[1], columns=witness[2], window=window, native_rgb=True)
+                print('Native first-input witness: ' + json.dumps({'sample_seq': witness[0], 'rows': witness[1],
+                      'columns': witness[2], 'window': window, 'native_rgb': True}), flush=True)
                 # No --window option: xdotool uses real XTest events, not a
                 # synthetic application-level key message.
                 xdo('type', '--clearmodifiers', '--delay', '30', 'inative-gui ')
