@@ -658,7 +658,7 @@ impl SessionLibrary {
     pub fn poll(&mut self) -> bool {
         self.context.poll();
         self.review.poll();
-        self.remote.reader.poll();
+        self.remote.poll();
         self.missions.poll();
         if let Some(draft) = self.context.draft() {
             self.context_inputs.sync(draft);

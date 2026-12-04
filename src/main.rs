@@ -20636,14 +20636,24 @@ impl Frost {
             }
             Message::WorkspaceRemoteOpen => {
                 self.agent_sessions.remote.open = true;
+                self.agent_sessions.remote.initialize_dimensions();
                 self.reference_navigation_drawer = false;
                 self.native_enter_ownership.lock().claim_held();
             }
             Message::WorkspaceRemoteClose => {
+                self.agent_sessions.remote.release_project();
                 self.agent_sessions.remote.open = false;
                 self.native_enter_ownership.lock().claim_held();
             }
             Message::WorkspaceRemoteAction(generation, action) => {
+                if matches!(action, workspace_remote_ui::RemoteAction::CopyTerminal)
+                    && self.agent_sessions.remote.open
+                    && self.agent_sessions.remote.generation == generation
+                {
+                    return iced::clipboard::write(
+                        self.agent_sessions.remote.visible_terminal_text(),
+                    );
+                }
                 self.workspace_remote_action(generation, action)
             }
             Message::WorkspaceMission(action) => return self.workspace_mission_action(action),
@@ -21658,6 +21668,7 @@ impl Frost {
                         }
                     ) && !self.native_enter_ownership.lock().ime_composing()
                     {
+                        self.agent_sessions.remote.release_project();
                         self.agent_sessions.remote.open = false;
                     }
                     return Task::none();
