@@ -1451,6 +1451,9 @@ impl Plans {
             let mut graph = column![text("Plan review").size(12)].spacing(5);
             for node in &review.nodes {
                 graph = graph.push(text(format!("{} · {}", node.node_id, node.state)).size(12));
+                if let Some(label) = review.prepared_goal_label(node) {
+                    graph = graph.push(text(label).size(11));
+                }
                 if let Some(task) = review.graph["tasks"].as_array().and_then(|tasks| {
                     tasks
                         .iter()
@@ -2192,6 +2195,7 @@ mod tests {
                     state: "ready".into(),
                     proof: None,
                 }],
+                prepared_goal_checks: vec![],
                 retirement_digest: None,
             }),
             proposals: vec![],
