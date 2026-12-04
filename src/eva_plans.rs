@@ -33,6 +33,10 @@ pub(crate) enum Event {
     ListReports,
     SelectReport(String),
     ReadReport(String),
+    ReviewReportProcedure {
+        plan_id: String,
+        report_digest: String,
+    },
     ExportReportRecovery(String),
     CancelReportRecovery(String),
     ReportRecoveryInput(String),
@@ -809,6 +813,28 @@ impl Plans {
                     action = Some(Action::ReadReport { plan_id });
                 }
             }
+            Event::ReviewReportProcedure {
+                plan_id,
+                report_digest,
+            } => {
+                if self.selected_report.as_ref() == Some(&plan_id)
+                    && self.report_available(&plan_id)
+                    && self
+                        .view
+                        .as_ref()
+                        .and_then(|view| view.retained_reports.as_ref())
+                        .and_then(|reports| reports.report.as_ref())
+                        .is_some_and(|report| {
+                            report.plan_id == plan_id
+                                && report.procedure_digest.as_ref() == Some(&report_digest)
+                        })
+                {
+                    action = Some(Action::ReviewReportProcedure {
+                        plan_id,
+                        report_digest,
+                    });
+                }
+            }
             Event::ExportReportRecovery(plan_id) => {
                 if self.selected_report.as_ref() == Some(&plan_id)
                     && self.report_recovery_candidate(&plan_id)
@@ -1458,6 +1484,21 @@ impl Plans {
                     body = body.push(text(&reports.status).size(11));
                 }
                 if let Some(report) = &reports.report {
+                    if let Some(digest) = &report.procedure_digest {
+                        body = body
+                            .push(control(
+                                "Review as Procedure",
+                                Event::ReviewReportProcedure {
+                                    plan_id: report.plan_id.clone(),
+                                    report_digest: digest.clone(),
+                                },
+                                context,
+                                enabled
+                                    && self.selected_report.as_ref() == Some(&report.plan_id)
+                                    && self.report_available(&report.plan_id),
+                            ))
+                            .push(text("Review first; Remember separately.").size(11));
+                    }
                     let editor = text_editor(&self.report_content)
                         .placeholder("Retained report contents")
                         .font(iced::Font::MONOSPACE)
