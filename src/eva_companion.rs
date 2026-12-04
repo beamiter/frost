@@ -391,7 +391,7 @@ pub(crate) struct Eva {
     plans: plans::Plans,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
-    conversation_history: Option<(usize, Vec<shared::HistorySource>)>,
+    conversation_history: Option<(usize, Vec<shared::HistorySource>, Vec<String>)>,
     conversation_history_expanded: bool,
     memory_retrieval: Vec<shared::MemoryScope>,
     memory_retrieval_until: Option<Instant>,
@@ -753,6 +753,7 @@ impl Eva {
             turn_id,
             used_turn_ids,
             used_turns,
+            used_compacted_turn_ids,
             ..
         }) = self.host.take_conversation()
         {
@@ -786,7 +787,7 @@ impl Eva {
                         turn_id.as_ref() == Some(turn) && origin == &context
                     }) {
                         // SharedHost supplies text only after validating the negotiated turn IDs.
-                        *history = (used_turn_ids.len(), used_turns);
+                        *history = (used_turn_ids.len(), used_turns, used_compacted_turn_ids);
                     }
                 }
             }
@@ -1658,11 +1659,9 @@ impl Eva {
                     current == &turn
                         && origin.revision == revision
                         && self.context.as_ref() == Some(origin)
-                }) && self
-                    .conversation_history
-                    .as_ref()
-                    .is_some_and(|(_, entries)| !entries.is_empty())
-                {
+                }) && self.conversation_history.as_ref().is_some_and(
+                    |(_, entries, compacted)| !entries.is_empty() || !compacted.is_empty(),
+                ) {
                     self.conversation_history_expanded = !self.conversation_history_expanded;
                 }
             }
@@ -3825,12 +3824,17 @@ impl Frost {
                     .height(170.0),
             );
         }
-        if let Some((count, entries)) = eva
+        if let Some((count, entries, compacted)) = eva
             .conversation_history
             .as_ref()
-            .filter(|(count, _)| *count > 0)
+            .filter(|(count, _, compacted)| *count > 0 || !compacted.is_empty())
         {
-            if entries.is_empty() {
+            if !compacted.is_empty() {
+                card = card.push(
+                    text(format!("Earlier exchanges compacted: {}", compacted.len())).size(11),
+                );
+            }
+            if entries.is_empty() && compacted.is_empty() {
                 card = card.push(text(format!("Earlier exchanges used: {count}")).size(11));
             } else {
                 let label = if eva.conversation_history_expanded {
@@ -3839,12 +3843,19 @@ impl Frost {
                     "Show earlier exchanges used"
                 };
                 card = card.push(
-                    companion_button(text(format!("{label} ({count})"))).on_press(Message::Eva(
-                        Event::HistorySourcesToggle(turn.clone(), context_revision),
-                    )),
+                    companion_button(text(format!("{label} ({})", count + compacted.len())))
+                        .on_press(Message::Eva(Event::HistorySourcesToggle(
+                            turn.clone(),
+                            context_revision,
+                        ))),
                 );
                 if eva.conversation_history_expanded {
                     let mut sources = column![].spacing(4);
+                    for id in compacted {
+                        sources = sources
+                            .push(text("Compacted exchange").size(11))
+                            .push(text(id.as_str()).size(11));
+                    }
                     for (index, entry) in entries.iter().enumerate() {
                         sources = sources
                             .push(text(format!("Exchange {}", index + 1)).size(12))

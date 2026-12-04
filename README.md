@@ -19,6 +19,10 @@ Codex 任务提供受来源校验的 **Resume native** 和历史分页；Claude 
 选择 **Continue terminal here** 续接原终端。可用 **Detach terminal** 交还写入权。
 远端需运行支持项目续接的 `jterm-sessiond`。
 
+Eva 协调器支持对话压缩时，可在近期完整对话之外携带更早回合的有界摘录。
+工作卡显示压缩回合数，在 **Earlier exchanges used** 中列出原始 turn ID。
+会话清理、暂停及来源授权撤销会同步清除相关显示。
+
 ## 原生 Vim9 IDE
 
 在 Frost 的本地交互式命令提示符直接运行 `vim 文件`，会在当前 GUI 的原标签页内显示原生 buffer 编辑器；文件参数、`+行号`、当前目录与退出码继续遵循 Vim。退出 Vim 后回到发起命令的 shell。普通模式和插入模式下，滚轮按悬停的 Vim 分屏滚动，触摸板保留小数行增量；GUI 在等待 Vim 确认前即可按像素移动文字，并用确认帧重定位剩余小数位移；状态行和其他分屏保持固定。`virtualedit=block` 或自定义鼠标点击映射不会关闭像素滚动。`[vim9] auto_gui = false` 可关闭自动进入，`smooth_scroll = false` 可关闭离散滚轮动画，触摸板仍保留像素精度。`JTERM_VIM9_AUTO_GUI=0 vim 文件` 可临时使用原终端显示。批处理和重定向输入仍使用普通 Vim。
