@@ -133,7 +133,7 @@ mod tests {
                     ArchiveSource {
                         shell,
                         project: "mission:fixture".into(),
-                        conversation: "fixture-conversation".into(),
+                        conversation: ConversationId("fixture-conversation".into()),
                         revision: 1,
                         reference: "unused-by-stale-owner".into(),
                     },
