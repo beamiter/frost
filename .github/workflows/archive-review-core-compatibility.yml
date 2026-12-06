@@ -74,4 +74,5 @@ jobs:
           print(json.dumps(resolved,sort_keys=True))
           PY
           cargo check --locked --bin frost
-          echo 'FROST_ARCHIVE_CORE_COMPATIBLE (compile only; not a native handoff)'
+          cargo test --locked --bin frost eva_workspace_materials::failure_archive::tests::stale_shell_birth_or_directory_is_refused_before_archive_read -- --exact --nocapture
+          echo 'FROST_ARCHIVE_READER_PREFLIGHT (not a native handoff)'

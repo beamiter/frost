@@ -1,4 +1,5 @@
 //! Saved project materials enter a one-use Eva review through the Workspace owner.
+pub(crate) mod failure_archive;
 use crate::{Frost, Message};
 use companion_host::{ContextRef, WorkspaceContextPacket};
 use jterm_core::agent_workspace::{
