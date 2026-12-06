@@ -187,6 +187,8 @@ pub(crate) enum Event {
     SelectionReview(u64, String),
     SelectionApprove(String, u64, bool),
     SelectionCancel,
+    FailureArchiveInput(String),
+    FailureArchiveOpen,
     WorkspaceQuestion(String, String),
     WorkspaceSend(String),
     WorkspaceCancel(String),
@@ -413,6 +415,8 @@ pub(crate) struct Eva {
     project_draft: String,
     memory_project: bool,
     pub(crate) workspace_source: Option<crate::eva_workspace_materials::Proof>,
+    pub(crate) failure_archive_proof: Option<crate::eva_workspace_materials::failure_archive::ArchiveProof>,
+    failure_archive_reference: String,
     workspace_review: Option<shared::workspace_review::Review>,
     pub(crate) workspace_generation: u64,
     pub(crate) workspace_checking: bool,
@@ -569,6 +573,8 @@ impl Eva {
             project_draft: String::new(),
             memory_project: false,
             workspace_source: None,
+            failure_archive_proof: None,
+            failure_archive_reference: String::new(),
             workspace_review: None,
             workspace_generation: 0,
             workspace_checking: false,
@@ -1195,6 +1201,7 @@ impl Eva {
             }
         }
         self.workspace_source = None;
+        self.failure_archive_proof = None;
         self.workspace_question.clear();
         self.workspace_text.clear();
     }
@@ -1371,6 +1378,13 @@ impl Eva {
 
     fn interaction(&mut self, event: Event) {
         match event {
+            Event::FailureArchiveInput(value) => {
+                if value.len() <= 1024 && self.failure_archive_reference != value {
+                    self.discard_workspace();
+                    self.failure_archive_reference = value;
+                }
+            }
+            Event::FailureArchiveOpen => {}
             Event::WorkspaceQuestion(packet, value) => {
                 if !self.workspace_checking
                     && self
@@ -2681,6 +2695,156 @@ impl Frost {
         }
     }
 
+    fn current_failure_archive(
+        &self,
+    ) -> Option<(shared::ContextRef, crate::eva_workspace_materials::failure_archive::ArchiveSource)> {
+        use crate::eva_workspace_materials::failure_archive::{ArchiveSource, LocalShell};
+        let eva = self.eva.as_ref()?;
+        let session = self.sessions.get(self.active)?;
+        if !self.focused
+            || session.command_owned
+            || !session.shell_identity.matches_current_program()
+            || jterm_core::process::tty_foreground_pgid(session.master_fd) != Some(session.child_pid)
+            || !eva.details_open
+            || !eva.host.gate.admits_work_card()
+            || !eva.host.gate.workspace_context_supported()
+            || eva.dialogue_status.pending()
+        {
+            return None;
+        }
+        let context = eva.context.clone()?;
+        let pane = format!("pane-{}", session.id);
+        if context.pane_id != pane {
+            return None;
+        }
+        let reference = eva.failure_archive_reference.trim();
+        jterm_core::execution_journal::ExecutionReviewRef::parse(reference)?;
+        let source = ArchiveSource {
+            shell: LocalShell::observe(&pane, session.child_pid)?,
+            project: context.project_id.clone()?,
+            conversation: jterm_core::agent_workspace::ConversationId(eva.conversation_id.clone()?),
+            revision: context.revision,
+            reference: reference.into(),
+        };
+        Some((context, source))
+    }
+
+    pub(crate) fn review_failure_archive(&mut self, submit: Option<String>) -> iced::Task<Message> {
+        use crate::eva_workspace_materials::failure_archive::read_archive;
+        let Some((context, source)) = self.current_failure_archive() else {
+            if let Some(eva) = self.eva.as_mut() {
+                eva.discard_workspace();
+                eva.workspace_notice = Some("Open a local shell inside the saved Mission first.".into());
+            }
+            return iced::Task::none();
+        };
+        let Some(eva) = self.eva.as_mut() else { return iced::Task::none() };
+        if eva.workspace_checking {
+            return iced::Task::none();
+        }
+        let previous = if let Some(token) = &submit {
+            let Some(proof) = eva.failure_archive_proof.clone().filter(|p| p.source == source) else {
+                eva.discard_workspace();
+                return iced::Task::none();
+            };
+            if !eva.workspace_review.as_ref().is_some_and(|review| {
+                review.ready(&context, token, Instant::now())
+            }) || eva.workspace_question.trim().is_empty() {
+                return iced::Task::none();
+            }
+            Some(proof)
+        } else {
+            eva.discard_workspace();
+            None
+        };
+        eva.workspace_checking = true;
+        eva.workspace_notice = Some("Checking the exact archived failure and saved Mission…".into());
+        let generation = eva.workspace_generation;
+        let original = source.clone();
+        iced::Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || read_archive(source, previous.as_ref()))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
+            },
+            move |result| Message::EvaFailureArchivePrepared(
+                context.clone(), original.clone(), submit.clone(), generation, result,
+            ),
+        )
+    }
+
+    pub(crate) fn finish_failure_archive(
+        &mut self,
+        context: shared::ContextRef,
+        source: crate::eva_workspace_materials::failure_archive::ArchiveSource,
+        submit: Option<String>,
+        generation: u64,
+        result: Result<crate::eva_workspace_materials::failure_archive::ArchiveProof, String>,
+    ) {
+        let current = self.current_failure_archive().as_ref() == Some(&(context.clone(), source));
+        let Some(eva) = self.eva.as_mut().filter(|eva| eva.workspace_generation == generation) else {
+            return;
+        };
+        eva.workspace_checking = false;
+        if !current {
+            eva.discard_workspace();
+            eva.workspace_notice = Some("The active local shell or saved project changed.".into());
+            return;
+        }
+        let proof = match result {
+            Ok(proof) => proof,
+            Err(reason) => {
+                eva.discard_workspace();
+                eva.workspace_notice = Some(reason);
+                return;
+            }
+        };
+        if let Some(token) = submit {
+            if eva.failure_archive_proof.as_ref() != Some(&proof)
+                || eva.workspace_question.trim().is_empty()
+            {
+                eva.discard_workspace();
+                return;
+            }
+            let Some(review) = eva.workspace_review.take()
+                .filter(|review| review.ready(&context, &token, Instant::now())) else {
+                eva.discard_workspace();
+                return;
+            };
+            let text = std::mem::take(&mut eva.workspace_question);
+            let turn = format!("frost-{}", uuid::Uuid::new_v4());
+            eva.failure_archive_proof = None;
+            eva.workspace_text.clear();
+            match review.submit(turn.clone(), text.clone()) {
+                Ok(request) => {
+                    eva.workspace_notice = None;
+                    eva.workspace_turn = Some(turn.clone());
+                    eva.dialogue = Some((turn.clone(), context.clone()));
+                    eva.dialogue_status = DialogueStatus::PREPARING;
+                    eva.dialogue_reply.clear();
+                    eva.dialogue_has_private_source = true;
+                    eva.dialogue_save.begin(&turn, &context, &text);
+                    eva.send(request);
+                }
+                Err(error) => eva.workspace_notice = Some(error.to_string()),
+            }
+        } else {
+            match shared::workspace_review::Review::begin(
+                proof.packet.clone(), context, Instant::now(),
+            ) {
+                Ok((review, request)) => {
+                    eva.workspace_text = crate::eva_workspace_materials::preview_text(&proof.packet);
+                    eva.failure_archive_proof = Some(proof);
+                    eva.workspace_review = Some(review);
+                    eva.workspace_notice = None;
+                    eva.send(request);
+                }
+                Err(error) => eva.workspace_notice = Some(error.to_string()),
+            }
+        }
+    }
+
     pub(crate) fn finish_workspace_eva(
         &mut self,
         context: shared::ContextRef,
@@ -3391,6 +3555,25 @@ impl Frost {
         }
         if !eva.details_open {
             return container(card).padding(12).width(Length::Fill).into();
+        }
+        if eva.context.as_ref().is_some_and(|context| context.project_id.is_some())
+            && eva.conversation_id.is_some()
+            && eva.host.gate.workspace_context_supported()
+        {
+            card = card
+                .push(text("Review a captured failure").size(13))
+                .push(
+                    text_input("jsh-exec-v1/…", &eva.failure_archive_reference)
+                        .on_input(|value| Message::Eva(Event::FailureArchiveInput(value))),
+                )
+                .push(companion_button(text("Review archived failure")).on_press_maybe(
+                    (!eva.workspace_checking
+                        && !eva.dialogue_status.pending()
+                        && jterm_core::execution_journal::ExecutionReviewRef::parse(
+                            eva.failure_archive_reference.trim(),
+                        ).is_some())
+                    .then_some(Message::Eva(Event::FailureArchiveOpen)),
+                ));
         }
         if let Some(review) = eva.workspace_review.as_ref() {
             let ready = eva

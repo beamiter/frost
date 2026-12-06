@@ -4895,6 +4895,13 @@ enum Message {
     WorkspaceSearchMore,
     WorkspaceSearchClose,
     WorkspaceEvidenceOpen,
+    EvaFailureArchivePrepared(
+        companion_host::ContextRef,
+        eva_workspace_materials::failure_archive::ArchiveSource,
+        Option<String>,
+        u64,
+        Result<eva_workspace_materials::failure_archive::ArchiveProof, String>,
+    ),
     EvaWorkspacePrepared(
         companion_host::ContextRef,
         jterm_core::agent_workspace::ConversationId,
@@ -19144,7 +19151,13 @@ impl Frost {
             Message::Eva(eva_companion::Event::ProjectConversationReturn(revision)) => {
                 self.eva_return_project_conversation(revision);
             }
+            Message::Eva(eva_companion::Event::FailureArchiveOpen) => {
+                return self.review_failure_archive(None);
+            }
             Message::Eva(eva_companion::Event::WorkspaceSend(packet)) => {
+                if self.eva.as_ref().is_some_and(|eva| eva.failure_archive_proof.is_some()) {
+                    return self.review_failure_archive(Some(packet));
+                }
                 if let Some(source) = self
                     .eva
                     .as_ref()
@@ -20659,6 +20672,9 @@ impl Frost {
             Message::WorkspaceMission(action) => return self.workspace_mission_action(action),
             Message::WorkspaceContext(id, workspace_inspector::ContextAction::ReviewEva) => {
                 return self.review_workspace_with_eva(id, None)
+            }
+            Message::EvaFailureArchivePrepared(context, source, submit, generation, result) => {
+                self.finish_failure_archive(context, source, submit, generation, result);
             }
             Message::EvaWorkspacePrepared(context, source, submit, generation, result) => {
                 self.finish_workspace_eva(context, source, submit, generation, result)
