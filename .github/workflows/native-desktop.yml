@@ -1,38 +1,37 @@
-name: Native desktop smoke
+name: Diagnostic only - Frost Wayland tmux ABBA
 
 on:
-  push:
-    branches: [master]
   pull_request:
     branches: [master]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: native-desktop-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  desktop-smoke:
-    name: X11 and Wayland installed release smoke
+  matched-tmux:
+    name: Compare exact Frost baseline and candidate on one Wayland runner
+    if: github.event.pull_request.head.ref == 'diagnostic/frost-wayland-tmux-dec7'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       RUST_BACKTRACE: '1'
+      FROST_SMOKE_WAYLAND_DEBUG: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Materialize bundled shared core
-        shell: bash
-        run: |
-          if [[ -f "scripts/materialize-shared-core.sh" ]]; then
-            bash "scripts/materialize-shared-core.sh"
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 035bb2388cc058d95b7c63a344a65b00001d6a3a
+          path: baseline
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 0654af1e99167e7ab24b8764f91d51497f5691e3
+          path: candidate
       - name: Install official desktop and build packages
         timeout-minutes: 6
         run: |
@@ -64,284 +63,75 @@ jobs:
             libxkbcommon-x11-0 libegl1-mesa-dev libgl1-mesa-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk \
             vim neovim less htop tmux xvfb openbox xdotool xclip x11-utils sway wtype wl-clipboard grim imagemagick python3-xlib python3-pil libwayland-bin tesseract-ocr
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-      - name: Cache native build dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: native-desktop-release
-          cache-on-failure: true
-      - name: Check exact clipboard observation contracts
+      - name: Verify immutable source and prepare read-only probe overlay
         run: |
-          python3 scripts/test-native-clipboard-observation.py
-          python3 scripts/test-close-diagnostics.py
-          python3 scripts/test-native-cleanup.py
-          python3 scripts/test-native-desktop-navigation.py
-          python3 scripts/test-native-mission-observation.py
-      - name: Check X11 tab-resize evidence classifier
-        run: /usr/bin/python3 scripts/test-native-tab-resize-evidence.py -v
-      - name: Check isolated Codex Responses fixture contract
-        timeout-minutes: 2
-        run: /usr/bin/python3 scripts/test-native-codex-responses-fixture.py -v
-      - name: Build production binary
-        run: cargo build --release --locked --bin frost
-      - name: Stage installed application
-        id: install
-        run: |
-          mkdir -p "$RUNNER_TEMP/frost-install-home"
-          export HOME="$RUNNER_TEMP/frost-install-home"
-          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
-          export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
-          bash scripts/install.sh --binary "$GITHUB_WORKSPACE/target/release/frost" --prefix "$RUNNER_TEMP/frost-installed"
-          cmp "$GITHUB_WORKSPACE/target/release/frost" "$RUNNER_TEMP/frost-installed/bin/frost"
-          sha256sum "$GITHUB_WORKSPACE/target/release/frost" "$RUNNER_TEMP/frost-installed/bin/frost"
-      - name: Record native environment
-        if: always()
-        run: |
-          mkdir -p native-smoke-artifacts
-          { uname -a; rustc -Vv; dpkg-query -W xvfb sway wtype wl-clipboard libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk openbox; sway --version; fc-match monospace; git rev-parse HEAD; } > native-smoke-artifacts/environment.txt
-      - name: Gate X11 whole-window close with Eva off
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 4
-        run: |
-          /usr/bin/python3 scripts/test-native-window-close.py
-          /usr/bin/python3 scripts/native-window-close.py \
-            --binary "$RUNNER_TEMP/frost-installed/bin/frost" \
-            --eva off --output native-smoke-artifacts/window-close-eva-off
-
-      - name: Gate X11 whole-window close with Eva on
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 4
-        run: |
-          /usr/bin/python3 scripts/test-native-window-close.py
-          /usr/bin/python3 scripts/native-window-close.py \
-            --binary "$RUNNER_TEMP/frost-installed/bin/frost" \
-            --eva on --output native-smoke-artifacts/window-close-eva-on
-
-      - name: Preserve whole-window close evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: frost-native-window-close-${{ github.sha }}
-          path: native-smoke-artifacts/window-close-*
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Check production-derived native geometry oracle
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          python3 scripts/test-geometry-artifacts.py
-          FROST_SCALE_PROBE="$(PYTHONPATH=scripts python3 -c 'import native_scale_geometry as g; print(g.build_probe("native-smoke-artifacts/geometry-contract"))')"
-          export FROST_SCALE_PROBE
-          python3 scripts/test-native-scale-geometry.py
-      - name: Build public Wayland pointer for observed close dialogs
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/frost-pointer"
-          wayland-scanner client-header scripts/protocols/wlr-virtual-pointer-unstable-v1.xml "$RUNNER_TEMP/frost-pointer/wlr-virtual-pointer-unstable-v1-client-protocol.h"
-          wayland-scanner private-code scripts/protocols/wlr-virtual-pointer-unstable-v1.xml "$RUNNER_TEMP/frost-pointer/wlr-virtual-pointer-unstable-v1-protocol.c"
-          cc -Wall -Wextra -Werror $(pkg-config --cflags wayland-client) -I"$RUNNER_TEMP/frost-pointer" scripts/native-pointer.c "$RUNNER_TEMP/frost-pointer/wlr-virtual-pointer-unstable-v1-protocol.c" $(pkg-config --libs wayland-client) -o "$RUNNER_TEMP/frost-pointer/native-pointer"
-          echo "FROST_SMOKE_POINTER=$RUNNER_TEMP/frost-pointer/native-pointer" >> "$GITHUB_ENV"
-      - name: Exercise X11 visible Mission lifecycle
-        timeout-minutes: 5
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-mission-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-mission
-      - name: Exercise Wayland visible Mission lifecycle
-        timeout-minutes: 5
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-mission-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland-mission
-      - name: Preserve visible Mission evidence immediately
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: frost-native-missions-${{ github.sha }}
-          path: |
-            native-smoke-artifacts/x11-mission
-            native-smoke-artifacts/wayland-mission
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Extract the alternate-screen probe from the locked core archive
-        id: alternate_probe
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
-          tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
-      - name: Exercise X11 production input
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
-      - name: Verify X11 alternate screen and replies on a hidden Shell tab
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 3
-        run: /usr/bin/python3 scripts/native-background-screen-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/x11-background-screen
-      - name: Exercise X11 synthetic inline CLI tab return and resize
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 5
-        run: |
-          # The fixture creates its own Xvfb display on this hosted runner.
-          export HOME="$(mktemp -d "$RUNNER_TEMP/frost-tab-resize-home.XXXXXXXX")"
-          /usr/bin/python3 scripts/native-tab-resize-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/x11-tab-resize
-      - name: Exercise Wayland production input
-        timeout-minutes: 10
-        env:
-          FROST_SMOKE_WAYLAND_DEBUG: "1"
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
-      - name: Exercise X11 restart and recovery
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-desktop-recovery.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-recovery
-      - name: Exercise Wayland recovery and fractional output scale
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-desktop-recovery.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland-recovery
-      - name: Characterize delayed synthetic clipboard latency
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-clipboard-latency.py --runner scripts/native-desktop-smoke.py --owner scripts/delayed-x11-clipboard.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/clipboard-latency
-      - name: Build genuine Wayland IME protocol client
-        id: ime
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/frost-ime"
-          wayland-scanner client-header scripts/protocols/input-method-unstable-v2.xml "$RUNNER_TEMP/frost-ime/input-method-unstable-v2-client-protocol.h"
-          wayland-scanner private-code scripts/protocols/input-method-unstable-v2.xml "$RUNNER_TEMP/frost-ime/input-method-unstable-v2-protocol.c"
-          cc -Wall -Wextra -Werror $(pkg-config --cflags wayland-client) -I"$RUNNER_TEMP/frost-ime" scripts/native-ime-client.c "$RUNNER_TEMP/frost-ime/input-method-unstable-v2-protocol.c" $(pkg-config --libs wayland-client) -o "$RUNNER_TEMP/frost-ime/native-ime-client"
-      - name: Exercise actual Wayland preedit and commit
-        if: ${{ !cancelled() && steps.ime.outcome == 'success' }}
-        run: python3 scripts/native-ime-smoke.py --runner scripts/native-desktop-smoke.py --ime-client "$RUNNER_TEMP/frost-ime/native-ime-client" --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/wayland-ime
-      - name: Build genuine Wayland clipboard owner and pointer
-        id: clipboard_owner
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/frost-clipboard"
-          for protocol in wlr-data-control-unstable-v1 wlr-virtual-pointer-unstable-v1; do
-            wayland-scanner client-header "scripts/protocols/$protocol.xml" "$RUNNER_TEMP/frost-clipboard/$protocol-client-protocol.h"
-            wayland-scanner private-code "scripts/protocols/$protocol.xml" "$RUNNER_TEMP/frost-clipboard/$protocol-protocol.c"
+          set -euo pipefail
+          out="$RUNNER_TEMP/frost-tmux-abba"
+          mkdir "$out"
+          for item in baseline candidate; do
+            if [ "$item" = baseline ]; then
+              revision=035bb2388cc058d95b7c63a344a65b00001d6a3a
+              tree=002769ad86f319f94da4aca859ac3991b0e0ee65
+            else
+              revision=0654af1e99167e7ab24b8764f91d51497f5691e3
+              tree=0d0fe529f01755abd9df3064520e42f7b50da8b4
+            fi
+            test "$(git -C "$item" rev-parse HEAD)" = "$revision"
+            test "$(git -C "$item" rev-parse 'HEAD^{tree}')" = "$tree"
+            printf '%s %s %s\n' "$item" "$revision" "$tree" >> "$out/source.txt"
           done
-          cc -Wall -Wextra -Werror $(pkg-config --cflags wayland-client) -I"$RUNNER_TEMP/frost-clipboard" scripts/native-clipboard-owner.c "$RUNNER_TEMP/frost-clipboard/wlr-data-control-unstable-v1-protocol.c" $(pkg-config --libs wayland-client) -o "$RUNNER_TEMP/frost-clipboard/native-clipboard-owner"
-          cc -Wall -Wextra -Werror $(pkg-config --cflags wayland-client) -I"$RUNNER_TEMP/frost-clipboard" scripts/native-pointer.c "$RUNNER_TEMP/frost-clipboard/wlr-virtual-pointer-unstable-v1-protocol.c" $(pkg-config --libs wayland-client) -o "$RUNNER_TEMP/frost-clipboard/native-pointer"
-      - name: Exercise actual Wayland bounded clipboard transfers
-        timeout-minutes: 10
-        env:
-          FROST_SMOKE_WAYLAND_DEBUG: "1"
-        if: ${{ !cancelled() && steps.clipboard_owner.outcome == 'success' }}
-        run: python3 scripts/native-wayland-clipboard.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --owner "$RUNNER_TEMP/frost-clipboard/native-clipboard-owner" --output native-smoke-artifacts/wayland-clipboard
-      - name: Exercise actual clipboard widgets PRIMARY and idle ownership
-        if: ${{ !cancelled() && steps.clipboard_owner.outcome == 'success' }}
-        run: python3 scripts/native-clipboard-ui.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --owner "$RUNNER_TEMP/frost-clipboard/native-clipboard-owner" --pointer "$RUNNER_TEMP/frost-clipboard/native-pointer" --output native-smoke-artifacts/wayland-clipboard-ui
-      - name: Exercise X11 recovery report and preservation gate
-        timeout-minutes: 5
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: python3 scripts/native-recovery-report.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-recovery-report
-      - name: Exercise Wayland recovery report and preservation gate
-        timeout-minutes: 5
-        if: ${{ !cancelled() && steps.clipboard_owner.outcome == 'success' }}
-        run: python3 scripts/native-recovery-report.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --pointer "$RUNNER_TEMP/frost-clipboard/native-pointer" --output native-smoke-artifacts/wayland-recovery-report
-      - name: Build isolated native overload acceptance fixture
-        id: overload_fixture
-        timeout-minutes: 10
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+          cmp baseline/scripts/native-desktop-smoke.py candidate/scripts/native-desktop-smoke.py
+          cmp baseline/packaging/jterm-core-src.tar.gz candidate/packaging/jterm-core-src.tar.gz
+          echo '01a55c2699030c816208c65adf91ea4c830fceedab8a6da1886a53a0f21ab5cd  baseline/packaging/jterm-core-src.tar.gz' | sha256sum -c
+          tar -xOzf baseline/packaging/jterm-core-src.tar.gz tests/terminal-family/alternate/in_window.py > "$out/original.py"
+          python3 scripts/frost-tmux-observation-overlay.py "$out/original.py" "$out/in_window.py"
+          sha256sum "$out/original.py" "$out/in_window.py" | tee "$out/probe.sha256"
+          git rev-parse HEAD 'HEAD^{tree}' | tee "$out/workflow-checkout.txt"
+          { uname -a; rustc -Vv; tmux -V; sway --version; dpkg-query -W sway wtype tmux less mesa-vulkan-drivers; } > "$out/runner.txt"
+      - name: Build and stage exact installed release binaries
         run: |
-          python3 scripts/native-overload-smoke.py --self-test
-          python3 scripts/native-overload-smoke.py --regression-test native-smoke-artifacts/overload-observer-regression
-          python3 scripts/build-native-overload-fixture.py --mechanism runner --output native-smoke-artifacts/overload-fixture
-      - name: Observe X11 Runner ingress overload, fault UI and explicit close
-        timeout-minutes: 3
-        if: ${{ !cancelled() && steps.overload_fixture.outcome == 'success' }}
-        run: python3 scripts/native-overload-smoke.py --binary native-smoke-artifacts/overload-fixture/native-overload-fixture --manifest native-smoke-artifacts/overload-fixture/manifest.json --backend x11 --output native-smoke-artifacts/x11-overload
-      - name: Observe Wayland Runner ingress overload, fault UI and explicit close
-        timeout-minutes: 3
-        if: ${{ !cancelled() && steps.overload_fixture.outcome == 'success' && steps.clipboard_owner.outcome == 'success' }}
-        env:
-          FROST_SMOKE_POINTER: ${{ runner.temp }}/frost-clipboard/native-pointer
-        run: python3 scripts/native-overload-smoke.py --binary native-smoke-artifacts/overload-fixture/native-overload-fixture --manifest native-smoke-artifacts/overload-fixture/manifest.json --backend wayland --output native-smoke-artifacts/wayland-overload
-      - name: Exercise one X11 synthetic inline scrollback PageUp
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 3
-        shell: bash
+          set -euo pipefail
+          out="$RUNNER_TEMP/frost-tmux-abba"
+          for item in baseline candidate; do
+            (
+              cd "$item"
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/frost-tmux-shared-target"
+              bash scripts/materialize-shared-core.sh
+              cargo build --locked --release --bin frost
+              mkdir "$out/install-home-$item"
+              export HOME="$out/install-home-$item"
+              export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+              export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+              bash scripts/install.sh --binary "$CARGO_TARGET_DIR/release/frost" --prefix "$out/install-$item"
+              cmp "$CARGO_TARGET_DIR/release/frost" "$out/install-$item/bin/frost"
+              sha256sum "$out/install-$item/bin/frost" >> "$out/binaries.sha256"
+            )
+          done
+      - name: Exercise original Wayland native input criteria in ABBA order
+        timeout-minutes: 20
         run: |
-          fixture_home="$(mktemp -d "$RUNNER_TEMP/frost-page-up-home.XXXXXXXX")"
-          export HOME="$fixture_home"
-          /usr/bin/python3 scripts/test-native-row-witness.py -v
-          /usr/bin/python3 scripts/test-native-page-up.py -v
-          # Only the synthetic ANSI producer runs; this is not a Codex CLI test.
-          /usr/bin/python3 scripts/native-tab-resize-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/x11-ordinal-page --page-up-only
-      - name: Exercise X11 synthetic inline held drag across controlled output
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          fixture_home="$(mktemp -d "$RUNNER_TEMP/frost-held-drag-home.XXXXXXXX")"
-          export HOME="$fixture_home"
-          /usr/bin/python3 scripts/test-native-held-drag.py -v
-          # The producer is synthetic ANSI, not a Codex CLI or external endpoint.
-          /usr/bin/python3 scripts/native-tab-resize-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --output native-smoke-artifacts/x11-ordinal-held-drag --held-drag-only
-      - name: Exercise first complete X11 same-size tab returns
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          fixture_home="$(mktemp -d "$RUNNER_TEMP/frost-tab-return-home.XXXXXXXX")"
-          export HOME="$fixture_home"
-          # Only the synthetic inline ANSI fixture runs; test tail and parked history independently.
-          timeout --kill-after=5s 120s /usr/bin/python3 scripts/native-tab-resize-smoke.py \
-            --binary "$RUNNER_TEMP/frost-installed/bin/frost" \
-            --output native-smoke-artifacts/x11-first-complete-tab-return --page-up-tab-return
-      - name: Preserve screenshots and PTY evidence
+          set -euo pipefail
+          out="$RUNNER_TEMP/frost-tmux-abba"
+          i=0
+          failed=0
+          for item in baseline candidate candidate baseline; do
+            i=$((i+1))
+            root="$out/run-$i-$item"
+            code=0
+            python3 "$item/scripts/native-desktop-smoke.py" --binary "$out/install-$item/bin/frost" \
+              --backend wayland --output "$root" --alternate-probe "$out/in_window.py" || code=$?
+            printf '%s %s %s\n' "$i" "$item" "$code" | tee -a "$out/result-status.txt"
+            if [ "$code" -ne 0 ]; then failed=1; fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: frost-native-desktop-${{ github.sha }}
+          name: frost-wayland-tmux-abba
+          retention-days: 7
+          if-no-files-found: warn
           path: |
-            native-smoke-artifacts
-            !native-smoke-artifacts/overload-fixture/checkout/**
-          if-no-files-found: error
-          retention-days: 14
-      - name: Stage tested installed release executable
-        if: ${{ success() && steps.install.outcome == 'success' }}
-        id: release-artifact
-        run: |
-          python3 -B - <<'PY_RECEIPT'
-          import hashlib, json, os, shutil, stat, subprocess
-          from pathlib import Path
-
-          workspace = Path(os.environ['GITHUB_WORKSPACE'])
-          installed = Path(os.environ['RUNNER_TEMP']) / 'frost-installed/bin/frost'
-          built = workspace / 'target/release/frost'
-          output = Path(os.environ['RUNNER_TEMP']) / 'frost-tested-executable'
-          def digest(path):
-              value = hashlib.sha256()
-              with path.open('rb') as stream:
-                  for block in iter(lambda: stream.read(1024 * 1024), b''):
-                      value.update(block)
-              return value.hexdigest()
-          checksum = digest(installed)
-          assert checksum == digest(built), 'installed executable differs from release build'
-          assert installed.stat().st_mode & stat.S_IXUSR, 'installed executable is not executable'
-          source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=workspace, text=True).strip()
-          assert source == os.environ['GITHUB_SHA']
-          output.mkdir()
-          shutil.copy2(installed, output / 'frost')
-          assert digest(output / 'frost') == checksum
-          (output / 'SHA256SUMS').write_text(f'{checksum}  frost\n')
-          receipt = {
-              'schema': 'frost-tested-executable/v1',
-              'repository': os.environ['GITHUB_REPOSITORY'], 'source_commit': source,
-              'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
-              'run_url': f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-              'build_command': 'cargo build --release --locked --bin frost',
-              'build_profile': 'release', 'binary': 'frost', 'binary_sha256': checksum,
-              'installed_build_identity_verified': True,
-              'source_inputs_sha256': {name: digest(workspace / name) for name in ('Cargo.toml', 'Cargo.lock')},
-              'native_job_gates_before_export': 'success',
-              'native_evidence_artifact': f"frost-native-desktop-{source}",
-              'scope': 'The installed executable exercised by this native release job.',
-              'artifact_kind': 'standalone-executable',
-              'separate_requirements': ['prefix assets', 'configuration', 'desktop integration', 'system libraries'],
-              'download_note': 'After artifact extraction, restore execute permission with chmod +x frost if needed.',
-          }
-          (output / 'provenance.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
-          PY_RECEIPT
-      - name: Preserve tested installed release executable
-        if: ${{ success() && steps.release-artifact.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: frost-tested-executable-${{ github.sha }}
-          path: ${{ runner.temp }}/frost-tested-executable/
-          if-no-files-found: error
-          retention-days: 14
+            ${{ runner.temp }}/frost-tmux-abba/*.txt
+            ${{ runner.temp }}/frost-tmux-abba/*.sha256
+            ${{ runner.temp }}/frost-tmux-abba/run-*/alternate-screen.json
+            ${{ runner.temp }}/frost-tmux-abba/run-*/result.json
