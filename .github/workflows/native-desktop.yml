@@ -1,11 +1,8 @@
-name: Native desktop smoke
+name: Diagnostic only - Frost full tmux boundary receipts
 
 on:
-  push:
-    branches: [master]
   pull_request:
     branches: [master]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,6 +13,7 @@ concurrency:
 
 jobs:
   desktop-smoke:
+    if: github.event.pull_request.head.ref == 'diagnostic/frost-full-tmux-boundary-dec7'
     name: X11 and Wayland installed release smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -164,9 +162,24 @@ jobs:
         run: |
           (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
           tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
-      - name: Exercise X11 production input
+      - name: Prepare same locked probe with stage observations
+        id: observe_tui
         if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/tests/terminal-family/alternate"
+          (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
+          python3 scripts/frost-tmux-observation-overlay.py "$p/in_window.py" "$p/observed_in_window.py"
+          python3 "$p/observed_in_window.py" --help >/dev/null
+          mkdir -p native-smoke-artifacts
+          {
+            git rev-parse HEAD 'HEAD^{tree}'
+            sha256sum Cargo.lock vendor/wasmtimer/Cargo.lock "$p/in_window.py" "$p/observed_in_window.py" "$p/reference_probe.py" "$RUNNER_TEMP/frost-installed/bin/frost"
+            dpkg-query -W tmux less sway wtype
+          } | tee native-smoke-artifacts/tmux-provenance.txt
+      - name: Exercise X11 production input
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.observe_tui.outcome == 'success' }}
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/observed_in_window.py"
       - name: Verify X11 alternate screen and replies on a hidden Shell tab
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 3
@@ -182,8 +195,8 @@ jobs:
         timeout-minutes: 10
         env:
           FROST_SMOKE_WAYLAND_DEBUG: "1"
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.observe_tui.outcome == 'success' }}
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/observed_in_window.py"
       - name: Exercise X11 restart and recovery
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python3 scripts/native-desktop-recovery.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-recovery
