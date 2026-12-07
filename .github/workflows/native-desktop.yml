@@ -84,8 +84,10 @@ jobs:
           cmp baseline/packaging/jterm-core-src.tar.gz candidate/packaging/jterm-core-src.tar.gz
           echo '01a55c2699030c816208c65adf91ea4c830fceedab8a6da1886a53a0f21ab5cd  baseline/packaging/jterm-core-src.tar.gz' | sha256sum -c
           tar -xOzf baseline/packaging/jterm-core-src.tar.gz tests/terminal-family/alternate/in_window.py > "$out/original.py"
+          tar -xOzf baseline/packaging/jterm-core-src.tar.gz tests/terminal-family/alternate/reference_probe.py > "$out/reference_probe.py"
           python3 scripts/frost-tmux-observation-overlay.py "$out/original.py" "$out/in_window.py"
-          sha256sum "$out/original.py" "$out/in_window.py" | tee "$out/probe.sha256"
+          python3 "$out/in_window.py" --help > "$out/probe-preflight.txt"
+          sha256sum "$out/original.py" "$out/in_window.py" "$out/reference_probe.py" | tee "$out/probe.sha256"
           git rev-parse HEAD 'HEAD^{tree}' | tee "$out/workflow-checkout.txt"
           { uname -a; rustc -Vv; tmux -V; sway --version; dpkg-query -W sway wtype tmux less mesa-vulkan-drivers; } > "$out/runner.txt"
       - name: Build and stage exact installed release binaries
@@ -121,6 +123,10 @@ jobs:
             python3 "$item/scripts/native-desktop-smoke.py" --binary "$out/install-$item/bin/frost" \
               --backend wayland --output "$root" --alternate-probe "$out/in_window.py" || code=$?
             printf '%s %s %s\n' "$i" "$item" "$code" | tee -a "$out/result-status.txt"
+            if ! test -s "$root/alternate-screen.json"; then
+              echo "No per-app receipt for $item at block $i; comparison aborted." | tee -a "$out/result-status.txt"
+              exit 1
+            fi
             if [ "$code" -ne 0 ]; then failed=1; fi
           done
           exit "$failed"
