@@ -1336,6 +1336,18 @@ fn workspace_navigation_key(value: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
+const WORKSPACE_NAVIGATION_PANEL_ID: &str = "workspace-navigation-panel";
+pub(crate) const WORKSPACE_NAVIGATION_SCROLL_ID: &str = "workspace-session-navigation";
+const WORKSPACE_ACTIVE_TERMINAL_ID: &str = "workspace-active-terminal";
+
+pub(crate) fn reveal_workspace_terminal() -> iced::Task<super::Message> {
+    crate::block_search_layout::reveal_target(
+        WORKSPACE_NAVIGATION_PANEL_ID,
+        WORKSPACE_NAVIGATION_SCROLL_ID,
+        WORKSPACE_ACTIVE_TERMINAL_ID,
+    )
+}
+
 // Keyed Column diffs its children directly. When an async catalog inserts a
 // scoped row before a text header, that row may receive the old header's tree.
 // A homogeneous Column boundary restores Tree::diff's tag checks beneath it;
@@ -1540,7 +1552,8 @@ impl super::Frost {
     pub(crate) fn workspace_navigation(&self) -> iced::Element<'_, super::Message> {
         use super::Message as M;
         use iced::widget::{
-            button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+            button, checkbox, column, container, mouse_area, pick_list, row, scrollable, text,
+            text_input, tooltip,
         };
         use iced::Length;
         use jterm_core::agent_workspace::{ConversationKind, WorkspaceAction as Action};
@@ -1897,6 +1910,11 @@ impl super::Frost {
                         .style(button::text),
                 ]
                 .spacing(2);
+                let row = if selected {
+                    container(row).id(WORKSPACE_ACTIVE_TERMINAL_ID)
+                } else {
+                    container(row)
+                };
                 conversations = conversations.push(
                     workspace_navigation_key(("cli", open_session_key(session))),
                     workspace_navigation_child(crate::widget_identity_scope::scope_key(
@@ -2001,38 +2019,103 @@ impl super::Frost {
             list = list.push(conversations.width(Length::Fill));
         }
         list = list.push(text("TERMINALS").size(size - 2.0).style(text::secondary));
-        for (index, session) in self.sessions.iter().enumerate() {
-            if visible && state.bindings.values().any(|&id| id == session.id) {
-                continue;
-            }
-            let title = self
-                .tabs
-                .iter()
-                .position(|tab| tab.contains(index))
-                .map(|tab| self.tab_label(tab))
-                .unwrap_or_else(|| "Terminal".into());
-            let selected =
-                !self.ai_chats.is_open && state.workspace_task.is_none() && self.active == index;
-            list = list.push(
-                button(text(title).size(size))
+        let terminal_dock = self.reference_layout().navigation.is_some();
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            let title = self.tab_label(tab_index);
+            // Moving panes within a split keeps their existing sidebar order.
+            let mut panes = tab.sessions();
+            panes.sort_unstable();
+            let split = panes.len() > 1;
+            let mut terminal_rows: Vec<iced::Element<'_, M>> = Vec::new();
+            for (pane, index) in panes.into_iter().enumerate() {
+                let session = &self.sessions[index];
+                if visible && state.bindings.values().any(|&id| id == session.id) {
+                    continue;
+                }
+                let row_title = if split {
+                    let pane_title = if tab.private_title {
+                        "Private".to_owned()
+                    } else {
+                        session.label()
+                    };
+                    format!("Pane {} · {pane_title}", pane + 1)
+                } else {
+                    title.clone()
+                };
+                let mut label = column![text(row_title).size(size)].spacing(2);
+                if split && !tab.private_title {
+                    if let Some(tab_title) = &tab.title {
+                        label = label.push(text(tab_title.as_str()).size(size - 2.0));
+                    }
+                }
+                let selected = !self.ai_chats.is_open
+                    && state.workspace_task.is_none()
+                    && self.active == index;
+                let open = button(label)
                     .on_press(M::WorkspaceTerminal(session.id))
                     .width(Length::Fill)
                     .style(if selected {
                         button::primary
                     } else {
                         button::text
-                    }),
-            );
+                    });
+                let terminal: iced::Element<'_, M> = if !split && terminal_dock {
+                    let grip = container(text("⠿").size(size).style(text::secondary))
+                        .center_x(24)
+                        .center_y(28);
+                    row![
+                        open,
+                        tooltip(
+                            mouse_area(grip)
+                                .on_press(M::TabDragStart(tab.id))
+                                .interaction(iced::mouse::Interaction::Grab),
+                            text("Drag tab onto a pane edge").size(size),
+                            tooltip::Position::Right,
+                        ),
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .into()
+                } else {
+                    open.into()
+                };
+                let terminal = mouse_area(terminal)
+                    .on_right_press(M::TabMenuOpen(tab.id, iced::Point::ORIGIN));
+                let terminal =
+                    container(if self.pane_drag.is_some() || self.dragging_tab.is_some() {
+                        terminal.on_release(M::TabDragEnd(tab.id))
+                    } else {
+                        terminal
+                    });
+                terminal_rows.push(
+                    if selected {
+                        terminal.id(WORKSPACE_ACTIVE_TERMINAL_ID)
+                    } else {
+                        terminal
+                    }
+                    .into(),
+                );
+            }
+            if !terminal_rows.is_empty() {
+                // The rows of a split share one dwell region and timer.
+                let rows = mouse_area(column(terminal_rows).spacing(8).width(Length::Fill));
+                list = list.push(if self.dragging_tab.is_some() {
+                    rows.on_enter(M::TabDragEnterTab(tab.id))
+                        .on_exit(M::TabDragLeaveTab(tab.id))
+                } else {
+                    rows
+                });
+            }
         }
         container(column![
             scrollable(list)
-                .id(iced::widget::Id::new("workspace-session-navigation"))
+                .id(WORKSPACE_NAVIGATION_SCROLL_ID)
                 .on_scroll(move |viewport| {
                     M::AgentWorkspaceScrolled(visible, viewport.absolute_offset().y)
                 })
                 .height(Length::Fill),
             self.eva_navigation_avatar(),
         ])
+        .id(WORKSPACE_NAVIGATION_PANEL_ID)
         .padding(12)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2118,13 +2201,13 @@ impl super::Frost {
         let key = session_key(&session);
         self.native_enter_ownership.lock().claim_pressed();
         if let Some(index) = self.agent_session_tab(&key) {
-            self.pane_zoomed = false;
             if !self.focus_session(index) {
                 self.agent_sessions.open = true;
                 self.agent_sessions.notice =
                     Some("The open terminal is no longer available".into());
                 return;
             }
+            self.tabs[self.active_tab].zoomed = false;
             self.reference_navigation_drawer = false;
             self.record_resumed_agent_session(session.provider, &session.id);
             self.agent_sessions.close();
@@ -4525,10 +4608,10 @@ impl crate::Frost {
             let success = if let Some((_, index, id)) = identities.iter().find(|(s, _, _)| {
                 s.session_id == request.session_id && s.pane_id == request.pane_id
             }) {
-                self.pane_zoomed = false;
                 if self.focus_session(*index)
                     && self.sessions.get(self.active).is_some_and(|s| s.id == *id)
                 {
+                    self.tabs[self.active_tab].zoomed = false;
                     self.reference_navigation_drawer = false;
                     self.agent_sessions.close();
                     self.agent_sessions.workspace_pending = false;

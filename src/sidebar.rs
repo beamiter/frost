@@ -2120,7 +2120,7 @@ pub fn apply_tree_focus_motion(
     if rows.is_empty() {
         return None;
     }
-    let Some(current) = current else {
+    let Some(index) = current.and_then(|path| rows.iter().position(|(row, _)| row == path)) else {
         return match motion {
             TreeFocusMotion::Up => rows
                 .last()
@@ -2130,30 +2130,26 @@ pub fn apply_tree_focus_motion(
                 .map(|(path, _)| TreeFocusOutcome::Move(path.clone())),
         };
     };
-    let index = rows.iter().position(|(path, _)| path == current);
+    let (current, is_dir) = &rows[index];
     match motion {
         TreeFocusMotion::Up => {
-            let index = index.unwrap_or(0);
-            let next = if index == 0 { 0 } else { index - 1 };
+            let next = index.saturating_sub(1);
             Some(TreeFocusOutcome::Move(rows[next].0.clone()))
         }
         TreeFocusMotion::Down => {
-            let index = index.unwrap_or(0);
             let next = (index + 1).min(rows.len() - 1);
             Some(TreeFocusOutcome::Move(rows[next].0.clone()))
         }
         TreeFocusMotion::Left => {
-            if rows.iter().any(|(path, is_dir)| path == current && *is_dir) && is_expanded(current)
-            {
-                Some(TreeFocusOutcome::Collapse(current.to_path_buf()))
+            if *is_dir && is_expanded(current) {
+                Some(TreeFocusOutcome::Collapse(current.clone()))
             } else {
                 visible_parent_path(rows, current).map(TreeFocusOutcome::Move)
             }
         }
         TreeFocusMotion::Right => {
-            if rows.iter().any(|(path, is_dir)| path == current && *is_dir) && !is_expanded(current)
-            {
-                Some(TreeFocusOutcome::Expand(current.to_path_buf()))
+            if *is_dir && !is_expanded(current) {
+                Some(TreeFocusOutcome::Expand(current.clone()))
             } else {
                 None
             }
@@ -3808,6 +3804,24 @@ mod tests {
         assert!(down > 0.0);
         let up = sidebar_tree_reveal_offset(0, stride * 8.0, viewport, 20, SIDEBAR_TREE_ROW_HEIGHT);
         assert_eq!(up, 0.0);
+    }
+
+    #[test]
+    fn tree_focus_motion_starts_at_the_edge_when_the_current_row_is_hidden() {
+        let rows = [
+            (PathBuf::from("/bravo-a"), false),
+            (PathBuf::from("/bravo-b"), false),
+        ];
+        let hidden = Some(Path::new("/alpha"));
+        for (motion, expected) in [
+            (TreeFocusMotion::Down, "/bravo-a"),
+            (TreeFocusMotion::Up, "/bravo-b"),
+        ] {
+            assert_eq!(
+                apply_tree_focus_motion(&rows, |_| false, hidden, motion),
+                Some(TreeFocusOutcome::Move(PathBuf::from(expected)))
+            );
+        }
     }
 
     #[test]

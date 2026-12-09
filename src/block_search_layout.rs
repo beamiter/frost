@@ -35,12 +35,19 @@ pub(crate) fn reveal_target<T: Send + 'static>(
 ) -> Task<T> {
     widget::operate(operation::scope(
         Id::new(panel),
-        Reveal {
-            scroll_id: Some(scroll),
-            selected_id: Some(selected),
-            ..Reveal::default()
-        },
+        reveal_operation(scroll, selected),
     ))
+}
+
+pub(crate) fn reveal_operation<T: 'static>(
+    scroll: &'static str,
+    selected: &'static str,
+) -> impl Operation<T> {
+    Reveal {
+        scroll_id: Some(scroll),
+        selected_id: Some(selected),
+        ..Reveal::default()
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +69,20 @@ impl<T: 'static> Operation<T> for Reveal {
             self.selected = Some(bounds);
         } else if id == Some(&Id::new(FEEDBACK_ID)) {
             self.feedback = Some(bounds);
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _state: &mut dyn operation::Focusable,
+    ) {
+        if self
+            .selected_id
+            .is_some_and(|selected| id == Some(&Id::new(selected)))
+        {
+            self.selected = Some(bounds);
         }
     }
 

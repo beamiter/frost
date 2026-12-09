@@ -77,6 +77,7 @@ mod native_input_surface;
 mod native_overload_tests;
 mod native_popup_surface;
 mod native_shell;
+mod pane_divider_input;
 #[path = "glass_native_viewport.rs"]
 mod native_viewport;
 mod observer;
@@ -190,6 +191,10 @@ fn workflow_panel_size(window: Size, requested_height: f32) -> Size {
     )
 }
 
+fn workflow_compact_chrome(panel: Size, font_size: f32) -> bool {
+    panel.width < (font_size * 29.0 + 48.0).max(480.0) || panel.height < font_size * 8.0
+}
+
 /// One real workflow argument input, shared with keyboard-routing regressions.
 fn workflow_argument_input<'a, Renderer>(
     identity: workflow_picker::WorkflowArgsIdentity,
@@ -240,6 +245,18 @@ const WINDOW_ICON_PNG: &[u8] = include_bytes!("../data/io.github.beamiter.frost-
 const STATUS_BAR_H: f32 = jterm_core::bottom_bar::BAR_HEIGHT;
 /// Thickness of the divider drawn between split panes (also its drag hit area).
 const DIVIDER: f32 = 6.0;
+
+/// Convert the pointer at a divider's center into its leading pane's share.
+fn divider_pointer_share(position: f32, extent: f32, ratios: &[f32], gap: usize) -> Option<f32> {
+    ratios.get(gap.checked_add(1)?)?;
+    let content_extent = extent - DIVIDER * (ratios.len() - 1) as f32;
+    if content_extent <= 0.0 || !content_extent.is_finite() {
+        return None;
+    }
+    let gap_offset = DIVIDER * (gap as f32 + 0.5);
+    let preceding: f32 = ratios[..gap].iter().sum();
+    Some((position - gap_offset) / content_extent - preceding)
+}
 /// Hit width of the invisible window-resize strips along the window edges.
 /// The window is undecorated (see `main`), so nothing else offers a resize
 /// grip. Wide enough to grab without swallowing clicks meant for the chrome.
@@ -274,23 +291,25 @@ impl OrganismLayout {
 
 /// Card admission uses the same visible pane width as the terminal renderer.
 fn organism_card_width(
-    panes: &[PaneRect],
+    tree: &PaneTree,
     active: usize,
     zoomed: bool,
-    terminal_width: f32,
+    area: pane_layout::Rect,
     padding: f32,
 ) -> f32 {
-    panes
-        .iter()
-        .find(|pane| pane.session == active)
-        .map_or(0.0, |pane| {
-            let width = if zoomed {
-                terminal_width
-            } else {
-                pane.rect.width
-            };
-            (width - padding - terminal_view::SCROLLBAR_WIDTH - 16.0).max(0.0)
-        })
+    let width = if zoomed || tree.is_leaf() {
+        tree.contains_session(active).then_some(area.width)
+    } else {
+        let mut panes = Vec::new();
+        collect_pane_rects(tree, area, DIVIDER, &mut panes);
+        panes
+            .into_iter()
+            .find(|pane| pane.session == active)
+            .map(|pane| pane.rect.width)
+    };
+    width.map_or(0.0, |width| {
+        (width - padding - terminal_view::SCROLLBAR_WIDTH - 16.0).max(0.0)
+    })
 }
 
 fn organism_host_layout(
@@ -944,6 +963,38 @@ fn project_search_match(
     })
 }
 
+fn project_visible_search_matches(
+    terminal: &terminal::TerminalState,
+    projection: &ProjectedViewport,
+    matches: &[search::SearchMatch],
+) -> Vec<search::SearchMatch> {
+    let project = |matched| project_search_match(terminal, projection, matched);
+    if matches.len() <= projection.row_view().len() {
+        return matches.iter().filter_map(project).collect();
+    }
+
+    // Matches are emitted in raw row order. Only try the cell-origin lookup
+    // for rows present in this projection, even across collapsed gaps. A
+    // reflowed display row may have more than one source, and a source row
+    // can contribute to several display rows.
+    let mut rows: smallvec::SmallVec<[usize; 128]> = projection.visible_origin_rows().collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut remaining = matches;
+    let mut visible = Vec::new();
+    for row in rows {
+        let start = remaining.partition_point(|matched| matched.line < row);
+        let from_row = &remaining[start..];
+        let count = from_row.partition_point(|matched| matched.line == row);
+        visible.extend(from_row[..count].iter().filter_map(project));
+        remaining = &from_row[count..];
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    visible
+}
+
 /// Project a Kitty placement as one indivisible rectangle. Reflow or collapse
 /// may split its backing raw rows; rendering only a surviving fragment would
 /// visually bridge hidden output, so every occupied row must map to a
@@ -1501,9 +1552,6 @@ const SPLIT_DROP_EDGE_FRACTION: f32 = 0.28;
 /// pass across the strip remains a pure reorder gesture.
 const TAB_DRAG_HOVER_SWITCH_MS: u64 = 450;
 const SPLIT_RATIO_KEY_STEP: f32 = 0.05;
-/// Two presses on the same divider within this window count as a double-click
-/// (equalizes every pane).
-const DIVIDER_DOUBLE_CLICK_MS: u64 = 400;
 /// Bound pending user/protocol input while a child is not reading its PTY.
 const MAX_PTY_WRITE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// Responses are retried separately so a full user-input queue cannot discard
@@ -1531,8 +1579,9 @@ static SEARCH_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-search-input"));
 static PALETTE_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-palette-input"));
-static PALETTE_LIST_ID: once_cell::sync::Lazy<iced::widget::Id> =
-    once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-palette-list"));
+const PALETTE_PANEL_ID: &str = "jterm-palette-panel";
+const PALETTE_LIST_ID: &str = "jterm-palette-list";
+const PALETTE_SELECTED_ID: &str = "jterm-palette-selected";
 static AGENT_SESSIONS_LIST_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-agent-sessions-list"));
 static AGENT_SESSIONS_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
@@ -1577,8 +1626,11 @@ static SIDEBAR_PATH_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-sidebar-path-input"));
 static SIDEBAR_TREE_SCROLL_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-sidebar-tree-scroll"));
+const SEARCH_REPLACE_FIND: &str = "jterm-search-replace-find";
+const SEARCH_REPLACE_VALUE: &str = "jterm-search-replace-value";
 static SEARCH_REPLACE_FIND_ID: once_cell::sync::Lazy<iced::widget::Id> =
-    once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-search-replace-find"));
+    once_cell::sync::Lazy::new(|| iced::widget::Id::new(SEARCH_REPLACE_FIND));
+const SEARCH_REPLACE_SCROLL_ID: &str = "jterm-search-replace-scroll";
 static CORRECTION_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-correction-input"));
 static AI_CHATS_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
@@ -1682,6 +1734,8 @@ struct Tab {
     /// Session shown by the pane holding keyboard focus in this tab. The tab's
     /// label and the focus restored when the tab is activated both read this.
     focus: usize,
+    /// Show just the focused pane when this tab is selected.
+    zoomed: bool,
     /// Title set from the context menu's Rename. `None` falls back to the
     /// focused session's own label, so a renamed tab keeps its name while an
     /// untouched one keeps following the shell.
@@ -1701,6 +1755,7 @@ impl Tab {
             id,
             tree: PaneTree::Leaf(session),
             focus: session,
+            zoomed: false,
             title: None,
             pinned: false,
             marked: false,
@@ -1722,6 +1777,9 @@ impl Tab {
             if let Some(&first) = self.tree.leaves().first() {
                 self.focus = first;
             }
+        }
+        if self.tree.is_leaf() {
+            self.zoomed = false;
         }
     }
 }
@@ -1812,8 +1870,8 @@ fn new_unpinned_tab_index(tabs: &[Tab], active: usize) -> usize {
 enum PendingClose {
     /// Close this one session (one pane), then optionally activate another tab.
     Session { activate_after: Option<usize> },
-    /// Close the whole tab that owns the named session.
-    Tab,
+    /// Close the original tab, even if the pane that prompted the warning exits.
+    Tab { tab_id: usize },
     /// Close every tab and pane in this window after explicit confirmation.
     Window,
 }
@@ -3955,6 +4013,45 @@ fn chrome_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Optio
     }
 }
 
+const HELP_SCROLL_ID: &str = "keyboard-shortcuts-list";
+
+struct ScrollHelpPage {
+    direction: f32,
+    line_height: f32,
+}
+
+impl<T> iced::advanced::widget::Operation<T> for ScrollHelpPage {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        bounds: iced::Rectangle,
+        content_bounds: iced::Rectangle,
+        _translation: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&iced::widget::Id::new(HELP_SCROLL_ID)) {
+            let overlap = self.line_height.min(bounds.height * 0.5);
+            let page = bounds.height - overlap;
+            state.scroll_by(
+                iced::widget::operation::AbsoluteOffset {
+                    x: 0.0,
+                    y: self.direction * page,
+                },
+                bounds,
+                content_bounds,
+            );
+        }
+    }
+}
+
+const REMOTE_PICKER_PANEL_ID: &str = "remote-picker-panel";
+const REMOTE_PICKER_LIST_ID: &str = "remote-picker-list";
+const REMOTE_PICKER_SELECTED_ID: &str = "remote-picker-selected";
+
 /// The visible list and its selection belong to one opening of the picker.
 /// A callback retains the allocation, so an older opening's identity cannot be
 /// reused while that callback still exists.
@@ -4308,6 +4405,7 @@ fn build_restored_tabs_with_report(
             id: next_id,
             tree,
             focus,
+            zoomed: false,
             title,
             pinned,
             marked,
@@ -4380,15 +4478,6 @@ fn config_save_feedback(dirty: bool, blocked: bool) -> &'static str {
     } else {
         "Changes auto-save"
     }
-}
-
-/// Only losing the active tab clears its zoom. IDs are captured before reindexing.
-fn pane_zoom_after_tab_close(
-    zoomed: bool,
-    active_tab_id: Option<usize>,
-    emptied_tab_id: Option<usize>,
-) -> bool {
-    zoomed && !(emptied_tab_id.is_some() && emptied_tab_id == active_tab_id)
 }
 
 /// Validate a candidate restored layout: every leaf session must be in range and
@@ -5094,6 +5183,9 @@ enum Message {
     TabDragMove(iced::Point),
     /// Pointer left the pane area; clear its directional preview, not the drag.
     TabDragLeavePaneArea,
+    /// A group of terminal rows can reveal its tab while another is dragged.
+    TabDragEnterTab(usize),
+    TabDragLeaveTab(usize),
     /// Short-lived timer that opens a tab only after a deliberate drag hover.
     TabDragHoverTick,
     /// Release over a highlighted pane edge commits the tab-to-split move.
@@ -5183,6 +5275,7 @@ enum Message {
     SidebarDropHover(bool),
     /// Press on a divider (identified by its owning split node + gap).
     DividerDragStart(DividerId),
+    DividerEqualize(DividerId),
     DividerDragMove(iced::Point),
     DividerDragEnd,
     DividerHover(Option<DividerId>),
@@ -5202,6 +5295,7 @@ enum Message {
     SearchDismiss,
     SearchRevealMatch(Box<SearchRevealTarget>),
     SearchRevealKey(Box<SearchRevealTarget>, keyboard::Event),
+    SearchWorkspaceNavigation(keybindings::Command),
     HelpClose,
     DebugCopy(String),
     DebugCopyExpired(u64),
@@ -5281,14 +5375,11 @@ enum Message {
     HistoryReflowTick(std::time::Instant),
     TerminalPresentationTick(std::time::Instant),
     /// Right-click on a tab opened its context menu (close/duplicate/etc).
-    TabMenuOpen(usize),
+    TabMenuOpen(usize, iced::Point),
     /// Dismiss the tab context menu without an action.
     TabMenuClose,
     /// Execute a menu action against the target tab.
     TabMenuAction(TabMenuAction),
-    /// Pointer moved while a tab was hovered (window logical coordinates).
-    /// Only subscribed to while the pointer is actually over a tab.
-    TabPointerMoved(iced::Point),
     /// Turn the open tab menu into a rename editor for that tab.
     TabRenameStart(usize),
     /// Rename draft edited.
@@ -5480,6 +5571,7 @@ struct ConfigTickView {
     active: usize,
     interaction_epoch: u64,
     panes: Vec<ConfigTickPane>,
+    tab_labels: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -6245,12 +6337,14 @@ impl Session {
         ))
     }
 
-    fn refresh_cwd_cache(&mut self) {
+    fn refresh_cwd_cache(&mut self) -> bool {
         let cwd = self.cwd();
-        if self.cwd_cache != cwd {
-            self.git_meta_cache = None;
-            self.cwd_cache = cwd;
+        if self.cwd_cache == cwd {
+            return false;
         }
+        self.git_meta_cache = None;
+        self.cwd_cache = cwd;
+        true
     }
 
     /// Short, human-friendly form of an absolute cwd: "~" for $HOME, just the
@@ -7891,13 +7985,11 @@ struct Frost {
     image_budget_probe_frame: Option<observer::Frame>,
     image_presentation_blocked: std::collections::HashSet<usize>,
     image_budget_waiting: bool,
-    /// Last persisted session-snapshot JSON, to skip redundant disk writes.
-    last_session_save: Option<String>,
+    /// Last destination and session snapshot, to skip redundant disk writes.
+    last_session_save: Option<(std::path::PathBuf, String)>,
     pane_history: completed_history::PaneHistory,
-    /// Set when session state that feeds the snapshot may have changed (PTY
-    /// output can move the cwd, tab switches move the active index). The periodic
-    /// save is skipped while this is false, so a fully idle app does no per-tab
-    /// `readlink` or JSON serialization on every tick.
+    /// Set when the layout, focus, or an observed working directory changes.
+    /// The periodic save skips snapshot construction while this is false.
     session_dirty: bool,
     /// Fail closed when an unreadable or repaired startup snapshot could not
     /// be preserved. The user can repair/move it and restart; this instance
@@ -8007,10 +8099,6 @@ struct Frost {
     hovered_divider: Option<DividerId>,
     /// Last divider press (time + divider id), for double-click detection
     /// (double-click equalizes the panes of that divider's node).
-    last_divider_press: Option<(std::time::Instant, DividerId)>,
-    /// Focused pane temporarily expanded to the full terminal area (tmux-style
-    /// zoom). Only meaningful while split; cleared when the split collapses.
-    pane_zoomed: bool,
     /// In-flight header drag that will swap two panes on release.
     pane_drag: Option<PaneDrag>,
     /// Directional pane edge currently armed for a tab-to-split drop.
@@ -8038,7 +8126,6 @@ struct Frost {
     /// Last pointer position seen over a tab, in the same logical space the
     /// widget layout uses. `mouse_area` right-presses carry no coordinates, so
     /// this is what the context menu anchors to.
-    tab_pointer: iced::Point,
     /// Where the open tab menu was summoned. Frozen at open time: the pointer
     /// keeps moving as the user walks over to the panel.
     tab_menu_at: iced::Point,
@@ -8340,8 +8427,6 @@ impl Frost {
             sidebar_follow_next_token: 0,
             dragging_divider: None,
             hovered_divider: None,
-            last_divider_press: None,
-            pane_zoomed: false,
             pane_drag: None,
             tab_split_drop: None,
             hovered_tab: None,
@@ -8351,7 +8436,6 @@ impl Frost {
             tab_drag_hover_since: None,
             tab_menu: None,
             tab_rename: None,
-            tab_pointer: iced::Point::ORIGIN,
             tab_menu_at: iced::Point::ORIGIN,
             toasts: Vec::new(),
             jsh_prompt: None,
@@ -8843,6 +8927,8 @@ impl Frost {
                 self.prepare_organism_motion_config(config.ascii_organism_motion);
                 self.remote_host_editor.retire();
                 self.before_clipboard_permission_change(config.allow_clipboard_read);
+                self.session_dirty |= self.config.restore_session != config.restore_session
+                    || self.config.session_history_file != config.session_history_file;
                 self.config = config;
                 self.win_size =
                     logical_viewport_after_scale(self.win_size, old_scale, self.scale_factor());
@@ -10414,54 +10500,44 @@ impl Frost {
                 None => Task::none(),
             });
         }
-        if matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) && no_mod && !repeat {
-            let Some(path) = self.sidebar_tree_focus.clone() else {
-                return Some(Task::none());
-            };
-            let is_dir = self.sidebar.node(&path).is_some_and(|node| node.is_dir);
-            return Some(self.sidebar_row_click(path, is_dir));
+        use keyboard::{key::Named, Key};
+        let row_action =
+            no_mod && matches!(key, Key::Named(Named::Enter | Named::Space | Named::Delete));
+        let open_menu = matches!(key, Key::Named(Named::ContextMenu)) && no_mod
+            || (matches!(key, Key::Named(Named::F10)) && modifiers == keyboard::Modifiers::SHIFT);
+        if repeat || !(row_action || open_menu) {
+            return None;
         }
-        if matches!(key, keyboard::Key::Named(keyboard::key::Named::Space)) && no_mod && !repeat {
-            if let Some(path) = self.sidebar_tree_focus.clone() {
+        // A filter, a collapse or a background refresh can leave a path
+        // remembered for later without giving it a visible row to act on.
+        let rows = self.sidebar_visible_rows();
+        let Some((path, is_dir)) = rows
+            .iter()
+            .find(|(path, _)| Some(path) == self.sidebar_tree_focus.as_ref())
+            .cloned()
+        else {
+            return Some(Task::none());
+        };
+        Some(match key {
+            Key::Named(Named::Enter) => self.sidebar_row_click(path, is_dir),
+            Key::Named(Named::Space) => {
                 selection_toggle(&mut self.sidebar_selection, &path);
                 self.sidebar_selection_anchor = Some(path);
+                Task::none()
             }
-            return Some(Task::none());
-        }
-        if matches!(key, keyboard::Key::Named(keyboard::key::Named::Delete)) && no_mod && !repeat {
-            let Some(path) = self.sidebar_tree_focus.clone() else {
-                return Some(Task::none());
-            };
-            let is_dir = self.sidebar.node(&path).is_some_and(|node| node.is_dir);
-            let rows = self.sidebar_visible_rows();
-            let targets = match menu_targets(&self.sidebar_selection, &rows, &path) {
-                Some(targets) => targets,
-                None => vec![(path.clone(), is_dir)],
-            };
-            let menu = self.sidebar_menu_state(path, is_dir, targets, self.sidebar.generation());
-            return Some(self.execute_sidebar_menu_action(menu, SidebarMenuAction::Delete));
-        }
-        let open_menu = matches!(key, keyboard::Key::Named(keyboard::key::Named::ContextMenu))
-            && no_mod
-            && !repeat
-            || (matches!(key, keyboard::Key::Named(keyboard::key::Named::F10))
-                && modifiers.shift()
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-                && !repeat);
-        if open_menu {
-            let Some(path) = self.sidebar_tree_focus.clone() else {
-                return Some(Task::none());
-            };
-            let is_dir = self.sidebar.node(&path).is_some_and(|node| node.is_dir);
-            return Some(self.update(Message::SidebarMenuOpen(
+            Key::Named(Named::Delete) => {
+                let targets = menu_targets(&self.sidebar_selection, &rows, &path)
+                    .unwrap_or_else(|| vec![(path.clone(), is_dir)]);
+                let menu =
+                    self.sidebar_menu_state(path, is_dir, targets, self.sidebar.generation());
+                self.execute_sidebar_menu_action(menu, SidebarMenuAction::Delete)
+            }
+            _ => self.update(Message::SidebarMenuOpen(
                 self.sidebar.generation(),
                 path,
                 is_dir,
-            )));
-        }
-        None
+            )),
+        })
     }
 
     /// Run the confirmed deletion. The one absolute rule (never `/`) is
@@ -10714,7 +10790,7 @@ impl Frost {
             return panes;
         }
         if self.config.show_repo_strip
-            && !self.pane_zoomed
+            && !self.pane_zoomed()
             && !self.ai_chats.is_open
             && self
                 .agent_sessions
@@ -10754,7 +10830,7 @@ impl Frost {
             if !resumed && previous.contains(&session.id) {
                 return None;
             }
-            session.refresh_cwd_cache();
+            self.session_dirty |= session.refresh_cwd_cache();
             session.queue_git_meta()
         }))
     }
@@ -10769,14 +10845,15 @@ impl Frost {
                 .map(|session| session.id)
         };
         let tab = self.tabs.get(self.active_tab);
+        let zoomed = tab.is_some_and(|tab| tab.zoomed);
         // PTY output visits this boundary frequently. Walk the borrowed tree
         // without allocating when ownership is unchanged; only changes capture.
         if self.terminal_pane_owners.as_ref().is_some_and(|previous| {
-            previous.matches(tab, self.pane_zoomed, self.active, &session_id)
+            previous.matches(tab, zoomed, self.active, &session_id)
         }) {
             return;
         }
-        let next = TerminalPaneOwners::capture(tab, self.pane_zoomed, self.active, &session_id);
+        let next = TerminalPaneOwners::capture(tab, zoomed, self.active, &session_id);
         // Only newly revealed panes resume. Reordering or focusing an already
         // visible split must not interrupt its scrolling or reading position.
         for session in &mut self.sessions {
@@ -11008,10 +11085,13 @@ impl Frost {
         self.session_dirty = true;
         let snaps: Vec<session_persistence::SessionSnapshot> = self
             .sessions
-            .iter()
-            .map(|s| session_persistence::SessionSnapshot {
-                cwd: s.cwd(),
-                pane_history_id: (!s.command_owned).then_some(s.pane_history_id),
+            .iter_mut()
+            .map(|session| {
+                session.refresh_cwd_cache();
+                session_persistence::SessionSnapshot {
+                    cwd: session.cwd_cache.clone(),
+                    pane_history_id: (!session.command_owned).then_some(session.pane_history_id),
+                }
             })
             .collect();
         // Task-bound terminals (Agent CLI fallback, validation runs) and any
@@ -11060,10 +11140,6 @@ impl Frost {
             log::warn!("[SessionPersistence] Cannot serialize the current session snapshot");
             return;
         };
-        if self.last_session_save.as_deref() == Some(json.as_str()) {
-            self.session_dirty = false;
-            return;
-        }
         let path = match self.config.session_history_path() {
             Ok(path) => path,
             Err(error) => {
@@ -11071,10 +11147,20 @@ impl Frost {
                 return;
             }
         };
+        if self
+            .last_session_save
+            .as_ref()
+            .is_some_and(|(previous_path, previous_json)| {
+                previous_path == &path && previous_json == &json
+            })
+        {
+            self.session_dirty = false;
+            return;
+        }
         match snapshot.save(&path) {
             Ok(()) => {
                 self.pane_history.bind_layout(&path, &snapshot);
-                self.last_session_save = Some(json);
+                self.last_session_save = Some((path, json));
                 self.session_dirty = false;
             }
             Err(error) => {
@@ -11213,52 +11299,56 @@ impl Frost {
     /// Ask to close every session in `tab`, confirming first if any of them is
     /// running a foreground process.
     fn request_close_tab(&mut self, tab: usize) -> Task<Message> {
-        let owned = self
-            .tabs
-            .get(tab)
-            .map(|state| state.sessions())
-            .unwrap_or_default();
-        if let Some((index, process)) = owned
-            .iter()
-            .find_map(|&index| self.busy_session_name(index).map(|name| (index, name)))
-        {
-            // Show the user which pane is holding the tab open before it is
-            // torn down together with its siblings.
-            self.focus_session(index);
-            self.refresh_active_context();
-            if let Some(session) = self.sessions.get(index) {
-                self.tab_close_confirm = Some((session.id, process, PendingClose::Tab));
-            }
+        let Some(state) = self.tabs.get(tab) else {
+            return Task::none();
+        };
+        if let Some((id, process)) = self.tab_close_blocker(state) {
+            self.tab_close_confirm = Some((id, process, PendingClose::Tab { tab_id: state.id }));
             return Task::none();
         }
         self.close_tab(tab)
     }
 
-    /// Carry out a close the user just confirmed.
-    fn execute_pending_close(&mut self, index: usize, pending: PendingClose) -> Task<Message> {
-        match pending {
-            PendingClose::Session { activate_after } => {
-                self.close_session_then(index, activate_after)
-            }
-            PendingClose::Tab => match self.tab_of_session(index) {
-                Some(tab) => self.close_tab(tab),
-                None => self.close_session(index),
-            },
-            PendingClose::Window => self.request_window_close_with_confirmation(true),
-        }
+    fn tab_close_blocker(&self, tab: &Tab) -> Option<(usize, String)> {
+        tab.sessions().into_iter().find_map(|index| {
+            let session = self.sessions.get(index)?;
+            self.busy_session_name(index).map(|name| (session.id, name))
+        })
     }
 
     fn confirm_pending_close(&mut self) -> Task<Message> {
         let Some((id, _, pending)) = self.tab_close_confirm.take() else {
             return Task::none();
         };
-        // A window confirmation outlives the particular job that triggered it.
-        if matches!(pending, PendingClose::Window) {
-            return self.request_window_close_with_confirmation(true);
+        match pending {
+            PendingClose::Session { activate_after } => self
+                .session_index_by_id(id)
+                .map_or_else(Task::none, |index| {
+                    self.close_session_then(index, activate_after)
+                }),
+            PendingClose::Tab { tab_id } => self
+                .tab_index_by_id(tab_id)
+                .map_or_else(Task::none, |index| self.close_tab(index)),
+            PendingClose::Window => self.request_window_close_with_confirmation(true),
         }
-        match self.session_index_by_id(id) {
-            Some(index) => self.execute_pending_close(index, pending),
-            None => Task::none(),
+    }
+
+    fn refresh_pending_tab_close(&mut self, retired_pane_id: usize) {
+        let Some((pane_id, _, PendingClose::Tab { tab_id })) = self.tab_close_confirm.as_ref() else {
+            return;
+        };
+        let Some(tab) = self
+            .tab_index_by_id(*tab_id)
+            .and_then(|index| self.tabs.get(index))
+        else {
+            self.tab_close_confirm = None;
+            return;
+        };
+        if *pane_id == retired_pane_id {
+            let (id, process) = self
+                .tab_close_blocker(tab)
+                .unwrap_or((retired_pane_id, String::new()));
+            self.tab_close_confirm = Some((id, process, PendingClose::Tab { tab_id: *tab_id }));
         }
     }
 
@@ -11335,6 +11425,15 @@ impl Frost {
         let previous_owner = self.sessions.get(self.active).map(|session| session.id);
         let mut sess = self.sessions.remove(index);
         let closed_id = sess.id;
+        if self
+            .tab_close_confirm
+            .as_ref()
+            .is_some_and(|(target, _, pending)| {
+                *target == closed_id && matches!(pending, PendingClose::Session { .. })
+            })
+        {
+            self.tab_close_confirm = None;
+        }
         self.organism.forget_session(closed_id);
         let closed_fd = sess.master_fd;
         if sess.clipboard_read_in_flight {
@@ -11369,6 +11468,7 @@ impl Frost {
         // neighbor leaf when the focused pane's session is the one closing).
         let old_active = self.active;
         self.prune_closed_pane(index, old_active);
+        self.refresh_pending_tab_close(closed_id);
         let next_owner = self.sessions.get(self.active).map(|session| session.id);
         self.organism.owner_changed(previous_owner, next_owner);
         self.refresh_active_context_caches();
@@ -11408,11 +11508,6 @@ impl Frost {
 
         // A tab whose only pane just closed has nothing left to show.
         let emptied = owner.filter(|&tab| self.tabs[tab].tree.leaf_count() <= 1);
-        self.pane_zoomed = pane_zoom_after_tab_close(
-            self.pane_zoomed,
-            self.tabs.get(self.active_tab).map(|tab| tab.id),
-            emptied.and_then(|tab| self.tabs.get(tab).map(|tab| tab.id)),
-        );
         if let Some(tab) = emptied {
             if self.tabs.len() > 1 {
                 self.tabs.remove(tab);
@@ -11934,7 +12029,7 @@ impl Frost {
                         self.active_tab,
                         target_tab,
                         self.layout().leaf_count(),
-                        self.pane_zoomed,
+                        self.pane_zoomed(),
                     )
                     .then_some((source_tab_id, target_session, drop.direction))
                 });
@@ -11945,6 +12040,7 @@ impl Frost {
         self.dragging_tab = None;
         self.tab_split_drop = None;
         self.tab_drag_moved = false;
+        self.hovered_tab = None;
         self.tab_drag_hover_since = None;
         let Some((target_tab, focused_session)) = result else {
             self.restore_tab_drag_origin(origin);
@@ -11957,7 +12053,6 @@ impl Frost {
         }
         self.active_tab = target_tab;
         self.active = focused_session;
-        self.pane_zoomed = false;
         self.hovered_divider = None;
         self.dragging_divider = None;
         self.session_dirty = true;
@@ -11981,6 +12076,7 @@ impl Frost {
         self.dragging_tab = None;
         self.tab_split_drop = None;
         self.tab_drag_moved = false;
+        self.hovered_tab = None;
         self.tab_drag_hover_since = None;
         self.restore_tab_drag_origin(origin);
     }
@@ -12017,7 +12113,6 @@ impl Frost {
         }
         self.active_tab = new_tab;
         self.active = focused_session;
-        self.pane_zoomed = false;
         self.hovered_divider = None;
         self.dragging_divider = None;
         self.session_dirty = true;
@@ -12096,12 +12191,15 @@ impl Frost {
 
     /// Switch to `tab` and hand keyboard focus to the pane it had selected.
     fn activate_tab(&mut self, tab: usize) {
-        if tab >= self.tabs.len() {
+        let Some(target) = self.tabs.get(tab) else {
+            return;
+        };
+        // Reselecting the current pane should not reset its layout or resize
+        // the PTY. An inconsistent pane selection still goes through repair.
+        if tab == self.active_tab && target.focus == self.active && target.contains(self.active) {
             return;
         }
-        if self.active_tab != tab || self.tabs[tab].focus != self.active {
-            self.active_session_changed_for_remote_follow();
-        }
+        self.active_session_changed_for_remote_follow();
         self.active_tab = tab;
         self.tabs[tab].repair_focus();
         if self.tabs[tab].focus != self.active {
@@ -12110,7 +12208,6 @@ impl Frost {
             self.close_block_search_on_session_change();
         }
         self.active = self.tabs[tab].focus;
-        self.pane_zoomed = false;
         self.hovered_divider = None;
         self.dragging_divider = None;
         self.session_dirty = true;
@@ -12127,7 +12224,6 @@ impl Frost {
         };
         if tab != self.active_tab {
             self.active_tab = tab;
-            self.pane_zoomed = false;
             self.hovered_divider = None;
             self.dragging_divider = None;
         }
@@ -12193,7 +12289,6 @@ impl Frost {
         self.tabs.insert(at, Tab::new(id, session));
         self.active_tab = at;
         self.active = session;
-        self.pane_zoomed = false;
         self.hovered_divider = None;
         self.dragging_divider = None;
     }
@@ -12222,12 +12317,16 @@ impl Frost {
         !self.layout().is_leaf()
     }
 
+    fn pane_zoomed(&self) -> bool {
+        self.tabs.get(self.active_tab).is_some_and(|tab| tab.zoomed)
+    }
+
     fn tab_split_drag_eligible(&self) -> bool {
         self.dragging_tab.and_then(|source_id| {
             let source = self.tab_index_by_id(source_id)?;
             matches!(self.tabs[source].tree, PaneTree::Leaf(_)).then_some(source != self.active_tab)
         }) == Some(true)
-            && !self.pane_zoomed
+            && !self.pane_zoomed()
             && self.layout().leaf_count() < MAX_PANES
     }
 
@@ -12342,7 +12441,7 @@ impl Frost {
         // Retire old raw coordinates before resizing or replacing projections.
         self.sync_terminal_pane_owners();
         let mut targets = Vec::new();
-        if self.is_split() && !self.pane_zoomed {
+        if self.is_split() && !self.pane_zoomed() {
             for pane in self.pane_rects() {
                 if pane.session < self.sessions.len() {
                     let w = (pane.rect.width - terminal_view::SCROLLBAR_WIDTH).max(0.0);
@@ -12422,7 +12521,7 @@ impl Frost {
                 self.layout_mut().split_leaf(focused, axis, new_idx);
                 self.set_focus(new_idx);
                 // Splitting while zoomed lands in the new multi-pane layout.
-                self.pane_zoomed = false;
+                self.tabs[self.active_tab].zoomed = false;
                 self.relayout();
                 self.refresh_active_context();
                 self.save_session_snapshot();
@@ -12444,8 +12543,7 @@ impl Frost {
             return;
         }
         let pos = leaves.iter().position(|&s| s == self.active).unwrap_or(0);
-        self.set_focus(leaves[(pos + 1) % leaves.len()]);
-        self.refresh_active_context();
+        self.focus_pane_for_navigation(leaves[(pos + 1) % leaves.len()]);
     }
 
     /// Move keyboard focus to the previous leaf in render order (wraps).
@@ -12455,8 +12553,7 @@ impl Frost {
             return;
         }
         let pos = leaves.iter().position(|&s| s == self.active).unwrap_or(0);
-        self.set_focus(leaves[(pos + leaves.len() - 1) % leaves.len()]);
-        self.refresh_active_context();
+        self.focus_pane_for_navigation(leaves[(pos + leaves.len() - 1) % leaves.len()]);
     }
 
     /// Current index of the session with this stable id, if it is still open.
@@ -12490,9 +12587,18 @@ impl Frost {
     fn focus_pane_direction(&mut self, direction: PaneDirection) {
         let rects = self.pane_rects();
         if let Some(session) = directional_focus_target(&rects, self.active, direction) {
-            self.set_focus(session);
-            self.refresh_active_context();
+            self.focus_pane_for_navigation(session);
         }
+    }
+
+    fn focus_pane_for_navigation(&mut self, session: usize) {
+        self.set_focus(session);
+        if self.pane_zoomed() {
+            // The newly visible pane may still have its old split PTY size.
+            // Relayout only the visible pane before the next command reaches it.
+            self.relayout();
+        }
+        self.refresh_active_context();
     }
 
     /// Grow/shrink the focused pane toward `direction` by nudging the divider on
@@ -12549,7 +12655,8 @@ impl Frost {
         if !self.is_split() {
             return;
         }
-        self.pane_zoomed = !self.pane_zoomed;
+        let tab = &mut self.tabs[self.active_tab];
+        tab.zoomed = !tab.zoomed;
         self.relayout();
         self.refresh_active_context();
     }
@@ -13064,10 +13171,11 @@ impl Frost {
             ChromeShortcut::RemoteHosts => {
                 if self.remote_picker.is_some() {
                     self.remote_picker = None;
+                    Some(Task::none())
                 } else {
                     self.remote_picker = Some(RemotePickerState::new(&self.config.remote_hosts));
+                    Some(Self::reveal_remote_picker_selection())
                 }
-                Some(Task::none())
             }
             ChromeShortcut::Workflows => {
                 if self.workflow_overlay.is_some() {
@@ -13081,6 +13189,14 @@ impl Frost {
                 Some(Task::none())
             }
         }
+    }
+
+    fn reveal_remote_picker_selection() -> Task<Message> {
+        block_search_layout::reveal_target(
+            REMOTE_PICKER_PANEL_ID,
+            REMOTE_PICKER_LIST_ID,
+            REMOTE_PICKER_SELECTED_ID,
+        )
     }
 
     /// Remote picker key handling. Mirrors `handle_tab_switcher_key`: arrows
@@ -13097,100 +13213,64 @@ impl Frost {
             return Some(Task::none());
         }
         let state = self.remote_picker.as_mut()?;
-        let count = state.hosts.len().min(config::MAX_REMOTE_HOST_UI_ROWS);
-        match key {
-            Key::Named(Named::Escape) => {
-                self.remote_picker = None;
-                Some(Task::none())
-            }
-            Key::Named(Named::Enter) => {
-                let profile = state.hosts.get(state.selected).cloned();
-                let identity = state.identity.clone();
-                Some(match profile {
-                    Some(profile) => {
-                        self.update(Message::RemotePickerConnect(identity, Box::new(profile)))
-                    }
-                    None => {
-                        self.remote_picker = None;
-                        Task::none()
-                    }
-                })
-            }
-            Key::Named(Named::ArrowDown) if count > 0 => {
-                if let Some(next) = next_runnable_remote_index(&state.hosts, state.selected, true) {
-                    state.selected = next;
-                }
-                Some(Task::none())
-            }
-            Key::Named(Named::ArrowUp) if count > 0 => {
-                if let Some(next) = next_runnable_remote_index(&state.hosts, state.selected, false)
-                {
-                    state.selected = next;
-                }
-                Some(Task::none())
-            }
-            Key::Named(Named::PageDown) if count > 0 => {
-                for _ in 0..6 {
-                    if let Some(next) =
-                        next_runnable_remote_index(&state.hosts, state.selected, true)
-                    {
-                        if next <= state.selected {
-                            break;
-                        }
-                        state.selected = next;
-                    } else {
-                        break;
-                    }
-                }
-                Some(Task::none())
-            }
-            Key::Named(Named::PageUp) if count > 0 => {
-                for _ in 0..6 {
-                    if let Some(prev) =
-                        next_runnable_remote_index(&state.hosts, state.selected, false)
-                    {
-                        if prev >= state.selected {
-                            break;
-                        }
-                        state.selected = prev;
-                    } else {
-                        break;
-                    }
-                }
-                Some(Task::none())
-            }
-            Key::Named(Named::Home) if count > 0 => {
-                if let Some(first) = first_runnable_remote_index(&state.hosts) {
-                    state.selected = first;
-                }
-                Some(Task::none())
-            }
-            Key::Named(Named::End) if count > 0 => {
-                if let Some(last) = (0..count)
-                    .rev()
-                    .find(|&idx| config::validate_remote_host_at(&state.hosts, idx).is_ok())
-                {
-                    state.selected = last;
-                }
-                Some(Task::none())
-            }
-            Key::Character(c) if count > 0 && mods == keyboard::Modifiers::CTRL => {
-                let dir = match c.to_ascii_lowercase().as_str() {
-                    "n" => Some(true),
-                    "p" => Some(false),
-                    _ => None,
-                };
-                if let Some(forward) = dir {
-                    if let Some(next) =
-                        next_runnable_remote_index(&state.hosts, state.selected, forward)
-                    {
-                        state.selected = next;
-                    }
-                }
-                Some(Task::none())
-            }
-            _ => Some(Task::none()),
+        if matches!(key, Key::Named(Named::Escape)) {
+            self.remote_picker = None;
+            return Some(Task::none());
         }
+        if matches!(key, Key::Named(Named::Enter)) {
+            let profile = state.hosts.get(state.selected).cloned();
+            let identity = state.identity.clone();
+            return Some(match profile {
+                Some(profile) => {
+                    self.update(Message::RemotePickerConnect(identity, Box::new(profile)))
+                }
+                None => {
+                    self.remote_picker = None;
+                    Task::none()
+                }
+            });
+        }
+        let count = state.hosts.len().min(config::MAX_REMOTE_HOST_UI_ROWS);
+        let move_one = |state: &RemotePickerState, forward| {
+            next_runnable_remote_index(&state.hosts, state.selected, forward)
+        };
+        let selected = match key {
+            Key::Named(Named::ArrowDown) => move_one(state, true),
+            Key::Named(Named::ArrowUp) => move_one(state, false),
+            Key::Named(Named::PageDown | Named::PageUp) => {
+                let forward = matches!(key, Key::Named(Named::PageDown));
+                let mut selected = state.selected;
+                for _ in 0..6 {
+                    let Some(next) = next_runnable_remote_index(&state.hosts, selected, forward)
+                    else {
+                        break;
+                    };
+                    if (forward && next <= selected) || (!forward && next >= selected) {
+                        break;
+                    }
+                    selected = next;
+                }
+                Some(selected)
+            }
+            Key::Named(Named::Home) => first_runnable_remote_index(&state.hosts),
+            Key::Named(Named::End) => (0..count)
+                .rev()
+                .find(|&idx| config::validate_remote_host_at(&state.hosts, idx).is_ok()),
+            Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
+                match c.to_ascii_lowercase().as_str() {
+                    "n" => move_one(state, true),
+                    "p" => move_one(state, false),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Some(if let Some(selected) = selected {
+            state.selected = selected;
+            Self::reveal_remote_picker_selection()
+        } else {
+            Task::none()
+        })
     }
 
     /// Open a `[[remote_hosts]]` destination in its own session. The argv is
@@ -16668,8 +16748,8 @@ impl Frost {
     }
 
     /// While the Find & Replace panel is open, swallow keys so they don't
-    /// reach the PTY; its text inputs handle their own events while focused.
-    /// Esc or the toggle chord closes the panel.
+    /// reach the PTY. Tab stays inside the editor, and its focused fields
+    /// handle the clipboard action and IME confirmation.
     fn handle_search_replace_key(
         &mut self,
         key: &keyboard::Key,
@@ -16699,6 +16779,9 @@ impl Frost {
         &mut self,
         action: search_replace_panel::SearchReplaceAction,
     ) -> Task<Message> {
+        if !self.search_replace.is_open {
+            return Task::none();
+        }
         let selection = self
             .sessions
             .get(self.active)
@@ -16716,9 +16799,35 @@ impl Frost {
                 iced::clipboard::write(result)
             }
             search_replace_panel::SearchReplaceAction::TypeIntoTerminal => {
-                self.search_replace.status = "Typed into terminal".to_string();
-                self.type_into_active_pane(result)
+                self.search_replace.status = match self.type_search_replacement(&result) {
+                    Ok(()) => "Queued in terminal".into(),
+                    Err(reason) => reason,
+                };
+                Task::none()
             }
+        }
+    }
+
+    fn type_search_replacement(&mut self, result: &str) -> Result<(), String> {
+        let session = self
+            .sessions
+            .get(self.active)
+            .filter(|session| session.view_attachment.attached())
+            .ok_or_else(|| "The terminal is unavailable".to_owned())?;
+        let text = search_replace_panel::terminal_insert_text(
+            result,
+            session.terminal.is_bracketed_paste_enabled(),
+        )?;
+        let outcome = self.write_paste_to_session(
+            session.id,
+            &text,
+            PastePolicy::clipboard(UnbracketedMultiline::FirstLineOnly),
+            false,
+        );
+        if outcome == paste_feedback::PasteOutcome::Written {
+            Ok(())
+        } else {
+            Err("The terminal could not accept the replacement".into())
         }
     }
 
@@ -16788,16 +16897,8 @@ impl Frost {
         dispatch
     }
 
-    fn palette_snap_task(&self) -> Task<Message> {
-        let len = self.palette.filtered().len();
-        let y = match len {
-            0 | 1 => 0.0,
-            len => self.palette.selected.min(len - 1) as f32 / (len - 1) as f32,
-        };
-        iced::widget::operation::snap_to(
-            PALETTE_LIST_ID.clone(),
-            iced::widget::operation::RelativeOffset { x: 0.0, y },
-        )
+    fn reveal_palette_selection(&self) -> Task<Message> {
+        block_search_layout::reveal_target(PALETTE_PANEL_ID, PALETTE_LIST_ID, PALETTE_SELECTED_ID)
     }
 
     fn palette_page_selection(&mut self, delta: isize) {
@@ -16848,44 +16949,44 @@ impl Frost {
             }
             Key::Named(Named::ArrowUp) => {
                 self.palette.select_prev();
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::ArrowDown) => {
                 self.palette.select_next();
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::PageUp) => {
                 self.palette_page_selection(-8);
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::PageDown) => {
                 self.palette_page_selection(8);
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::Home) => {
                 self.palette.selected = 0;
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::End) => {
                 self.palette.selected = self.palette.filtered().len().saturating_sub(1);
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
                 match c.to_ascii_lowercase().as_str() {
                     "n" => {
                         self.palette.select_next();
-                        return Some(self.palette_snap_task());
+                        return Some(self.reveal_palette_selection());
                     }
                     "p" => {
                         self.palette.select_prev();
-                        return Some(self.palette_snap_task());
+                        return Some(self.reveal_palette_selection());
                     }
                     _ => {}
                 }
             }
             Key::Named(Named::Backspace) => {
                 self.palette.backspace();
-                return Some(self.palette_snap_task());
+                return Some(self.reveal_palette_selection());
             }
             _ => {}
         }
@@ -16893,7 +16994,7 @@ impl Frost {
         if !mods.control() && !mods.alt() {
             if let Some(t) = text {
                 if self.palette.push_query_text(t) {
-                    return Some(self.palette_snap_task());
+                    return Some(self.reveal_palette_selection());
                 }
             }
         }
@@ -18424,7 +18525,7 @@ impl Frost {
         }) else {
             return Task::none();
         };
-        if !self.layout().contains_session(index) || (self.pane_zoomed && index != self.active) {
+        if !self.layout().contains_session(index) || (self.pane_zoomed() && index != self.active) {
             return Task::none();
         }
         if !attach {
@@ -18655,6 +18756,11 @@ impl Frost {
                         self.update(Message::Eva(eva_companion::Event::Bind(id))),
                         iced::window::scale_factor(id)
                             .map(move |scale| Message::InitialWindowScale(id, scale)),
+                        if self.active != 0 {
+                            agent_sessions::reveal_workspace_terminal()
+                        } else {
+                            Task::none()
+                        },
                     ]);
                 }
                 return Task::none();
@@ -18682,9 +18788,27 @@ impl Frost {
             }
             message => message,
         };
+        let active_navigation = |app: &Self| {
+            (
+                app.active_tab,
+                app.active,
+                app.sessions.get(app.active).map(|session| session.id),
+                app.win_size,
+                app.reference_navigation_drawer,
+            )
+        };
+        let previous_navigation = active_navigation(self);
+        let was_dragging = self.dragging_tab.is_some() || self.pane_drag.is_some();
         let task = self.update_owner(message);
         self.refresh_observers();
-        task
+        // Only follow a focus or geometry transition. Ordinary terminal output
+        // and wheel events must leave the user's browsing position alone.
+        let is_dragging = self.dragging_tab.is_some() || self.pane_drag.is_some();
+        if !is_dragging && (was_dragging || previous_navigation != active_navigation(self)) {
+            Task::batch([task, agent_sessions::reveal_workspace_terminal()])
+        } else {
+            task
+        }
     }
 
     fn inactive_pty_title(&self, id: usize, fd: RawFd) -> Option<(usize, String)> {
@@ -18715,16 +18839,12 @@ impl Frost {
         ))
     }
 
-    /// Only compare the visible panes of a settled Block tab. Other tabs can
-    /// expose their own cwd and foreground state in the tab strip.
+    /// Compare the visible panes of a settled Block tab and the labels of
+    /// every tab, including background cwd and foreground-process changes.
     fn config_tick_view(&self) -> Option<ConfigTickView> {
-        let [tab] = self.tabs.as_slice() else {
-            return None;
-        };
-        if self.active_tab != 0
-            || self.pane_zoomed
-            || !(1..=MAX_PANES).contains(&self.sessions.len())
-            || tab.tree.leaf_count() != self.sessions.len()
+        let tab = self.tabs.get(self.active_tab)?;
+        if self.pane_zoomed()
+            || !(1..=MAX_PANES).contains(&tab.tree.leaf_count())
             || !self.config.is_block_mode()
             || !self.terminal_input_active()
             || self.config_dirty
@@ -18760,6 +18880,7 @@ impl Frost {
                 .into_iter()
                 .map(|index| ConfigTickPane::settled(self.sessions.get(index)?))
                 .collect::<Option<_>>()?,
+            tab_labels: self.tab_labels(),
         })
     }
 
@@ -19355,6 +19476,7 @@ impl Frost {
                 self.sidebar_files_focused = false;
             }
             Message::ShellVimReady => {
+                let previous_pane = self.active;
                 let mut tasks = Vec::new();
                 for invocation in jterm_core::vim9::take_shell_vim_requests() {
                     let Some(index) = self
@@ -19381,6 +19503,10 @@ impl Frost {
                             task.map(move |message| Message::EmbeddedVim(id, Box::new(message))),
                         );
                     }
+                }
+                if self.active != previous_pane {
+                    self.relayout();
+                    self.refresh_active_context();
                 }
                 return Task::batch(tasks);
             }
@@ -19709,9 +19835,6 @@ impl Frost {
                                         != state.zone_version
                             })
                     });
-                // Output may have moved the shell's cwd; let the next periodic
-                // tick reconcile the session snapshot.
-                self.session_dirty = true;
                 if is_active_output && self.search.is_open {
                     self.search_dirty = true;
                 }
@@ -19774,7 +19897,7 @@ impl Frost {
                         && self.git_meta_targets().contains(&index)
                     {
                         let session = &mut self.sessions[index];
-                        session.refresh_cwd_cache();
+                        self.session_dirty |= session.refresh_cwd_cache();
                         tasks.extend(session.queue_git_meta());
                     }
                 }
@@ -20549,7 +20672,7 @@ impl Frost {
                 self.config_dirty = true;
                 if let Some(y) = self.agent_sessions.workspace_scroll.restore_offset(visible) {
                     return iced::widget::operation::scroll_to(
-                        iced::widget::Id::new("workspace-session-navigation"),
+                        iced::widget::Id::new(agent_sessions::WORKSPACE_NAVIGATION_SCROLL_ID),
                         iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
                     );
                 }
@@ -21541,6 +21664,8 @@ impl Frost {
                             session.terminal.finish_synchronized_output();
                         }
                         session.refresh();
+                        self.session_dirty = true;
+                        self.refresh_pending_tab_close(id);
                         if let Some(message) = feedback {
                             self.push_toast(message, ToastKind::Info);
                         }
@@ -22154,6 +22279,8 @@ impl Frost {
                         {
                             self.help_open = false;
                             self.debug_open = false;
+                        } else if self.help_open && modifiers.is_empty() {
+                            return self.scroll_shortcut_help(&key);
                         }
                         return Task::none();
                     }
@@ -22571,7 +22698,7 @@ impl Frost {
                     return Task::none();
                 };
                 if !self.layout().contains_session(index)
-                    || (self.pane_zoomed && index != self.active)
+                    || (self.pane_zoomed() && index != self.active)
                 {
                     return Task::none();
                 }
@@ -22601,7 +22728,7 @@ impl Frost {
                     return Task::none();
                 };
                 if !self.layout().contains_session(index)
-                    || (self.pane_zoomed && index != self.active)
+                    || (self.pane_zoomed() && index != self.active)
                 {
                     return Task::none();
                 }
@@ -22891,7 +23018,7 @@ impl Frost {
                 let grid_changed = (cols, rows) != (self.cols, self.rows);
                 (self.cols, self.rows) = (cols, rows);
                 if grid_changed
-                    || (self.is_split() && !self.pane_zoomed)
+                    || (self.is_split() && !self.pane_zoomed())
                     || self.window_resize_due.is_some()
                 {
                     self.relayout_terminals(window_resized);
@@ -22905,6 +23032,16 @@ impl Frost {
                     } else {
                         Task::none()
                     };
+                let restore_palette = if self.palette.is_open {
+                    self.reveal_palette_selection()
+                } else {
+                    Task::none()
+                };
+                let restore_remote_picker = if self.remote_picker.is_some() {
+                    Self::reveal_remote_picker_selection()
+                } else {
+                    Task::none()
+                };
                 if self.block_search.is_some()
                     && (search_was_compact
                         || block_search_layout::compact(
@@ -22914,9 +23051,14 @@ impl Frost {
                 {
                     self.recompute_links();
                     self.refresh_kitty_handles();
-                    return Task::batch([self.block_search_snap_task(), restore_preview]);
+                    return Task::batch([
+                        self.block_search_snap_task(),
+                        restore_preview,
+                        restore_palette,
+                        restore_remote_picker,
+                    ]);
                 }
-                return restore_preview;
+                return Task::batch([restore_preview, restore_palette, restore_remote_picker]);
             }
             Message::Focus(f) => {
                 if !f {
@@ -22929,7 +23071,6 @@ impl Frost {
                     self.remote_host_editor.retire();
                     self.organism_pointer_buttons.clear();
                     self.cancel_layout_drags();
-                    self.hovered_tab = None;
                     for gesture in retire_terminal_mouse_gestures(
                         &mut self.terminal_mouse_gestures,
                         &mut self.click_tracker,
@@ -22993,6 +23134,7 @@ impl Frost {
                     self.tab_split_drop = None;
                     self.tab_drag_origin = self.tabs.get(self.active_tab).map(|tab| tab.id);
                     self.tab_drag_moved = false;
+                    self.hovered_tab = None;
                     self.tab_drag_hover_since = None;
                     self.dragging_tab = Some(id);
                 }
@@ -23024,6 +23166,7 @@ impl Frost {
                 }
                 self.tab_drag_origin = None;
                 self.tab_drag_moved = false;
+                self.hovered_tab = None;
                 self.tab_drag_hover_since = None;
                 self.tab_split_drop = None;
             }
@@ -23044,7 +23187,30 @@ impl Frost {
                     .flatten();
             }
             Message::TabDragLeavePaneArea => self.tab_split_drop = None,
+            Message::TabDragEnterTab(tab_id) => {
+                let (Some(source_id), Some(tab)) = (self.dragging_tab, self.tab_index_by_id(tab_id))
+                else {
+                    return Task::none();
+                };
+                self.hovered_tab = Some(tab_id);
+                if source_id == tab_id || self.active_tab == tab {
+                    self.tab_drag_hover_since = None;
+                } else if self.tab_drag_hover_since.is_none_or(|(id, _)| id != tab_id) {
+                    self.tab_drag_hover_since = Some((tab_id, std::time::Instant::now()));
+                }
+            }
+            Message::TabDragLeaveTab(tab_id) => {
+                if self.hovered_tab == Some(tab_id) {
+                    self.hovered_tab = None;
+                    self.tab_drag_hover_since = None;
+                }
+            }
             Message::TabDragHoverTick => {
+                if self.reference_layout().navigation.is_none() {
+                    self.hovered_tab = None;
+                    self.tab_drag_hover_since = None;
+                    return Task::none();
+                }
                 let source_is_plain = self
                     .dragging_tab
                     .and_then(|id| self.tab_index_by_id(id))
@@ -23084,30 +23250,25 @@ impl Frost {
                 self.cancel_layout_drags();
             }
             Message::DividerDragStart(divider) => {
-                let now = std::time::Instant::now();
-                // Double-click on a divider equalizes the panes of its node.
-                let double = self.last_divider_press.as_ref().is_some_and(|(prev, d)| {
-                    *d == divider
-                        && now.duration_since(*prev)
-                            < std::time::Duration::from_millis(DIVIDER_DOUBLE_CLICK_MS)
-                });
-                self.last_divider_press = Some((now, divider.clone()));
-                if double {
-                    if let Some(PaneTree::Split { ratios, .. }) =
-                        self.layout_mut().node_at_path_mut(&divider.path)
-                    {
-                        let previous = ratios.clone();
-                        equalize_shares(ratios);
-                        if *ratios != previous {
-                            self.session_dirty = true;
-                        }
-                        self.relayout();
-                        self.refresh_active_context();
-                    }
-                }
                 self.dragging_divider = Some(divider);
             }
-            Message::DividerDragEnd => self.dragging_divider = None,
+            Message::DividerEqualize(divider) => {
+                if let Some(PaneTree::Split { ratios, .. }) =
+                    self.layout_mut().node_at_path_mut(&divider.path)
+                {
+                    let previous = ratios.clone();
+                    equalize_shares(ratios);
+                    if *ratios != previous {
+                        self.session_dirty = true;
+                    }
+                    self.relayout();
+                    self.refresh_active_context();
+                }
+            }
+            Message::DividerDragEnd => {
+                self.dragging_divider = None;
+                self.hovered_divider = None;
+            }
             Message::DividerHover(divider) => self.hovered_divider = divider,
             Message::DividerDragMove(pt) => {
                 if let Some(divider) = self.dragging_divider.clone() {
@@ -23118,18 +23279,16 @@ impl Frost {
                     else {
                         return Task::none();
                     };
-                    let local = match axis {
-                        Axis::Vertical => (pt.x - node_rect.x) / node_rect.width.max(1.0),
-                        Axis::Horizontal => (pt.y - node_rect.y) / node_rect.height.max(1.0),
+                    let (position, extent) = match axis {
+                        Axis::Vertical => (pt.x - node_rect.x, node_rect.width),
+                        Axis::Horizontal => (pt.y - node_rect.y, node_rect.height),
                     };
                     if let Some(PaneTree::Split { ratios, .. }) =
                         self.layout_mut().node_at_path_mut(&divider.path)
                     {
-                        if divider.gap + 1 < ratios.len() {
-                            // Pointer fraction minus the children before this gap
-                            // gives the dragged child's new share of its pair.
-                            let before: f32 = ratios[..divider.gap].iter().sum();
-                            let first = local - before;
+                        if let Some(first) =
+                            divider_pointer_share(position, extent, ratios, divider.gap)
+                        {
                             if set_divider_share(ratios, divider.gap, first, true) {
                                 self.session_dirty = true;
                                 self.relayout();
@@ -23810,6 +23969,11 @@ impl Frost {
                 }
                 return self.reveal_hidden_search_match(&target);
             }
+            Message::SearchWorkspaceNavigation(command) => {
+                if self.search.is_open && self.terminal_mouse_active() {
+                    return self.dispatch_command(command).unwrap_or_else(Task::none);
+                }
+            }
             Message::SearchInput(value) => {
                 self.search.set_query(value);
                 self.recompute_search();
@@ -23878,7 +24042,7 @@ impl Frost {
             Message::PaletteInput(epoch, value) => {
                 if self.palette.accepts_epoch(&epoch) {
                     self.palette.set_query(value);
-                    return self.palette_snap_task();
+                    return self.reveal_palette_selection();
                 }
             }
             Message::PaletteExecute(epoch, i) => {
@@ -24362,6 +24526,7 @@ impl Frost {
                         self.prepare_organism_motion_config(reset.ascii_organism_motion);
                         self.remote_host_editor.retire();
                         self.before_clipboard_permission_change(reset.allow_clipboard_read);
+                        self.session_dirty = true;
                         self.config = reset;
                         self.config_revision = Some(revision);
                         self.win_size = logical_viewport_after_scale(
@@ -24389,6 +24554,7 @@ impl Frost {
                             self.prepare_organism_motion_config(reset.ascii_organism_motion);
                             self.remote_host_editor.retire();
                             self.before_clipboard_permission_change(reset.allow_clipboard_read);
+                            self.session_dirty = true;
                             self.config = reset;
                             self.config_revision = Some(revision);
                             self.win_size = logical_viewport_after_scale(
@@ -24432,10 +24598,15 @@ impl Frost {
                 if let Some(sess) = self.session_by_identity(id, fd) {
                     sess.git_meta_pending = false;
                     if wanted {
-                        sess.refresh_cwd_cache();
-                        if sess.cwd_cache.as_deref() == Some(cwd.as_str()) {
+                        let cwd_changed = sess.refresh_cwd_cache();
+                        let retry = if sess.cwd_cache.as_deref() == Some(cwd.as_str()) {
                             sess.git_meta_cache = meta;
-                        } else if let Some(task) = sess.queue_git_meta() {
+                            None
+                        } else {
+                            sess.queue_git_meta()
+                        };
+                        self.session_dirty |= cwd_changed;
+                        if let Some(task) = retry {
                             return task;
                         }
                     }
@@ -24481,20 +24652,6 @@ impl Frost {
                         }
                     }
                 }
-                // Periodically persist tabs so a recent snapshot (with up-to-date
-                // cwds) survives even an abrupt exit. Only when something that
-                // feeds the snapshot may have changed since the last save.
-                if self.session_dirty {
-                    self.save_session_snapshot();
-                }
-                if self.config.restore_session
-                    && !self.session_writes_blocked
-                    && jterm_core::execution_journal::output_capture_enabled()
-                {
-                    if let Some(owner) = self._instance_lock.as_ref() {
-                        self.pane_history.tick(&self.sessions, owner);
-                    }
-                }
                 // Refresh cwd + foreground-process caches for every session so
                 // tab labels reflect both. These are cheap /proc reads at 1.5s
                 // cadence and let inactive tabs still show "vim · src" etc.
@@ -24505,13 +24662,26 @@ impl Frost {
                 let mut tasks = Vec::new();
                 for (index, sess) in self.sessions.iter_mut().enumerate() {
                     sess.refresh();
-                    sess.refresh_cwd_cache();
+                    self.session_dirty |= sess.refresh_cwd_cache();
                     if git_disabled {
                         sess.git_meta_cache = None;
                     }
                     sess.fg_proc_cache = sess.fg_proc();
                     if git_targets.contains(&index) {
                         tasks.extend(sess.queue_git_meta());
+                    }
+                }
+                // Detect quiet working-directory changes during the same poll
+                // used by the tab labels, before checking if a save is needed.
+                if self.session_dirty {
+                    self.save_session_snapshot();
+                }
+                if self.config.restore_session
+                    && !self.session_writes_blocked
+                    && jterm_core::execution_journal::output_capture_enabled()
+                {
+                    if let Some(owner) = self._instance_lock.as_ref() {
+                        self.pane_history.tick(&self.sessions, owner);
                     }
                 }
                 // The removed per-pane status cards used to keep organism
@@ -24540,7 +24710,7 @@ impl Frost {
                 }
                 return Task::batch(tasks);
             }
-            Message::TabMenuOpen(id) => {
+            Message::TabMenuOpen(id, position) => {
                 // The menu is keyed on the tab id the strip handed out, not on
                 // a session id: a tab with several panes has one id here and a
                 // different one per pane.
@@ -24549,10 +24719,9 @@ impl Frost {
                     self.tab_rename = None;
                     // Freeze the anchor now; the pointer moves on toward the
                     // panel as soon as it appears.
-                    self.tab_menu_at = self.tab_pointer;
+                    self.tab_menu_at = position;
                 }
             }
-            Message::TabPointerMoved(position) => self.tab_pointer = position,
             Message::TabMenuClose => {
                 self.tab_menu = None;
                 self.tab_rename = None;
@@ -25101,7 +25270,7 @@ impl Frost {
             self.image_presentation_blocked.clear();
             return;
         };
-        let leaves = if self.pane_zoomed {
+        let leaves = if self.pane_zoomed() {
             Vec::new()
         } else {
             self.layout().leaves()
@@ -26044,13 +26213,23 @@ impl Frost {
         proc_name: &str,
         pending: PendingClose,
     ) -> Element<'_, Message> {
-        let label = session_persistence::bound_tab_title_draft(
-            self.sessions
+        const PANEL_PADDING: f32 = 14.0;
+        const ACTION_PADDING_Y: f32 = 4.0;
+        const ACTION_PADDING_X: f32 = 8.0;
+        const ACTION_GAP: f32 = 8.0;
+        const SECTION_GAP: f32 = 10.0;
+        let label = match pending {
+            PendingClose::Tab { tab_id } => self
+                .tab_index_by_id(tab_id)
+                .map_or_else(|| "Tab".to_owned(), |index| self.tab_label(index)),
+            _ => self
+                .sessions
                 .iter()
                 .find(|session| session.id == id)
                 .map(|s| s.label())
                 .unwrap_or_else(|| format!("Session {}", id + 1)),
-        );
+        };
+        let label = session_persistence::bound_tab_title_draft(label);
         let proc_name = session_persistence::bound_tab_title_draft(proc_name);
         let whole_window = matches!(pending, PendingClose::Window);
         let title = if whole_window {
@@ -26058,44 +26237,84 @@ impl Frost {
         } else {
             format!("Close \"{}\"?", label)
         };
-        let detail = if whole_window {
-            format!("{proc_name}\nClosing this window will terminate work in all tabs and panes.")
+        let detail = match pending {
+            PendingClose::Window => format!(
+                "{proc_name}\nClosing this window will terminate work in all tabs and panes."
+            ),
+            PendingClose::Tab { .. } if proc_name.is_empty() => {
+                "Closing this tab will close its remaining panes.".to_owned()
+            }
+            PendingClose::Tab { .. } => format!(
+                "Foreground process: {proc_name}\nClosing this tab will close all of its panes."
+            ),
+            PendingClose::Session { .. } => format!("Foreground process: {proc_name}"),
+        };
+        let panel_width = (self.win_size.width - 16.0).clamp(1.0, 420.0);
+        let panel_height = (self.win_size.height - 16.0).max(1.0);
+        let inner_width = (panel_width - PANEL_PADDING * 2.0).max(1.0);
+        let close_label = if whole_window { "Close window" } else { "Close anyway" };
+        let font_size = self.effective_font_size();
+        let action_text_width = |label: &str| label.len() as f32 * font_size * 0.65;
+        let stacked = action_text_width("Cancel") + action_text_width(close_label)
+            + ACTION_PADDING_X * 4.0 + ACTION_GAP
+            > inner_width;
+        let line_height = text::LineHeight::default().to_absolute(iced::Pixels(font_size)).0;
+        let button_height = |label: &str| {
+            let lines = (action_text_width(label) / (inner_width - ACTION_PADDING_X * 2.0).max(1.0))
+                .ceil()
+                .clamp(1.0, 2.0);
+            line_height * lines + ACTION_PADDING_Y * 2.0
+        };
+        let footer_height = if stacked {
+            button_height("Cancel") + button_height(close_label) + ACTION_GAP
         } else {
-            format!("Foreground process: {proc_name}")
+            line_height + ACTION_PADDING_Y * 2.0
+        };
+        let cancel = button(self.popup_text("Cancel").wrapping(text::Wrapping::WordOrGlyph))
+            .on_press(Message::TabCloseConfirmNo)
+            .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
+            .style(self.ghost_btn_style());
+        let close = button(self.popup_text(close_label).wrapping(text::Wrapping::WordOrGlyph))
+            .on_press(Message::TabCloseConfirmYes)
+            .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
+            .style(button::danger);
+        let actions: Element<'_, Message> = if stacked {
+            column![cancel, close]
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .spacing(ACTION_GAP)
+                .into()
+        } else {
+            row![
+                cancel,
+                Space::new().width(Length::Fill),
+                close,
+            ]
+            .spacing(ACTION_GAP)
+            .align_y(iced::Alignment::Center)
+            .into()
         };
         let body = column![
-            self.popup_text(title).size(self.effective_font_size()),
+            self.popup_text(title).wrapping(text::Wrapping::WordOrGlyph),
             self.popup_text(detail)
-                .size(self.effective_font_size())
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .color(self.c_text_dim()),
-            row![
-                button(self.popup_text("Cancel").size(self.effective_font_size()))
-                    .on_press(Message::TabCloseConfirmNo)
-                    .padding([4, 12])
-                    .style(self.ghost_btn_style()),
-                Space::new().width(Length::Fill),
-                button(
-                    self.popup_text(if whole_window {
-                        "Close window"
-                    } else {
-                        "Close anyway"
-                    })
-                    .size(self.effective_font_size())
-                )
-                .on_press(Message::TabCloseConfirmYes)
-                .padding([4, 12])
-                .style(button::danger),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
         ]
-        .spacing(10);
-        let panel = container(scrollable(body).height(Length::Shrink))
-            .width(Length::Fixed(
-                (self.win_size.width - 16.0).clamp(1.0, 320.0),
-            ))
-            .padding(14)
-            .max_height((self.win_size.height - 16.0).max(1.0))
+        .spacing(SECTION_GAP);
+        let body_height =
+            (panel_height - PANEL_PADDING * 2.0 - footer_height - SECTION_GAP).max(1.0);
+        let body = container(
+            scrollable(body)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().spacing(ACTION_GAP),
+                ))
+                .height(Length::Shrink),
+        )
+        .max_height(body_height);
+        let panel = container(column![body, actions].spacing(SECTION_GAP))
+            .width(Length::Fixed(panel_width))
+            .padding(PANEL_PADDING)
+            .max_height(panel_height)
             .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
@@ -26486,8 +26705,13 @@ impl Frost {
     /// reason rather than hidden, so a config typo is discovered here and not
     /// by its absence.
     fn remote_picker_view(&self, state: &RemotePickerState) -> Element<'_, Message> {
-        let accent = self.c_accent();
+        const PANEL_PADDING: f32 = 12.0;
+        const SECTION_GAP: f32 = 8.0;
         let border_color = self.c_border();
+        let font_size = self.effective_font_size();
+        let panel_width = (self.win_size.width - 32.0).clamp(1.0, 540.0);
+        let panel_height = (self.win_size.height - 32.0).clamp(1.0, 440.0);
+        let compact = panel_width - PANEL_PADDING * 2.0 < 16.0 * font_size;
         let bounded_total = state.hosts.len().min(config::MAX_REMOTE_HOST_UI_ROWS);
         let mut list = column![].spacing(4);
         if state.hosts.is_empty() {
@@ -26495,7 +26719,8 @@ impl Frost {
                 self.popup_text(
                     "[[remote_hosts]]  # ssh\nname = \"dev\"\nhost = \"dev.example.com\"\nuser = \"yj\"\ndeploy = \"persist\"\nssh_args = [\"-p\", \"22\"]\n\n[[remote_hosts]]  # running container\nname = \"myubuntu\"\nhost = \"myubuntu\"\ndocker = true\ndeploy = \"persist\"",
                 )
-                .font(iced::Font::MONOSPACE),
+                .font(iced::Font::MONOSPACE)
+                .wrapping(text::Wrapping::WordOrGlyph),
             )
             .width(Length::Fill)
             .padding([8, 10])
@@ -26513,6 +26738,7 @@ impl Frost {
                     self.popup_text(
                         "No [[remote_hosts]] configured. Add one in Settings (Ctrl+Shift+O, Remote hosts) or in config.toml:",
                     )
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(self.c_text_dim()),
                 )
                 .push(example);
@@ -26535,94 +26761,25 @@ impl Frost {
             match validation {
                 Ok(_) => {
                     let highlighted = index == state.selected;
-                    let index_chip = container(
-                        self.popup_text(format!("{}", index + 1))
-                            .font(iced::Font::MONOSPACE)
-                            .color(if highlighted {
-                                accent
-                            } else {
-                                self.c_text_dim()
-                            }),
-                    )
-                    .padding([1, 6])
-                    .style(move |_| container::Style {
-                        background: Some(
-                            if highlighted {
-                                Color { a: 0.26, ..accent }
-                            } else {
-                                Color::from_rgba8(255, 255, 255, 0.07)
-                            }
-                            .into(),
-                        ),
-                        border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
-                    let (tr_bg, tr_border, tr_fg) = if host.docker {
-                        (
-                            Color::from_rgba8(42, 168, 190, 0.20),
-                            Color::from_rgba8(72, 198, 218, 0.45),
-                            Color::from_rgb8(138, 224, 238),
-                        )
+                    let metadata = format!("{transport} · deploy {deploy}");
+                    let name = self
+                        .popup_text(display_name)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None);
+                    let metadata = self
+                        .popup_text(metadata)
+                        .size((font_size * 0.78).max(9.0))
+                        .wrapping(text::Wrapping::None)
+                        .color(self.c_text_dim());
+                    let info: Element<'_, Message> = if compact {
+                        column![name, metadata].spacing(2).into()
                     } else {
-                        (
-                            Color::from_rgba8(92, 126, 240, 0.20),
-                            Color::from_rgba8(120, 152, 255, 0.45),
-                            Color::from_rgb8(176, 198, 255),
-                        )
+                        row![name, metadata]
+                            .spacing(8)
+                            .align_y(iced::Alignment::Center)
+                            .into()
                     };
-                    let transport_pill = container(self.popup_text(transport).color(tr_fg))
-                        .padding([1, 7])
-                        .style(move |_| container::Style {
-                            background: Some(tr_bg.into()),
-                            border: iced::Border {
-                                color: tr_border,
-                                width: 1.0,
-                                radius: 999.0.into(),
-                            },
-                            ..Default::default()
-                        });
-                    let deploy_active = deploy != "off";
-                    let deploy_pill = container(self.popup_text(format!("deploy {deploy}")).color(
-                        if deploy_active {
-                            Color::from_rgb8(165, 200, 255)
-                        } else {
-                            self.c_text_dim()
-                        },
-                    ))
-                    .padding([1, 7])
-                    .style(move |_| container::Style {
-                        background: Some(
-                            if deploy_active {
-                                Color::from_rgba8(88, 138, 255, 0.16)
-                            } else {
-                                Color::from_rgba8(255, 255, 255, 0.05)
-                            }
-                            .into(),
-                        ),
-                        border: iced::Border {
-                            color: if deploy_active {
-                                Color::from_rgba8(110, 160, 255, 0.38)
-                            } else {
-                                border_color
-                            },
-                            width: 1.0,
-                            radius: 999.0.into(),
-                        },
-                        ..Default::default()
-                    });
-                    let info = row![
-                        index_chip,
-                        self.popup_text(display_name),
-                        Space::new().width(Length::Fill),
-                        transport_pill,
-                        deploy_pill,
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center);
-                    let row_btn = button(info)
+                    let row_btn = button(container(info).width(Length::Fill).clip(true))
                         .width(Length::Fill)
                         .padding([5, 9])
                         .style(self.overlay_row_button_style(highlighted))
@@ -26630,32 +26787,25 @@ impl Frost {
                             state.identity.clone(),
                             Box::new(host.clone()),
                         ));
-                    list = list.push(row_btn);
+                    list = list.push(if highlighted {
+                        container(row_btn).id(REMOTE_PICKER_SELECTED_ID)
+                    } else {
+                        container(row_btn)
+                    });
                 }
                 Err(problem) => {
-                    let invalid_badge = container(
-                        self.popup_text("Invalid")
-                            .color(Color::from_rgb8(245, 138, 138)),
-                    )
-                    .padding([1, 6])
-                    .style(|_| container::Style {
-                        background: Some(Color::from_rgba8(220, 82, 82, 0.22).into()),
-                        border: iced::Border {
-                            radius: 999.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
                     list = list.push(
                         container(
-                            row![
-                                self.popup_text(display_name).color(self.c_text_dim()),
-                                invalid_badge,
-                                Space::new().width(Length::Fill),
-                                self.popup_text(problem).color(self.c_text_dim()),
+                            column![
+                                self.popup_text(format!("{display_name} · Invalid"))
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                                    .color(Color::from_rgb8(245, 138, 138)),
+                                self.popup_text(problem)
+                                    .size((font_size * 0.78).max(9.0))
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                                    .color(self.c_text_dim()),
                             ]
-                            .spacing(8)
-                            .align_y(iced::Alignment::Center),
+                            .spacing(2),
                         )
                         .width(Length::Fill)
                         .padding([5, 9])
@@ -26682,43 +26832,51 @@ impl Frost {
             );
         }
 
-        let count_text = if bounded_total == 1 {
-            "1 host".to_owned()
-        } else {
-            format!("{bounded_total} hosts")
-        };
-        let header = row![
-            self.popup_text("🖧").color(accent),
-            self.popup_text("Remote hosts"),
+        let mut header = row![
+            self.popup_text("Remote hosts").wrapping(text::Wrapping::None),
             Space::new().width(Length::Fill),
-            container(self.popup_text(count_text).color(self.c_text_dim()))
-                .padding([1, 8])
-                .style(move |_| container::Style {
-                    background: Some(Color::from_rgba8(255, 255, 255, 0.06).into()),
-                    border: iced::Border {
-                        color: border_color,
-                        width: 1.0,
-                        radius: 999.0.into(),
-                    },
-                    ..Default::default()
-                }),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
+        if !compact {
+            let noun = if bounded_total == 1 { "host" } else { "hosts" };
+            header = header.push(
+                self.popup_text(format!("{bounded_total} {noun}"))
+                    .wrapping(text::Wrapping::None)
+                    .color(self.c_text_dim()),
+            );
+        }
+        let help = if state.hosts.is_empty() {
+            "Esc close"
+        } else if compact {
+            "↑↓ · Enter · Esc"
+        } else {
+            "↑↓ · Enter connect · Esc close"
+        };
+        let footer_font = (font_size * 0.78).max(9.0);
         let footer = self
-            .popup_text(if state.hosts.is_empty() {
-                "Esc close · deploy off connects plainly; persist/incognito bring jsh"
-            } else {
-                "↑↓ navigate · PgUp/PgDn jump · Enter connect · Esc close"
-            })
+            .popup_text(help)
+            .size(footer_font)
+            .wrapping(text::Wrapping::None)
             .color(self.c_text_dim());
-
-        let body = column![header, scrollable(list).height(Length::Shrink), footer].spacing(8);
-        let panel_width = (self.win_size.width - 32.0).clamp(360.0, 540.0);
-        let panel = container(body)
+        let line_height = |size| text::LineHeight::default().to_absolute(iced::Pixels(size)).0;
+        let list_height = (panel_height - (PANEL_PADDING + SECTION_GAP) * 2.0
+            - line_height(font_size)
+            - line_height(footer_font))
+        .max(1.0);
+        let list = container(
+            scrollable(list)
+                .id(REMOTE_PICKER_LIST_ID)
+                .spacing(4)
+                .height(Length::Shrink),
+        )
+        .max_height(list_height);
+        let panel = container(column![header, list, footer].spacing(SECTION_GAP))
+            .id(REMOTE_PICKER_PANEL_ID)
             .width(Length::Fixed(panel_width))
-            .max_height((self.win_size.height - 64.0).clamp(240.0, 440.0))
-            .padding(12)
+            .max_height(panel_height)
+            .padding(PANEL_PADDING)
+            .clip(true)
             .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
@@ -26758,13 +26916,19 @@ impl Frost {
         let snapshot = state.snapshot_identity();
         let accent = self.c_accent();
         let border_color = self.c_border();
+        let font_size = self.effective_font_size();
+        let panel_size = workflow_panel_size(
+            self.win_size,
+            84.0 + filtered.len().max(1) as f32 * font_size.max(18.0) * 4.0,
+        );
+        let compact = workflow_compact_chrome(panel_size, font_size);
 
-        let query: Element<'_, Message> = text_input("Run a workflow…", state.query())
+        let query: Element<'_, Message> = text_input("Find workflows…", state.query())
             .style(self.popup_input_style())
             .font(self.mono)
             .id(WORKFLOW_PICKER_INPUT_ID.clone())
             .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
-            .size(self.effective_font_size())
+            .size(font_size)
             .into();
         let query_line = row![self.popup_text("⚙").color(accent), query]
             .spacing(8)
@@ -26782,10 +26946,14 @@ impl Frost {
                 "No workflows match"
             };
             list = list.push(
-                container(self.popup_text(hint).color(self.c_text_dim()))
-                    .width(Length::Fill)
-                    .padding([20, 8])
-                    .center_x(Length::Fill),
+                container(
+                    self.popup_text(hint)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .color(self.c_text_dim()),
+                )
+                .width(Length::Fill)
+                .padding([8, 8])
+                .center_x(Length::Fill),
             );
         } else {
             if state.is_loading() {
@@ -26805,10 +26973,11 @@ impl Frost {
                     .popup_text(crate::workflow_picker::bound_workflow_feedback(
                         &workflow.name
                     ))
-                    .size(self.effective_font_size())]
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)]
                 .spacing(8)
                 .align_y(iced::Alignment::Center);
-                if !workflow.args.is_empty() {
+                if !compact && !workflow.args.is_empty() {
                     let label = if workflow.args.len() == 1 {
                         "1 arg".to_owned()
                     } else {
@@ -26831,13 +27000,14 @@ impl Frost {
                         }),
                     );
                 }
-                info = info.push(Space::new().width(Length::Fill));
-                for tag in workflow.tags.iter().take(3) {
+                for tag in workflow.tags.iter().take(if compact { 0 } else { 3 }) {
                     info = info.push(
                         container(
                             self.popup_text(crate::workflow_picker::bound_workflow_feedback(tag))
+                                .wrapping(text::Wrapping::WordOrGlyph)
                                 .color(self.c_text_dim()),
                         )
+                        .max_width(panel_size.width * 0.17)
                         .padding([1, 6])
                         .style(move |_| container::Style {
                             background: Some(Color::from_rgba8(255, 255, 255, 0.06).into()),
@@ -26856,6 +27026,7 @@ impl Frost {
                         self.popup_text(crate::workflow_picker::bound_workflow_feedback(
                             workflow.description.clone(),
                         ))
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .color(self.c_text_dim()),
                     );
                 }
@@ -26896,17 +27067,26 @@ impl Frost {
         } else {
             format!("{} workflows", filtered.len())
         };
+        let hint = if compact {
+            "Esc close"
+        } else {
+            "↑↓ navigate · Enter select · Esc close"
+        };
+        let footer_size = (font_size * 0.68).max(10.0);
         let footer = row![
-            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter select · Esc close")
+            self.popup_text(hint)
+                .size(footer_size)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .color(self.c_text_dim()),
             Space::new().width(Length::Fill),
-            self.popup_text(count_text).color(self.c_text_dim()),
+            self.popup_text(count_text)
+                .size(footer_size)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(self.c_text_dim()),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        let panel_size =
-            workflow_panel_size(self.win_size, 84.0 + filtered.len().max(1) as f32 * 72.0);
         let body = column![
             query_line,
             scrollable(list)
@@ -26946,14 +27126,22 @@ impl Frost {
         form: &workflow_picker::WorkflowArgsState,
     ) -> Element<'_, Message> {
         let border_color = self.c_border();
+        let font_size = self.effective_font_size();
+        let arg_count = form.workflow().args.len() as f32;
+        let panel_size = workflow_panel_size(
+            self.win_size,
+            (180.0 + arg_count * 64.0).max(font_size * (8.0 + arg_count * 3.0)),
+        );
+        let compact = workflow_compact_chrome(panel_size, font_size);
+        let control_size = font_size.min((panel_size.width / 10.5).max(9.0));
         let header = row![
             self.popup_text(format!(
                 "Workflow: {}",
                 crate::workflow_picker::bound_workflow_feedback(&form.workflow().name)
             ))
-            .size(self.effective_font_size()),
-            Space::new().width(Length::Fill),
-            button(self.popup_text("✕").size(self.effective_font_size()))
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+            button(self.popup_text("✕").size(control_size))
                 .style(button::secondary)
                 .on_press(Message::WorkflowArgClose(form.identity())),
         ]
@@ -26966,33 +27154,30 @@ impl Frost {
                 self.popup_text(crate::workflow_picker::bound_workflow_feedback(
                     form.workflow().description.clone(),
                 ))
-                .size(self.effective_font_size())
-                .wrapping(text::Wrapping::Word)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .color(self.c_text_dim()),
             );
         }
         let preview_text =
             crate::review_text::visible_bounded(&form.live_command_preview(), 4 * 1024);
-        card = card.push(
-            container(
-                self.popup_text(preview_text)
-                    .size(self.effective_font_size())
-                    .font(iced::Font::MONOSPACE)
-                    .wrapping(text::Wrapping::Word)
-                    .color(Color::from_rgb8(220, 232, 255)),
-            )
-            .width(Length::Fill)
-            .padding([7, 10])
-            .style(move |_| container::Style {
-                background: Some(Color::from_rgb8(10, 15, 26).into()),
-                border: iced::Border {
-                    color: border_color,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            }),
-        );
+        let preview = container(
+            self.popup_text(preview_text)
+                .font(iced::Font::MONOSPACE)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(Color::from_rgb8(220, 232, 255)),
+        )
+        .width(Length::Fill)
+        .padding([7, 10])
+        .style(move |_| container::Style {
+            background: Some(Color::from_rgb8(10, 15, 26).into()),
+            border: iced::Border {
+                color: border_color,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+        let mut review = column![preview].spacing(8);
 
         let missing = form.missing();
         if !missing.is_empty() {
@@ -27000,19 +27185,22 @@ impl Frost {
                 "Still needs a value: {}",
                 missing.join(", ")
             ));
-            card = card.push(
+            review = review.push(
                 self.popup_text(missing_summary)
-                    .size(self.effective_font_size())
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(Color::from_rgb8(245, 188, 108)),
             );
         }
+        // Keep the optional summary in the preview's slot so the argument
+        // inputs keep their widget state when the last required value is filled.
+        card = card.push(review);
 
         for (index, arg) in form.workflow().args.iter().enumerate() {
             let name = crate::workflow_picker::bound_workflow_feedback(&arg.name);
             let is_missing = missing.contains(&arg.name.as_str());
             // The first field has a stable focus id; Tab traverses the rest.
             let input = workflow_argument_input(form.identity(), index, &name, form.value(index))
-                .size(self.effective_font_size());
+                .size(font_size);
             let label = crate::workflow_picker::bound_workflow_arg_label(
                 &arg.name,
                 &arg.description,
@@ -27020,7 +27208,7 @@ impl Frost {
             );
             let field = row![
                 input,
-                button(self.popup_text("Reset").size(self.effective_font_size()))
+                button(self.popup_text("Reset").size(control_size))
                     .style(button::secondary)
                     .on_press(Message::WorkflowArgReset(form.identity(), index)),
             ]
@@ -27030,7 +27218,7 @@ impl Frost {
                 container(
                     column![
                         self.popup_text(label)
-                            .size(self.effective_font_size())
+                            .wrapping(text::Wrapping::WordOrGlyph)
                             .color(if is_missing {
                                 Color::from_rgb8(245, 188, 108)
                             } else {
@@ -27048,35 +27236,42 @@ impl Frost {
             card = card.push(
                 container(
                     self.popup_text(crate::workflow_picker::bound_workflow_feedback(feedback))
-                        .size(self.effective_font_size())
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .style(text::danger),
                 )
                 .id(workflow_focus::ERROR_ID),
             );
         }
 
-        let actions = row![
-            button(
-                self.popup_text("Insert command")
-                    .size(self.effective_font_size())
-            )
-            .style(button::primary)
-            .on_press_maybe(
-                (!form.is_pending()).then(|| Message::WorkflowArgSubmit(form.identity()))
-            ),
-            button(self.popup_text("Cancel").size(self.effective_font_size()))
-                .style(button::secondary)
-                .on_press(Message::WorkflowArgClose(form.identity())),
-            Space::new().width(Length::Fill),
-            self.popup_text("Tab next · Enter insert · Esc cancel")
-                .color(self.c_text_dim()),
-        ]
+        let insert = button(
+            self.popup_text(if compact { "Insert" } else { "Insert command" })
+                .size(control_size)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .style(button::primary)
+        .on_press_maybe((!form.is_pending()).then(|| Message::WorkflowArgSubmit(form.identity())));
+        let cancel = button(
+            self.popup_text("Cancel")
+                .size(control_size)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .style(button::secondary)
+        .on_press(Message::WorkflowArgClose(form.identity()));
+        let actions = if compact {
+            row![insert.width(Length::Fill), cancel.width(Length::Fill)]
+        } else {
+            row![
+                insert,
+                cancel,
+                Space::new().width(Length::Fill),
+                self.popup_text("Tab next · Enter insert · Esc cancel")
+                    .size((font_size * 0.73).max(10.0))
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .color(self.c_text_dim()),
+            ]
+        }
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        let panel_size = workflow_panel_size(
-            self.win_size,
-            180.0 + form.workflow().args.len() as f32 * 64.0,
-        );
         // The legal 64-argument form must never squeeze its fields and actions
         // into zero-height rows. Reading content scrolls; actions stay visible.
         let body = column![
@@ -29049,12 +29244,14 @@ impl Frost {
     /// Family-wide bottom bar (`jterm_core::bottom_bar`): cwd and git on the
     /// left; last-command status, grid size, and tab count on the right.
     fn organism_layout(&self) -> OrganismLayout {
-        let width = if self.config.is_card_mode() {
+        let card_mode = self.config.is_card_mode();
+        let enabled = self.legacy_organism_enabled();
+        let width = if card_mode && enabled {
             organism_card_width(
-                &self.pane_rects(),
+                self.layout(),
                 self.active,
-                self.is_split() && self.pane_zoomed,
-                self.term_width(),
+                self.pane_zoomed(),
+                self.layout_area(),
                 self.metrics.padding,
             )
         } else {
@@ -29062,10 +29259,10 @@ impl Frost {
         };
         organism_host_layout(
             width,
-            self.legacy_organism_enabled(),
+            enabled,
             self.config.ascii_organism_expanded,
             self.config.bottom_bar,
-            self.config.is_card_mode(),
+            card_mode,
         )
     }
 
@@ -30142,14 +30339,11 @@ impl Frost {
         // stale matches (whose line indices drift as the grid scrolls) linger.
         let (search_matches, current) = if projection_available && is_active && self.search.is_open
         {
-            let visible = self
-                .search
-                .matches
-                .iter()
-                .filter_map(|matched| {
-                    project_search_match(&sess.terminal, &sess.projection, matched)
-                })
-                .collect();
+            let visible = project_visible_search_matches(
+                &sess.terminal,
+                &sess.projection,
+                &self.search.matches,
+            );
             let current = self
                 .search
                 .current_match()
@@ -31124,8 +31318,7 @@ impl Frost {
     }
 
     /// The draggable divider strip for one gap of a split node (identified by
-    /// `id`). Pressing it starts a resize drag (continued via the body's
-    /// `on_move` while `dragging_divider` is set).
+    /// `id`). The split surface owns presses and motion for the drag.
     fn divider(&self, axis: Axis, id: DividerId) -> Element<'_, Message> {
         let horizontal = matches!(axis, Axis::Horizontal);
         let d = if horizontal {
@@ -31144,12 +31337,11 @@ impl Frost {
         };
         let active = self.hovered_divider.as_ref() == Some(&id)
             || self.dragging_divider.as_ref() == Some(&id);
-        mouse_area(d.style(self.divider_style(active)))
-            .on_press(Message::DividerDragStart(id.clone()))
+        let area = mouse_area(d.style(self.divider_style(active)))
             .on_enter(Message::DividerHover(Some(id.clone())))
             .on_exit(Message::DividerHover(None))
-            .interaction(interaction)
-            .into()
+            .interaction(interaction);
+        widget_identity_scope::scope_key((self.tabs[self.active_tab].id, id), area)
     }
 
     /// Recursively build the pane layout widget tree. `path` is the child-index
@@ -31603,51 +31795,33 @@ impl Frost {
                 },
             );
         }
-        let panes_body: Element<'_, Message> = if self.is_split() && self.pane_zoomed {
+        let panes = self.layout();
+        let zoomed = self.is_split() && self.pane_zoomed();
+        let panes_body = if zoomed {
             // Zoomed: the focused pane fills the whole area; the hidden panes
             // keep running in the background exactly like inactive tabs.
             self.pane_view(self.active)
         } else {
             // Recursive tiled layout with a draggable divider between each pair
             // of siblings. Integer FillPortions approximate the float shares.
-            self.render_tree(self.layout(), &[])
+            self.render_tree(panes, &[])
         };
-        let panes_body: Element<'_, Message> = if self.tab_split_drag_eligible() {
-            stack![panes_body, self.tab_to_split_instruction()].into()
-        } else {
-            panes_body
-        };
-        // While dragging the divider, wrap the panes in a mouse_area so pointer
-        // moves drive the resize and release ends it. The handler is attached
-        // only during a drag to avoid emitting a message on every idle move.
-        let panes_body: Element<'_, Message> = if self.dragging_divider.is_some() {
-            mouse_area(panes_body)
-                .on_move(Message::DividerDragMove)
-                .on_release(Message::DividerDragEnd)
-                .on_exit(Message::DividerDragEnd)
-                .into()
-        } else if self.pane_drag.is_some() {
-            // Same pattern as the divider drag: pointer moves track which pane
-            // is under the cursor and release commits the swap. Leaving the
-            // pane area preserves the source so the tab strip can promote it.
-            mouse_area(panes_body)
-                .on_move(Message::PaneDragMove)
-                .on_release(Message::PaneDragEnd)
-                .on_exit(Message::PaneDragLeavePaneArea)
-                .interaction(iced::mouse::Interaction::Grabbing)
-                .into()
-        } else if self.dragging_tab.is_some() {
-            // An ordinary tab can be moved into any edge of the visible page.
-            // Movement arms one explicit edge; release in the center cancels.
-            mouse_area(panes_body)
-                .on_move(Message::TabDragMove)
-                .on_release(Message::TabSplitDrop)
-                .on_exit(Message::TabDragLeavePaneArea)
-                .interaction(iced::mouse::Interaction::Grabbing)
-                .into()
-        } else {
-            panes_body
-        };
+        let layout_drag = self
+            .pane_drag
+            .as_ref()
+            .map(|_| pane_divider_input::LayoutDrag::Pane)
+            .or(self.dragging_tab.map(|_| pane_divider_input::LayoutDrag::Tab));
+        let panes_body = pane_divider_input::route(
+            panes_body,
+            (self.is_split() && !zoomed).then_some(panes),
+            self.tabs[self.active_tab].id,
+            self.dragging_divider.is_some(),
+            layout_drag,
+        );
+        let panes_body = widget_identity_scope::transient_overlay(
+            panes_body,
+            self.tab_split_drag_eligible().then(|| self.tab_to_split_instruction()),
+        );
         // The reading bar is fixed workspace chrome. Keep it outside the
         // translated native surface so prompt paint and IME share the same
         // origin as the PTY budget, including in Block presentation.
@@ -31660,24 +31834,16 @@ impl Frost {
         // Leaf terminal/editor widgets own their content font. A capturing
         // scope around the entire tree would resize the shell behind Vim.
         let body: Element<'_, Message> = body.into();
-        let palette_over_card =
-            !self.config_panel_open && self.palette.is_open && self.reference_eva_full_width();
-        // Keep palette/search precedence while settings wait for the selected canvas.
-        let body: Element<'_, Message> = if self.config_panel_open {
-            body
-        } else if self.palette.is_open {
-            if palette_over_card {
+        let palette_open = !self.config_panel_open && self.palette.is_open;
+        // A window-wide palette takes precedence over pane-local search.
+        let body: Element<'_, Message> =
+            if self.config_panel_open || palette_open || self.search_replace.is_open {
                 body
+            } else if self.search.is_open {
+                stack![body, self.search_bar()].into()
             } else {
-                stack![body, self.command_palette()].into()
-            }
-        } else if self.search_replace.is_open {
-            stack![body, self.search_replace_panel()].into()
-        } else if self.search.is_open {
-            stack![body, self.search_bar()].into()
-        } else {
-            body
-        };
+                body
+            };
         // Help and the debug panel float above any other overlay so they can be
         // summoned at any time (and the debug panel can sit alongside others).
         // Agent panel floats above the terminal but below help/debug.
@@ -31734,9 +31900,7 @@ impl Frost {
         } else {
             body
         };
-        let body: Element<'_, Message> = if self.help_open {
-            stack![body, self.help_panel()].into()
-        } else if self.debug_open {
+        let body: Element<'_, Message> = if self.debug_open && !self.help_open {
             stack![body, self.debug_panel()].into()
         } else {
             body
@@ -31745,11 +31909,27 @@ impl Frost {
         // Measured native workspace shell. Pane widgets and all of their
         // retained input/scroll state stay inside the central surface.
         let root: Element<'_, Message> = self.reference_workspace(body);
-        // The full-width work card covers the terminal and owns its input.
-        // Keep the palette above it while retaining the work card's editor state.
+        let replace_open = self.search_replace.is_open
+            && !self.config_panel_open
+            && !palette_open
+            && !self.agent.is_open
+            && !self.ai_chats.is_open
+            && self.agent_sessions.workspace_task.is_none()
+            && !self.help_open
+            && !self.debug_open;
         let root = crate::widget_identity_scope::transient_overlay(
             root,
-            palette_over_card.then(|| self.command_palette()),
+            replace_open.then(|| self.search_replace_panel()),
+        );
+        let root = crate::widget_identity_scope::transient_overlay(
+            root,
+            self.help_open.then(|| self.help_panel()),
+        );
+        // The command palette uses the window, including when docked panels
+        // leave the terminal pane too short or narrow for command results.
+        let root = crate::widget_identity_scope::transient_overlay(
+            root,
+            palette_open.then(|| self.command_palette()),
         );
         let root: Element<'_, Message> = if self.agent_sessions.open {
             stack![root, self.agent_sessions_view()].into()
@@ -31884,7 +32064,8 @@ impl Frost {
             )
         });
         let accent = self.c_accent();
-        let has_error = self.search.error_message.is_some();
+        let error = self.search.error_message.as_deref();
+        let has_error = error.is_some();
         let has_matches = reveal.is_some() || !self.search.matches.is_empty();
         let status = if reveal.is_some() {
             format!(
@@ -31892,8 +32073,8 @@ impl Frost {
                 self.search.current_match_index + 1,
                 self.search.matches.len()
             )
-        } else if let Some(err) = &self.search.error_message {
-            crate::review_text::bound_query_error(err)
+        } else if let Some(error) = error {
+            crate::review_text::find_error_summary(error).to_owned()
         } else if !self.search.matches.is_empty() {
             format!(
                 "{}/{}",
@@ -31940,14 +32121,16 @@ impl Frost {
 
         // The same higher-priority modals that block pane interaction also
         // shadow Find. Its input may still retain widget focus underneath.
-        let reveal_key = reveal
-            .as_ref()
-            .filter(|_| self.terminal_mouse_active())
-            .map(|target| {
-                let target = target.clone();
-                Box::new(move |event| Message::SearchRevealKey(Box::new(target.clone()), event))
-                    as Box<dyn Fn(keyboard::Event) -> Message>
-            });
+        let reveal_key = reveal.clone();
+        let shortcuts = move |event: &keyboard::Event| {
+            if find_focus::reveal_chord(event) {
+                if let Some(target) = &reveal_key {
+                    return Some(Message::SearchRevealKey(Box::new(target.clone()), event.clone()));
+                }
+            }
+            search_workspace_navigation_command(&self.keybindings, event)
+                .map(Message::SearchWorkspaceNavigation)
+        };
         let input = find_focus::input(
             SEARCH_INPUT_ID.clone(),
             &self.search.query,
@@ -31956,12 +32139,16 @@ impl Frost {
                 .on_input(Message::SearchInput)
                 .size(self.effective_font_size())
                 .width(Length::Fixed(220.0)),
-            reveal_key,
+            Some(Box::new(shortcuts)),
             self.terminal_mouse_active(),
         );
         let mut bar = row![
-            text("⌕").size(self.effective_font_size()).color(accent),
-            input
+            input,
+            regex_btn,
+            case_btn,
+            prev_btn,
+            next_btn,
+            close_btn,
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
@@ -31985,42 +32172,54 @@ impl Frost {
                     Color::from_rgb8(245, 198, 118),
                 )
             };
-            bar = bar.push(
-                container(
-                    text(status)
-                        .size((self.effective_font_size() - 0.5).max(9.0))
-                        .font(iced::Font::MONOSPACE)
-                        .color(pill_fg),
-                )
+            let status = text(status)
+                .size((self.effective_font_size() - 0.5).max(9.0))
+                .color(pill_fg);
+            let status = if has_error {
+                status
+            } else {
+                status.font(iced::Font::MONOSPACE)
+            };
+            let pill = container(status)
                 .padding([2, 7])
                 .style(move |_| container::Style {
                     background: Some(pill_bg.into()),
                     border: iced::Border {
                         color: pill_border,
                         width: 1.0,
-                        radius: 999.0.into(),
+                        radius: (if has_error { 8.0 } else { 999.0 }).into(),
                     },
                     ..Default::default()
-                }),
-            );
+                });
+            let status: Element<'_, Message> = if let Some(detail) = error {
+                iced::widget::tooltip(
+                    pill,
+                    container(text(detail)).max_width(260.0),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .style(self.popup_style())
+                .into()
+            } else {
+                pill.into()
+            };
+            bar = bar.push(status);
         }
-        bar = bar
-            .push(regex_btn)
-            .push(case_btn)
-            .push(prev_btn)
-            .push(next_btn)
-            .push(close_btn);
-        let mut content = column![bar].spacing(6);
+        let mut content = column![bar.wrap()].spacing(6);
         if let Some(target) = reveal {
             content = content.push(
                 row![
                     text("Match is hidden in a collapsed block").size(self.effective_font_size()),
-                    button(text("Reveal match (Ctrl+Enter)").size(self.effective_font_size()))
-                        .on_press(Message::SearchRevealMatch(Box::new(target)))
-                        .padding([4, 8]),
+                    iced::widget::tooltip(
+                        button(text("Reveal match").size(self.effective_font_size()))
+                            .on_press(Message::SearchRevealMatch(Box::new(target)))
+                            .padding([4, 8]),
+                        "Reveal match (Ctrl+Enter)",
+                        iced::widget::tooltip::Position::Bottom,
+                    ),
                 ]
                 .spacing(8)
-                .align_y(iced::Alignment::Center),
+                .align_y(iced::Alignment::Center)
+                .wrap(),
             );
         }
         let inner = container(content)
@@ -32038,31 +32237,66 @@ impl Frost {
     /// result goes to the clipboard or — without a trailing newline — to the
     /// active pane's prompt.
     fn search_replace_panel(&self) -> Element<'_, Message> {
-        let accent = self.c_accent();
+        const PADDING: f32 = 14.0;
+        const GAP: f32 = 8.0;
+        const ACTION_PADDING: f32 = 10.0;
+        let font_size = self.effective_font_size();
+        let panel_width = (self.win_size.width - 16.0).clamp(1.0, 520.0);
+        let panel_height = (self.win_size.height - 16.0).clamp(1.0, 480.0);
+        let inner_width = (panel_width - 2.0 * PADDING).max(1.0);
+        let compact = inner_width < font_size * 22.0;
         let label = |s: &str| {
             container(
                 text(s.to_string())
-                    .size(self.effective_font_size())
+                    .size(font_size)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(self.c_text_dim()),
             )
-            .width(Length::Fixed(64.0))
+            .width(Length::Fixed((font_size * 3.0).min(inner_width * 0.38)))
         };
-        let find_input = text_input("find…", &self.search_replace.search_input)
-            .style(self.popup_input_style())
-            .id(SEARCH_REPLACE_FIND_ID.clone())
-            .on_input(Message::SearchReplaceFindInput)
-            .size(self.effective_font_size());
-        let replace_input = text_input("replace with…", &self.search_replace.replace_input)
-            .style(self.popup_input_style())
-            .on_input(Message::SearchReplaceReplaceInput)
-            .size(self.effective_font_size());
+        let copy_shortcut = |event: &keyboard::Event| {
+            matches!(
+                event,
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                    modifiers,
+                    ..
+                } if modifiers.is_empty()
+            )
+            .then_some(Message::SearchReplaceApply(
+                search_replace_panel::SearchReplaceAction::ReplaceToClipboard,
+            ))
+        };
+        let find_input = find_focus::input(
+            SEARCH_REPLACE_FIND_ID.clone(),
+            &self.search_replace.search_input,
+            text_input("find…", &self.search_replace.search_input)
+                .style(self.popup_input_style())
+                .on_input(Message::SearchReplaceFindInput)
+                .size(font_size),
+            Some(Box::new(copy_shortcut)),
+            true,
+        );
+        let replace_input = find_focus::input(
+            iced::widget::Id::new(SEARCH_REPLACE_VALUE),
+            &self.search_replace.replace_input,
+            text_input("replace with…", &self.search_replace.replace_input)
+                .style(self.popup_input_style())
+                .on_input(Message::SearchReplaceReplaceInput)
+                .size(font_size),
+            Some(Box::new(copy_shortcut)),
+            true,
+        );
         let inputs = column![
-            row![label("Find:"), find_input]
+            row![label("Find"), find_input]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
-            row![label("Replace:"), replace_input]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
+            row![
+                label(if compact { "With" } else { "Replace" }),
+                replace_input
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
         ]
         .spacing(6);
 
@@ -32084,29 +32318,72 @@ impl Frost {
                 .text_size(self.effective_font_size())
                 .on_toggle(|_| Message::SearchReplaceToggleAll),
         ]
-        .spacing(12);
+        .spacing(12)
+        .wrap();
 
-        let actions = row![
-            button(text("Replace → Clipboard").size(self.effective_font_size()))
-                .padding([5, 10])
-                .style(button::primary)
-                .on_press(Message::SearchReplaceApply(
-                    search_replace_panel::SearchReplaceAction::ReplaceToClipboard
-                )),
-            button(text("Type into terminal").size(self.effective_font_size()))
-                .padding([5, 10])
-                .style(button::secondary)
-                .on_press(Message::SearchReplaceApply(
-                    search_replace_panel::SearchReplaceAction::TypeIntoTerminal
-                )),
-        ]
-        .spacing(8);
+        let copy_label = if compact {
+            "Copy"
+        } else {
+            "Replace → Clipboard"
+        };
+        let type_label = if compact {
+            "Type"
+        } else {
+            "Type into terminal"
+        };
+        let line_height = text::LineHeight::default()
+            .to_absolute(iced::Pixels(font_size))
+            .0;
+        let label_width = |label: &str| label.chars().count() as f32 * font_size * 0.65;
+        let action_width = |label| label_width(label) + 2.0 * ACTION_PADDING;
+        let stacked = action_width(copy_label) + action_width(type_label) + GAP > inner_width;
+        let action_height = |label| {
+            let width = (inner_width - 2.0 * ACTION_PADDING).max(1.0);
+            (label_width(label) / width).ceil().max(1.0) * line_height + 10.0
+        };
+        let footer_height = if stacked {
+            action_height(copy_label) + GAP + action_height(type_label)
+        } else {
+            line_height + 10.0
+        };
+        let copy = button(
+            text(copy_label)
+                .size(font_size)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([5.0, ACTION_PADDING])
+        .style(button::primary)
+        .on_press(Message::SearchReplaceApply(
+            search_replace_panel::SearchReplaceAction::ReplaceToClipboard,
+        ));
+        let type_into = button(
+            text(type_label)
+                .size(font_size)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([5.0, ACTION_PADDING])
+        .style(button::secondary)
+        .on_press(Message::SearchReplaceApply(
+            search_replace_panel::SearchReplaceAction::TypeIntoTerminal,
+        ));
+        let actions: Element<'_, Message> = if stacked {
+            column![copy, type_into]
+                .spacing(GAP)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .into()
+        } else {
+            row![Space::new().width(Length::Fill), copy, type_into]
+                .spacing(GAP)
+                .into()
+        };
 
         let title = row![
-            text("⇄").size(self.effective_font_size()).color(accent),
-            text("Find & Replace").size(self.effective_font_size()),
-            Space::new().width(Length::Fill),
-            button(text("✕").size(self.effective_font_size()))
+            text("Find & Replace")
+                .size(font_size)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            button(text("✕").size(font_size))
                 .padding([2, 6])
                 .style(self.ghost_btn_style())
                 .on_press(Message::SearchReplaceClose),
@@ -32114,28 +32391,52 @@ impl Frost {
         .spacing(6)
         .align_y(iced::Alignment::Center);
 
-        let mut body = column![title, inputs, toggles, actions].spacing(10);
+        let mut body = column![inputs, toggles].spacing(GAP);
         if !self.search_replace.status.is_empty() {
             body = body.push(
                 text(crate::review_text::bound_query_error(
                     self.search_replace.status.clone(),
                 ))
-                .size(self.effective_font_size())
+                .size(font_size)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .style(text::secondary),
             );
         }
         body = body.push(
-            text("Runs on the current selection · Esc close")
-                .size(self.effective_font_size())
+            text("Selected text · Tab switches fields · Enter copies · Esc closes")
+                .size(font_size)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .style(text::secondary),
         );
 
-        // Stay inside the window like the settings modal does.
-        let panel_width = (self.win_size.width - 32.0).clamp(260.0, 400.0);
-        let panel = container(body)
+        let title_width = (inner_width - label_width("✕") - 18.0).max(1.0);
+        let header_height =
+            (label_width("Find & Replace") / title_width).ceil() * line_height + 4.0;
+        let body_height = panel_height - 2.0 * PADDING - header_height - footer_height - 2.0 * GAP;
+        let content: Element<'_, Message> = if body_height < line_height {
+            scrollable(column![title, body, actions].spacing(GAP))
+                .id(SEARCH_REPLACE_SCROLL_ID)
+                .into()
+        } else {
+            let body = container(
+                scrollable(body)
+                    .id(SEARCH_REPLACE_SCROLL_ID)
+                    .height(Length::Shrink),
+            )
+            .max_height(body_height);
+            column![title, body, actions].spacing(GAP).into()
+        };
+        let panel = container(content)
             .width(Length::Fixed(panel_width))
-            .padding(14)
+            .padding(PADDING)
+            .max_height(panel_height)
             .style(self.popup_style());
+        let panel = widget_identity_scope::focus_pair(
+            SEARCH_REPLACE_FIND,
+            SEARCH_REPLACE_VALUE,
+            SEARCH_REPLACE_SCROLL_ID,
+            panel,
+        );
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
@@ -32155,12 +32456,11 @@ impl Frost {
         let epoch = self.palette.epoch();
         let input_epoch = std::sync::Arc::clone(&epoch);
         let dismiss_epoch = std::sync::Arc::clone(&epoch);
-        let compact = self.win_size.width < 480.0;
-        let description_wrapping = if compact {
-            text::Wrapping::WordOrGlyph
-        } else {
-            text::Wrapping::None
-        };
+        let panel_width = (self.win_size.width - 32.0).clamp(1.0, 640.0);
+        let panel_height = (self.win_size.height - 32.0).clamp(1.0, 520.0);
+        let font_size = self.effective_font_size();
+        let compact =
+            panel_width < (26.0 * font_size).max(480.0) || panel_height < 12.0 * font_size;
         let accent = self.c_accent();
         let border_color = self.c_border();
         let query = text_input("Type to filter…", self.palette.query())
@@ -32170,7 +32470,7 @@ impl Frost {
             .on_input(move |value| {
                 Message::PaletteInput(std::sync::Arc::clone(&input_epoch), value)
             })
-            .size(self.effective_font_size());
+            .size(font_size);
         let query_line = row![self.popup_text("›").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -32190,39 +32490,47 @@ impl Frost {
         } else {
             for (pos, (idx, item)) in filtered.iter().enumerate() {
                 let selected = pos == self.palette.selected;
-                let labels = column![
-                    self.popup_text(item.name),
-                    self.popup_text(item.description)
-                        .wrapping(description_wrapping)
-                        .color(self.c_text_dim()),
-                ]
+                let mut labels = column![self
+                    .popup_text(item.name)
+                    .wrapping(text::Wrapping::WordOrGlyph)]
                 .spacing(1)
                 .width(Length::Fill);
-                let mut info = row![labels, Space::new().width(Length::Fill)]
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center);
+                if !compact {
+                    labels = labels.push(
+                        self.popup_text(item.description)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .color(self.c_text_dim()),
+                    );
+                }
+                let mut info = row![labels].spacing(10).align_y(iced::Alignment::Center);
                 // Read from the live binding table, not from a baked-in
                 // default: a user who rebound or unbound this command must be
                 // shown what they actually have.
-                if let Some(shortcut) = item.shortcut_label(&self.keybindings) {
-                    let keycap =
-                        container(self.popup_text(shortcut).font(iced::Font::MONOSPACE).color(
-                            if selected {
+                if let Some(shortcut) = (!compact)
+                    .then(|| item.shortcut_label(&self.keybindings))
+                    .flatten()
+                {
+                    let keycap = container(
+                        self.popup_text(shortcut)
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .color(if selected {
                                 Color::from_rgb8(196, 218, 255)
                             } else {
                                 Color::from_rgb8(168, 198, 248)
-                            },
-                        ))
-                        .padding([2, 6])
-                        .style(move |_| container::Style {
-                            background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
-                            border: iced::Border {
-                                color: border_color,
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        });
+                            }),
+                    )
+                    .max_width(panel_width * 0.32)
+                    .padding([2, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    });
                     info = info.push(keycap);
                 }
                 let row_btn = button(info)
@@ -32230,7 +32538,25 @@ impl Frost {
                     .width(Length::Fill)
                     .padding([5, 9])
                     .style(self.overlay_row_button_style(selected));
+                let row_btn: Element<'_, Message> = if compact {
+                    tooltip(
+                        row_btn,
+                        container(self.popup_text(item.description))
+                            .max_width((panel_width - 24.0).max(1.0)),
+                        tooltip::Position::Top,
+                    )
+                    .style(self.popup_style())
+                    .into()
+                } else {
+                    row_btn.into()
+                };
                 if let Some(identity) = self.palette.row_identity(*idx) {
+                    let row_btn = container(row_btn);
+                    let row_btn = if selected {
+                        row_btn.id(PALETTE_SELECTED_ID)
+                    } else {
+                        row_btn
+                    };
                     list = list.push(widget_identity_scope::scope(identity, row_btn));
                 }
             }
@@ -32249,37 +32575,37 @@ impl Frost {
             });
         let hints = self
             .popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
-            .size(self.effective_font_size())
+            .size((font_size - 2.0).max(9.0))
+            .wrapping(text::Wrapping::WordOrGlyph)
             .color(self.c_text_dim());
         let count = self
             .popup_text(count_text)
-            .size(self.effective_font_size())
+            .size((font_size - 2.0).max(9.0))
             .color(self.c_text_dim());
         let footer: Element<'_, Message> = if compact {
-            column![hints.wrapping(text::Wrapping::Word), count]
-                .spacing(3)
+            tooltip(count, hints, tooltip::Position::Top)
+                .style(self.popup_style())
                 .into()
         } else {
-            row![hints, Space::new().width(Length::Fill), count]
+            row![hints.width(Length::Fill), count]
                 .spacing(8)
                 .align_y(iced::Alignment::Center)
                 .into()
         };
-        let panel_width = (self.win_size.width - 32.0).clamp(300.0, 640.0);
-        let panel_height = (self.win_size.height - 48.0).clamp(220.0, 520.0);
         let inner = container(
             column![
                 query_line,
                 scrollable(list)
-                    .id(PALETTE_LIST_ID.clone())
-                    .height(Length::Shrink),
+                    .id(PALETTE_LIST_ID)
+                    .height(Length::Fill),
                 divider,
                 footer
             ]
             .spacing(8),
         )
+        .id(PALETTE_PANEL_ID)
         .width(Length::Fixed(panel_width))
-        .max_height(panel_height)
+        .height(Length::Fixed(panel_height))
         .padding(12)
         .style(self.popup_style());
         let dismiss = mouse_area(
@@ -33450,9 +33776,47 @@ impl Frost {
             .into()
     }
 
+    fn scroll_shortcut_help(&self, key: &keyboard::Key) -> Task<Message> {
+        use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+        use keyboard::key::Named;
+
+        let keyboard::Key::Named(key) = key else {
+            return Task::none();
+        };
+        let line_height = self.effective_font_size() * 1.5;
+        let scroll_line = |direction| {
+            operation::scroll_by(
+                HELP_SCROLL_ID,
+                AbsoluteOffset {
+                    x: 0.0,
+                    y: line_height * direction,
+                },
+            )
+        };
+        let scroll_page = |direction| {
+            iced::advanced::widget::operate(ScrollHelpPage {
+                direction,
+                line_height,
+            })
+        };
+        match key {
+            Named::ArrowUp => scroll_line(-1.0),
+            Named::ArrowDown => scroll_line(1.0),
+            Named::PageUp => scroll_page(-1.0),
+            Named::PageDown => scroll_page(1.0),
+            Named::Home => operation::snap_to(HELP_SCROLL_ID, RelativeOffset::START),
+            Named::End => operation::snap_to_end(HELP_SCROLL_ID),
+            _ => Task::none(),
+        }
+    }
+
     /// Centered keybindings cheat-sheet (Ctrl+Shift+/). Pane direction chords
     /// combine Ctrl with Alt so JWM's bare-Alt shortcuts remain untouched.
     fn help_panel(&self) -> Element<'_, Message> {
+        let panel_width = (self.win_size.width - 16.0).clamp(1.0, 620.0);
+        let panel_height = (self.win_size.height - 16.0).clamp(1.0, 640.0);
+        let compact = panel_width < 440.0 || panel_width < self.effective_font_size() * 26.0;
+        let fixed_footer = panel_height >= self.effective_font_size() * 12.0;
         let accent = self.c_accent();
         let border_color = self.c_border();
         let section = |title: &str| -> Element<'_, Message> {
@@ -33479,6 +33843,7 @@ impl Frost {
                 text(key.to_string())
                     .size((self.effective_font_size() - 0.5).max(9.0))
                     .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(self.c_text_dim())
                     .into()
             } else {
@@ -33486,6 +33851,7 @@ impl Frost {
                     text(key.to_string())
                         .size((self.effective_font_size() - 0.5).max(9.0))
                         .font(iced::Font::MONOSPACE)
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .color(Color::from_rgb8(184, 210, 255)),
                 )
                 .padding([2, 6])
@@ -33500,15 +33866,18 @@ impl Frost {
                 })
                 .into()
             };
-            row![
-                container(key_widget).width(Length::Fixed(204.0)),
-                text(desc.to_string())
-                    .size(self.effective_font_size())
-                    .style(text::secondary),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center)
-            .into()
+            let description = text(desc.to_string())
+                .size(self.effective_font_size())
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .style(text::secondary);
+            if compact {
+                column![key_widget, description].spacing(3).into()
+            } else {
+                row![container(key_widget).width(Length::Fixed(204.0)), description]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center)
+                    .into()
+            }
         };
         // Every row whose chord is configurable reads the live binding table.
         // These were literals, so the one panel whose whole job is to teach
@@ -33705,9 +34074,13 @@ impl Frost {
             ),
         ]
         .spacing(6);
+        let controls = || {
+            self.popup_text("↑↓ Scroll · Page Up/Page Down · Home/End · Esc close")
+                .color(self.c_text_dim())
+        };
+        let body = if fixed_footer { body } else { body.push(controls()) };
 
         let header = row![
-            text("⌨").size(self.effective_font_size()).color(accent),
             text("Keyboard Shortcuts").size(self.effective_font_size()),
             Space::new().width(Length::Fill),
             button(text("✕").size(self.effective_font_size()))
@@ -33730,26 +34103,22 @@ impl Frost {
                     background: Some(border_color.into()),
                     ..Default::default()
                 });
-        let footer = self
-            .popup_text("Ctrl+Shift+P Command palette · Esc / Ctrl+Shift+/ close")
-            .color(self.c_text_dim());
-
-        let panel_width = (self.win_size.width - 32.0).clamp(320.0, 620.0);
-        let panel_height = (self.win_size.height - 32.0).clamp(200.0, 640.0);
-        let inner = container(
-            column![
-                header,
-                divider_top,
-                scrollable(body).height(Length::Shrink),
-                divider_bottom,
-                footer,
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fixed(panel_width))
-        .max_height(panel_height)
-        .padding(14)
-        .style(self.popup_style());
+        let panel = column![
+            header,
+            divider_top,
+            scrollable(body).id(HELP_SCROLL_ID).height(Length::Fill),
+        ]
+        .spacing(8);
+        let panel = if fixed_footer {
+            panel.push(divider_bottom).push(controls())
+        } else {
+            panel
+        };
+        let inner = container(panel)
+            .width(Length::Fixed(panel_width))
+            .height(Length::Fixed(panel_height))
+            .padding(14)
+            .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
@@ -35492,12 +35861,13 @@ impl Frost {
             return;
         };
         self.native_enter_ownership.lock().claim_pressed();
-        if self.active != index {
-            self.pane_zoomed = false;
-        }
+        let changing_pane = self.active != index;
         if !self.focus_session(index) {
             self.push_toast("Task terminal is no longer available", ToastKind::Info);
             return;
+        }
+        if changing_pane {
+            self.tabs[self.active_tab].zoomed = false;
         }
         self.sidebar_files_focused = false;
         self.relayout();
@@ -38608,7 +38978,7 @@ impl Frost {
         // in Widget::update. Invisible or settled panes own no frame stream.
         for (index, session) in self.sessions.iter().enumerate() {
             if self.layout().contains_session(index)
-                && (!self.pane_zoomed || index == self.active)
+                && (!self.pane_zoomed() || index == self.active)
                 && session.transcript_canvas.animating()
             {
                 subs.push(
@@ -38728,25 +39098,8 @@ impl Frost {
         for wake in organism_wake_plan::deadlines(now, deadlines) {
             subs.push(organism_deadline_subscription(wake));
         }
-        // A right-press on a tab carries no coordinates, so the context menu
-        // needs the pointer tracked separately. Track it only while a tab is
-        // hovered: a motion message per event over the whole window would
-        // rebuild the view (grid included) on every mouse move, which is why
-        // the terminal itself only reports motion while dragging.
-        if self.hovered_tab.is_some() {
-            subs.push(iced::event::listen_with(|event, _status, id| {
-                (match event {
-                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                        Some(Message::TabPointerMoved(position))
-                    }
-                    _ => None,
-                })
-                .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
-            }));
-        }
-        // Same trick for the file-ops menu anchor: track the window-space
-        // pointer only while it is over the dock with the file tree showing,
-        // so motion elsewhere never rebuilds the view.
+        // Track the file-menu anchor only over the dock with the file tree
+        // showing so motion elsewhere never rebuilds the view.
         if self.sidebar_hovered && self.files_surface_visible() {
             subs.push(iced::event::listen_with(|event, _status, id| {
                 (match event {
@@ -38846,7 +39199,7 @@ impl Frost {
         // to animate blinking cells. Run it only while focused AND when a visible
         // pane actually has blinking text — the common case (no blink, or
         // unfocused) then stays fully idle.
-        let has_blink = self.layout().leaves().iter().any(|&idx| {
+        let pane_has_blink = |idx: usize| {
             self.sessions.get(idx).is_some_and(|s| {
                 s.projection
                     .row_view()
@@ -38854,8 +39207,14 @@ impl Frost {
                     .flatten()
                     .any(|cell| cell.flags.blink())
             })
-        });
-        if self.focused && has_blink {
+        };
+        let has_visible_blink = self.focused
+            && if self.is_split() && !self.pane_zoomed() {
+                self.layout().leaves().into_iter().any(pane_has_blink)
+            } else {
+                pane_has_blink(self.active)
+            };
+        if has_visible_blink {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(530))
                     .map(|_| Message::BlinkTick),
@@ -38887,7 +39246,7 @@ impl Frost {
             }))
         } else if !self.config.is_block_mode() {
             None
-        } else if self.is_split() && self.pane_zoomed {
+        } else if self.is_split() && self.pane_zoomed() {
             pane_running_badge_interval(self.active)
         } else {
             self.layout()
@@ -39992,6 +40351,46 @@ fn resolve_keybinding_command(
         Some(keybindings::Command::EditCopy)
     )
     .then_some(keybindings::Command::EditCopyBlockOutput)
+}
+
+fn search_workspace_navigation_command(
+    bindings: &keybindings::KeyBindings,
+    event: &keyboard::Event,
+) -> Option<keybindings::Command> {
+    use keyboard::key::Named;
+    use keybindings::Command as C;
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event
+    else {
+        return None;
+    };
+    // Find and the native keyboard layer already own these physical keys.
+    if matches!(key, keyboard::Key::Named(Named::Enter | Named::Escape))
+        || !(modifiers.control() || modifiers.alt() || modifiers.logo())
+    {
+        return None;
+    }
+    if modifiers.control()
+        && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("r")
+            || value.eq_ignore_ascii_case("i")
+            || (modifiers.shift() && value.eq_ignore_ascii_case("f")))
+    {
+        return None;
+    }
+    resolve_keybinding_command(bindings, key, *modifiers).filter(|command| {
+        matches!(
+            command,
+            C::PaneFocusLeft
+                | C::PaneFocusRight
+                | C::PaneFocusUp
+                | C::PaneFocusDown
+                | C::PaneFocusNext
+                | C::PaneFocusPrev
+                | C::SessionNext
+                | C::SessionPrev
+                | C::SessionJump(_)
+                | C::SessionLast
+        )
+    })
 }
 
 /// Flags describing which enhanced-keyboard protocols an application has
@@ -42593,6 +42992,13 @@ expect(b'.')
         assert!(view.contains("Message::WorkflowArgSubmit(form.identity())"));
         assert!(view.contains("Message::WorkflowArgReset(form.identity(), index)"));
         assert!(view.contains("workflow_argument_input(form.identity(), index"));
+        // Keep the optional summary inside the preview to retain each
+        // argument field's widget state when that summary disappears.
+        let review = view.split_once("let mut review = column![preview]").unwrap().1;
+        let (summary, fields) = review.split_once("card = card.push(review);").unwrap();
+        assert!(summary.contains("review = review.push("));
+        assert!(!summary.contains("card = card.push("));
+        assert!(fields.contains("workflow_argument_input("));
         assert!(view.contains(
             "widget_identity_scope::scope(\n            form.identity().widget_identity(),"
         ));
@@ -43314,7 +43720,7 @@ expect(b'.')
             };
             for expanded in [false, true] {
                 for zoomed in [false, true, false] {
-                    let width = organism_card_width(&panes, 1, zoomed, area.width, 8.0);
+                    let width = organism_card_width(&tree, 1, zoomed, area, 8.0);
                     let layout =
                         organism_host_layout(width, true, expanded, false, config.is_card_mode());
                     assert_eq!(layout.presentable(), zoomed, "{mode:?}, zoomed={zoomed}");
@@ -43334,11 +43740,22 @@ expect(b'.')
             }
         }
         for zoomed in [false, true] {
-            assert_eq!(organism_card_width(&panes, 99, zoomed, 800.0, 8.0), 0.0);
-            assert_eq!(organism_card_width(&[], 0, zoomed, 800.0, 8.0), 0.0);
+            assert_eq!(organism_card_width(&tree, 99, zoomed, area, 8.0), 0.0);
+            assert_eq!(
+                organism_card_width(&PaneTree::Leaf(1), 0, zoomed, area, 8.0),
+                0.0,
+            );
+            assert_eq!(
+                organism_card_width(&PaneTree::Leaf(1), 1, zoomed, area, 8.0),
+                800.0 - 8.0 - terminal_view::SCROLLBAR_WIDTH - 16.0,
+            );
         }
         // A zoomed terminal can itself be too narrow after sidebar allocation.
-        let width = organism_card_width(&panes, 1, true, 150.0, 8.0);
+        let narrow = pane_layout::Rect {
+            width: 150.0,
+            ..area
+        };
+        let width = organism_card_width(&tree, 1, true, narrow, 8.0);
         assert!(!organism_host_layout(width, true, true, false, true).presentable());
         // Normal mode still uses the window-level bottom-bar contract.
         assert!(!organism_host_layout(800.0, true, true, false, false).presentable());
@@ -43356,12 +43773,13 @@ expect(b'.')
             .unwrap()
             .0;
         assert!(layout.contains("organism_card_width("));
-        assert!(layout.contains("self.is_split() && self.pane_zoomed"));
-        assert!(layout.contains("self.term_width()"));
+        assert!(layout.contains("card_mode && enabled"));
+        assert!(layout.contains("self.pane_zoomed()"));
+        assert!(layout.contains("self.layout_area()"));
         assert!(layout.contains("self.config.is_card_mode()"));
         let view = source
             .split_once(
-                "let panes_body: Element<'_, Message> = if self.is_split() && self.pane_zoomed",
+                "let panes_body: Element<'_, Message> = if self.is_split() && self.pane_zoomed()",
             )
             .unwrap()
             .1;
@@ -45747,6 +46165,57 @@ expect(b'.')
     }
 
     #[test]
+    fn visible_find_matches_agree_with_full_projection_after_reflow_and_collapse() {
+        let all_visible = |terminal: &terminal::TerminalState,
+                           projection: &ProjectedViewport,
+                           matches: &[search::SearchMatch]| {
+            matches
+                .iter()
+                .filter_map(|matched| project_search_match(terminal, projection, matched))
+                .collect::<Vec<_>>()
+        };
+        let mut terminal = terminal::TerminalState::new(8, 6);
+        terminal.process_input("needle12needle34\r\n".repeat(384).as_bytes());
+        terminal.on_resize(16, 6);
+        let mut search = search::SearchState::new();
+        search.set_query("needle");
+        search.refresh_matches(&terminal, 1, false);
+        assert!(search.matches.len() > 600);
+
+        for offset in [0, 100, terminal.scrollback.len()] {
+            terminal.set_scroll_offset(offset);
+            let projection = terminal.get_projected_viewport(true);
+            let expected = all_visible(&terminal, &projection, &search.matches);
+            assert!(!expected.is_empty());
+            assert_eq!(
+                project_visible_search_matches(&terminal, &projection, &search.matches),
+                expected,
+            );
+        }
+
+        let mut fixture = search_reveal_fixture();
+        let mut dense = Vec::new();
+        for matched in &fixture.search.matches {
+            dense.extend(std::iter::repeat_n(*matched, 16));
+        }
+        assert!(dense.len() > fixture.projection.row_view().len());
+        assert!(project_visible_search_matches(&fixture.terminal, &fixture.projection, &dense)
+            .is_empty());
+        fixture.policy.expand(fixture.target.zone_id);
+        fixture.projection = fixture.terminal.get_projected_viewport_with_state(
+            true,
+            &fixture.policy,
+            &mut fixture.view_state,
+        );
+        let expected = all_visible(&fixture.terminal, &fixture.projection, &dense);
+        assert_eq!(expected.len(), 16);
+        assert_eq!(
+            project_visible_search_matches(&fixture.terminal, &fixture.projection, &dense),
+            expected,
+        );
+    }
+
+    #[test]
     fn moving_from_hidden_search_match_clears_only_location_diagnostic() {
         let mut hidden =
             Some("Match is hidden in collapsed block #7; expand its output to reveal".to_string());
@@ -47708,6 +48177,41 @@ expect(b'.')
     /// tab's tree goes even, including nested ones, and a second pass is a
     /// no-op.
     #[test]
+    fn divider_pointer_tracks_its_gap_in_an_uneven_split() {
+        let original = [0.30, 0.18, 0.17, 0.13, 0.12, 0.10];
+        let area = pane_layout::Rect {
+            width: 856.0,
+            height: 720.0,
+            ..Default::default()
+        };
+        for (axis, extent, target) in [
+            (Axis::Vertical, area.width, [275.0, 564.0]),
+            (Axis::Horizontal, area.height, [230.0, 469.0]),
+        ] {
+            for (gap, pointer) in [0, 2].into_iter().zip(target) {
+                let mut ratios = original;
+                let share = divider_pointer_share(pointer, extent, &ratios, gap).unwrap();
+                assert!(set_divider_share(&mut ratios, gap, share, false));
+                let tree = PaneTree::Split {
+                    axis,
+                    children: (0..ratios.len()).map(PaneTree::Leaf).collect(),
+                    ratios: ratios.to_vec(),
+                };
+                let mut panes = Vec::new();
+                collect_pane_rects(&tree, area, DIVIDER, &mut panes);
+                let rect = panes[gap].rect;
+                let edge = match axis {
+                    Axis::Vertical => rect.x + rect.width,
+                    Axis::Horizontal => rect.y + rect.height,
+                };
+                assert!((edge + DIVIDER * 0.5 - pointer).abs() < 0.001);
+            }
+        }
+        assert_eq!(divider_pointer_share(30.0, 24.0, &original, 0), None);
+        assert_eq!(divider_pointer_share(30.0, 100.0, &original, 5), None);
+    }
+
+    #[test]
     fn equalize_pane_tree_resets_every_nested_divider() {
         let mut tree = PaneTree::Split {
             axis: Axis::Vertical,
@@ -47763,6 +48267,7 @@ expect(b'.')
             pinned: false,
             marked: false,
             private_title: false,
+            zoomed: false,
             tree: PaneTree::Split {
                 axis: Axis::Vertical,
                 children: sessions.iter().map(|&s| PaneTree::Leaf(s)).collect(),
@@ -48026,6 +48531,7 @@ expect(b'.')
                     ratios: vec![0.4, 0.6],
                 },
                 focus: 1,
+                zoomed: false,
                 title: None,
                 pinned: false,
                 marked: false,
@@ -48090,18 +48596,14 @@ expect(b'.')
             };
             let active_tab = usize::from(background_first);
             tabs[active_tab].focus = if background_first { 2 } else { 1 };
+            tabs[active_tab].zoomed = true;
             let before_owner = ids[tabs[active_tab].focus];
             let background_tab = 1 - active_tab;
             let removed = tabs[background_tab].focus;
-            let zoomed = pane_zoom_after_tab_close(
-                true,
-                Some(tabs[active_tab].id),
-                Some(tabs[background_tab].id),
-            );
             tabs.remove(background_tab);
             ids.remove(removed);
             reindex_tabs_for_removal(&mut tabs, removed);
-            assert!(zoomed);
+            assert!(tabs[0].zoomed);
             assert_eq!(tabs[0].id, 42);
             assert_eq!(tabs[0].tree.leaf_count(), 2);
             assert_eq!(ids[tabs[0].focus], before_owner);
@@ -48109,41 +48611,35 @@ expect(b'.')
     }
 
     #[test]
-    fn zoom_close_policy_preserves_existing_active_pane_and_final_tab_semantics() {
-        // Closing the active tab clears zoom, including the last-tab model state.
-        assert!(!pane_zoom_after_tab_close(true, Some(42), Some(42)));
-        assert!(!pane_zoom_after_tab_close(false, Some(42), Some(7)));
-        // An active or background pane close that leaves its tab nonempty
-        // retains the existing zoom preference, even if only one pane remains.
-        assert!(pane_zoom_after_tab_close(true, Some(42), None));
-        let mut tabs = vec![split_tab(42, &[0, 1]), split_tab(7, &[2, 3])];
-        tabs[0].focus = 1;
-        reindex_tabs_for_removal(&mut tabs, 2);
-        assert_eq!(tabs[0].focus, 1);
-        assert_eq!(tabs[0].tree.leaf_count(), 2);
-        assert_eq!(tabs[1].tree.leaf_count(), 1);
+    fn pane_zoom_follows_its_tab_until_that_split_collapses() {
+        let mut tabs = vec![split_tab(42, &[0, 1, 2]), split_tab(7, &[3, 4])];
+        tabs[0].zoomed = true;
+        tabs[1].pinned = true;
+        assert_eq!(sort_pinned_first(&mut tabs, 0), 1);
+        assert_eq!(tabs[1].id, 42);
+        assert!(tabs[1].zoomed);
+        assert!(!tabs[0].zoomed);
+
         reindex_tabs_for_removal(&mut tabs, 1);
-        assert_eq!(tabs[0].tree.leaf_count(), 1);
-        assert!(pane_zoom_after_tab_close(true, Some(42), None));
+        assert_eq!(tabs[1].sessions(), vec![0, 1]);
+        assert!(tabs[1].zoomed);
+        reindex_tabs_for_removal(&mut tabs, 1);
+        assert_eq!(tabs[1].sessions(), vec![0]);
+        assert!(!tabs[1].zoomed);
+        assert_eq!(tabs[0].tree.leaf_count(), 2);
     }
 
     #[test]
-    fn close_zoom_policy_uses_pre_removal_tab_ids_and_retains_divider_cleanup() {
+    fn close_reconciles_tabs_before_relayout_and_retains_divider_cleanup() {
         let source = include_str!("main.rs");
         let prune = source.split_once("    fn prune_closed_pane(").unwrap().1;
         let prune = prune.split_once("    fn busy_session_name(").unwrap().0;
-        assert!(
-            prune
-                .find("self.pane_zoomed = pane_zoom_after_tab_close(")
-                .unwrap()
-                < prune.find("self.tabs.remove(tab);").unwrap()
-        );
-        assert!(prune.contains("self.tabs.get(self.active_tab).map(|tab| tab.id)"));
-        assert!(prune.contains("emptied.and_then(|tab| self.tabs.get(tab).map(|tab| tab.id))"));
-        assert!(!prune.contains("self.pane_zoomed = false;"));
+        let remove = prune.find("self.tabs.remove(tab);").unwrap();
+        let reindex = prune.find("self.reindex_tabs_after_removal(index);").unwrap();
+        let relayout = prune.find("self.relayout();").unwrap();
+        assert!(remove < reindex && reindex < relayout);
         assert!(prune.contains("self.hovered_divider = None;"));
         assert!(prune.contains("self.dragging_divider = None;"));
-        assert!(prune.contains("self.relayout();"));
         let close = source.split_once("    fn close_session(").unwrap().1;
         let close = close.split_once("    /// Reconcile every tab").unwrap().0;
         assert!(
@@ -52105,12 +52601,11 @@ expect(b'.')
             .rfind("let body: Element<'_, Message> = if self.config_panel_open")
             .unwrap();
         let help = view
-            .find("let body: Element<'_, Message> = if self.help_open")
+            .find("self.help_open.then(|| self.help_panel())")
             .unwrap();
         assert!(selected_canvas < settings && settings < help);
-        assert!(view[..selected_canvas].contains(
-            "if self.config_panel_open {\n            body\n        } else if self.palette.is_open"
-        ));
+        assert!(view[..selected_canvas].contains("if self.config_panel_open || palette_open"));
+        assert!(view[help..].contains("palette_open.then(|| self.command_palette())"));
     }
 
     #[test]
@@ -52338,7 +52833,7 @@ expect(b'.')
             ),
             ("    fn equalize_panes(", "    /// Close the focused pane"),
             (
-                "            Message::DividerDragStart(",
+                "            Message::DividerEqualize(",
                 "            Message::DividerDragEnd",
             ),
             (

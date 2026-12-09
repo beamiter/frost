@@ -134,6 +134,8 @@ while True:
         'shell = ' + json.dumps(str(launcher)) + '\nrestore_session = false\n'
         'jsh_update_check = "never"\nterminal_mode = "block"\n'
         'initial_width = 1356\ninitial_height = 704\nfont_size = 14\nchrome_font_size = 14\n')
+    # Openbox reserves the default Ctrl+Alt+Left for workspace navigation.
+    (root / 'config/frost/keybindings.toml').write_text('"F9" = "pane:focus_left"\n')
     env = os.environ.copy()
     for name in ['DISPLAY', 'WAYLAND_DISPLAY', 'SWAYSOCK', 'DBUS_SESSION_BUS_ADDRESS']:
         env.pop(name, None)
@@ -308,6 +310,26 @@ while True:
         key('ctrl+shift+z', 'SHELL_RESIZE_FIXTURE')
         assert records() == split, 'Unzooming needlessly resized the CLI'
         result['split_switch_sigwinches'] = 0
+
+        # Reselecting the current tab must leave its zoomed CLI at the
+        # same size. Only the explicit unzoom shortcut restores the split.
+        key('F9', 'CLI_RESIZE_FIXTURE')
+        key('ctrl+shift+z', 'CLI_RESIZE_FIXTURE')
+        wait(lambda: len(records()) > len(split), 'zoomed CLI resize')
+        zoomed = records()
+        assert zoomed[-1]['cols'] > split[-1]['cols'], 'CLI did not grow when zoomed'
+        key('ctrl+1', 'CLI_RESIZE_FIXTURE')
+        time.sleep(.4)
+        assert records() == zoomed, 'Reselecting the active tab resized the zoomed CLI'
+        result['active_tab_reselect_sigwinches'] = 0
+        key('ctrl+Next', 'SHELL_RESIZE_FIXTURE')
+        key('ctrl+Prior', 'CLI_RESIZE_FIXTURE')
+        time.sleep(.4)
+        assert records() == zoomed, 'Returning to the zoomed tab resized the CLI'
+        result['zoomed_tab_return_sigwinches'] = 0
+        key('ctrl+shift+z', 'CLI_RESIZE_FIXTURE')
+        wait(lambda: len(records()) > len(zoomed)
+             and records()[-1]['cols'] == split[-1]['cols'], 'explicit unzoom restored the split')
         result['status'] = 'pass'
     except Exception as error:
         result.update(status='fail', error=str(error))

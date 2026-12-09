@@ -1833,6 +1833,15 @@ impl ProjectedViewport {
             .map(|source| source.raw_absolute_row)
     }
 
+    /// Absolute source rows with visible cells, including secondary origins
+    /// on a reflowed display row. A source row may appear more than once.
+    pub(crate) fn visible_origin_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.provenance
+            .origin_spans
+            .iter()
+            .map(|span| span.raw_absolute_row)
+    }
+
     pub fn key(&self) -> ProjectionKey {
         ProjectionKey {
             source: self.source_revision,
@@ -7789,7 +7798,7 @@ impl TerminalState {
     pub(crate) fn retained_find_lines(
         &self,
         window: &RetainedFindWindow,
-    ) -> impl Iterator<Item = SearchLine<'_>> + '_ {
+    ) -> impl DoubleEndedIterator<Item = SearchLine<'_>> + '_ {
         let range = window.start..window.end;
         range.map(|absolute| {
             if absolute < self.scrollback.len() {

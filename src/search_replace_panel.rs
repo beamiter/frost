@@ -43,6 +43,21 @@ fn replacement_output_is_unsafe(text: &str) -> bool {
     })
 }
 
+pub(crate) fn terminal_insert_text(text: &str, bracketed: bool) -> Result<String, String> {
+    let text = crate::review_text::sanitize_prompt_payload(
+        text,
+        crate::review_text::MAX_PROMPT_INSERT_BYTES,
+    )
+    .map_err(|error| error.to_string())?;
+    if text.is_empty() {
+        return Err("The replacement is empty".into());
+    }
+    if !bracketed && text.contains('\n') {
+        return Err("Multiline input requires bracketed paste. Copy the result instead.".into());
+    }
+    Ok(text)
+}
+
 /// 调用方需要执行的动作（面板本身不持有终端/剪贴板）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchReplaceAction {
@@ -145,6 +160,17 @@ impl SearchReplacePanelState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_insert_preserves_multiline_text_only_with_bracketed_paste() {
+        for separator in ["\n", "\r", "\r\n"] {
+            let text = format!("café{separator}中文");
+            assert!(terminal_insert_text(&text, false).is_err());
+            assert_eq!(terminal_insert_text(&text, true).unwrap(), "café\n中文");
+        }
+        assert_eq!(terminal_insert_text("café", false).unwrap(), "café");
+        assert!(terminal_insert_text("", true).is_err());
+    }
 
     #[test]
     fn apply_replaces_first_match_by_default_and_reports_count() {

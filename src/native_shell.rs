@@ -514,6 +514,18 @@ impl Frost {
             .is_some_and(|tab| tab.private_title)
     }
 
+    fn reference_session_location(&self) -> Option<&'static str> {
+        self.sessions.get(self.active).map(|session| {
+            if self.reference_private_title() {
+                "Private"
+            } else if session.managed_remote {
+                "Remote"
+            } else {
+                "Local"
+            }
+        })
+    }
+
     fn reference_cwd(&self) -> String {
         if self.reference_private_title() {
             return "Private workspace".into();
@@ -1243,7 +1255,7 @@ impl Frost {
                     mouse_area(item)
                         .on_press(Message::TabDragStart(tab.id))
                         .on_release(Message::TabDragEnd(tab.id))
-                        .on_right_press(Message::TabMenuOpen(tab.id)),
+                        .on_right_press(Message::TabMenuOpen(tab.id, iced::Point::ORIGIN)),
                     self.chrome_label(self.tab_label(index), 11.0, false, false),
                     tooltip::Position::Right,
                 ));
@@ -1500,20 +1512,20 @@ impl Frost {
                 weight: iced::font::Weight::Semibold,
                 ..iced::Font::with_name(shell::FONT_SANS)
             });
+        let presentation = if self.config.is_chat_mode() {
+            "Chat"
+        } else {
+            "Block"
+        };
+        let subtitle = self.reference_session_location().map_or_else(
+            || format!("{presentation} terminal"),
+            |location| format!("{presentation} session • {location}"),
+        );
         let heading = tooltip(
             container(
                 column![
                     heading,
-                    self.chrome_label(
-                        if self.config.is_chat_mode() {
-                            "Chat session • Local"
-                        } else {
-                            "Block session • Local"
-                        },
-                        10.0,
-                        true,
-                        false,
-                    )
+                    self.chrome_label(subtitle, 10.0, true, false)
                 ]
                 .spacing(2),
             )
@@ -3095,6 +3107,8 @@ impl Frost {
                 visible: eva_full,
                 drawer: eva_full,
             },
+            None,
+            false,
         );
         let drawer = self.reference_navigation_drawer_visible();
         let navigation_width = self.reference_navigation_width();
@@ -3157,6 +3171,11 @@ impl Frost {
                 visible: layout.navigation.is_some() || drawer,
                 drawer,
             },
+            Some(|message, point| match message {
+                Message::TabMenuOpen(tab, _) => Message::TabMenuOpen(tab, point),
+                message => message,
+            }),
+            self.pane_drag.is_some() || self.dragging_tab.is_some(),
         );
         let (dismiss, menu): (Element<'_, Message>, Element<'_, Message>) =
             if self.reference_tools_selection.is_some() {

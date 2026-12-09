@@ -16,12 +16,16 @@ pub(crate) fn surface<'a, Message: 'a>(
     backdrop: Element<'a, Message>,
     navigation: Element<'a, Message>,
     placement: Placement,
+    map_navigation_context: Option<fn(Message, iced::Point) -> Message>,
+    layout_drag_active: bool,
 ) -> Element<'a, Message> {
     Element::new(Surface {
         native,
         backdrop,
         navigation,
         placement,
+        map_navigation_context,
+        layout_drag_active,
     })
 }
 
@@ -43,6 +47,8 @@ struct Surface<'a, Message> {
     backdrop: Element<'a, Message>,
     navigation: Element<'a, Message>,
     placement: Placement,
+    map_navigation_context: Option<fn(Message, iced::Point) -> Message>,
+    layout_drag_active: bool,
 }
 
 // The default stateless tag is shared by Stack and other unrelated widgets.
@@ -53,6 +59,10 @@ struct SurfaceTag;
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<SurfaceTag>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(None::<mouse::Cursor>)
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -172,21 +182,72 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Messa
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let last_cursor = tree.state.downcast_mut::<Option<mouse::Cursor>>();
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                *last_cursor = Some(mouse::Cursor::Available(*position));
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                *last_cursor = Some(mouse::Cursor::Unavailable);
+            }
+            Event::Window(iced::window::Event::Unfocused) => *last_cursor = None,
+            _ => {}
+        }
+        // Iced can supply the cursor after a later event in the same batch.
+        // Route the drop using the last position before its release.
+        let cursor = match event {
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+                if self.layout_drag_active =>
+            {
+                last_cursor.unwrap_or(cursor)
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.layout_drag_active =>
+            {
+                last_cursor.unwrap_or(cursor)
+            }
+            Event::Touch(
+                iced::touch::Event::FingerLifted { position, .. }
+                | iced::touch::Event::FingerMoved { position, .. },
+            ) if self.layout_drag_active => mouse::Cursor::Available(*position),
+            _ => cursor,
+        };
         let mut children = layout.children();
         let native = children.next().unwrap();
         let backdrop = children.next().unwrap();
         let navigation = children.next().unwrap();
         if self.placement.visible {
-            self.navigation.as_widget_mut().update(
-                &mut tree.children[2],
-                event,
-                navigation,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
+            // The scrolled rows see translated cursor coordinates. Attach the
+            // window position only to a context-menu press from navigation.
+            let context = self
+                .map_navigation_context
+                .zip(cursor.position_over(navigation.bounds()))
+                .filter(|_| {
+                    matches!(
+                        event,
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                    )
+                });
+            let mut update_navigation = |shell: &mut Shell<'_, Message>| {
+                self.navigation.as_widget_mut().update(
+                    &mut tree.children[2],
+                    event,
+                    navigation,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            };
+            if let Some((map, point)) = context {
+                let mut messages = Vec::new();
+                let mut navigation_shell = Shell::new(&mut messages);
+                update_navigation(&mut navigation_shell);
+                shell.merge(navigation_shell, |message| map(message, point));
+            } else {
+                update_navigation(shell);
+            }
             if shell.is_event_captured() {
                 return;
             }
@@ -379,6 +440,8 @@ mod tests {
                 visible,
                 drawer,
             },
+            None,
+            false,
         )
     }
     #[test]

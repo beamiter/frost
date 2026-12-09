@@ -7,11 +7,13 @@ use iced::widget::text_input::{self, Value};
 use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 use std::any::Any;
 
+type Shortcut<'a, Message> = Box<dyn Fn(&keyboard::Event) -> Option<Message> + 'a>;
+
 struct Input<'a, Message, Theme, Renderer> {
     id: Id,
     value: Value,
     content: Element<'a, Message, Theme, Renderer>,
-    on_reveal: Option<Box<dyn Fn(keyboard::Event) -> Message + 'a>>,
+    shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
 }
 
@@ -29,6 +31,25 @@ impl Composition {
             *self = Self::Empty;
         }
     }
+
+    fn owns_key(&mut self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Active => true,
+            // Empty preedit may precede Commit or an unreported cancellation.
+            // Own one fresh press, then let keyboard commands resume.
+            Self::Empty => {
+                *self = Self::Idle;
+                true
+            }
+        }
+    }
+}
+
+pub(crate) fn composition_owns_focus_traversal(state: &mut dyn Any) -> bool {
+    state
+        .downcast_mut::<Composition>()
+        .is_some_and(Composition::owns_key)
 }
 
 struct InputState {
@@ -36,26 +57,29 @@ struct InputState {
     window_focused: bool,
 }
 
-fn sync_input_ownership<P: text::Paragraph + 'static>(tree: &mut Tree, interaction_enabled: bool) {
-    if !interaction_enabled
-        || !tree.children[0]
+fn sync_input_ownership<P: text::Paragraph + 'static>(
+    tree: &mut Tree,
+    interaction_enabled: bool,
+) -> bool {
+    let owns_input = interaction_enabled
+        && tree.children[0]
             .state
             .downcast_ref::<text_input::State<P>>()
-            .is_focused()
-    {
+            .is_focused();
+    if !owns_input {
         tree.state.downcast_mut::<InputState>().composition.cancel();
     }
+    owns_input
 }
 
-fn reveal_chord(event: &keyboard::Event) -> bool {
+pub(crate) fn reveal_chord(event: &keyboard::Event) -> bool {
     matches!(event, keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(keyboard::key::Named::Enter),
         modifiers, ..
     } if modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo())
 }
 
-/// Only the Find input opts in. A focused exact Ctrl+Enter can activate its
-/// rendered hidden-match target; other editing events stay with the Iced input.
+/// Route app shortcuts from the focused Find input before ordinary editing.
 pub(crate) fn input<
     'a,
     Message: Clone + 'a,
@@ -65,14 +89,14 @@ pub(crate) fn input<
     id: Id,
     value: &str,
     content: text_input::TextInput<'a, Message, Theme, Renderer>,
-    on_reveal: Option<Box<dyn Fn(keyboard::Event) -> Message + 'a>>,
+    shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Input {
         id: id.clone(),
         value: Value::new(value),
         content: content.id(id).into(),
-        on_reveal,
+        shortcut,
         interaction_enabled,
     })
 }
@@ -149,7 +173,12 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
-        sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
+        if sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled) {
+            let state = tree.state.downcast_mut::<InputState>();
+            if state.window_focused {
+                operation.custom(Some(&self.id), layout.bounds(), &mut state.composition);
+            }
+        }
         let mut request = RestoreFocus(false);
         operation.custom(Some(&self.id), layout.bounds(), &mut request);
         if request.0 {
@@ -171,15 +200,12 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
-        let focused = tree.children[0]
-            .state
-            .downcast_ref::<text_input::State<Renderer::Paragraph>>()
-            .is_focused();
+        let owns_input =
+            sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
         let state = tree.state.downcast_mut::<InputState>();
         match event {
             Event::InputMethod(iced::advanced::input_method::Event::Preedit(text, _))
-                if focused && self.interaction_enabled && state.window_focused =>
+                if owns_input && state.window_focused =>
             {
                 // X11 can start composition with empty preedit as well.
                 state.composition = if text.is_empty() {
@@ -198,25 +224,15 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 state.composition.cancel();
             }
             Event::Window(iced::window::Event::Focused) => state.window_focused = true,
-            Event::Keyboard(event)
-                if focused
-                    && self.interaction_enabled
-                    && state.window_focused
-                    && reveal_chord(event) =>
-            {
-                if let Some(on_reveal) = &self.on_reveal {
-                    if matches!(event, keyboard::Event::KeyPressed { repeat: false, .. }) {
-                        match state.composition {
-                            Composition::Idle => shell.publish(on_reveal(event.clone())),
-                            Composition::Active => {}
-                            // Preserve one candidate-confirmation press, but
-                            // recover if cancellation sends no Commit/Closed.
-                            // Native ownership still holds its physical repeats.
-                            Composition::Empty => state.composition = Composition::Idle,
-                        }
+            Event::Keyboard(event) if owns_input && state.window_focused => {
+                if let Some(message) = self.shortcut.as_ref().and_then(|shortcut| shortcut(event)) {
+                    if matches!(event, keyboard::Event::KeyPressed { repeat: false, .. })
+                        && !state.composition.owns_key()
+                    {
+                        shell.publish(message);
                     }
-                    // The existing captured/native Enter path owns the hold;
-                    // never also navigate the search or forward it to the PTY.
+                    // A captured shortcut must never also edit the query or
+                    // reach the terminal input route.
                     shell.capture_event();
                     return;
                 }
@@ -557,7 +573,7 @@ mod keyboard_cursor_tests {
                 iced::widget::text_input("", query)
                     .width(200)
                     .on_input(|_| false),
-                Some(Box::new(|_| true)),
+                Some(Box::new(|event| reveal_chord(event).then_some(true))),
                 true,
             );
             let mut tree = Tree::new(element.as_widget());

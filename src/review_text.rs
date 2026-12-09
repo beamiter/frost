@@ -185,10 +185,26 @@ pub(crate) fn sanitize_untrusted_single_line(
 pub(crate) const MAX_REGEX_ERROR_BYTES: usize = 160;
 
 pub(crate) fn safe_regex_error(error: impl fmt::Display) -> String {
+    let detail = error.to_string().replace('\n', " ");
     jterm_core::review_input::safe_inline_display(
-        &format!("Invalid regex: {error}"),
+        &format!("Invalid regex: {detail}"),
         MAX_REGEX_ERROR_BYTES,
     )
+}
+
+pub(crate) fn find_error_summary(error: &str) -> &str {
+    if !error.starts_with("Invalid regex: ") {
+        return error;
+    }
+    // The regex parser's final line contains the reason. A truncated
+    // diagnostic may stop in the echoed pattern, so use the generic label.
+    error
+        .strip_prefix("Invalid regex: regex parse error:")
+        .filter(|detail| !detail.ends_with('…'))
+        .and_then(|detail| detail.rsplit_once(" error: "))
+        .map(|(_, reason)| reason)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Invalid regex")
 }
 
 /// Block-search and other picker compile failures quote the draft. Bound the

@@ -2515,10 +2515,12 @@ impl Frost {
         let focused = destination
             .filter(|index| self.tab_of_session(*index).is_some())
             .is_some_and(|index| {
-                if self.active != index {
-                    self.pane_zoomed = false;
+                let changing_pane = self.active != index;
+                let focused = self.focus_session(index);
+                if focused && changing_pane {
+                    self.tabs[self.active_tab].zoomed = false;
                 }
-                self.focus_session(index)
+                focused
             });
         if focused {
             self.native_enter_ownership.lock().claim_held();

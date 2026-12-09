@@ -43,8 +43,10 @@ impl FindWidget {
         enabled: bool,
     ) -> Element<'static, Message, iced::Theme, HeadlessRenderer> {
         let callback = target.map(|target| {
-            Box::new(move |event| Message::SearchRevealKey(Box::new(target.clone()), event))
-                as Box<dyn Fn(keyboard::Event) -> Message>
+            Box::new(move |event: &keyboard::Event| {
+                find_focus::reveal_chord(event)
+                    .then(|| Message::SearchRevealKey(Box::new(target.clone()), event.clone()))
+            }) as Box<dyn Fn(&keyboard::Event) -> Option<Message>>
         });
         find_focus::input(
             iced::advanced::widget::Id::new("find-key-test"),
@@ -58,7 +60,20 @@ impl FindWidget {
     }
 
     fn new(target: Option<SearchRevealTarget>, focused: bool) -> Self {
-        let mut element = Self::element(target.clone(), true);
+        let mut widget = Self::with_element(Self::element(target.clone(), true), target);
+        if focused {
+            widget.tree.children[0]
+                .state
+                .downcast_mut::<InputState>()
+                .focus();
+        }
+        widget
+    }
+
+    fn with_element(
+        mut element: Element<'static, Message, iced::Theme, HeadlessRenderer>,
+        target: Option<SearchRevealTarget>,
+    ) -> Self {
         let mut tree = Tree::new(element.as_widget());
         let renderer = software_renderer();
         let viewport = Rectangle::with_size(Size::new(300.0, 60.0));
@@ -67,9 +82,6 @@ impl FindWidget {
             &renderer,
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
-        if focused {
-            tree.children[0].state.downcast_mut::<InputState>().focus();
-        }
         Self {
             element,
             tree,
@@ -362,6 +374,92 @@ fn preedit_and_empty_preedit_cannot_activate_keyboard_reveal() {
 }
 
 #[test]
+fn find_replace_tab_preserves_ime_commit_and_switches_focus_in_the_same_tree() {
+    use iced::advanced::input_method::Event as Ime;
+    use keyboard::key::{Code, Named, Physical};
+
+    let key_press = |key: keyboard::Key, code, modifiers, text, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text,
+            repeat,
+        })
+    };
+    for (clear_preedit_before_tab, modifiers) in [
+        (false, keyboard::Modifiers::empty()),
+        (true, keyboard::Modifiers::SHIFT),
+    ] {
+        let find = find_focus::input(
+            iced::widget::Id::new(SEARCH_REPLACE_FIND),
+            "find",
+            text_input("", "find").on_input(Message::SearchReplaceFindInput),
+            None,
+            true,
+        );
+        let replace = find_focus::input(
+            iced::widget::Id::new(SEARCH_REPLACE_VALUE),
+            "replace",
+            text_input("", "replace").on_input(Message::SearchReplaceReplaceInput),
+            None,
+            true,
+        );
+        let fields = scrollable(iced::widget::column![find, replace]).id(SEARCH_REPLACE_SCROLL_ID);
+        let mut widget = FindWidget::with_element(
+            widget_identity_scope::focus_pair(
+                SEARCH_REPLACE_FIND,
+                SEARCH_REPLACE_VALUE,
+                SEARCH_REPLACE_SCROLL_ID,
+                fields,
+            ),
+            None,
+        );
+        widget.focus(SEARCH_REPLACE_FIND);
+        let tab = |repeat| {
+            key_press(
+                keyboard::Key::Named(Named::Tab),
+                Code::Tab,
+                modifiers,
+                Some("\t".into()),
+                repeat,
+            )
+        };
+
+        widget.event(Event::InputMethod(Ime::Opened));
+        widget.event(Event::InputMethod(Ime::Preedit("ni".into(), None)));
+        if clear_preedit_before_tab {
+            widget.event(Event::InputMethod(Ime::Preedit(String::new(), None)));
+        }
+        let (messages, captured) = widget.event(tab(false));
+        assert!(captured && messages.is_empty());
+        let (messages, captured) = widget.event(Event::InputMethod(Ime::Commit("你".into())));
+        assert!(captured);
+        assert!(
+            matches!(messages.as_slice(), [Message::SearchReplaceFindInput(value)] if value == "find你")
+        );
+
+        let (messages, captured) = widget.event(tab(true));
+        assert!(captured && messages.is_empty());
+        let (messages, captured) = widget.event(tab(false));
+        assert!(captured && messages.is_empty());
+        let (messages, captured) = widget.event(key_press(
+            keyboard::Key::Character("x".into()),
+            Code::KeyX,
+            keyboard::Modifiers::empty(),
+            Some("x".into()),
+            false,
+        ));
+        assert!(captured);
+        assert!(
+            matches!(messages.as_slice(), [Message::SearchReplaceReplaceInput(value)] if value == "replacex")
+        );
+    }
+}
+
+#[test]
 fn production_reveal_routing_preserves_ime_native_ownership_and_navigation() {
     let source = include_str!("main.rs");
     let handler = source
@@ -383,7 +481,10 @@ fn production_reveal_routing_preserves_ime_native_ownership_and_navigation() {
     assert!(claim < ime && ime < reveal);
     assert!(handler.contains("|| !self.focused"));
     assert!(handler.contains("|| !self.terminal_mouse_active()"));
-    assert!(source.contains(".filter(|_| self.terminal_mouse_active())"));
+    let (_, input) = source.split_once("    fn search_bar(").unwrap();
+    let (_, input) = input.split_once("let input = find_focus::input(").unwrap();
+    let (input, _) = input.split_once("let mut bar").unwrap();
+    assert!(input.contains("self.terminal_mouse_active()"));
     let navigation = source
         .split_once("    fn handle_search_key(")
         .unwrap()

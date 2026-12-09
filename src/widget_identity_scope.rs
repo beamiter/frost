@@ -2,9 +2,10 @@
 //! Remote editor, workflow forms and palette items use it; unrelated widgets stay intact.
 //! Message tokens reject queued callbacks; this scope also retires pressed/input
 //! state before a newly rendered callback can inherit it.
-use iced::advanced::widget::{tree, Tree};
+use iced::advanced::widget::{operation, tree, Id, Operation, Tree};
 use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
-use iced::{Element, Event, Length, Rectangle, Size, Vector};
+use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
+use std::any::Any;
 use std::sync::Arc;
 
 /// Keep the content's parent stable while a transient overlay appears or expires.
@@ -20,7 +21,42 @@ pub(crate) fn transient_overlay<'a, Message: 'a, Theme: 'a, Renderer: renderer::
 struct Scope<'a, Message, Theme, Renderer, Key> {
     identity: Key,
     close_trace: bool,
+    focus_pair: Option<FocusPair>,
     content: Element<'a, Message, Theme, Renderer>,
+}
+
+#[derive(Clone, Copy)]
+struct FocusPair {
+    first: &'static str,
+    second: &'static str,
+    scroll: &'static str,
+}
+
+#[derive(Default)]
+struct FocusedField {
+    id: Option<Id>,
+    composing: bool,
+}
+
+impl Operation for FocusedField {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.id = id.cloned();
+        }
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Any) {
+        self.composing |= crate::find_focus::composition_owns_focus_traversal(state);
+    }
 }
 
 struct State<Key> {
@@ -58,6 +94,25 @@ pub(crate) fn scope_key<
     Element::new(Scope {
         identity,
         close_trace: false,
+        focus_pair: None,
+        content: content.into(),
+    })
+}
+
+pub(crate) fn focus_pair<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
+    first: &'static str,
+    second: &'static str,
+    scroll: &'static str,
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(Scope {
+        identity: (),
+        close_trace: false,
+        focus_pair: Some(FocusPair {
+            first,
+            second,
+            scroll,
+        }),
         content: content.into(),
     })
 }
@@ -70,6 +125,7 @@ pub(crate) fn close_button<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rende
     Element::new(Scope {
         identity: revision,
         close_trace: true,
+        focus_pair: None,
         content: content.into(),
     })
 }
@@ -191,6 +247,49 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
             shell,
             viewport,
         );
+        if let (
+            Some(pair),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                modifiers,
+                repeat,
+                ..
+            }),
+        ) = (self.focus_pair, event)
+        {
+            if !shell.is_event_captured()
+                && (modifiers.is_empty() || *modifiers == keyboard::Modifiers::SHIFT)
+            {
+                shell.capture_event();
+                if *repeat {
+                    return;
+                }
+                // Shift the retained field focus before the next event in
+                // this input batch is delivered to the same widget tree.
+                let content = self.content.as_widget_mut();
+                let tree = &mut tree.children[0];
+                let mut current = FocusedField::default();
+                content.operate(tree, layout, renderer, &mut current);
+                if current.composing {
+                    return;
+                }
+                let next = match current.id {
+                    Some(id) if id == Id::new(pair.first) => pair.second,
+                    Some(_) => pair.first,
+                    None if modifiers.shift() => pair.second,
+                    None => pair.first,
+                };
+                let mut focus = operation::focusable::focus::<()>(Id::new(next));
+                content.operate(tree, layout, renderer, &mut focus);
+                let mut reveal =
+                    crate::block_search_layout::reveal_operation::<()>(pair.scroll, next);
+                content.operate(tree, layout, renderer, &mut reveal);
+                if let operation::Outcome::Chain(mut scroll) = reveal.finish() {
+                    content.operate(tree, layout, renderer, scroll.as_mut());
+                }
+                shell.request_redraw();
+            }
+        }
         if trace {
             crate::close_diagnostics::record(false, || {
                 format!(

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 const MAX_SEARCH_MATCHES: usize = 20_000;
 pub(crate) const MAX_RETAINED_FIND_ROWS: usize = 8192;
 pub(crate) const MAX_RETAINED_FIND_SOURCE_BYTES: usize = 8 * 1024 * 1024;
-const MATCH_LIMIT_MESSAGE: &str = "Showing the first 20,000 matches";
+const MATCH_LIMIT_MESSAGE: &str = "Showing 20,000 matches (limit)";
 /// One-line find query budget, matching block search and the overlay pickers
 /// so a paste cannot compile an unbounded regex against scrollback.
 pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
@@ -152,6 +152,7 @@ impl SearchState {
             SearchEngine::search_lines(
                 terminal
                     .retained_find_lines(window)
+                    .rev()
                     .inspect(|_| visited.set(visited.get() + 1)),
                 &self.query,
                 self.use_regex,
@@ -168,8 +169,14 @@ impl SearchState {
             )
         };
         if let Some(window) = &mut window {
+            // Spend the match budget on recent rows first, then present hits
+            // in terminal order so Next and Previous keep their direction.
             for found in &mut matches {
-                found.line += window.start;
+                found.line = window.end - 1 - found.line;
+            }
+            matches.reverse();
+            for row in matches.chunk_by_mut(|left, right| left.line == right.line) {
+                row.reverse();
             }
             window.rows_visited = visited.get();
         }
@@ -203,6 +210,11 @@ impl SearchState {
                 self.current_match_index
             }
         });
+        if selected.is_some() && retained.is_none() {
+            // A timer refresh can lose the selected row between key presses.
+            // Its fallback index is only a preview of the surviving results.
+            self.navigation_pending = true;
+        }
         self.remember_current_match(terminal);
         retained.is_some()
     }
@@ -219,17 +231,11 @@ impl SearchState {
             let retained = self.refresh_matches(terminal, session_id, true);
             *dirty = false;
             if !retained {
-                // The old cursor no longer names a hit. Land at the edge in
-                // this direction instead of stepping past a fabricated first hit.
-                self.current_match_index = if previous {
-                    self.matches.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                self.navigation_pending = false;
-                self.remember_current_match(terminal);
-                return;
+                self.navigation_pending = true;
             }
+        }
+        if self.matches.is_empty() {
+            return;
         }
         if self.navigation_pending {
             self.current_match_index = if previous {
@@ -1083,6 +1089,51 @@ mod tests {
     }
 
     #[test]
+    fn capped_retained_search_keeps_live_hits_in_terminal_order() {
+        let mut terminal = TerminalState::new(86, 8);
+        terminal.set_max_scrollback(3000);
+        let mut output =
+            b"needle needle needle needle needle needle needle needle needle\r\n".repeat(2800);
+        output.extend_from_slice(b"needle tail needle");
+        terminal.process_input(&output);
+
+        for (use_regex, case_sensitive) in [(false, false), (false, true), (true, true)] {
+            let mut state = SearchState::new();
+            state.set_query(if use_regex { "n[e]edle" } else { "needle" });
+            state.use_regex = use_regex;
+            state.case_sensitive = case_sensitive;
+            state.refresh_matches(&terminal, 1, false);
+            assert_eq!(state.matches.len(), MAX_SEARCH_MATCHES);
+            assert_eq!(state.error_message.as_deref(), Some(MATCH_LIMIT_MESSAGE));
+            assert!(state.matches[0].line > 0);
+            assert!(state.matches.windows(2).all(|pair| {
+                (pair[0].line, pair[0].col_start) < (pair[1].line, pair[1].col_start)
+            }));
+            assert_eq!(
+                &state.matches[MAX_SEARCH_MATCHES - 2..],
+                &[
+                    SearchMatch {
+                        line: 2800,
+                        col_start: 0,
+                        col_end: 6
+                    },
+                    SearchMatch {
+                        line: 2800,
+                        col_start: 12,
+                        col_end: 18
+                    },
+                ],
+            );
+            state.preview_without_navigation();
+            let mut dirty = false;
+            state.navigate(&terminal, &mut dirty, 1, true);
+            assert_eq!(state.current_match().as_ref(), state.matches.last());
+            state.navigate(&terminal, &mut dirty, 1, false);
+            assert_eq!(state.current_match().as_ref(), state.matches.first());
+        }
+    }
+
+    #[test]
     fn live_navigation_refreshes_deleted_match_before_the_debounce_tick() {
         for previous in [false, true] {
             let mut terminal = crate::terminal::TerminalState::new(24, 4);
@@ -1172,6 +1223,32 @@ mod tests {
                 terminal.raw_row_id_at_absolute(state.current_match().unwrap().line),
                 Some(charlie)
             );
+        }
+    }
+
+    #[test]
+    fn navigation_enters_at_the_edge_after_a_live_refresh_evicts_the_current_hit() {
+        for previous in [false, true] {
+            let mut terminal = TerminalState::new(24, 4);
+            terminal.set_max_scrollback(3);
+            terminal.process_input(
+                b"needle A\r\nneedle B\r\nneedle C\r\nfiller\r\nfiller\r\nfiller\r\n",
+            );
+            let mut state = SearchState::new();
+            state.set_query("needle");
+            state.refresh_matches(&terminal, 1, false);
+            assert_eq!(state.matches.len(), 3);
+            let survivors = [1, 2].map(|row| terminal.raw_row_id_at_absolute(row));
+
+            terminal.process_input(b"new filler\r\n");
+            assert!(!state.refresh_matches(&terminal, 1, true));
+            assert_eq!(state.matches.len(), 2);
+            let mut dirty = false;
+            for expected in [usize::from(previous), usize::from(!previous)] {
+                state.navigate(&terminal, &mut dirty, 1, previous);
+                let found = state.current_match().unwrap();
+                assert_eq!(terminal.raw_row_id_at_absolute(found.line), survivors[expected]);
+            }
         }
     }
 
@@ -1756,6 +1833,8 @@ mod tests {
         assert!(matches.is_empty());
         let error = error.expect("compile failure");
         assert!(error.contains("Invalid regex"));
+        assert_eq!(crate::review_text::find_error_summary(&error), "unclosed group");
+        assert!(!error.contains('\u{fffd}'));
         assert!(!error.contains('\u{1b}'));
         assert!(!error.contains('\u{202e}'));
         assert!(error.len() <= crate::review_text::MAX_REGEX_ERROR_BYTES);
