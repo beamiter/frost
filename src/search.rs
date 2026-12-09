@@ -1247,7 +1247,10 @@ mod tests {
             for expected in [usize::from(previous), usize::from(!previous)] {
                 state.navigate(&terminal, &mut dirty, 1, previous);
                 let found = state.current_match().unwrap();
-                assert_eq!(terminal.raw_row_id_at_absolute(found.line), survivors[expected]);
+                assert_eq!(
+                    terminal.raw_row_id_at_absolute(found.line),
+                    survivors[expected]
+                );
             }
         }
     }
@@ -1833,7 +1836,10 @@ mod tests {
         assert!(matches.is_empty());
         let error = error.expect("compile failure");
         assert!(error.contains("Invalid regex"));
-        assert_eq!(crate::review_text::find_error_summary(&error), "unclosed group");
+        assert_eq!(
+            crate::review_text::find_error_summary(&error),
+            "unclosed group"
+        );
         assert!(!error.contains('\u{fffd}'));
         assert!(!error.contains('\u{1b}'));
         assert!(!error.contains('\u{202e}'));

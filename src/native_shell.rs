@@ -1522,15 +1522,9 @@ impl Frost {
             |location| format!("{presentation} session • {location}"),
         );
         let heading = tooltip(
-            container(
-                column![
-                    heading,
-                    self.chrome_label(subtitle, 10.0, true, false)
-                ]
-                .spacing(2),
-            )
-            .width(Length::Fill)
-            .clip(true),
+            container(column![heading, self.chrome_label(subtitle, 10.0, true, false)].spacing(2))
+                .width(Length::Fill)
+                .clip(true),
             self.chrome_label(full_title, 10.0, false, true),
             iced::widget::tooltip::Position::Bottom,
         )

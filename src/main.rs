@@ -77,7 +77,6 @@ mod native_input_surface;
 mod native_overload_tests;
 mod native_popup_surface;
 mod native_shell;
-mod pane_divider_input;
 #[path = "glass_native_viewport.rs"]
 mod native_viewport;
 mod observer;
@@ -91,6 +90,7 @@ mod organism_preview;
 mod organism_system_motion;
 mod organism_wake_plan;
 mod organism_watch;
+mod pane_divider_input;
 mod paste_feedback;
 mod persistence;
 mod pixel_mouse;
@@ -10848,9 +10848,11 @@ impl Frost {
         let zoomed = tab.is_some_and(|tab| tab.zoomed);
         // PTY output visits this boundary frequently. Walk the borrowed tree
         // without allocating when ownership is unchanged; only changes capture.
-        if self.terminal_pane_owners.as_ref().is_some_and(|previous| {
-            previous.matches(tab, zoomed, self.active, &session_id)
-        }) {
+        if self
+            .terminal_pane_owners
+            .as_ref()
+            .is_some_and(|previous| previous.matches(tab, zoomed, self.active, &session_id))
+        {
             return;
         }
         let next = TerminalPaneOwners::capture(tab, zoomed, self.active, &session_id);
@@ -11334,7 +11336,8 @@ impl Frost {
     }
 
     fn refresh_pending_tab_close(&mut self, retired_pane_id: usize) {
-        let Some((pane_id, _, PendingClose::Tab { tab_id })) = self.tab_close_confirm.as_ref() else {
+        let Some((pane_id, _, PendingClose::Tab { tab_id })) = self.tab_close_confirm.as_ref()
+        else {
             return;
         };
         let Some(tab) = self
@@ -23188,7 +23191,8 @@ impl Frost {
             }
             Message::TabDragLeavePaneArea => self.tab_split_drop = None,
             Message::TabDragEnterTab(tab_id) => {
-                let (Some(source_id), Some(tab)) = (self.dragging_tab, self.tab_index_by_id(tab_id))
+                let (Some(source_id), Some(tab)) =
+                    (self.dragging_tab, self.tab_index_by_id(tab_id))
                 else {
                     return Task::none();
                 };
@@ -26252,17 +26256,26 @@ impl Frost {
         let panel_width = (self.win_size.width - 16.0).clamp(1.0, 420.0);
         let panel_height = (self.win_size.height - 16.0).max(1.0);
         let inner_width = (panel_width - PANEL_PADDING * 2.0).max(1.0);
-        let close_label = if whole_window { "Close window" } else { "Close anyway" };
+        let close_label = if whole_window {
+            "Close window"
+        } else {
+            "Close anyway"
+        };
         let font_size = self.effective_font_size();
         let action_text_width = |label: &str| label.len() as f32 * font_size * 0.65;
-        let stacked = action_text_width("Cancel") + action_text_width(close_label)
-            + ACTION_PADDING_X * 4.0 + ACTION_GAP
+        let stacked = action_text_width("Cancel")
+            + action_text_width(close_label)
+            + ACTION_PADDING_X * 4.0
+            + ACTION_GAP
             > inner_width;
-        let line_height = text::LineHeight::default().to_absolute(iced::Pixels(font_size)).0;
+        let line_height = text::LineHeight::default()
+            .to_absolute(iced::Pixels(font_size))
+            .0;
         let button_height = |label: &str| {
-            let lines = (action_text_width(label) / (inner_width - ACTION_PADDING_X * 2.0).max(1.0))
-                .ceil()
-                .clamp(1.0, 2.0);
+            let lines = (action_text_width(label)
+                / (inner_width - ACTION_PADDING_X * 2.0).max(1.0))
+            .ceil()
+            .clamp(1.0, 2.0);
             line_height * lines + ACTION_PADDING_Y * 2.0
         };
         let footer_height = if stacked {
@@ -26270,14 +26283,20 @@ impl Frost {
         } else {
             line_height + ACTION_PADDING_Y * 2.0
         };
-        let cancel = button(self.popup_text("Cancel").wrapping(text::Wrapping::WordOrGlyph))
-            .on_press(Message::TabCloseConfirmNo)
-            .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
-            .style(self.ghost_btn_style());
-        let close = button(self.popup_text(close_label).wrapping(text::Wrapping::WordOrGlyph))
-            .on_press(Message::TabCloseConfirmYes)
-            .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
-            .style(button::danger);
+        let cancel = button(
+            self.popup_text("Cancel")
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .on_press(Message::TabCloseConfirmNo)
+        .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
+        .style(self.ghost_btn_style());
+        let close = button(
+            self.popup_text(close_label)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .on_press(Message::TabCloseConfirmYes)
+        .padding([ACTION_PADDING_Y, ACTION_PADDING_X])
+        .style(button::danger);
         let actions: Element<'_, Message> = if stacked {
             column![cancel, close]
                 .width(Length::Fill)
@@ -26285,14 +26304,10 @@ impl Frost {
                 .spacing(ACTION_GAP)
                 .into()
         } else {
-            row![
-                cancel,
-                Space::new().width(Length::Fill),
-                close,
-            ]
-            .spacing(ACTION_GAP)
-            .align_y(iced::Alignment::Center)
-            .into()
+            row![cancel, Space::new().width(Length::Fill), close,]
+                .spacing(ACTION_GAP)
+                .align_y(iced::Alignment::Center)
+                .into()
         };
         let body = column![
             self.popup_text(title).wrapping(text::Wrapping::WordOrGlyph),
@@ -26833,7 +26848,8 @@ impl Frost {
         }
 
         let mut header = row![
-            self.popup_text("Remote hosts").wrapping(text::Wrapping::None),
+            self.popup_text("Remote hosts")
+                .wrapping(text::Wrapping::None),
             Space::new().width(Length::Fill),
         ]
         .spacing(8)
@@ -26859,8 +26875,13 @@ impl Frost {
             .size(footer_font)
             .wrapping(text::Wrapping::None)
             .color(self.c_text_dim());
-        let line_height = |size| text::LineHeight::default().to_absolute(iced::Pixels(size)).0;
-        let list_height = (panel_height - (PANEL_PADDING + SECTION_GAP) * 2.0
+        let line_height = |size| {
+            text::LineHeight::default()
+                .to_absolute(iced::Pixels(size))
+                .0
+        };
+        let list_height = (panel_height
+            - (PANEL_PADDING + SECTION_GAP) * 2.0
             - line_height(font_size)
             - line_height(footer_font))
         .max(1.0);
@@ -31810,7 +31831,9 @@ impl Frost {
             .pane_drag
             .as_ref()
             .map(|_| pane_divider_input::LayoutDrag::Pane)
-            .or(self.dragging_tab.map(|_| pane_divider_input::LayoutDrag::Tab));
+            .or(self
+                .dragging_tab
+                .map(|_| pane_divider_input::LayoutDrag::Tab));
         let panes_body = pane_divider_input::route(
             panes_body,
             (self.is_split() && !zoomed).then_some(panes),
@@ -31820,7 +31843,8 @@ impl Frost {
         );
         let panes_body = widget_identity_scope::transient_overlay(
             panes_body,
-            self.tab_split_drag_eligible().then(|| self.tab_to_split_instruction()),
+            self.tab_split_drag_eligible()
+                .then(|| self.tab_to_split_instruction()),
         );
         // The reading bar is fixed workspace chrome. Keep it outside the
         // translated native surface so prompt paint and IME share the same
@@ -32125,7 +32149,10 @@ impl Frost {
         let shortcuts = move |event: &keyboard::Event| {
             if find_focus::reveal_chord(event) {
                 if let Some(target) = &reveal_key {
-                    return Some(Message::SearchRevealKey(Box::new(target.clone()), event.clone()));
+                    return Some(Message::SearchRevealKey(
+                        Box::new(target.clone()),
+                        event.clone(),
+                    ));
                 }
             }
             search_workspace_navigation_command(&self.keybindings, event)
@@ -32142,16 +32169,9 @@ impl Frost {
             Some(Box::new(shortcuts)),
             self.terminal_mouse_active(),
         );
-        let mut bar = row![
-            input,
-            regex_btn,
-            case_btn,
-            prev_btn,
-            next_btn,
-            close_btn,
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+        let mut bar = row![input, regex_btn, case_btn, prev_btn, next_btn, close_btn,]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
         if !status.is_empty() {
             let (pill_bg, pill_border, pill_fg) = if has_error {
                 (
@@ -32595,9 +32615,7 @@ impl Frost {
         let inner = container(
             column![
                 query_line,
-                scrollable(list)
-                    .id(PALETTE_LIST_ID)
-                    .height(Length::Fill),
+                scrollable(list).id(PALETTE_LIST_ID).height(Length::Fill),
                 divider,
                 footer
             ]
@@ -33873,10 +33891,13 @@ impl Frost {
             if compact {
                 column![key_widget, description].spacing(3).into()
             } else {
-                row![container(key_widget).width(Length::Fixed(204.0)), description]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center)
-                    .into()
+                row![
+                    container(key_widget).width(Length::Fixed(204.0)),
+                    description
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into()
             }
         };
         // Every row whose chord is configurable reads the live binding table.
@@ -34078,7 +34099,11 @@ impl Frost {
             self.popup_text("↑↓ Scroll · Page Up/Page Down · Home/End · Esc close")
                 .color(self.c_text_dim())
         };
-        let body = if fixed_footer { body } else { body.push(controls()) };
+        let body = if fixed_footer {
+            body
+        } else {
+            body.push(controls())
+        };
 
         let header = row![
             text("Keyboard Shortcuts").size(self.effective_font_size()),
@@ -40357,10 +40382,9 @@ fn search_workspace_navigation_command(
     bindings: &keybindings::KeyBindings,
     event: &keyboard::Event,
 ) -> Option<keybindings::Command> {
-    use keyboard::key::Named;
     use keybindings::Command as C;
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event
-    else {
+    use keyboard::key::Named;
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return None;
     };
     // Find and the native keyboard layer already own these physical keys.
@@ -42994,7 +43018,10 @@ expect(b'.')
         assert!(view.contains("workflow_argument_input(form.identity(), index"));
         // Keep the optional summary inside the preview to retain each
         // argument field's widget state when that summary disappears.
-        let review = view.split_once("let mut review = column![preview]").unwrap().1;
+        let review = view
+            .split_once("let mut review = column![preview]")
+            .unwrap()
+            .1;
         let (summary, fields) = review.split_once("card = card.push(review);").unwrap();
         assert!(summary.contains("review = review.push("));
         assert!(!summary.contains("card = card.push("));
@@ -46199,8 +46226,10 @@ expect(b'.')
             dense.extend(std::iter::repeat_n(*matched, 16));
         }
         assert!(dense.len() > fixture.projection.row_view().len());
-        assert!(project_visible_search_matches(&fixture.terminal, &fixture.projection, &dense)
-            .is_empty());
+        assert!(
+            project_visible_search_matches(&fixture.terminal, &fixture.projection, &dense)
+                .is_empty()
+        );
         fixture.policy.expand(fixture.target.zone_id);
         fixture.projection = fixture.terminal.get_projected_viewport_with_state(
             true,
@@ -48635,7 +48664,9 @@ expect(b'.')
         let prune = source.split_once("    fn prune_closed_pane(").unwrap().1;
         let prune = prune.split_once("    fn busy_session_name(").unwrap().0;
         let remove = prune.find("self.tabs.remove(tab);").unwrap();
-        let reindex = prune.find("self.reindex_tabs_after_removal(index);").unwrap();
+        let reindex = prune
+            .find("self.reindex_tabs_after_removal(index);")
+            .unwrap();
         let relayout = prune.find("self.relayout();").unwrap();
         assert!(remove < reindex && reindex < relayout);
         assert!(prune.contains("self.hovered_divider = None;"));
