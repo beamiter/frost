@@ -1596,6 +1596,9 @@ static AGENT_EDIT_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-agent-edit-input"));
 static TAB_SWITCHER_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-tab-switcher-input"));
+const TAB_SWITCHER_PANEL_ID: &str = "jterm-tab-switcher-panel";
+const TAB_SWITCHER_LIST_ID: &str = "jterm-tab-switcher-list";
+const TAB_SWITCHER_SELECTED_ID: &str = "jterm-tab-switcher-selected";
 static HISTORY_PICKER_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-history-picker-input"));
 static HISTORY_PICKER_LIST_ID: once_cell::sync::Lazy<iced::widget::Id> =
@@ -13357,6 +13360,14 @@ impl Frost {
         }
     }
 
+    fn reveal_tab_switcher_selection() -> Task<Message> {
+        block_search_layout::reveal_target(
+            TAB_SWITCHER_PANEL_ID,
+            TAB_SWITCHER_LIST_ID,
+            TAB_SWITCHER_SELECTED_ID,
+        )
+    }
+
     /// Tab switcher key handling. Mirrors `handle_palette_key`: filters by
     /// typed text, arrows move selection, Enter jumps, Esc closes.
     fn handle_tab_switcher_key(
@@ -13391,6 +13402,7 @@ impl Frost {
             Key::Named(Named::ArrowDown) => {
                 if !filtered.is_empty() {
                     state.selected = (state.selected + 1) % filtered.len();
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
@@ -13401,30 +13413,35 @@ impl Frost {
                     } else {
                         state.selected - 1
                     };
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
             Key::Named(Named::PageDown) => {
                 if !filtered.is_empty() {
                     state.selected = state.selected.saturating_add(6).min(filtered.len() - 1);
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
             Key::Named(Named::PageUp) => {
                 if !filtered.is_empty() {
                     state.selected = state.selected.saturating_sub(6);
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
             Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
                 if !filtered.is_empty() {
                     state.selected = 0;
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
             Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => {
                 if !filtered.is_empty() {
                     state.selected = filtered.len() - 1;
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
                 return Some(Task::none());
             }
@@ -13433,7 +13450,7 @@ impl Frost {
                     match c.to_ascii_lowercase().as_str() {
                         "n" => {
                             state.selected = (state.selected + 1) % filtered.len();
-                            return Some(Task::none());
+                            return Some(Self::reveal_tab_switcher_selection());
                         }
                         "p" => {
                             state.selected = if state.selected == 0 {
@@ -13441,22 +13458,25 @@ impl Frost {
                             } else {
                                 state.selected - 1
                             };
-                            return Some(Task::none());
+                            return Some(Self::reveal_tab_switcher_selection());
                         }
                         _ => {}
                     }
                 }
             }
             Key::Named(Named::Backspace) => {
-                state.backspace();
-                return Some(Task::none());
+                return Some(if state.backspace() {
+                    Self::reveal_tab_switcher_selection()
+                } else {
+                    Task::none()
+                });
             }
             _ => {}
         }
         if !mods.control() && !mods.alt() {
             if let Some(t) = text {
                 if state.push_query_text(t) {
-                    return Some(Task::none());
+                    return Some(Self::reveal_tab_switcher_selection());
                 }
             }
         }
@@ -23045,6 +23065,11 @@ impl Frost {
                 } else {
                     Task::none()
                 };
+                let restore_tab_switcher = if self.tab_switcher.is_some() {
+                    Self::reveal_tab_switcher_selection()
+                } else {
+                    Task::none()
+                };
                 if self.block_search.is_some()
                     && (search_was_compact
                         || block_search_layout::compact(
@@ -23059,9 +23084,15 @@ impl Frost {
                         restore_preview,
                         restore_palette,
                         restore_remote_picker,
+                        restore_tab_switcher,
                     ]);
                 }
-                return Task::batch([restore_preview, restore_palette, restore_remote_picker]);
+                return Task::batch([
+                    restore_preview,
+                    restore_palette,
+                    restore_remote_picker,
+                    restore_tab_switcher,
+                ]);
             }
             Message::Focus(f) => {
                 if !f {
@@ -24765,6 +24796,7 @@ impl Frost {
             Message::TabSwitcherInput(q) => {
                 if let Some(s) = self.tab_switcher.as_mut() {
                     s.set_query(q);
+                    return Self::reveal_tab_switcher_selection();
                 }
             }
             Message::TabSwitcherJump(id) => {
@@ -26677,7 +26709,12 @@ impl Frost {
                     .padding([5, 9])
                     .style(self.overlay_row_button_style(selected))
                     .on_press(Message::TabSwitcherJump(id));
-                list = list.push(row_btn);
+                let row = container(row_btn);
+                list = list.push(if selected {
+                    row.id(TAB_SWITCHER_SELECTED_ID)
+                } else {
+                    row
+                });
             }
         }
 
@@ -26695,9 +26732,17 @@ impl Frost {
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
-        let body = column![query_line, scrollable(list).height(Length::Fill), footer].spacing(8);
+        let body = column![
+            query_line,
+            scrollable(list)
+                .id(TAB_SWITCHER_LIST_ID)
+                .height(Length::Fill),
+            footer
+        ]
+        .spacing(8);
         let size = tab_switcher_panel_size(self.win_size);
         let panel = container(body)
+            .id(TAB_SWITCHER_PANEL_ID)
             .width(size.width)
             .height(size.height)
             .padding(12)
