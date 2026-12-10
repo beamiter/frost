@@ -9150,6 +9150,19 @@ impl Frost {
     }
 
     fn terminal_input_unblocked(&self) -> bool {
+        self.terminal_input_unblocked_by_ui(false)
+    }
+
+    /// Eva's measured navigation slot can paint beside its idle side card.
+    /// Keyboard ownership remains unchanged for the terminal itself.
+    fn eva_body_input_unblocked(&self) -> bool {
+        !self.file_preview.owns_keyboard()
+            && !self.reference_eva_full_width()
+            && !self.native_enter_ownership.lock().ime_composing()
+            && self.terminal_input_unblocked_by_ui(true)
+    }
+
+    fn terminal_input_unblocked_by_ui(&self, ignore_eva_focus: bool) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id)
         }) && !self.reference_navigation_drawer_visible()
@@ -9186,7 +9199,7 @@ impl Frost {
             && !self.sidebar_files_focused
             && !self.workspace_context_owns_keys()
             && !self.task_input_owns_keys()
-            && !self.eva_input_owns_keys()
+            && (ignore_eva_focus || !self.eva_input_owns_keys())
             && !self.eva_closing()
     }
 

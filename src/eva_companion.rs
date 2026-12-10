@@ -1692,6 +1692,9 @@ impl Eva {
             Event::DraftAction(action, revision)
                 if self.context.as_ref().map_or(0, |context| context.revision) == revision =>
             {
+                // Iced consumes editor keys before the window keyboard route.
+                // Preserve the body cooldown for these local editing events.
+                self.input();
                 if !action.is_edit() {
                     self.draft.perform(action);
                     return;
@@ -1718,6 +1721,7 @@ impl Eva {
                     }
                     let draft = self.draft.text();
                     if !draft.trim().is_empty() && !self.dialogue_status.pending() {
+                        self.input();
                         let turn_id = format!("frost-{}", uuid::Uuid::new_v4());
                         let request = self.host.provider_card.dialogue(
                             self.model_role,
@@ -3145,7 +3149,7 @@ impl Frost {
             || self.dragging_divider.is_some()
             || self.sidebar_resize.is_some();
         let eligible = self.focused
-            && self.terminal_input_active()
+            && self.eva_body_input_unblocked()
             && !unsafe_input
             && !selecting
             && !pointer
