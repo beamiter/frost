@@ -127,6 +127,10 @@ pub(crate) enum Event {
     OwnerDiagnosticsToggle,
     LocatePreviousOwner,
     CloseCard,
+    Express(shared::expressions::Expression),
+    EndExpression,
+    ExpressionEscape,
+    ExpressionTick,
     ForceClose(u64),
     KeepOpen(u64),
     Geometry(Rectangle),
@@ -369,6 +373,7 @@ pub(crate) struct Eva {
     attention_first: bool,
     attention_review: Option<AttentionItem>,
     proactivity_open: bool,
+    expression: Option<(shared::expressions::Performance, Instant)>,
     input_focused: bool,
     details_open: bool,
     #[cfg(target_os = "linux")]
@@ -522,6 +527,7 @@ impl Eva {
             task_active: Default::default(),
             context: None,
             context_revision: 0,
+            expression: None,
             input_focused: false,
             details_open: false,
             #[cfg(target_os = "linux")]
@@ -2109,6 +2115,7 @@ impl Eva {
         }
     }
     pub fn request_close(&mut self) {
+        self.expression = None;
         self.discard_workspace();
         if !self.closing {
             #[cfg(target_os = "linux")]
@@ -2186,6 +2193,19 @@ impl Eva {
     }
     pub fn route_close_escape(&mut self, event: &iced::keyboard::Event, focused: bool) -> bool {
         use iced::keyboard::{key::Named, Event, Key};
+        if self.expression.is_some() {
+            if matches!(
+                event,
+                Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }
+            ) {
+                self.cancel_key.press(true, false);
+                self.expression = None;
+            }
+            return true;
+        }
         match event {
             Event::KeyPressed {
                 key: Key::Named(Named::Escape),
@@ -2210,6 +2230,7 @@ impl Eva {
     }
     pub fn cancel_key_focus_lost(&mut self) {
         self.cancel_key.focus_lost();
+        self.expression = None;
     }
     pub fn ready_to_close(&self) -> bool {
         self.closing
@@ -2223,6 +2244,7 @@ impl Eva {
         #[cfg(target_os = "linux")]
         self.wayland_owner.clear();
         self.closed = true;
+        self.expression = None;
         self.registration = None;
         self.cached = None;
         self.deadline = None;
@@ -2244,6 +2266,14 @@ impl Eva {
                 }
             })
         })];
+        if let Some((performance, _)) = &self.expression {
+            let interval = performance
+                .frame_interval()
+                .unwrap_or(performance.duration())
+                .max(Duration::from_millis(1));
+            subscriptions
+                .push(iced::time::every(interval).map(|_| Message::Eva(Event::ExpressionTick)));
+        }
         if let Some((generation, at)) = self.deadline {
             subscriptions.push(iced::Subscription::run_with(
                 (self.wake.id, generation, at),
@@ -2778,6 +2808,67 @@ impl Frost {
     }
 
     pub(crate) fn eva_event(&mut self, event: Event) {
+        if matches!(
+            event,
+            Event::Express(_)
+                | Event::EndExpression
+                | Event::ExpressionEscape
+                | Event::ExpressionTick
+        ) {
+            if let Some(eva) = self.eva.as_mut() {
+                match event {
+                    Event::Express(expression) => {
+                        let skin =
+                            atlas::Skin::from_key(eva.host.gate.skin()).unwrap_or(atlas::Skin::Cat);
+                        let motion = if self.organism_motion_control.system_reduced() {
+                            atlas::Motion::Static
+                        } else {
+                            match eva.host.gate.motion() {
+                                "full" => atlas::Motion::Full,
+                                "static" => atlas::Motion::Static,
+                                _ => atlas::Motion::Calm,
+                            }
+                        };
+                        let motion = if (eva.host.gate.quiet() || eva.host.gate.night())
+                            && motion == atlas::Motion::Full
+                        {
+                            atlas::Motion::Calm
+                        } else {
+                            motion
+                        };
+                        eva.expression = Some((
+                            shared::expressions::Performance::new(
+                                expression,
+                                skin,
+                                motion,
+                                self.config.eva_companion_high_contrast,
+                            ),
+                            Instant::now(),
+                        ));
+                        eva.cached = None;
+                        eva.deadline = None;
+                    }
+                    Event::EndExpression => eva.expression = None,
+                    Event::ExpressionEscape => {
+                        eva.cancel_key.press(true, false);
+                        eva.expression = None;
+                    }
+                    Event::ExpressionTick => {
+                        if eva
+                            .expression
+                            .as_ref()
+                            .is_some_and(|(performance, started)| {
+                                started.elapsed() >= performance.duration()
+                            })
+                        {
+                            eva.expression = None;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            return;
+        }
         if matches!(event, Event::KeepOpen(_)) && self.eva_closing() {
             self.native_enter_ownership.lock().claim_held();
         }
@@ -3280,7 +3371,8 @@ impl Frost {
             eva.metadata = Some(metadata);
         }
         eva.placement = shared::choose(viewport, &candidates, &[], (240., 242.), (120., 121.));
-        let visible = eva.registration.is_some()
+        let visible = eva.expression.is_none()
+            && eva.registration.is_some()
             && eva.host.gate.token().is_some()
             && !matches!(eva.placement, Placement::Hidden);
         let pose = atlas::Pose::from_key(eva.host.gate.pose()).unwrap_or(atlas::Pose::Idle);
@@ -3368,6 +3460,47 @@ impl Frost {
         // neither an admission change nor a hidden body may reset Ask Eva.
         container(avatar).padding([8, 0]).width(Length::Fill).into()
     }
+    fn eva_expression_stage(&self) -> Option<Element<'_, Message>> {
+        let eva = self.eva.as_ref()?;
+        let (performance, started) = eva.expression.as_ref()?;
+        let frame = performance.sample(started.elapsed())?;
+        let foreground = Color::from_rgb8(
+            frame.foreground[0],
+            frame.foreground[1],
+            frame.foreground[2],
+        );
+        let background = Color::from_rgb8(
+            frame.background[0],
+            frame.background[1],
+            frame.background[2],
+        );
+        let size = (self.win_size.width / (shared::expressions::COLS as f32 * 0.62))
+            .min((self.win_size.height - 64.0).max(1.0) / (shared::expressions::ROWS as f32 * 1.2))
+            .max(1.0);
+        let stage = container(
+            column![
+                button(text("Close · Esc")).on_press(Message::Eva(Event::EndExpression)),
+                container(text(frame.art).font(self.mono).size(size).color(foreground))
+                    .center(Length::Fill)
+            ]
+            .padding(16)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style::default().background(background));
+        Some(
+            iced::widget::opaque(iced::widget::stack![
+                stage,
+                canvas::Canvas::new(ExpressionInput)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            ])
+            .into(),
+        )
+    }
+
     pub(crate) fn eva_card(&self) -> Element<'_, Message> {
         let Some(eva) = self.eva.as_ref() else {
             return iced::widget::Space::new().height(0).into();
@@ -3391,6 +3524,17 @@ impl Frost {
         ]
         .align_y(iced::Alignment::Center),]
         .spacing(6);
+        card = card.push(
+            row(shared::expressions::Expression::ALL
+                .into_iter()
+                .map(|expression| {
+                    companion_button(text(expression.label()))
+                        .on_press(Message::Eva(Event::Express(expression)))
+                        .into()
+                }))
+            .spacing(5)
+            .wrap(),
+        );
         let owner = eva.host.owner_diagnostics();
         if let Some(owner) = owner {
             card = card.push(text(owner.status()).size(11));
@@ -4685,7 +4829,7 @@ impl Frost {
                 let panel = crate::widget_identity_scope::scope_key(eva.close_ui_revision, panel);
                 Some(container(panel).center_x(Length::Fill).padding(48).into())
             } else {
-                None
+                self.eva_expression_stage()
             };
             let root = crate::widget_identity_scope::transient_overlay(root, overlay);
             let witness = Witness {
@@ -4705,6 +4849,43 @@ impl Frost {
         }
     }
 }
+struct ExpressionInput;
+impl canvas::Program<Message> for ExpressionInput {
+    type State = ();
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        _: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Option<iced::widget::Action<Message>> {
+        match event {
+            canvas::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) => Some(
+                iced::widget::Action::publish(Message::Eva(Event::ExpressionEscape)).and_capture(),
+            ),
+            canvas::Event::Keyboard(_)
+            | canvas::Event::InputMethod(_)
+            | canvas::Event::Mouse(iced::mouse::Event::WheelScrolled { .. }) => {
+                Some(iced::widget::Action::capture())
+            }
+            _ => None,
+        }
+    }
+    fn draw(
+        &self,
+        _: &(),
+        _: &iced::Renderer,
+        _: &iced::Theme,
+        _: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        vec![]
+    }
+}
+
 struct Witness {
     serial: u64,
     clear: bool,
