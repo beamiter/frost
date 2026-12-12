@@ -667,6 +667,18 @@ pub struct KeyEvent {
 }
 
 impl KeyEvent {
+    /// True when XKB produced text from a completed compose sequence.
+    pub fn is_composed(&self) -> bool {
+        #[cfg(any(x11_platform, wayland_platform))]
+        {
+            self.platform_specific.composed
+        }
+        #[cfg(not(any(x11_platform, wayland_platform)))]
+        {
+            false
+        }
+    }
+
     /// Returns the effective Caps Lock state when XKB translated this event.
     pub fn caps_lock_active(&self) -> Option<bool> {
         #[cfg(any(x11_platform, wayland_platform))]

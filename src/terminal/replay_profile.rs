@@ -23,6 +23,28 @@ const PENDING_ASSEMBLER: &str = "Assembler { caps: Caps { max_encoded_bytes: 671
 const EMPTY_ASSEMBLER: &str = "Assembler { caps: Caps { max_encoded_bytes: 67108864, max_decoded_bytes: 67108864, max_dimension: 16384, max_control_bytes: 16384, max_pending_bytes: 67108864 }, in_flight: {}, anonymous: None, current: None, pending_bytes: 0 }";
 const PENDING_TARGET: &str = "Some(ResponseTarget { image_id: Some(42), image_number: None, placement_id: None, quiet: 0, quiet_specified: false })";
 
+// The seeded Kitty transfer contains raw RGBA bytes, with no o=z option.
+// After applying screen retirement, only this exact historical pending
+// assembly gains the shared engine's explicit compression flag.
+const COMPRESSION_FIELD: &str = "compressed: false, ";
+pub(crate) const COMPRESSION_BYTES: u64 = COMPRESSION_FIELD.len() as u64;
+
+pub(crate) fn model_pending_compression(record: &mut Value) -> io::Result<bool> {
+    let assembler = record
+        .pointer_mut("/1/kitty_graphics/assembler")
+        .ok_or_else(|| invalid("missing graphics assembler"))?;
+    match assembler.as_str() {
+        Some(EMPTY_ASSEMBLER) => Ok(false),
+        Some(PENDING_ASSEMBLER) => {
+            *assembler = PENDING_ASSEMBLER
+                .replacen("declared:", &format!("{COMPRESSION_FIELD}declared:"), 1)
+                .into();
+            Ok(true)
+        }
+        _ => Err(invalid("unexpected sealed graphics assembly")),
+    }
+}
+
 // The corpus cases below contain ordinary OSC replies, CSI screen controls and
 // RIS/DECSTR. The seeded m=1 APC has already ended with ST. Thus this policy is
 // screen ownership retirement (Frost 3d93e346), never parser AbandonApc.
@@ -194,6 +216,19 @@ mod tests {
 
     fn whole_input(length: usize, _: usize, _: bool) -> Vec<usize> {
         vec![length]
+    }
+
+    #[test]
+    fn only_the_sealed_raw_graphics_transfer_gains_a_compression_flag() {
+        let mut record = json!(["seed_0", {"kitty_graphics":{"assembler": PENDING_ASSEMBLER}}]);
+        assert!(super::model_pending_compression(&mut record).unwrap());
+        let current = record[1]["kitty_graphics"]["assembler"].as_str().unwrap();
+        assert!(current.contains("format: Rgba8, compressed: false, declared: Some((1, 1))"));
+        assert_eq!(current.len(), PENDING_ASSEMBLER.len() + 19);
+        assert!(super::model_pending_compression(&mut record).is_err());
+        record[1]["kitty_graphics"]["assembler"] = EMPTY_ASSEMBLER.into();
+        assert!(!super::model_pending_compression(&mut record).unwrap());
+        assert_eq!(record[1]["kitty_graphics"]["assembler"], EMPTY_ASSEMBLER);
     }
 
     #[test]

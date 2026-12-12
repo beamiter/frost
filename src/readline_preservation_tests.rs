@@ -294,6 +294,47 @@ fn run_child(root: &Path) {
             (0, String::new()),
             "Undo stayed with original PTY"
         );
+        check_paste_order(&mut app, root, &undone);
+    }
+}
+
+// Run the native Task mapping without opening a desktop clipboard. Only the
+// delivery order is artificial. Both panes and their readline buffers are real.
+fn check_paste_order(app: &mut Frost, root: &Path, original: &(usize, String)) {
+    let reply = |app: &mut Frost, text: Option<&str>| {
+        use iced::futures::{executor::block_on, StreamExt};
+        use iced_winit::runtime::{task, Action};
+        let task = app.sessions[app.active]
+            .request_paste(Task::done(text.map(str::to_owned)), &app.keyboard_reports);
+        let mut actions = task::into_stream(task).unwrap();
+        let Some(Action::Output(message)) = block_on(actions.next()) else {
+            panic!("missing paste completion");
+        };
+        message
+    };
+
+    let stale = reply(app, Some("old"));
+    send(app, 0, b"\r");
+    app.focus_prev_pane();
+    app.sync_terminal_focus_owner();
+    assert_eq!(app.active, 1);
+    let first = reply(app, Some("A"));
+    send(app, 1, b"x");
+    let second = reply(app, Some("B"));
+    send(app, 1, b"z");
+    drop(app.update(second));
+    drop(app.update(first));
+    assert_eq!(snapshot(app, 1, root), (4, "AxBz".to_owned()));
+
+    app.focus_prev_pane();
+    app.sync_terminal_focus_owner();
+    assert_eq!(app.active, 0);
+    for rejected in [None, Some("unsafe\u{202e}")] {
+        let result = reply(app, rejected);
+        send(app, 0, b"X\r");
+        drop(app.update(stale.clone()));
+        drop(app.update(result));
+        assert_eq!(&snapshot(app, 0, root), original);
     }
 }
 

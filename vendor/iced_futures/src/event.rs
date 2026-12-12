@@ -13,6 +13,8 @@ pub struct KeyboardMetadata {
     pub caps_lock: Option<bool>,
     /// Num Lock state from the platform keyboard, when available.
     pub num_lock: Option<bool>,
+    /// A dead key or the commit of a compose sequence.
+    pub composed: bool,
     /// Whether this was a keypad press.
     pub keypad_press: bool,
 }

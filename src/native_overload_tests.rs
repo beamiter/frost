@@ -188,6 +188,7 @@ with open("captured", "wb", buffering=0) as output:
     for message in [
         Message::Pasted(
             host.sessions[0].view_attachment.ticket(),
+            Arc::new(()),
             Some("printf SHOULD_NOT_RUN\n".into()),
         ),
         Message::AgentSubmit,

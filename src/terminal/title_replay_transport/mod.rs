@@ -1,3 +1,4 @@
+use super::super::replay_frame_debug::profile::{model_pending_compression, COMPRESSION_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -15,6 +16,7 @@ pub const RAW_SHA: &str = "1f67b934245c3a2d305e65b9527027e6e55b79af5c6b1417ab4eb
 pub const RECORDS: usize = 53_992;
 pub const MAX_RECORD: u64 = 92_682;
 pub const ACTUAL_COMPRESSED_LIMIT: u64 = 64 * 1024 * 1024;
+const PENDING_RECORDS: usize = 53_296;
 include!("lanes.rs");
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -33,6 +35,8 @@ fn bounded_fixture(path: &Path) -> io::Result<Vec<u8>> {
 }
 struct Records<R: BufRead> {
     reader: R,
+    max_record: u64,
+    max_bytes: u64,
     bytes: u64,
     count: usize,
     digest: Sha256,
@@ -41,6 +45,8 @@ impl<R: BufRead> Records<R> {
     fn new(reader: R) -> Self {
         Self {
             reader,
+            max_record: MAX_RECORD,
+            max_bytes: RAW_BYTES,
             bytes: 0,
             count: 0,
             digest: Sha256::new(),
@@ -51,7 +57,7 @@ impl<R: BufRead> Records<R> {
         // Bound allocation even if an adversarial stream omits LF entirely.
         self.reader
             .by_ref()
-            .take(MAX_RECORD + 1)
+            .take(self.max_record + 1)
             .read_until(b'\n', &mut record)?;
         if record.is_empty() {
             return Ok(None);
@@ -61,9 +67,9 @@ impl<R: BufRead> Records<R> {
             .checked_add(record.len() as u64)
             .ok_or_else(|| invalid("size overflow"))?;
         self.count += 1;
-        if record.len() as u64 > MAX_RECORD
+        if record.len() as u64 > self.max_record
             || record.last() != Some(&b'\n')
-            || self.bytes > RAW_BYTES
+            || self.bytes > self.max_bytes
             || self.count > RECORDS
         {
             return Err(invalid("record/total/count bound or missing LF"));
@@ -86,12 +92,9 @@ impl<R: BufRead> Records<R> {
     }
 }
 
-// The sealed title admission probe also contains CSI 22 $ t. Under DEC
-// rectangular attribute reversal its top clamps to the last row and the
-// omitted attributes select bold, underline, blink and inverse. In the two
-// primary-screen seeds the three drawn cells spell "ink". Unwritten padding
-// is skipped. Derive those effects from the sealed data and feed boundaries.
-fn model_rectangular_probe(record: &mut serde_json::Value) -> io::Result<bool> {
+// CSI 22 $ t starts below this five-row screen. The engine rejects the
+// rectangle, preserving the original grid and row versions byte for byte.
+fn check_rectangular_probe(record: &serde_json::Value) -> io::Result<bool> {
     let id = record[0].as_str().ok_or_else(|| invalid("record ID"))?;
     let Some(case) = id.strip_prefix("csi_admission_seed_") else {
         return Ok(false);
@@ -122,44 +125,19 @@ fn model_rectangular_probe(record: &mut serde_json::Value) -> io::Result<bool> {
 
     const DEFAULT_ATTRIBUTES: &str =
         "bold: false, italic: false, underline: None, inverse: false, dim: false, blink: false";
-    const REVERSED_ATTRIBUTES: &str =
-        "bold: true, italic: false, underline: Single, inverse: true, dim: false, blink: true";
     let lanes = record[1]
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| invalid("snapshot shape"))?;
     let grid = lanes
         .get("grid")
         .and_then(|lane| lane.as_str())
         .ok_or_else(|| invalid("probe grid"))?;
-    let (head, last_row) = grid
+    let (_, last_row) = grid
         .rsplit_once("], [TerminalCell {")
         .ok_or_else(|| invalid("probe last row"))?;
     if !grid.starts_with("(5, 6, [[") || last_row.matches(DEFAULT_ATTRIBUTES).count() != 6 {
         return Err(invalid("unexpected sealed probe geometry or style"));
     }
-    let grid = format!(
-        "{head}], [TerminalCell {{{}",
-        last_row.replacen(DEFAULT_ATTRIBUTES, REVERSED_ATTRIBUTES, 3)
-    );
-
-    let mut row_versions: [u64; 5] = serde_json::from_str(
-        lanes
-            .get("row_versions")
-            .and_then(|lane| lane.as_str())
-            .ok_or_else(|| invalid("probe row versions"))?,
-    )
-    .map_err(|e| invalid(e.to_string()))?;
-    let grid_version: u64 = lanes
-        .get("grid_version")
-        .and_then(|lane| lane.as_str())
-        .ok_or_else(|| invalid("probe grid version"))?
-        .parse()
-        .map_err(|_| invalid("probe grid version"))?;
-    row_versions[4] = grid_version
-        .checked_sub((feed - first) as u64)
-        .ok_or_else(|| invalid("probe reversal version"))?;
-    lanes.insert("grid".into(), grid.into());
-    lanes.insert("row_versions".into(), format!("{row_versions:?}").into());
     Ok(true)
 }
 
@@ -180,8 +158,11 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     a.window_log_max(23)?;
     let mut e = Records::new(BufReader::new(e));
     let mut a = Records::new(BufReader::new(a));
+    a.max_record += COMPRESSION_BYTES;
+    a.max_bytes += COMPRESSION_BYTES * PENDING_RECORDS as u64;
     let mut seen = BTreeSet::new();
-    let mut modeled = 0;
+    let mut rectangular_probes = 0;
+    let mut pending = 0;
     let mut sync_resets = 0;
     let mut screen_transfers = 0;
     let mut actual_bytes = 0u64;
@@ -206,7 +187,7 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 if !lanes.keys().map(String::as_str).eq(LANES.iter().copied()) {
                     return Err(invalid("lane keys"));
                 }
-                let rectangular = model_rectangular_probe(&mut record)?;
+                rectangular_probes += usize::from(check_rectangular_probe(&record)?);
                 let profile = super::super::replay_frame_debug::profile::model(
                     &mut record,
                     super::super::replay_frame_debug::profile::Corpus::Title,
@@ -214,11 +195,10 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 )?;
                 sync_resets += profile.sync_reset;
                 screen_transfers += profile.screen_transfer;
+                let compression = model_pending_compression(&mut record)?;
+                pending += usize::from(compression);
                 let predicted =
-                    if rectangular || profile.sync_reset > 0 || profile.screen_transfer > 0 {
-                        if rectangular {
-                            modeled += 1;
-                        }
+                    if compression || profile.sync_reset > 0 || profile.screen_transfer > 0 {
                         let mut bytes =
                             serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
                         bytes.push(b'\n');
@@ -238,10 +218,10 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
             _ => return Err(invalid("record count/order mismatch")),
         }
     }
-    if modeled != 86 {
+    if rectangular_probes != 86 {
         return Err(invalid("unexpected number of rectangular probe records"));
     }
-    if sync_resets != 80 || screen_transfers != 536 {
+    if pending != PENDING_RECORDS || sync_resets != 80 || screen_transfers != 536 {
         return Err(invalid("unexpected number of current-profile records"));
     }
     let e = e.checked_finish()?.into_inner();

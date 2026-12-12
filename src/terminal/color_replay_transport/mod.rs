@@ -1,3 +1,4 @@
+use super::super::replay_frame_debug::profile::{model_pending_compression, COMPRESSION_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -16,6 +17,7 @@ pub const RAW_SHA: &str = "3873ad6432c022f10bf1fecabbe9b360da902d32e481c226325db
 pub const RECORDS: usize = 44_720;
 pub const MAX_RECORD: u64 = 85_791;
 pub const ACTUAL_COMPRESSED_LIMIT: u64 = 64 * 1024 * 1024;
+const PENDING_RECORDS: usize = 43_340;
 include!("lanes.rs");
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -123,8 +125,16 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     e.window_log_max(23)?;
     a.window_log_max(23)?;
     let mut e = Records::new(BufReader::new(e));
-    let mut a = Records::new(BufReader::new(a));
+    let mut a = Records::with_limits(
+        BufReader::new(a),
+        Limits {
+            bytes: RAW_BYTES + COMPRESSION_BYTES * PENDING_RECORDS as u64,
+            max_record: MAX_RECORD + COMPRESSION_BYTES,
+            ..SEALED_LIMITS
+        },
+    );
     let mut seen = BTreeSet::new();
+    let mut pending = 0;
     let mut sync_resets = 0;
     let mut screen_transfers = 0;
     let mut actual_bytes = 0;
@@ -156,14 +166,17 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 )?;
                 sync_resets += profile.sync_reset;
                 screen_transfers += profile.screen_transfer;
-                let predicted = if profile.sync_reset > 0 || profile.screen_transfer > 0 {
-                    let mut bytes =
-                        serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
-                    bytes.push(b'\n');
-                    bytes
-                } else {
-                    want
-                };
+                let compression = model_pending_compression(&mut record)?;
+                pending += usize::from(compression);
+                let predicted =
+                    if compression || profile.sync_reset > 0 || profile.screen_transfer > 0 {
+                        let mut bytes =
+                            serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
+                        bytes.push(b'\n');
+                        bytes
+                    } else {
+                        want
+                    };
                 // Actual bytes are never normalized. All other old observations,
                 // ordering, keys and canonical serialization remain exact.
                 if predicted != got {
@@ -178,7 +191,7 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
             _ => return Err(invalid("record count/order mismatch")),
         }
     }
-    if sync_resets != 232 || screen_transfers != 916 {
+    if pending != PENDING_RECORDS || sync_resets != 232 || screen_transfers != 916 {
         return Err(invalid("unexpected number of current-profile records"));
     }
     let e = e.checked_finish()?.into_inner();

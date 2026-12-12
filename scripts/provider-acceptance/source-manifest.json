@@ -1,7 +1,7 @@
 {
-  "production_manifest_sha256": "665a258f7a592a35b766d10669c60c8387111118e3ae7095e9fb3ef48086a5f3",
+  "production_manifest_sha256": "3c7ddd516b366be1d3d87d2d0fc5551f38e7d628485903aa26adfb7bd4ddadd2",
   "lockfiles": {
-    "Cargo.lock": "1c614e8694d434fa9247d6fd0d06a0176428e8c379081f49fcc360d0052e84cd",
+    "Cargo.lock": "dd5a0f06757ab91679afa9a28a12efc08da13129b44d1b081a1d4250ad16ff33",
     "scripts/provider-acceptance/Cargo.lock": "86a560d8cf6bcd2b22c7f652d9a37f3c2d41d4392e261433ed4688b4dd54c365",
     "scripts/provider-acceptance/smithay-tests.lock": "34ef355b65e38868f4ebd917bd7d6c3d7d7d0c74a415a006daf5ac8b8fe955a7"
   },
@@ -540,7 +540,7 @@
     },
     {
       "path": "vendor/winit/src/event.rs",
-      "sha256": "64fd4128ea09d285b58d8a2f7ec81d57944f959f50fba49f36d46dd2ad89b4e7"
+      "sha256": "1c5b1ad187d12454b5427f51d49b1f03eb64f522ad1dd21c720bf14a4e11d210"
     },
     {
       "path": "vendor/winit/src/event_loop.rs",
@@ -672,7 +672,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/common/xkb/mod.rs",
-      "sha256": "55407dcee54fe5af4582c92d99de01a576ca7a1696e38499f88afcdb0d67a6ef"
+      "sha256": "2300e739e3eb802a5a39757671810504d8e4ee618421d3d7342ff0ae6d22d8f8"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/common/xkb/state.rs",
@@ -680,7 +680,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/mod.rs",
-      "sha256": "83aa8e0dbc45cfaa27197fe7bc4a6984a333433f413b04cc2852ddba68557b60"
+      "sha256": "dc04a78eb6e8920d54df1c443a20e97d79c1de53dd92b8985000667b7a3b3727"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/event_loop/mod.rs",

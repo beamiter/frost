@@ -239,6 +239,7 @@ pub(crate) fn keyboard_metadata(
         modifiers,
         caps_lock: event.caps_lock_active(),
         num_lock: event.num_lock_active(),
+        composed: event.is_composed() || matches!(event.logical_key, Key::Dead(_)),
         keypad_press,
     })
 }

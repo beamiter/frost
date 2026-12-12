@@ -101,11 +101,7 @@ fn field(label: &str, value: &str, size: f32) -> Element<'static, Message> {
 impl Frost {
     pub(crate) fn sync_workspace_inspector(&mut self) {
         self.agent_sessions.review.start();
-        let tasks: Vec<_> = self
-            .workspace_task_rows()
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
+        let tasks = self.workspace_task_index_rows();
         self.agent_sessions.review.index_tasks(&tasks);
         if let Some(row) = self.workspace_selected_row() {
             if row.kind == ConversationKind::Task
@@ -830,26 +826,9 @@ impl Frost {
     }
     fn workspace_queue(&self, source: &WorkspaceRow) -> Element<'_, Message> {
         let size = self.chrome_font_size();
-        let local: Vec<_> = self
-            .workspace_task_rows()
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
         let review = &self.agent_sessions.review;
-        let rows = review.combined_rows(&local);
         let action = |action| Message::WorkspaceReview(source.id.clone(), action);
         let mut body = column![text("Task queue").size(size + 1.0), text("Dependencies wait for accepted tasks. Ready tasks need an explicit Start from their task controls. Execution: Local.").size(size - 1.0)].spacing(10);
-        if let Some(projected) = review
-            .queue
-            .project(&rows)
-            .into_iter()
-            .find(|item| item.id == source.id)
-        {
-            body = body.push(field("Queue state", projected.state.label(), size));
-            if let Some(reason) = projected.reason {
-                body = body.push(text(reason).size(size - 1.0));
-            }
-        }
         let intent = review
             .queue
             .entries
@@ -858,6 +837,19 @@ impl Frost {
             .map(|entry| &entry.intent);
         let enabled = !review.queue_loading && !review.queue_saving;
         if let Some(intent) = intent {
+            let local = self.workspace_task_projections();
+            let rows = review.combined_rows(&local);
+            if let Some(projected) = review
+                .queue
+                .project(&rows)
+                .into_iter()
+                .find(|item| item.id == source.id)
+            {
+                body = body.push(field("Queue state", projected.state.label(), size));
+                if let Some(reason) = projected.reason {
+                    body = body.push(text(reason).size(size - 1.0));
+                }
+            }
             body = body
                 .push(
                     button(text("Remove from queue").size(size))
@@ -894,11 +886,7 @@ impl Frost {
     }
     fn workspace_overview(&self) -> Element<'static, Message> {
         let size = self.chrome_font_size();
-        let local: Vec<_> = self
-            .workspace_task_rows()
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
+        let local = self.workspace_task_projections();
         let rows = self.agent_sessions.review.combined_rows(&local);
         let overview =
             WorkspaceOverview::from_rows(&rows, self.agent_sessions.review.catalog_complete);
@@ -915,17 +903,20 @@ impl Frost {
             .size(size - 1.0)
         ]
         .spacing(10);
-        for item in self.agent_sessions.review.queue.project(&rows) {
-            body = body.push(
-                text(format!(
-                    "{} · {}",
-                    crate::review_text::visible_bounded(&item.title, 100),
-                    item.state.label()
-                ))
-                .size(size),
-            );
-            if let Some(reason) = item.reason {
-                body = body.push(text(reason).size(size - 1.0));
+        let queue = &self.agent_sessions.review.queue;
+        if !queue.entries.is_empty() {
+            for item in queue.project(&rows) {
+                body = body.push(
+                    text(format!(
+                        "{} · {}",
+                        crate::review_text::visible_bounded(&item.title, 100),
+                        item.state.label()
+                    ))
+                    .size(size),
+                );
+                if let Some(reason) = item.reason {
+                    body = body.push(text(reason).size(size - 1.0));
+                }
             }
         }
         body.push(button(text("Refresh workspace").size(size)).on_press(Message::WorkspaceRefresh))

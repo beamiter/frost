@@ -92,6 +92,7 @@ mod organism_wake_plan;
 mod organism_watch;
 mod pane_divider_input;
 mod paste_feedback;
+mod paste_order;
 mod persistence;
 mod pixel_mouse;
 mod preview_navigation;
@@ -5126,8 +5127,8 @@ enum Message {
     ),
     /// Stable release of a host-owned collapsed-output summary row.
     SummaryActivate(usize, SummaryActivation),
-    /// Clipboard result scoped to the stable session that requested the paste.
-    Pasted(TerminalAttachment, Option<String>),
+    /// Clipboard result scoped to one request on one native attachment.
+    Pasted(TerminalAttachment, Arc<()>, Option<String>),
     /// One decoded local path delivered by the window system's file-drop event.
     ImageDropped(std::path::PathBuf),
     /// Text appended by search-replace or a sidebar path pick. Both sources
@@ -5605,6 +5606,7 @@ impl ConfigTickPane {
 struct Session {
     id: usize,
     view_attachment: terminal_attachment::TerminalViewAttachment,
+    paste_order: paste_order::Queue,
     pane_history_id: uuid::Uuid,
     pane_history_writes_blocked: bool,
     ime_identity: Arc<()>,
@@ -6000,6 +6002,9 @@ fn apply_theme_colors(terminal: &mut TerminalState, theme: &Theme) {
 /// pane never receives FocusIn before the previous pane receives FocusOut.
 fn sync_session_focus_owners(sessions: &mut [Session], selected: Option<usize>) {
     for (index, session) in sessions.iter_mut().enumerate() {
+        if Some(index) != selected || !session.view_attachment.attached() {
+            session.paste_order.cancel();
+        }
         if Some(index) != selected && session.terminal.set_host_input_focused(false) {
             session.flush_responses();
         }
@@ -6188,6 +6193,7 @@ impl Session {
         Ok(Session {
             id,
             view_attachment: terminal_attachment::TerminalViewAttachment::new(runtime_epoch),
+            paste_order: paste_order::Queue::default(),
             pane_history_id: uuid::Uuid::new_v4(),
             pane_history_writes_blocked: false,
             ime_identity: Arc::new(()),
@@ -6891,6 +6897,7 @@ impl Session {
 
     fn can_queue_user_bytes(&self, len: usize) -> bool {
         self.view_attachment.attached()
+            && self.paste_order.is_empty()
             && !iced::advanced::subscription::Event::input_overloaded()
             && self.pty.can_queue_user_input(len).is_ok()
     }
@@ -6962,6 +6969,9 @@ impl Session {
     }
 
     fn chat_backlog(&self) -> Option<chat_mode::InputBacklog> {
+        if !self.paste_order.is_empty() {
+            return None;
+        }
         let backlog = self.pty.input_backlog().ok()?;
         Some(chat_mode::InputBacklog {
             entries: backlog.entries,
@@ -7288,6 +7298,11 @@ impl Session {
         // Agent payloads) silently.
         if self.transcript_read_only() || !self.view_attachment.attached() {
             return false;
+        }
+        if !self.paste_order.is_empty() {
+            // Only already-encoded user input can wait. Reviewed payloads and
+            // agent commands must still pass their own immediate admission.
+            return taint_prompt && !paste && self.paste_order.defer(data);
         }
         let admission = if paste {
             self.pty.write_paste(data.to_vec())
@@ -12849,14 +12864,10 @@ impl Frost {
             C::EditCopy | C::EditCopyBlockOutput => {
                 self.edit_copy_task(matches!(cmd, C::EditCopyBlockOutput))
             }
-            C::EditPaste => {
-                let view = self
-                    .sessions
-                    .get(self.active)?
-                    .view_attachment
-                    .input_ticket()?;
-                iced::clipboard::read().map(move |text| Message::Pasted(view.clone(), text))
-            }
+            C::EditPaste => self
+                .sessions
+                .get_mut(self.active)?
+                .request_paste(iced::clipboard::read(), &self.keyboard_reports),
             C::SearchOpen => {
                 self.search.toggle();
                 self.recompute_search();
@@ -16365,11 +16376,10 @@ impl Frost {
                         }
                     },
                     MouseButton::Middle => {
-                        let Some(view) = sess.view_attachment.input_ticket() else {
-                            return Task::none();
-                        };
-                        return iced::clipboard::read_primary()
-                            .map(move |text| Message::Pasted(view.clone(), text));
+                        return sess.request_paste(
+                            iced::clipboard::read_primary(),
+                            &self.keyboard_reports,
+                        );
                     }
                     MouseButton::Right => {}
                 }
@@ -17166,16 +17176,12 @@ impl Frost {
                 Task::none()
             }
             PaletteAction::Copy => self.edit_copy_task(false),
-            PaletteAction::Paste => {
-                let Some(view) = self
-                    .sessions
-                    .get(self.active)
-                    .and_then(|session| session.view_attachment.input_ticket())
-                else {
-                    return Task::none();
-                };
-                iced::clipboard::read().map(move |text| Message::Pasted(view.clone(), text))
-            }
+            PaletteAction::Paste => self
+                .sessions
+                .get_mut(self.active)
+                .map_or_else(Task::none, |session| {
+                    session.request_paste(iced::clipboard::read(), &self.keyboard_reports)
+                }),
             PaletteAction::OpenSearch => {
                 self.search.toggle();
                 self.recompute_search();
@@ -18943,6 +18949,7 @@ impl Frost {
             // Return, widget submit, or paste already in the downstream sink.
             // Never resume an old shell containing a partially received command.
             for session in &mut self.sessions {
+                session.paste_order.cancel();
                 session.pty.close_input();
             }
             return match message {
@@ -22001,6 +22008,9 @@ impl Frost {
                                     *physical_key,
                                     metadata,
                                 ) {
+                                    session
+                                        .paste_order
+                                        .record_release(key, *physical_key, &bytes);
                                     session.write_pty(&bytes);
                                 } else if self.config.is_block_mode()
                                     && matches!(key, keyboard::Key::Character(_))
@@ -22590,7 +22600,11 @@ impl Frost {
                                 && no_modifier
                                 && matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter))
                             {
-                                sess.terminal.note_chat_submit();
+                                if sess.paste_order.is_empty() {
+                                    sess.terminal.note_chat_submit();
+                                } else {
+                                    sess.paste_order.defer_chat_submit();
+                                }
                             }
                             if accepted
                                 && !sess.managed_remote
@@ -22951,31 +22965,7 @@ impl Frost {
             Message::ChangeTerminalView(ticket, attach) => {
                 return self.change_terminal_view(ticket, attach)
             }
-            Message::Pasted(view, Some(text)) => {
-                let Some(id) = self.view_input_session(&view) else {
-                    return Task::none();
-                };
-                match crate::review_text::sanitize_prompt_payload(
-                    &text,
-                    MAX_PTY_WRITE_QUEUE_BYTES,
-                ) {
-                    Ok(text) => {
-                        self.write_paste_to_session(
-                            id,
-                            &text,
-                            PastePolicy::clipboard(UnbracketedMultiline::SendVerbatim),
-                            false,
-                        );
-                    }
-                    Err(error) => self.push_toast(
-                        format!(
-                            "Paste rejected: this build has no safe Unicode-risk confirmation ({error})"
-                        ),
-                        ToastKind::Warning,
-                    ),
-                }
-            }
-            Message::Pasted(_, None) => {}
+            Message::Pasted(view, request, text) => self.finish_paste(&view, &request, text),
             Message::PromptInsert(view, text) => {
                 let Some(id) = self.view_input_session(&view) else {
                     return Task::none();
@@ -40556,8 +40546,8 @@ fn encode_key_input(
     keypad: Option<(jterm_engine::input::KeypadKey, bool)>,
 ) -> Option<Vec<u8>> {
     use jterm_engine::input::{
-        encode_kitty_keypad_press, encode_kitty_named_press, keypad_begin_sequence,
-        legacy_function_key_sequence, KeypadKey, Modifiers, KITTY_DISAMBIGUATE,
+        encode_kitty_keypad_press, keypad_begin_sequence, legacy_function_key_sequence,
+        KeyboardLocks, KeypadKey, KittyEventType, Modifiers, KITTY_DISAMBIGUATE,
         KITTY_REPORT_ALL_KEYS, KITTY_REPORT_EVENT_TYPES,
     };
     use keyboard::key::Named;
@@ -40592,13 +40582,18 @@ fn encode_key_input(
             return Some(report);
         }
     }
-    if kitty_key_reports {
-        if let Key::Named(named) = key {
-            if let Some(report) =
-                encode_kitty_named_press(terminal_named_key(named), wire_modifiers, enh.kitty_flags)
-            {
-                return Some(report);
-            }
+    if let Key::Named(named) = key {
+        let locks = KeyboardLocks::default();
+        if let Some(report) =
+            keyboard_reports::named_report(*named, wire_modifiers, locks, enh.kitty_flags)
+        {
+            return report.encode(
+                KittyEventType::Press,
+                wire_modifiers,
+                locks,
+                enh.kitty_flags,
+                None,
+            );
         }
     }
     // Enhanced keyboard protocols (Kitty / xterm modifyOtherKeys) take
@@ -49757,7 +49752,20 @@ expect(b'.')
                 Some((KeypadKey::Multiply, false)),
             )
             .as_deref(),
-            Some(b"\x1b[42;5u".as_slice())
+            // Event-only reporting preserves the legacy punctuation press.
+            Some(b"*".as_slice())
+        );
+        assert_eq!(
+            encode_key_input(
+                &Key::Character("*".into()),
+                Modifiers::CTRL,
+                None,
+                true,
+                enh,
+                Some((KeypadKey::Multiply, true)),
+            )
+            .as_deref(),
+            Some(b"\x1b[42;133u".as_slice())
         );
         assert_eq!(
             encode_key_input(

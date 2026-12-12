@@ -99,7 +99,7 @@ pub(crate) enum MissionAction {
     Adopt(MissionRef),
     NeedsYou(bool),
     Link(MissionRef, ConversationId),
-    OpenTask(ConversationId),
+    OpenTask(ConversationId, jterm_core::agent_task::TaskId),
     Attention(Box<WorkspaceMissionAttention>),
     OpenAttention(Box<WorkspaceMissionAttention>, bool),
 }
@@ -329,15 +329,14 @@ impl Frost {
         if !self.agent_sessions.missions.open || !self.reference_inspector_visible() {
             return Task::none();
         }
-        if let MissionAction::OpenTask(id) = &action {
-            if let Some((task, _)) = self
-                .workspace_task_rows()
-                .into_iter()
-                .find(|(_, row)| row.id == *id)
+        if let MissionAction::OpenTask(id, task) = &action {
+            if self
+                .workspace_task_row(*task)
+                .is_some_and(|row| row.id == *id)
             {
                 self.agent_sessions.missions.close();
                 self.agent_sessions.context_input_focused = false;
-                return self.update(Message::WorkspaceTask(task));
+                return self.update(Message::WorkspaceTask(*task));
             }
             self.agent_sessions.missions.controller.notice =
                 Some("This linked task is not in the current host catalog. Refresh its task view before opening it.".into());
@@ -592,7 +591,6 @@ impl Frost {
                 .push(text("Delivery has not been inspected for this plan revision.").size(size));
         }
         body = body.push(attention_view(panel, size));
-        let task_rows = self.workspace_task_rows();
         for repository in &draft.repositories {
             let observed = report.and_then(|report| {
                 report
@@ -667,11 +665,12 @@ impl Frost {
                 section = section.push(text("No receipt for this revision.").size(size));
             }
             for linked in &repository.tasks {
-                let task = task_rows
-                    .iter()
-                    .find(|(_, row)| row.id == linked.conversation);
+                let task = self
+                    .workspace_task_row(linked.task_id)
+                    .filter(|row| row.id == linked.conversation);
                 let label = task
-                    .map(|(_, row)| {
+                    .as_ref()
+                    .map(|row| {
                         format!(
                             "Execution: {} · {}",
                             visible(&row.title),
@@ -681,15 +680,17 @@ impl Frost {
                     .unwrap_or_else(|| {
                         format!("Execution: task {} · catalog unavailable", linked.task_id)
                     });
-                section =
-                    section
-                        .push(text(label).size(size - 1.0))
-                        .push(detail("Linked run", &linked.run_id, size))
-                        .push(button(text("Open linked task").size(size)).on_press_maybe(
-                            task.is_some().then(|| {
-                                action(MissionAction::OpenTask(linked.conversation.clone()))
-                            }),
-                        ));
+                section = section
+                    .push(text(label).size(size - 1.0))
+                    .push(detail("Linked run", &linked.run_id, size))
+                    .push(button(text("Open linked task").size(size)).on_press_maybe(
+                        task.is_some().then(|| {
+                            action(MissionAction::OpenTask(
+                                linked.conversation.clone(),
+                                linked.task_id,
+                            ))
+                        }),
+                    ));
             }
             body = body.push(
                 container(section)
