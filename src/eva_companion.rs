@@ -341,9 +341,9 @@ pub(crate) struct Eva {
     admission_generation: u64,
     drawn_token: Option<shared::Token>,
     action_started: Instant,
-    last_pose: String,
+    last_pose: Option<(atlas::Pose, Option<shared::TaskStatus>)>,
     comfort: (bool, bool),
-    cached: Option<atlas::Frame>,
+    body: shared::expressions::LiveBody,
     cache: canvas::Cache,
     placement: Placement,
     geometry: Option<Rect>,
@@ -373,7 +373,7 @@ pub(crate) struct Eva {
     attention_first: bool,
     attention_review: Option<AttentionItem>,
     proactivity_open: bool,
-    expression: Option<(shared::expressions::Performance, Instant)>,
+    expression: Option<(shared::expressions::Playback, Instant)>,
     input_focused: bool,
     details_open: bool,
     #[cfg(target_os = "linux")]
@@ -501,9 +501,9 @@ impl Eva {
             admission_generation: 0,
             drawn_token: None,
             action_started: Instant::now(),
-            last_pose: String::new(),
+            last_pose: None,
             comfort: (false, false),
-            cached: None,
+            body: Default::default(),
             cache: canvas::Cache::new(),
             placement: Placement::Hidden,
             geometry: None,
@@ -670,6 +670,8 @@ impl Eva {
         }
         if self.host.gate.token() != self.drawn_token.as_ref() {
             self.drawn_token = self.host.gate.token().cloned();
+            self.action_started = Instant::now();
+            self.last_pose = None;
             self.submission
                 .body_after
                 .store(self.generation, Ordering::Release);
@@ -1007,7 +1009,7 @@ impl Eva {
     }
     fn needs_native_draw(&self) -> bool {
         self.submission.pending.load(Ordering::Acquire)
-            || (self.cached.is_some() && self.submission.body_pending.load(Ordering::Acquire))
+            || (self.body.frame().is_some() && self.submission.body_pending.load(Ordering::Acquire))
     }
     fn send(&mut self, r: Request) {
         self.host.send(r)
@@ -2123,7 +2125,7 @@ impl Eva {
             self.close_ui_revision = self.close_ui_revision.saturating_add(1);
             self.force_close = false;
             self.closing = true;
-            self.cached = None;
+            self.body.clear();
             self.deadline = None;
             self.input_until = None;
             self.send(Request::Withdraw);
@@ -2186,7 +2188,7 @@ impl Eva {
         self.close_paused_for_work = false;
         self.force_close = false;
         self.terminal_work_confirmed = false;
-        self.cached = None;
+        self.body.clear();
         self.deadline = None;
         // Preserve the actual in-flight Submission and retirement token.
         self.host.cancel_withdrawal();
@@ -2246,7 +2248,7 @@ impl Eva {
         self.closed = true;
         self.expression = None;
         self.registration = None;
-        self.cached = None;
+        self.body.clear();
         self.deadline = None;
         self.submission.pending.store(false, Ordering::Release);
         // Never manufacture surface destruction proof from CloseRequested.
@@ -2266,13 +2268,16 @@ impl Eva {
                 }
             })
         })];
-        if let Some((performance, _)) = &self.expression {
-            let interval = performance
-                .frame_interval()
-                .unwrap_or(performance.duration())
-                .max(Duration::from_millis(1));
-            subscriptions
-                .push(iced::time::every(interval).map(|_| Message::Eva(Event::ExpressionTick)));
+        if let Some((performance, started)) = &self.expression {
+            let elapsed = started.elapsed();
+            let at = *started + elapsed + performance.next_wake(elapsed).unwrap_or_default();
+            subscriptions.push(iced::Subscription::run_with((self.wake.id, at), |key| {
+                let at = key.1;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(at.into()).await;
+                    Message::Eva(Event::ExpressionTick)
+                })
+            }));
         }
         if let Some((generation, at)) = self.deadline {
             subscriptions.push(iced::Subscription::run_with(
@@ -2837,7 +2842,7 @@ impl Frost {
                             motion
                         };
                         eva.expression = Some((
-                            shared::expressions::Performance::new(
+                            shared::expressions::Playback::new(
                                 expression,
                                 skin,
                                 motion,
@@ -2845,7 +2850,7 @@ impl Frost {
                             ),
                             Instant::now(),
                         ));
-                        eva.cached = None;
+                        eva.body.clear();
                         eva.deadline = None;
                     }
                     Event::EndExpression => eva.expression = None,
@@ -3272,7 +3277,7 @@ impl Frost {
         }
         let advanced = eva.advance();
         if eva.closing {
-            eva.cached = None;
+            eva.body.clear();
             eva.deadline = None;
             eva.slot_size = None;
             return true;
@@ -3291,6 +3296,13 @@ impl Frost {
         };
         if (eva.host.gate.quiet() || eva.host.gate.night()) && motion == atlas::Motion::Full {
             motion = atlas::Motion::Calm;
+        }
+        if let Some((playback, _)) = eva.expression.as_mut() {
+            playback.restrict_motion(if reduced {
+                atlas::Motion::Static
+            } else {
+                motion
+            });
         }
         let mut task_observation = None;
         if running != eva.running_task {
@@ -3375,14 +3387,17 @@ impl Frost {
             && eva.registration.is_some()
             && eva.host.gate.token().is_some()
             && !matches!(eva.placement, Placement::Hidden);
-        let pose = atlas::Pose::from_key(eva.host.gate.pose()).unwrap_or(atlas::Pose::Idle);
-        if eva.last_pose != pose.key() {
-            eva.last_pose = pose.key().into();
+        let known_pose = atlas::Pose::from_key(eva.host.gate.pose());
+        let work_pose = eva.host.gate.work_pose();
+        let pose = known_pose.unwrap_or(atlas::Pose::Idle);
+        let pose_clock_key = known_pose.map(|pose| (pose, work_pose));
+        if eva.last_pose != pose_clock_key || (visible && eva.body.frame().is_none()) {
+            eva.last_pose = pose_clock_key;
             eva.action_started = Instant::now();
             eva.deadline = None;
         }
         let mut request = atlas::Request::new(skin, pose);
-        request.visible = visible;
+        request.visible = visible && known_pose.is_some();
         request.motion = motion;
         request.reduced_motion = reduced;
         request.elapsed_ms = eva
@@ -3390,22 +3405,24 @@ impl Frost {
             .elapsed()
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        let frame = atlas::sample(request);
-        let frame_changed = eva.cached.as_ref().map(|f| (&f.cells, &f.accessible_label))
-            != frame.as_ref().map(|f| (&f.cells, &f.accessible_label));
-        if frame_changed {
+        let compact = slot_size.is_some_and(|(width, height)| width < 240.0 || height < 242.0);
+        let previous_glyph_revision = eva.body.glyph_revision();
+        let frame_changed = eva.body.update_body(
+            request,
+            work_pose,
+            compact,
+            eva.host.gate.local_calm_idle(),
+        );
+        if eva.body.glyph_revision() != previous_glyph_revision {
             eva.cache.clear();
         }
-        if eva.deadline.is_none() || !visible || motion == atlas::Motion::Static || reduced {
+        let next = eva.body.frame().and_then(|f| f.next_frame_in_ms).map(|ms| {
+            eva.action_started + Duration::from_millis(request.elapsed_ms.saturating_add(ms))
+        });
+        if eva.deadline.map(|(_, at)| at) != next {
             eva.animation_generation = eva.animation_generation.wrapping_add(1);
-            eva.deadline = frame.as_ref().and_then(|f| f.next_frame_in_ms).map(|ms| {
-                (
-                    eva.animation_generation,
-                    Instant::now() + Duration::from_millis(ms.max(1)),
-                )
-            });
+            eva.deadline = next.map(|at| (eva.animation_generation, at));
         }
-        eva.cached = frame;
         handoff
             || advanced
             || plan_changed
@@ -3423,7 +3440,7 @@ impl Frost {
             // Only the authorized cached frame paints; it is never an offline fallback.
             avatar = avatar.push(
                 canvas::Canvas::new(Glyphs {
-                    frame: eva.cached.as_ref(),
+                    frame: eva.body.frame(),
                     submission: Some(&eva.submission),
                     serial: eva.generation,
                     cache: &eva.cache,
@@ -3449,8 +3466,8 @@ impl Frost {
             );
             avatar = avatar.push(
                 text(
-                    eva.cached
-                        .as_ref()
+                    eva.body
+                        .frame()
                         .map_or(" ", |frame| frame.accessible_label.as_str()),
                 )
                 .size(11),
@@ -3463,25 +3480,35 @@ impl Frost {
     fn eva_expression_stage(&self) -> Option<Element<'_, Message>> {
         let eva = self.eva.as_ref()?;
         let (performance, started) = eva.expression.as_ref()?;
-        let frame = performance.sample(started.elapsed())?;
-        let foreground = Color::from_rgb8(
-            frame.foreground[0],
-            frame.foreground[1],
-            frame.foreground[2],
-        );
+        let available_width = (self.win_size.width - 32.0).max(0.0);
+        let available_height = (self.win_size.height - 72.0).max(0.0);
+        let frame = performance.frame_for(started.elapsed(), available_width, available_height)?;
         let background = Color::from_rgb8(
             frame.background[0],
             frame.background[1],
             frame.background[2],
         );
-        let size = (self.win_size.width / (shared::expressions::COLS as f32 * 0.62))
-            .min((self.win_size.height - 64.0).max(1.0) / (shared::expressions::ROWS as f32 * 1.2))
-            .max(1.0);
+        let size = (available_width / (frame.cols() as f32 * 0.62))
+            .min(available_height / (frame.height() as f32 * 1.2))
+            .max(0.01);
         let stage = container(
             column![
                 button(text("Close · Esc")).on_press(Message::Eva(Event::EndExpression)),
-                container(text(frame.art).font(self.mono).size(size).color(foreground))
-                    .center(Length::Fill)
+                container(column(frame.rows().map(|runs| {
+                    iced::widget::rich_text::<(), Message, iced::Theme, iced::Renderer>(
+                        runs.map(|(run, color)| {
+                            iced::widget::span(run.to_owned())
+                                .color(Color::from_rgb8(color[0], color[1], color[2]))
+                        })
+                        .collect::<Vec<_>>(),
+                    )
+                    .font(self.mono)
+                    .size(size)
+                    .line_height(iced::widget::text::LineHeight::Relative(1.2))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into()
+                })))
+                .center(Length::Fill)
             ]
             .padding(16)
             .width(Length::Fill)
@@ -4984,8 +5011,12 @@ impl canvas::Program<Message> for Glyphs<'_> {
             }
         }
         vec![self.cache.draw(renderer, bounds.size(), |frame| {
-            let cw = bounds.width / atlas_frame.width as f32;
-            let ch = bounds.height / atlas_frame.height as f32;
+            let ch = (bounds.height / atlas_frame.height as f32)
+                .min(bounds.width / (atlas_frame.width as f32 * 0.6))
+                .min(11.0);
+            let cw = ch * 0.6;
+            let left = (bounds.width - atlas_frame.width as f32 * cw) / 2.0;
+            let top = (bounds.height - atlas_frame.height as f32 * ch) / 2.0;
             let palette = self.skin.palette(self.contrast);
             for (index, cell) in atlas_frame.cells.iter().enumerate() {
                 if cell.glyph == ' ' {
@@ -5001,8 +5032,8 @@ impl canvas::Program<Message> for Glyphs<'_> {
                 frame.fill_text(canvas::Text {
                     content: cell.glyph.to_string(),
                     position: Point::new(
-                        (index % atlas_frame.width) as f32 * cw,
-                        (index / atlas_frame.width) as f32 * ch,
+                        left + (index % atlas_frame.width) as f32 * cw,
+                        top + (index / atlas_frame.width) as f32 * ch,
                     ),
                     color,
                     size: (ch * 0.9).into(),
@@ -5016,6 +5047,61 @@ impl canvas::Program<Message> for Glyphs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn label_only_body_updates_preserve_glyph_revision_and_native_publication_guard() {
+        let mut body = shared::expressions::LiveBody::default();
+        let mut request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::CurlUp);
+        request.motion = atlas::Motion::Static;
+        request.mood = atlas::Mood::Tense;
+        assert!(body.update_resident(request, None));
+        let first = body.frame().unwrap().clone();
+        let revision = body.glyph_revision();
+        request.mood = atlas::Mood::Angry;
+        assert!(body.update_resident(request, None));
+        assert_eq!(body.glyph_revision(), revision);
+        assert_eq!(body.frame().unwrap().cells, first.cells);
+        assert_ne!(body.frame().unwrap().accessible_label, first.accessible_label);
+        request.skin = atlas::Skin::Fox;
+        assert!(body.update_resident(request, None));
+        assert_ne!(body.glyph_revision(), revision);
+        let revision = body.glyph_revision();
+        assert!(body.update_compact(request, None));
+        assert_ne!(body.glyph_revision(), revision);
+        request.visible = false;
+        body.update_compact(request, None);
+        assert!(body.frame().is_none());
+
+        let submission = Submission::default();
+        submission.body_after.store(3, Ordering::Release);
+        submission.body_pending.store(true, Ordering::Release);
+        assert!(!submission.presented());
+        submission.body_tree.store(4, Ordering::Release);
+        assert!(submission.needs_feedback());
+        assert!(submission.presented());
+        assert_eq!(submission.body_submitted.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn resident_size_transitions_keep_elapsed_sample_and_clear_hidden_frame() {
+        let mut body = shared::expressions::LiveBody::default();
+        let mut request = atlas::Request::new(atlas::Skin::Fox, atlas::Pose::LookAt);
+        request.motion = atlas::Motion::Full;
+        request.elapsed_ms = 1_700;
+        let status = Some(shared::TaskStatus::NeedsReview);
+        assert!(body.update_resident(request, status));
+        let full = body.frame().unwrap().clone();
+        assert!(body.update_compact(request, status));
+        let compact = body.frame().unwrap();
+        assert_eq!((compact.width, compact.height), (16, 6));
+        assert!(compact
+            .accessible_label
+            .contains(shared::expressions::work_label(status.unwrap())));
+        assert!(body.update_resident(request, status));
+        assert_eq!(body.frame().unwrap(), &full);
+        request.visible = false;
+        assert!(body.update_compact(request, status));
+        assert!(body.frame().is_none());
+    }
 
     #[test]
     fn workspace_controls_bind_the_exact_packet_and_retire_on_scope_change() {
@@ -5227,12 +5313,53 @@ mod tests {
             iced::Font::MONOSPACE,
             12.into(),
         ));
-        let mut sheet = image::RgbaImage::new(8 * 240, 13 * 242);
+        let mut sheet = image::RgbaImage::new(8 * 240, 34 * 242);
         for (x, skin) in atlas::Skin::ALL.into_iter().enumerate() {
-            for (y, pose) in atlas::Pose::ALL.into_iter().enumerate() {
+            let samples = atlas::Pose::ALL
+                .into_iter()
+                .map(|pose| (pose, None))
+                .chain([
+                    (atlas::Pose::LookAt, Some(shared::TaskStatus::Running)),
+                    (atlas::Pose::LookAt, Some(shared::TaskStatus::NeedsReview)),
+                    (
+                        atlas::Pose::CelebrateBriefly,
+                        Some(shared::TaskStatus::Succeeded),
+                    ),
+                    (atlas::Pose::GuardFailure, Some(shared::TaskStatus::Failed)),
+                ]);
+            let samples = samples.collect::<Vec<_>>();
+            let samples = samples
+                .iter()
+                .copied()
+                .map(|(pose, status)| (pose, status, false))
+                .chain(
+                    samples
+                        .iter()
+                        .copied()
+                        .map(|(pose, status)| (pose, status, true)),
+                );
+            for (y, (pose, work_pose, compact)) in samples.enumerate() {
                 let mut request = atlas::Request::new(skin, pose);
                 request.motion = atlas::Motion::Static;
-                let frame = atlas::sample(request).unwrap();
+                let mut body = shared::expressions::LiveBody::default();
+                if compact {
+                    body.update_compact(request, work_pose);
+                } else {
+                    body.update_resident(request, work_pose);
+                }
+                let frame = body.frame().unwrap();
+                if let Some(status) = work_pose {
+                    assert!(frame
+                        .accessible_label
+                        .contains(shared::expressions::work_label(status)));
+                }
+                let bounds = if compact {
+                    Rectangle::new(Point::ORIGIN, iced::Size::new(120., 121.))
+                } else {
+                    bounds
+                };
+                let pixel_width = bounds.width as u32;
+                let pixel_height = bounds.height as u32;
                 let cache = canvas::Cache::new();
                 let glyphs = Glyphs {
                     frame: Some(&frame),
@@ -5257,12 +5384,12 @@ mod tests {
                 let iced::Renderer::Secondary(software) = &mut renderer else {
                     unreachable!()
                 };
-                let mut pixels = tiny_skia::Pixmap::new(240, 242).unwrap();
-                let mut mask = tiny_skia::Mask::new(240, 242).unwrap();
+                let mut pixels = tiny_skia::Pixmap::new(pixel_width, pixel_height).unwrap();
+                let mut mask = tiny_skia::Mask::new(pixel_width, pixel_height).unwrap();
                 software.draw(
                     &mut pixels.as_mut(),
                     &mut mask,
-                    &Viewport::with_physical_size(iced::Size::new(240, 242), 1.),
+                    &Viewport::with_physical_size(iced::Size::new(pixel_width, pixel_height), 1.),
                     &[bounds],
                     Color::TRANSPARENT,
                 );
@@ -5300,7 +5427,7 @@ mod tests {
                         "Fox native palette must remain orange, not BGR-blue"
                     );
                 }
-                let tile = image::RgbaImage::from_raw(240, 242, rgba).unwrap();
+                let tile = image::RgbaImage::from_raw(pixel_width, pixel_height, rgba).unwrap();
                 image::imageops::replace(&mut sheet, &tile, (x * 240) as i64, (y * 242) as i64);
             }
         }
