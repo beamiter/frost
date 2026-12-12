@@ -1772,7 +1772,7 @@ impl<'a, Message> TermWidget<'a, Message> {
         let Some(body) = self.organism_body.as_ref() else {
             return false;
         };
-        if !body.wander.is_some_and(|walk| walk > 0) {
+        if body.wander.unwrap_or_default() == 0 {
             return false;
         }
         let Some((current, old)) = current.zip(previous.body_geometry.as_ref()) else {
@@ -2389,7 +2389,7 @@ pub(crate) fn native_editor_glyph_font(
 /// previous decision. The font database is the same process-local database
 /// used by primary metrics and native editor fallback resolution.
 pub(crate) fn native_editor_font_matches_grid(font: iced::Font, metrics: Metrics) -> bool {
-    if !metrics.mono_advance_exact || !(metrics.font_size.is_finite() && metrics.font_size > 0.0) {
+    if !(metrics.mono_advance_exact && metrics.font_size.is_finite() && metrics.font_size > 0.0) {
         return false;
     }
     NATIVE_ADVANCES.with(|cache| {
@@ -6697,7 +6697,7 @@ where
                 tree.state
                     .downcast_mut::<State>()
                     .sync_alternate_generation(alternate_generation);
-                if !ctrl && !(self.canvas_app_mouse && app_eligible && !shift) {
+                if !(ctrl || (self.canvas_app_mouse && app_eligible && !shift)) {
                     if let Some(scroll) = &self.on_canvas_scroll {
                         tree.state.downcast_mut::<State>().scroll_accum = 0.0;
                         shell.publish(scroll(f64::from(dy), precise));

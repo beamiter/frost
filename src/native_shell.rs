@@ -272,7 +272,7 @@ fn control(
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if pressed || (selected && !light) || (light && (selected || hovered)) {
+                width: if pressed || selected || (light && hovered) {
                     1.0
                 } else {
                     0.0

@@ -10,6 +10,7 @@
 //! pane's prompt through the guarded replace path — the invariant from the
 //! source stands verbatim: generated commands never run automatically.
 
+use crate::review_text::{block_context_is_unsafe, bound_input_line, line_is_unsafe};
 use jterm_core::ai::AiCancellationToken;
 
 /// The natural-language request is prompt-building input, not a command; the
@@ -21,32 +22,12 @@ pub(crate) const MAX_SUGGESTION_REQUEST_BYTES: usize = 4 * 1024;
 /// dropped and overflow truncates on a UTF-8 boundary so a paste cannot
 /// silently bounce or store a newline until submit.
 pub(crate) fn bound_suggestion_request(text: impl Into<String>) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > MAX_SUGGESTION_REQUEST_BYTES {
-        let mut end = MAX_SUGGESTION_REQUEST_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
+    bound_input_line(&text.into(), MAX_SUGGESTION_REQUEST_BYTES)
 }
 
 pub(crate) fn accepted_suggestion_request(text: impl Into<String>) -> Option<String> {
     let text = bound_suggestion_request(text);
-    if suggestion_context_is_unsafe(&text) {
+    if line_is_unsafe(&text) {
         None
     } else {
         Some(text)
@@ -57,57 +38,13 @@ pub(crate) fn accepted_suggestion_request(text: impl Into<String>) -> Option<Str
 /// as `jterm_core::review_input::validate`, but truncate instead of rejecting
 /// so an oversized paste or model reply remains editable.
 pub(crate) fn bound_suggestion_draft(text: impl Into<String>) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > jterm_core::review_input::MAX_REVIEW_INPUT_BYTES {
-        let mut end = jterm_core::review_input::MAX_REVIEW_INPUT_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
+    bound_input_line(
+        &text.into(),
+        jterm_core::review_input::MAX_REVIEW_INPUT_BYTES,
+    )
 }
 
 const MAX_SUGGESTION_FEEDBACK_BYTES: usize = 256;
-
-fn suggestion_context_is_unsafe(value: &str) -> bool {
-    value.contains('\u{fffd}')
-        || value.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(value)
-}
-
-fn suggestion_multiline_is_unsafe(value: &str) -> bool {
-    value.chars().any(|character| {
-        if matches!(character, '\n' | '\t' | '\r') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
-}
-
-fn suggestion_block_is_unsafe(block: &jterm_core::ai::BlockContext) -> bool {
-    suggestion_context_is_unsafe(&block.cmd)
-        || suggestion_multiline_is_unsafe(&block.output)
-        || block
-            .cwd
-            .as_deref()
-            .is_some_and(suggestion_context_is_unsafe)
-}
 
 fn bound_suggestion_feedback(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_SUGGESTION_FEEDBACK_BYTES)
@@ -193,17 +130,14 @@ impl CommandSuggestion {
         let request = request.trim().to_string();
         if request.is_empty()
             || request.len() > MAX_SUGGESTION_REQUEST_BYTES
-            || suggestion_context_is_unsafe(&request)
+            || line_is_unsafe(&request)
         {
             return None;
         }
-        if suggestion_context_is_unsafe(&cwd) || suggestion_context_is_unsafe(&shell) {
+        if line_is_unsafe(&cwd) || line_is_unsafe(&shell) {
             return None;
         }
-        if block_context
-            .as_ref()
-            .is_some_and(suggestion_block_is_unsafe)
-        {
+        if block_context.as_ref().is_some_and(block_context_is_unsafe) {
             return None;
         }
         let session = Self {
@@ -321,7 +255,7 @@ impl CommandSuggestion {
             return;
         }
         let draft = bound_suggestion_draft(draft);
-        if suggestion_context_is_unsafe(&draft) {
+        if line_is_unsafe(&draft) {
             self.feedback = Some(bound_suggestion_feedback(
                 "draft contains control or visual-spoofing characters and was not saved",
             ));

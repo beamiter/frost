@@ -5,6 +5,10 @@
 
 use std::collections::HashSet;
 
+pub(crate) use crate::review_text::{
+    line_is_unsafe as command_text_is_unsafe, output_is_unsafe as clipboard_multiline_is_unsafe,
+};
+
 // Keep Frost's established paths while making jterm_core the sole owner of
 // lifecycle semantics and stable vocabulary. These free functions remain as
 // small serializer adapters around the shared inherent methods.
@@ -414,24 +418,6 @@ where
             block_count,
         })
     }
-}
-
-pub(crate) fn command_text_is_unsafe(command: &str) -> bool {
-    command.contains('\u{fffd}')
-        || command.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(command)
-}
-
-pub(crate) fn clipboard_multiline_is_unsafe(text: &str) -> bool {
-    text.chars().any(|character| {
-        if matches!(character, '\n' | '\t' | '\r') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
 }
 
 /// How a completed command block ended. `Unknown` is deliberately distinct
@@ -1491,30 +1477,17 @@ pub const BLOCK_SEARCH_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// past the accepted limit. The sentinel preserves a visible `TooLong` error
 /// and Backspace recovery without keeping an arbitrary clipboard paste alive.
 pub fn bounded_block_search_query(query: String) -> String {
-    let query: String = query
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() <= BLOCK_SEARCH_QUERY_MAX_BYTES {
-        return query;
+    // Four extra bytes always fit the first scalar that crosses the limit.
+    let mut query = crate::review_text::bound_input_line(&query, BLOCK_SEARCH_QUERY_MAX_BYTES + 4);
+    if query.len() > BLOCK_SEARCH_QUERY_MAX_BYTES {
+        let mut end = BLOCK_SEARCH_QUERY_MAX_BYTES + 1;
+        while !query.is_char_boundary(end) {
+            end += 1;
+        }
+        query.truncate(end);
+        return query.into_boxed_str().into_string();
     }
-    let mut end = BLOCK_SEARCH_QUERY_MAX_BYTES
-        .saturating_add(1)
-        .min(query.len());
-    while end < query.len() && !query.is_char_boundary(end) {
-        end += 1;
-    }
-    // Truncating in place retains the original allocation. Re-box the prefix
-    // so a huge paste cannot remain resident behind a 4 KiB visible query.
-    Box::<str>::from(&query[..end]).into_string()
+    query
 }
 
 /// Validate the original byte payload before trimming. Empty-query metadata
@@ -1522,9 +1495,7 @@ pub fn bounded_block_search_query(query: String) -> String {
 pub fn validated_block_search_query(query: &str) -> Result<&str, BlockSearchQueryError> {
     if query.len() > BLOCK_SEARCH_QUERY_MAX_BYTES {
         Err(BlockSearchQueryError::TooLong)
-    } else if query.contains('\u{fffd}')
-        || jterm_core::review_input::contains_visual_spoofing(query)
-    {
+    } else if crate::review_text::contains_spoofing_or_replacement(query) {
         Err(BlockSearchQueryError::Unsafe)
     } else {
         Ok(query.trim())

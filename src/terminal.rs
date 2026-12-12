@@ -7363,6 +7363,9 @@ impl TerminalState {
             FrostStateEffect::Vertical(motion) => self.move_vertical(motion),
             FrostStateEffect::HardReset => self.full_reset(),
             FrostStateEffect::AlignmentTest => self.decaln(),
+            #[cfg(not(debug_assertions))]
+            FrostStateEffect::CharsetNotice { .. } => {}
+            #[cfg(debug_assertions)]
             FrostStateEffect::CharsetNotice {
                 bank,
                 designator,
@@ -9820,6 +9823,16 @@ impl TerminalState {
         }
     }
 
+    /// Planning, preflight and scroll ownership must agree on when the
+    /// requested view falls back to the raw terminal grid.
+    #[inline]
+    fn projection_is_transformed(&self, block_mode: bool, policy: &ProjectionPolicy) -> bool {
+        block_mode
+            && !self.vt.screen.use_alt_buffer
+            && !policy.is_identity()
+            && (!policy.chat || self.chat_plan_key(policy).is_some())
+    }
+
     pub fn get_projected_viewport_with_policy(
         &mut self,
         block_mode: bool,
@@ -9837,11 +9850,7 @@ impl TerminalState {
         // auxiliary raw getters cannot undo a failed scoped/chat projection.
         self.projection_failure = None;
 
-        if !block_mode
-            || self.vt.screen.use_alt_buffer
-            || policy.is_identity()
-            || (policy.chat && self.chat_plan_key(policy).is_none())
-        {
+        if !self.projection_is_transformed(block_mode, policy) {
             return self.get_projected_viewport(block_mode);
         }
 
@@ -10201,10 +10210,7 @@ impl TerminalState {
         let scoped_policy = self.inline_cli_projection_policy();
         let policy = scoped_policy.as_ref().unwrap_or(policy);
         let block_mode = block_mode || scoped_policy.is_some();
-        let transformed = block_mode
-            && !self.vt.screen.use_alt_buffer
-            && !policy.is_identity()
-            && !(policy.chat && self.chat_plan_key(policy).is_none());
+        let transformed = self.projection_is_transformed(block_mode, policy);
         // Publish the active reader before the next PTY batch. In particular,
         // a scoped CLI transcript leaves the legacy scroll_offset at zero.
         // Preserve primary ownership while an alternate screen is displayed.
@@ -23003,33 +23009,33 @@ impl jterm_engine::frost_csi::FrostCsiHost for TerminalState {
             },
         );
         match effect {
+            #[cfg(not(debug_assertions))]
+            FrostCsiEffect::ModifierNotice { .. } => {}
+            #[cfg(debug_assertions)]
             FrostCsiEffect::ModifierNotice {
                 command,
                 value,
                 previous,
             } => {
-                if command == 'f' {
-                    crate::debug_log!(
-                        "[XTFMTKEYS] formatOtherKeys={} previous={}",
-                        value,
-                        previous
-                    );
-                } else {
-                    crate::debug_log!(
-                        "[XTMODKEYS] modifyOtherKeys={} previous={}",
-                        value,
-                        previous
-                    );
-                }
+                crate::debug_log!(
+                    "{}={} previous={}",
+                    if command == 'f' {
+                        "[XTFMTKEYS] formatOtherKeys"
+                    } else {
+                        "[XTMODKEYS] modifyOtherKeys"
+                    },
+                    value,
+                    previous
+                );
             }
             FrostCsiEffect::Local {
                 effect,
                 command,
-                prefix,
+                prefix: _prefix,
             } => match effect {
                 Effect::Reply(bytes) => {
                     if command == 'c' {
-                        crate::debug_log!("[DA] device attributes request prefix={prefix:?}");
+                        crate::debug_log!("[DA] device attributes request prefix={_prefix:?}");
                     }
                     self.output_buffer.extend(bytes);
                 }

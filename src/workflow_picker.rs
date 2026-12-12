@@ -19,6 +19,7 @@
 //! what makes the family-wide missing-value guard reachable at all (see
 //! [`crate::workflows`]).
 
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement, line_is_unsafe};
 #[cfg(test)]
 use crate::workflows;
 use crate::workflows::{ArgsForm, Workflow};
@@ -30,36 +31,11 @@ use std::sync::Arc;
 pub(crate) const MAX_RESULTS: usize = 15;
 const PICKER_POLICY: PickerPolicy = PickerPolicy::new(MAX_RESULTS, false);
 
-fn overlay_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
-
-fn bound_overlay_line(text: impl Into<String>, max_bytes: usize) -> String {
-    let mut value: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if value.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-    }
-    value
-}
-
 fn bound_arg_value(value: impl Into<String>) -> String {
-    bound_overlay_line(value, jterm_core::workflows::MAX_WORKFLOW_FIELD_BYTES)
+    bound_input_line(
+        &value.into(),
+        jterm_core::workflows::MAX_WORKFLOW_FIELD_BYTES,
+    )
 }
 
 const MAX_WORKFLOW_FEEDBACK_BYTES: usize = 256;
@@ -224,16 +200,16 @@ impl WorkflowPickerState {
     /// Iced `text_input` and accessibility/programmatic input both cross the
     /// core's one-line and byte-budget boundary here.
     pub(crate) fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_overlay_line(query, jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
-        if overlay_query_is_unsafe(&query) {
+        let query = bound_input_line(&query.into(), jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
+        if contains_spoofing_or_replacement(&query) {
             return;
         }
         self.picker.set_query(query);
     }
 
     pub(crate) fn push_query_text(&mut self, text: &str) -> bool {
-        let text = bound_overlay_line(text, jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
-        if overlay_query_is_unsafe(&text) {
+        let text = bound_input_line(text, jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
+        if contains_spoofing_or_replacement(&text) {
             return false;
         }
         self.picker.push_query_text(&text)
@@ -247,7 +223,7 @@ impl WorkflowPickerState {
     /// 模糊匹配分数降序，同分保持加载顺序（稳定排序）。名称、描述与标签一起
     /// 参与匹配，对应 anvil 面板对 tags 的检索。
     pub(crate) fn filtered(&self) -> Vec<&Workflow> {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return Vec::new();
         }
         self.picker.filtered()
@@ -255,7 +231,7 @@ impl WorkflowPickerState {
 
     /// 高亮项下移（在过滤结果中循环）。
     pub(crate) fn select_next(&mut self) {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return;
         }
         self.picker.select_next();
@@ -263,14 +239,14 @@ impl WorkflowPickerState {
 
     /// 高亮项上移（在过滤结果中循环）。
     pub(crate) fn select_prev(&mut self) {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return;
         }
         self.picker.select_prev();
     }
 
     pub(crate) fn select_page(&mut self, delta: isize) {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return;
         }
         let len = self.picker.filtered().len();
@@ -289,13 +265,13 @@ impl WorkflowPickerState {
     }
 
     pub(crate) fn select_first(&mut self) {
-        if !overlay_query_is_unsafe(self.query()) && !self.picker.filtered().is_empty() {
+        if !contains_spoofing_or_replacement(self.query()) && !self.picker.filtered().is_empty() {
             self.picker.select(0);
         }
     }
 
     pub(crate) fn select_last(&mut self) {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return;
         }
         let len = self.picker.filtered().len();
@@ -306,7 +282,7 @@ impl WorkflowPickerState {
 
     /// 当前高亮的 workflow（按过滤结果中的位置）。
     pub(crate) fn selected_workflow(&self) -> Option<&Workflow> {
-        if overlay_query_is_unsafe(self.query()) {
+        if contains_spoofing_or_replacement(self.query()) {
             return None;
         }
         self.picker.selected_workflow()
@@ -331,7 +307,7 @@ impl WorkflowPickerState {
     pub(crate) fn resolve_choice(&self, choice: WorkflowChoice) -> Option<&Workflow> {
         if choice.snapshot != self.snapshot
             || choice.library_revision != self.library_revision
-            || overlay_query_is_unsafe(self.query())
+            || contains_spoofing_or_replacement(self.query())
         {
             return None;
         }
@@ -480,7 +456,7 @@ impl WorkflowArgsState {
     pub(crate) fn set_value(&mut self, index: usize, value: String) {
         self.pending = None;
         let value = bound_arg_value(value);
-        if rendered_command_is_unsafe(&value) {
+        if line_is_unsafe(&value) {
             self.set_feedback(
                 "argument contains control or visual-spoofing characters and was not saved",
             );
@@ -514,16 +490,10 @@ impl WorkflowArgsState {
 /// Rendered workflow text is typed at the prompt. Replacement characters and
 /// visual spoofing must not leave the overlay as if they were the template.
 pub(crate) fn insertable_rendered_command(command: String) -> Result<String, String> {
-    if rendered_command_is_unsafe(&command) {
+    if line_is_unsafe(&command) {
         return Err("rendered command contains control or visual-spoofing characters".to_string());
     }
     Ok(command)
-}
-
-fn rendered_command_is_unsafe(command: &str) -> bool {
-    command.contains('\u{fffd}')
-        || command.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(command)
 }
 
 /// The workflows overlay is either the searchable list or one workflow's

@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use jterm_core::review_input::{contains_visual_spoofing, is_visual_spoofing_character};
+
 pub(crate) const MAX_AGENT_COMMAND_BYTES: usize = 16 * 1024;
 /// Budget for a command reconstructed from the OSC 133 replay channel — the
 /// text an agent may be handed to re-run. That channel's writer is
@@ -46,6 +48,73 @@ impl fmt::Display for ReviewTextError {
     }
 }
 
+/// Filter editable text before it enters the UI. Charge the UTF-8 bytes
+/// of the displayed character, including any replacement glyph. Stop at
+/// the first character that won't fit, preserving the exact visible prefix.
+pub(crate) fn bound_input_line(text: &str, max_bytes: usize) -> String {
+    bound_input::<false>(text, max_bytes)
+}
+
+/// Chat and follow-up composers also preserve structural LF and tab.
+pub(crate) fn bound_message(text: &str, max_bytes: usize) -> String {
+    bound_input::<true>(text, max_bytes)
+}
+
+fn bound_input<const MULTILINE: bool>(text: &str, max_bytes: usize) -> String {
+    let display = |ch: char| {
+        if ch.is_control() && !(MULTILINE && matches!(ch, '\n' | '\t')) {
+            None
+        } else if !ch.is_ascii() && is_visual_spoofing_character(ch) {
+            Some('\u{fffd}')
+        } else {
+            Some(ch)
+        }
+    };
+    // Copy an unchanged line in one pass. Otherwise grow only for visible
+    // characters so a paste of filtered controls retains no allocation.
+    if text.len() <= max_bytes && text.chars().all(|ch| display(ch) == Some(ch)) {
+        return text.to_owned();
+    }
+    let mut bounded = String::new();
+    for ch in text.chars().filter_map(display) {
+        if ch.len_utf8() > max_bytes - bounded.len() {
+            break;
+        }
+        bounded.push(ch);
+    }
+    bounded
+}
+
+/// A replacement glyph may have come from sanitizing an invisible character.
+pub(crate) fn contains_spoofing_or_replacement(text: &str) -> bool {
+    text.contains('\u{fffd}') || contains_visual_spoofing(text)
+}
+
+fn unsafe_character(ch: char) -> bool {
+    ch == '\u{fffd}' || ch.is_control() || is_visual_spoofing_character(ch)
+}
+
+pub(crate) fn line_is_unsafe(text: &str) -> bool {
+    text.chars().any(unsafe_character)
+}
+
+pub(crate) fn message_is_unsafe(text: &str) -> bool {
+    text.chars()
+        .any(|ch| !matches!(ch, '\n' | '\t') && unsafe_character(ch))
+}
+
+/// Captured output and clipboard text may also contain carriage returns.
+pub(crate) fn output_is_unsafe(text: &str) -> bool {
+    text.chars()
+        .any(|ch| !matches!(ch, '\n' | '\t' | '\r') && unsafe_character(ch))
+}
+
+pub(crate) fn block_context_is_unsafe(context: &jterm_core::ai::BlockContext) -> bool {
+    line_is_unsafe(&context.cmd)
+        || output_is_unsafe(&context.output)
+        || context.cwd.as_deref().is_some_and(line_is_unsafe)
+}
+
 pub(crate) fn validate_single_line(text: &str, max_bytes: usize) -> Result<&str, ReviewTextError> {
     if text.len() > max_bytes {
         return Err(ReviewTextError::TooLarge { limit: max_bytes });
@@ -56,7 +125,7 @@ pub(crate) fn validate_single_line(text: &str, max_bytes: usize) -> Result<&str,
     if text.chars().any(char::is_control) {
         return Err(ReviewTextError::ControlCharacter);
     }
-    if text.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(text) {
+    if contains_spoofing_or_replacement(text) {
         return Err(ReviewTextError::VisualSpoof);
     }
     Ok(text)
@@ -65,36 +134,12 @@ pub(crate) fn validate_single_line(text: &str, max_bytes: usize) -> Result<&str,
 /// Bound the Agent proposal-edit iced field so an oversized or control-bearing
 /// paste truncates instead of wiping the reviewed command.
 pub(crate) fn bound_agent_edit_command(value: impl Into<String>) -> String {
-    let mut value: String = value
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if value.len() > MAX_AGENT_COMMAND_BYTES {
-        let mut end = MAX_AGENT_COMMAND_BYTES;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-    }
-    value
-}
-
-pub(crate) fn agent_edit_command_is_unsafe(value: &str) -> bool {
-    value.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(value)
+    bound_input_line(&value.into(), MAX_AGENT_COMMAND_BYTES)
 }
 
 pub(crate) fn accepted_agent_edit_command(value: impl Into<String>) -> Option<String> {
     let value = bound_agent_edit_command(value);
-    if agent_edit_command_is_unsafe(&value) {
+    if contains_spoofing_or_replacement(&value) {
         None
     } else {
         Some(value)
@@ -113,7 +158,7 @@ pub(crate) fn prepared_agent_edit_command(
     command: impl Into<String>,
 ) -> Result<String, AgentEditPrepareError> {
     let command = bound_agent_edit_command(command);
-    if agent_edit_command_is_unsafe(&command) {
+    if contains_spoofing_or_replacement(&command) {
         Err(AgentEditPrepareError::Unsafe)
     } else if command.trim_matches(' ').is_empty() {
         Err(AgentEditPrepareError::Empty)
@@ -149,10 +194,7 @@ pub(crate) fn sanitize_prompt_payload(
             }
             '\n' | '\t' => sanitized.push(character),
             control if is_c0_or_c1(control) => {}
-            visual
-                if visual == '\u{fffd}'
-                    || jterm_core::review_input::is_visual_spoofing_character(visual) =>
-            {
+            visual if visual == '\u{fffd}' || is_visual_spoofing_character(visual) => {
                 return Err(ReviewTextError::VisualSpoof);
             }
             visible => sanitized.push(visible),
@@ -241,10 +283,7 @@ pub(crate) fn bound_diagnostic_text(text: impl Into<String>) -> String {
             bounded.push(ch);
             continue;
         }
-        if ch.is_control()
-            || ch == '\u{fffd}'
-            || jterm_core::review_input::is_visual_spoofing_character(ch)
-        {
+        if ch.is_control() || ch == '\u{fffd}' || is_visual_spoofing_character(ch) {
             continue;
         }
         if bounded.len().saturating_add(ch.len_utf8()) > MAX_DIAGNOSTIC_BYTES {
@@ -305,8 +344,7 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
     let mut truncated = false;
     for character in text.chars() {
         if (multiline && character == '\n')
-            || (!character.is_control()
-                && !jterm_core::review_input::is_visual_spoofing_character(character))
+            || (!character.is_control() && !is_visual_spoofing_character(character))
         {
             if character.len_utf8() > max_bytes.saturating_sub(visible.len()) {
                 truncated = true;
@@ -316,22 +354,20 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
             continue;
         }
         let replacement = match character {
-            '\n' => "\\n".to_string(),
-            '\r' => "\\r".to_string(),
-            '\t' => "\\t".to_string(),
-            unsafe_character => format!("\\u{{{:X}}}", unsafe_character as u32),
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            unsafe_character => &format!("\\u{{{:X}}}", unsafe_character as u32),
         };
         if replacement.len() > max_bytes.saturating_sub(visible.len()) {
             truncated = true;
             break;
         }
-        visible.push_str(&replacement);
+        visible.push_str(replacement);
     }
-    if truncated && max_bytes >= 3 {
-        while "…".len() > max_bytes.saturating_sub(visible.len()) {
-            if visible.pop().is_none() {
-                break;
-            }
+    if truncated && max_bytes >= '…'.len_utf8() {
+        while visible.len() > max_bytes - '…'.len_utf8() {
+            visible.pop();
         }
         visible.push('…');
     }
@@ -341,6 +377,36 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_limits_count_visible_utf8_bytes_and_keep_a_prefix() {
+        assert_eq!(bound_input_line("abc", 0), "");
+        assert_eq!(bound_input_line("\r\n\t", 4096).capacity(), 0);
+        assert_eq!(bound_input_line("a\r\n\t\u{1b}\u{85}b", 2), "ab");
+        assert_eq!(bound_input_line("a界b", 3), "a");
+        assert_eq!(bound_input_line("a界b", 4), "a界");
+        // U+00AD expands from two bytes to three.
+        assert_eq!(bound_input_line("a\u{ad}b", 3), "a");
+        assert_eq!(bound_input_line("a\u{ad}b", 4), "a\u{fffd}");
+        assert!(contains_spoofing_or_replacement("a\u{fffd}"));
+        assert!(contains_spoofing_or_replacement("a\u{202e}"));
+        assert!(!contains_spoofing_or_replacement("a界b"));
+    }
+
+    #[test]
+    fn line_message_and_output_policies_keep_distinct_control_rules() {
+        assert_eq!(bound_message("a\r\n\t\u{1b}\u{85}界x", 6), "a\n\t界");
+        assert_eq!(bound_message("a\u{ad}\n", 4), "a\u{fffd}");
+        assert!(line_is_unsafe("a\n\tb"));
+        assert!(!message_is_unsafe("a\n\tb"));
+        assert!(message_is_unsafe("a\r\nb"));
+        assert!(!output_is_unsafe("a\r\n\tb"));
+        for text in ["ok\u{1b}", "ok\u{85}", "ok\u{202e}", "ok\u{fffd}"] {
+            assert!(line_is_unsafe(text));
+            assert!(message_is_unsafe(text));
+            assert!(output_is_unsafe(text));
+        }
+    }
 
     #[test]
     fn validator_rejects_the_complete_visual_spoof_contract() {

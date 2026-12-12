@@ -17,6 +17,7 @@
 //!    its prompt-excluded command text exactly equals the reviewed command.
 
 use crate::config::Config;
+use crate::review_text::{block_context_is_unsafe, bound_message, message_is_unsafe};
 use crate::terminal::CompletedCommand;
 use jterm_core::agent::{
     AgentSession, AgentSessionEpoch, AgentSessionSnapshot, AgentSnapshotError, AgentState,
@@ -472,7 +473,7 @@ impl AgentUi {
         if context.cmd.trim().is_empty() {
             return Err("the failed block has no command context".to_string());
         }
-        if attached_block_context_is_unsafe(&context) {
+        if block_context_is_unsafe(&context) {
             return Err(
                 "attached block contains control or visual-spoofing characters".to_string(),
             );
@@ -511,7 +512,7 @@ impl AgentUi {
         if prompt.is_empty() {
             return Err("initial Agent prompt is empty".to_string());
         }
-        if composer_submit_is_unsafe(prompt) {
+        if message_is_unsafe(prompt) {
             return Err(
                 "initial Agent prompt contains control or visual-spoofing characters".to_string(),
             );
@@ -603,8 +604,8 @@ impl AgentUi {
     }
 
     pub fn set_input(&mut self, text: impl Into<String>) {
-        let text = bound_composer(text);
-        if composer_submit_is_unsafe(&text) {
+        let text = bound_message(&text.into(), MAX_AGENT_COMPOSER_BYTES);
+        if message_is_unsafe(&text) {
             self.set_status(
                 "message contains control or visual-spoofing characters and was not saved",
             );
@@ -622,7 +623,7 @@ impl AgentUi {
         if message.is_empty() {
             return;
         }
-        if composer_submit_is_unsafe(&message) {
+        if message_is_unsafe(&message) {
             self.set_status("message contains control or visual-spoofing characters");
             return;
         }
@@ -1084,7 +1085,7 @@ impl AgentUi {
                 .expect("completion provenance and status were checked above"),
             truncated: completed.output.len() >= MANUAL_OUTPUT_TRUNCATION_HINT,
         };
-        if attached_block_context_is_unsafe(&context) {
+        if block_context_is_unsafe(&context) {
             return;
         }
         self.last_manual_completed = Some(context);
@@ -1092,30 +1093,6 @@ impl AgentUi {
 }
 
 const MAX_AGENT_STATUS_BYTES: usize = 256;
-
-pub(crate) fn attached_block_context_is_unsafe(context: &BlockContext) -> bool {
-    attached_line_is_unsafe(&context.cmd)
-        || attached_output_is_unsafe(&context.output)
-        || context.cwd.as_deref().is_some_and(attached_line_is_unsafe)
-}
-
-fn attached_line_is_unsafe(value: &str) -> bool {
-    value.contains('\u{fffd}')
-        || value.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(value)
-}
-
-fn attached_output_is_unsafe(value: &str) -> bool {
-    value.chars().any(|character| {
-        if matches!(character, '\n' | '\t' | '\r') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
-}
 
 pub(crate) fn bound_transcript_text(text: impl Into<String>) -> String {
     crate::review_text::bound_diagnostic_text(text)
@@ -1127,44 +1104,6 @@ pub(crate) fn bound_attached_context_cmd(cmd: impl Into<String>) -> String {
 
 fn bound_agent_status(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_AGENT_STATUS_BYTES)
-}
-
-fn composer_submit_is_unsafe(value: &str) -> bool {
-    value.chars().any(|character| {
-        if matches!(character, '\n' | '\t') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
-}
-
-fn bound_composer(text: impl Into<String>) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if matches!(character, '\n' | '\t') {
-                Some(character)
-            } else if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > MAX_AGENT_COMPOSER_BYTES {
-        let mut end = MAX_AGENT_COMPOSER_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
 }
 
 #[cfg(test)]

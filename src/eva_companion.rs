@@ -3490,15 +3490,12 @@ impl Frost {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style::default().background(background));
-        Some(
-            iced::widget::opaque(iced::widget::stack![
-                stage,
-                canvas::Canvas::new(ExpressionInput)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-            ])
-            .into(),
-        )
+        Some(iced::widget::opaque(iced::widget::stack![
+            stage,
+            canvas::Canvas::new(ExpressionInput)
+                .width(Length::Fill)
+                .height(Length::Fill)
+        ]))
     }
 
     pub(crate) fn eva_card(&self) -> Element<'_, Message> {

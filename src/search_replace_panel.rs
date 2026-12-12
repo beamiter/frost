@@ -5,43 +5,8 @@
 //! 显式回填到活动 pane 的提示符（不带回车，避免误执行）。iced 视图与按键
 //! 路由在 main.rs（`search_replace_panel` / `handle_search_replace_key`），
 //! 本模块只保存状态并提供纯的面板到引擎胶水 [`SearchReplacePanelState::apply`]。
+use crate::review_text::{bound_input_line, output_is_unsafe};
 use crate::search_replace::{ReplaceOptions, SearchAndReplaceEngine, SearchConfig};
-
-fn bound_field(text: impl Into<String>, max_bytes: usize) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
-}
-
-fn replacement_output_is_unsafe(text: &str) -> bool {
-    text.chars().any(|character| {
-        if matches!(character, '\n' | '\t' | '\r') {
-            false
-        } else {
-            character.is_control()
-                || character == '\u{fffd}'
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
-}
 
 pub(crate) fn terminal_insert_text(text: &str, bracketed: bool) -> Result<String, String> {
     let text = crate::review_text::sanitize_prompt_payload(
@@ -101,8 +66,8 @@ impl SearchReplacePanelState {
     }
 
     pub fn set_search_input(&mut self, text: impl Into<String>) {
-        let text = bound_field(text, crate::search::MAX_SEARCH_QUERY_BYTES);
-        if replacement_output_is_unsafe(&text) {
+        let text = bound_input_line(&text.into(), crate::search::MAX_SEARCH_QUERY_BYTES);
+        if output_is_unsafe(&text) {
             self.status = crate::review_text::bound_query_error(
                 "find contains control or visual-spoofing characters and was not saved",
             );
@@ -112,8 +77,8 @@ impl SearchReplacePanelState {
     }
 
     pub fn set_replace_input(&mut self, text: impl Into<String>) {
-        let text = bound_field(text, crate::review_text::MAX_PROMPT_INSERT_BYTES);
-        if replacement_output_is_unsafe(&text) {
+        let text = bound_input_line(&text.into(), crate::review_text::MAX_PROMPT_INSERT_BYTES);
+        if output_is_unsafe(&text) {
             self.status = crate::review_text::bound_query_error(
                 "replace contains control or visual-spoofing characters and was not saved",
             );
@@ -124,9 +89,7 @@ impl SearchReplacePanelState {
 
     /// 对给定文本执行替换，更新状态行，返回替换后的文本（失败返回 `None`）。
     pub fn apply(&mut self, text: &str) -> Option<String> {
-        if replacement_output_is_unsafe(&self.search_input)
-            || replacement_output_is_unsafe(&self.replace_input)
-        {
+        if output_is_unsafe(&self.search_input) || output_is_unsafe(&self.replace_input) {
             self.status = crate::review_text::bound_query_error(
                 "find or replace contains control or visual-spoofing characters",
             );
@@ -140,7 +103,7 @@ impl SearchReplacePanelState {
             &self.options,
         ) {
             Ok((result, count)) => {
-                if replacement_output_is_unsafe(&result) {
+                if output_is_unsafe(&result) {
                     self.status = crate::review_text::bound_query_error(
                         "replacement contains control or visual-spoofing characters",
                     );

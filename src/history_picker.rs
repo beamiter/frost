@@ -3,6 +3,7 @@
 //! 记录与检索都建立在家族共享的 `jterm_core::command_history` JSONL 索引上
 //! （与 anvil/forge 同名配置键、同文件格式），因此几个兄弟终端可以指向同
 //! 一份历史文件。Enter 只把选中的命令回填到打开选择器的 pane，从不执行。
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::CommandHistoryRecord;
@@ -78,34 +79,6 @@ pub(crate) const MAX_SHARED_HISTORY_COMMAND_BYTES: usize =
 /// One-line overlay query budget, shared with the workflow picker so a paste
 /// cannot grow the iced field and the per-entry fuzzy match without bound.
 pub(crate) const MAX_HISTORY_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
-
-fn history_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
-
-fn bound_history_query(query: impl Into<String>) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > MAX_HISTORY_QUERY_BYTES {
-        let mut end = MAX_HISTORY_QUERY_BYTES;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
 
 /// 把一条 OSC 133 重建的命令行修剪并校验为可持久化文本。返回 `None` 表示
 /// 不应写入历史：空白命令，或含换行/控制字符的重建文本（例如 heredoc 的
@@ -578,8 +551,8 @@ impl HistoryPickerState {
     /// characters are dropped and the byte budget is enforced on a char
     /// boundary so iced `text_input` and the raw-key path share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_history_query(query);
-        if history_query_is_unsafe(&query) {
+        let query = bound_input_line(&query.into(), MAX_HISTORY_QUERY_BYTES);
+        if contains_spoofing_or_replacement(&query) {
             return;
         }
         if self.query != query {

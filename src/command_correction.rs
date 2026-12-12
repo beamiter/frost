@@ -95,39 +95,13 @@ pub(crate) fn correction_policy(share_command_context: bool) -> CorrectionPolicy
 }
 
 fn bound_correction_draft(draft: impl Into<String>) -> String {
-    let mut draft: String = draft
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if draft.len() > MAX_CORRECTION_COMMAND_BYTES {
-        let mut end = MAX_CORRECTION_COMMAND_BYTES;
-        while end > 0 && !draft.is_char_boundary(end) {
-            end -= 1;
-        }
-        draft.truncate(end);
-    }
-    draft
+    crate::review_text::bound_input_line(&draft.into(), MAX_CORRECTION_COMMAND_BYTES)
 }
 
 const MAX_CORRECTION_FEEDBACK_BYTES: usize = 256;
 
 pub(crate) fn bound_correction_feedback(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_CORRECTION_FEEDBACK_BYTES)
-}
-
-fn correction_line_is_unsafe(value: &str) -> bool {
-    value.contains('\u{fffd}')
-        || value.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(value)
 }
 
 /// Accept a card draft only when it is still a persistable command. Iced may
@@ -177,7 +151,7 @@ impl CorrectionSession {
             return;
         };
         let draft = bound_correction_draft(draft);
-        if correction_line_is_unsafe(&draft) {
+        if crate::review_text::line_is_unsafe(&draft) {
             proposal.set_feedback(Some(
                 "draft contains control or visual-spoofing characters and was not saved"
                     .to_string(),
@@ -216,7 +190,7 @@ impl CorrectionRegistry {
         exit_code: i32,
         deadline: Instant,
     ) -> Option<(u64, AiCancellationToken)> {
-        if correction_line_is_unsafe(&original_command) {
+        if crate::review_text::line_is_unsafe(&original_command) {
             return None;
         }
         self.close(session_id);
@@ -250,7 +224,7 @@ impl CorrectionRegistry {
         }) else {
             return false;
         };
-        if correction_line_is_unsafe(candidate.command()) {
+        if crate::review_text::line_is_unsafe(candidate.command()) {
             return false;
         }
         session.proposal = Some(CorrectionProposal::new(candidate));

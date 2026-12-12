@@ -82,7 +82,7 @@ use crate::agent_task::{
     WorktreeService, CODEX_APP_SERVER_LIVE_TURN_MAX, NATIVE_AGENT_FOLLOW_UP_MAX_BYTES,
 };
 use crate::config::Config;
-use crate::review_text::visible_bounded;
+use crate::review_text::{bound_message, message_is_unsafe, visible_bounded};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -411,49 +411,17 @@ pub(crate) fn native_follow_up_can_send(text: &str, completed_turns: usize) -> b
         .is_empty()
         && text.len() <= NATIVE_AGENT_FOLLOW_UP_MAX_BYTES
         && completed_turns < CODEX_APP_SERVER_LIVE_TURN_MAX
-        && !follow_up_is_unsafe(text)
-}
-
-pub(crate) fn follow_up_is_unsafe(text: &str) -> bool {
-    text.chars().any(|character| {
-        if matches!(character, '\n' | '\t') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
+        && !message_is_unsafe(text)
 }
 
 /// Bound the Tasks follow-up composer. Newlines and tabs stay (the send gate
 /// already treats them as structural whitespace); other controls are dropped
 /// and overflow truncates on a UTF-8 boundary so a paste cannot bounce.
 pub(crate) fn bound_follow_up(text: impl Into<String>) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if matches!(character, '\n' | '\t') {
-                Some(character)
-            } else if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > NATIVE_AGENT_FOLLOW_UP_MAX_BYTES {
-        let mut end = NATIVE_AGENT_FOLLOW_UP_MAX_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
     // Drop spare allocation from a large paste before retaining this draft.
-    text.into_boxed_str().into_string()
+    bound_message(&text.into(), NATIVE_AGENT_FOLLOW_UP_MAX_BYTES)
+        .into_boxed_str()
+        .into_string()
 }
 
 /// Fully prepared task registration produced by the background worktree
@@ -2809,16 +2777,26 @@ mod tests {
         ] {
             assert!(owner.contains(required), "{required}");
         }
-        let visible = source
-            .split("    fn tasks_surface_visible(")
-            .nth(1)
+        let inspector = source
+            .split_once("    fn agent_inspector_visible(")
             .unwrap()
-            .split("\n    }\n")
-            .next()
-            .unwrap();
+            .1
+            .split_once("\n    }\n")
+            .unwrap()
+            .0;
+        assert!(inspector.contains("self.reference_inspector_visible()"));
+        assert!(
+            inspector.contains("self.reference_inspector_tab == native_shell::InspectorTab::Agent")
+        );
+        let visible = source
+            .split_once("    fn tasks_surface_visible(")
+            .unwrap()
+            .1
+            .split_once("\n    }\n")
+            .unwrap()
+            .0;
         for required in [
-            "self.reference_inspector_visible()",
-            "native_shell::InspectorTab::Agent",
+            "self.agent_inspector_visible()",
             "self.sidebar_panel == SidebarPanel::Tasks",
             "self.config.experimental_task_sidebar",
         ] {

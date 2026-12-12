@@ -1126,45 +1126,18 @@ impl Config {
 }
 
 fn valid_config_text(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && !value.contains('\u{fffd}')
-        && !value.chars().any(char::is_control)
-        && !jterm_core::review_input::contains_visual_spoofing(value)
+    !value.is_empty() && value.len() <= max_bytes && !crate::review_text::line_is_unsafe(value)
 }
 
 /// Bound a live settings iced field to the same envelope `normalized()` will
 /// keep, without snapping to a fallback while the user is still typing.
 pub(crate) fn bound_config_text(value: impl Into<String>, max_bytes: usize) -> String {
-    let mut bounded = String::new();
-    for ch in value.into().chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let ch = if jterm_core::review_input::is_visual_spoofing_character(ch) {
-            '\u{fffd}'
-        } else {
-            ch
-        };
-        if bounded.len().saturating_add(ch.len_utf8()) > max_bytes {
-            break;
-        }
-        bounded.push(ch);
-    }
-    bounded
-}
-
-pub(crate) fn config_text_is_unsafe(value: &str) -> bool {
-    value.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(value)
+    crate::review_text::bound_input_line(&value.into(), max_bytes)
 }
 
 pub(crate) fn accepted_config_text(value: impl Into<String>, max_bytes: usize) -> Option<String> {
     let value = bound_config_text(value, max_bytes);
-    if config_text_is_unsafe(&value) {
-        None
-    } else {
-        Some(value)
-    }
+    (!crate::review_text::contains_spoofing_or_replacement(&value)).then_some(value)
 }
 
 /// Unlike ordinary labels, credential paths must never be sanitized or

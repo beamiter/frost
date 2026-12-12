@@ -23,6 +23,9 @@
 //! Recent shell context is consent-gated on `ai_share_command_context`,
 //! frost's stricter standing rule for automatic command-context sharing.
 
+use crate::review_text::{
+    bound_input_line, bound_message, contains_spoofing_or_replacement, message_is_unsafe,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -435,8 +438,8 @@ impl AiChatsUi {
     }
 
     pub(crate) fn set_draft(&mut self, draft: String) {
-        let draft = bound_chat_draft(draft);
-        if chat_payload_is_unsafe(&draft) {
+        let draft = bound_message(&draft, jterm_core::ai::MAX_LIVE_MESSAGE_BYTES);
+        if message_is_unsafe(&draft) {
             self.set_notice(
                 "Message contains control or visual-spoofing characters and was not saved.",
             );
@@ -453,26 +456,8 @@ impl AiChatsUi {
     }
 
     pub(crate) fn set_search(&mut self, query: String) {
-        let mut query: String = query
-            .chars()
-            .filter_map(|character| {
-                if character.is_control() {
-                    None
-                } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                    Some('\u{fffd}')
-                } else {
-                    Some(character)
-                }
-            })
-            .collect();
-        if query.len() > MAX_SEARCH_BYTES {
-            let mut end = MAX_SEARCH_BYTES;
-            while end > 0 && !query.is_char_boundary(end) {
-                end -= 1;
-            }
-            query.truncate(end);
-        }
-        if library_search_is_unsafe(&query) {
+        let query = bound_input_line(&query, MAX_SEARCH_BYTES);
+        if contains_spoofing_or_replacement(&query) {
             self.set_notice(
                 "Search contains control or visual-spoofing characters and was not saved.",
             );
@@ -525,7 +510,7 @@ impl AiChatsUi {
         clear_draft: bool,
     ) -> Option<ChatRequest> {
         let text = text.trim().to_string();
-        if chat_payload_is_unsafe(&text) {
+        if message_is_unsafe(&text) {
             self.set_notice(
                 "Message contains control or visual-spoofing characters and was not sent.",
             );
@@ -770,7 +755,7 @@ impl AiChatsUi {
     /// envelope first so a paste cannot sit unbounded next to the store.
     pub(crate) fn rename(&mut self, title: String) {
         let title = bound_title_draft(title);
-        if chat_payload_is_unsafe(&title) {
+        if message_is_unsafe(&title) {
             self.set_notice(
                 "Title contains control or visual-spoofing characters and was not saved.",
             );
@@ -890,77 +875,12 @@ impl AiChatsUi {
 
 const MAX_CHAT_NOTICE_BYTES: usize = 256;
 
-fn library_search_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
-
 fn bound_chat_notice(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_CHAT_NOTICE_BYTES)
 }
 
-fn chat_payload_is_unsafe(text: &str) -> bool {
-    text.chars().any(|character| {
-        if matches!(character, '\n' | '\t') {
-            false
-        } else {
-            character == '\u{fffd}'
-                || character.is_control()
-                || jterm_core::review_input::is_visual_spoofing_character(character)
-        }
-    })
-}
-
-fn bound_chat_draft(draft: impl Into<String>) -> String {
-    let mut draft: String = draft
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if matches!(character, '\n' | '\t') {
-                Some(character)
-            } else if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if draft.len() > jterm_core::ai::MAX_LIVE_MESSAGE_BYTES {
-        let mut end = jterm_core::ai::MAX_LIVE_MESSAGE_BYTES;
-        while end > 0 && !draft.is_char_boundary(end) {
-            end -= 1;
-        }
-        draft.truncate(end);
-    }
-    draft
-}
-
 pub(crate) fn display_chat_turn(text: &str) -> String {
-    let max_bytes = jterm_core::ai::MAX_LIVE_MESSAGE_BYTES;
-    let mut bounded = String::new();
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\t' {
-            if bounded.len().saturating_add(ch.len_utf8()) > max_bytes {
-                break;
-            }
-            bounded.push(ch);
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        let ch = if jterm_core::review_input::is_visual_spoofing_character(ch) {
-            '\u{fffd}'
-        } else {
-            ch
-        };
-        if bounded.len().saturating_add(ch.len_utf8()) > max_bytes {
-            break;
-        }
-        bounded.push(ch);
-    }
-    bounded
+    bound_message(text, jterm_core::ai::MAX_LIVE_MESSAGE_BYTES)
 }
 
 pub(crate) fn bound_title_draft(title: String) -> String {

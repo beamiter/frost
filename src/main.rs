@@ -1996,28 +1996,8 @@ impl TabSwitcherState {
     const MAX_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
     fn set_query(&mut self, query: impl Into<String>) {
-        let mut query: String = query
-            .into()
-            .chars()
-            .filter_map(|character| {
-                if character.is_control() {
-                    None
-                } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                    Some('\u{fffd}')
-                } else {
-                    Some(character)
-                }
-            })
-            .collect();
-        if query.len() > Self::MAX_QUERY_BYTES {
-            let mut end = Self::MAX_QUERY_BYTES;
-            while end > 0 && !query.is_char_boundary(end) {
-                end -= 1;
-            }
-            query.truncate(end);
-        }
-        if query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(&query)
-        {
+        let query = crate::review_text::bound_input_line(&query.into(), Self::MAX_QUERY_BYTES);
+        if crate::review_text::contains_spoofing_or_replacement(&query) {
             return;
         }
         self.query = query;
@@ -8810,12 +8790,24 @@ impl Frost {
         );
     }
 
+    /// All whole-config replacements must retire any newly disallowed
+    /// clipboard read before the new permissions become visible.
+    fn replace_config(&mut self, config: Config) {
+        self.before_clipboard_permission_change(config.allow_clipboard_read);
+        self.config = config;
+    }
+
     fn save_config_checked(&mut self) -> Result<(), persistence::AtomicWriteError> {
-        let candidate = self.config.clone().normalized();
+        self.save_config_candidate(self.config.clone().normalized())
+    }
+
+    fn save_config_candidate(
+        &mut self,
+        candidate: Config,
+    ) -> Result<(), persistence::AtomicWriteError> {
         match candidate.save_if_unchanged(self.config_revision.as_ref()) {
             Ok(revision) => {
-                self.before_clipboard_permission_change(candidate.allow_clipboard_read);
-                self.config = candidate;
+                self.replace_config(candidate);
                 self.config_revision = Some(revision);
                 self.config_dirty = false;
                 self.config_save_retry.reset();
@@ -8827,14 +8819,59 @@ impl Frost {
                 // the state dirty so the next tick retries durability instead
                 // of misclassifying our own write as an external conflict.
                 if let Some(revision) = error.committed_revision().cloned() {
-                    self.before_clipboard_permission_change(candidate.allow_clipboard_read);
-                    self.config = candidate;
+                    self.replace_config(candidate);
                     self.config_revision = Some(revision);
                     self.config_dirty = true;
                 }
                 Err(error)
             }
         }
+    }
+
+    fn reset_config(&mut self) -> Option<sidebar::DirectoryRequest> {
+        let reset = Config::default();
+        // A failed directory sync can still leave the reset visible on disk.
+        // Adopt that revision and retry durability. A pre-commit failure must
+        // leave all live settings and their owners untouched.
+        let (revision, retry) = match reset.save_force_revision() {
+            Ok(revision) => (revision, None),
+            Err(error) => {
+                let Some(revision) = error.committed_revision().cloned() else {
+                    self.push_toast(format!("Reset not applied: {error}"), ToastKind::Warning);
+                    return None;
+                };
+                (revision, Some(error))
+            }
+        };
+
+        let old_scale = self.scale_factor();
+        self.task_panel.retire_panel_callbacks();
+        self.prepare_organism_motion_config(reset.ascii_organism_motion);
+        self.remote_host_editor.retire();
+        self.session_dirty = true;
+        self.replace_config(reset);
+        self.config_revision = Some(revision);
+        self.win_size = logical_viewport_after_scale(self.win_size, old_scale, self.scale_factor());
+        self.config_dirty = retry.is_some();
+        self.config_write_blocked = false;
+        self.config_diagnostic = None;
+        self.config_save_retry.reset();
+        if let Some(error) = &retry {
+            self.note_config_save_error(error);
+        }
+        self.ai_temperature_draft.clear();
+        self.sync_tab_position_ui();
+        self.apply_config();
+        let sidebar_request = self.reconcile_sidebar_remote_hosts();
+        if let Some(error) = retry {
+            self.push_toast(
+                format!("Config reset is visible but needs a durability retry: {error}"),
+                ToastKind::Warning,
+            );
+        } else {
+            self.push_toast("Config reset to defaults", ToastKind::Info);
+        }
+        sidebar_request
     }
 
     fn block_config_writes(&mut self, diagnostic: String) {
@@ -8929,10 +8966,9 @@ impl Frost {
                 }
                 self.prepare_organism_motion_config(config.ascii_organism_motion);
                 self.remote_host_editor.retire();
-                self.before_clipboard_permission_change(config.allow_clipboard_read);
                 self.session_dirty |= self.config.restore_session != config.restore_session
                     || self.config.session_history_file != config.session_history_file;
-                self.config = config;
+                self.replace_config(config);
                 self.win_size =
                     logical_viewport_after_scale(self.win_size, old_scale, self.scale_factor());
                 self.ai_temperature_draft = self
@@ -9084,9 +9120,13 @@ impl Frost {
                 .is_visible_for(self.sessions.get(self.active).map(|session| session.id))
     }
 
-    fn tasks_surface_visible(&self) -> bool {
+    fn agent_inspector_visible(&self) -> bool {
         self.reference_inspector_visible()
             && self.reference_inspector_tab == native_shell::InspectorTab::Agent
+    }
+
+    fn tasks_surface_visible(&self) -> bool {
+        self.agent_inspector_visible()
             && self.sidebar_panel == SidebarPanel::Tasks
             && self.config.experimental_task_sidebar
     }
@@ -9162,12 +9202,11 @@ impl Frost {
             && self.terminal_input_unblocked_by_ui(true)
     }
 
-    fn terminal_input_unblocked_by_ui(&self, ignore_eva_focus: bool) -> bool {
-        self.sessions.get(self.active).is_some_and(|session| {
-            session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id)
-        }) && !self.reference_navigation_drawer_visible()
-            && !self.search.is_open
-            && !self.search_replace.is_open
+    /// Overlays that block both keyboard and mouse input to the terminal.
+    /// Find and sidebar resizing are handled by their respective callers.
+    #[inline]
+    fn terminal_overlays_clear(&self) -> bool {
+        !self.search_replace.is_open
             && !self.agent_sessions.open
             && !self.agent_sessions.remote.open
             && !self.agent_sessions.menu_open
@@ -9196,6 +9235,14 @@ impl Frost {
             && self.sidebar_menu.is_none()
             && self.sidebar_dialog.is_none()
             && self.sidebar_delete_confirm.is_none()
+    }
+
+    fn terminal_input_unblocked_by_ui(&self, ignore_eva_focus: bool) -> bool {
+        self.sessions.get(self.active).is_some_and(|session| {
+            session.view_attachment.attached() && !self.vim9_tabs.contains_key(&session.id)
+        }) && !self.reference_navigation_drawer_visible()
+            && !self.search.is_open
+            && self.terminal_overlays_clear()
             && !self.sidebar_files_focused
             && !self.workspace_context_owns_keys()
             && !self.task_input_owns_keys()
@@ -9250,35 +9297,7 @@ impl Frost {
     fn terminal_mouse_active(&self) -> bool {
         !self.reference_navigation_drawer_visible()
             && self.sidebar_resize.is_none()
-            && !self.search_replace.is_open
-            && !self.agent_sessions.open
-            && !self.agent_sessions.remote.open
-            && !self.agent_sessions.menu_open
-            && self.agent_sessions.delete_confirmation.is_none()
-            && !self.palette.is_open
-            && self.reference_tools_selection.is_none()
-            && !native_input_surface::ai_surface_active(
-                self.ai_chats.is_open || self.agent_sessions.workspace_task.is_some(),
-                self.ai_ask.is_some(),
-            )
-            && !self.config_panel_open
-            && !self.help_open
-            && !self.debug_open
-            && self.tab_menu.is_none()
-            && self.tab_switcher.is_none()
-            && self.history_picker.is_none()
-            && self.workflow_overlay.is_none()
-            && self.block_search.is_none()
-            && self.block_reading_menu.is_none()
-            && self.block_menu.is_none()
-            && self.block_review.is_none()
-            && self.block_clear_confirm.is_none()
-            && self.remote_picker.is_none()
-            && self.remote_desktop.is_none()
-            && self.tab_close_confirm.is_none()
-            && self.sidebar_menu.is_none()
-            && self.sidebar_dialog.is_none()
-            && self.sidebar_delete_confirm.is_none()
+            && self.terminal_overlays_clear()
     }
 
     fn local_sidebar_fallback_root(&self) -> std::path::PathBuf {
@@ -14171,7 +14190,7 @@ impl Frost {
             return Task::none();
         };
         let context = agent_task::context::ad_hoc_block_context(&semantic);
-        if crate::agent::attached_block_context_is_unsafe(&context) {
+        if crate::review_text::block_context_is_unsafe(&context) {
             self.push_toast(
                 "Block context contains control or visual-spoofing characters".to_string(),
                 ToastKind::Info,
@@ -18857,9 +18876,7 @@ impl Frost {
         // even when the source does not own keyboard focus.
         if active_tab.contains(index)
             || !self.observers.is_empty()
-            || (self.eva.is_some()
-                && self.reference_inspector_visible()
-                && self.reference_inspector_tab == native_shell::InspectorTab::Agent)
+            || (self.eva.is_some() && self.agent_inspector_visible())
             || self.legacy_organism_enabled()
             || self.agent.is_open
             || self.agent_runtime.has_any_activity()
@@ -21564,39 +21581,16 @@ impl Frost {
                             self.ai_key_draft.clear();
                             if needs_config_save {
                                 self.config_save_retry.reset();
-                                match candidate.save_if_unchanged(self.config_revision.as_ref()) {
-                                    Ok(revision) => {
-                                        self.before_clipboard_permission_change(
-                                            candidate.allow_clipboard_read,
-                                        );
-                                        self.config = candidate;
-                                        self.config_revision = Some(revision);
-                                        self.config_dirty = false;
-                                        self.config_save_retry.reset();
-                                        self.push_toast(
-                                            "API key stored (0600) and config path saved",
-                                            ToastKind::Success,
-                                        );
-                                    }
+                                match self.save_config_candidate(candidate) {
+                                    Ok(()) => self.push_toast(
+                                        "API key stored (0600) and config path saved",
+                                        ToastKind::Success,
+                                    ),
                                     Err(error) => {
-                                        let message = error.to_string();
-                                        if let Some(revision) = error.committed_revision().cloned()
-                                        {
-                                            // The pointer-bearing config is
-                                            // already visible. Keep memory in
-                                            // lockstep with it and retry the
-                                            // uncertain durability boundary.
-                                            self.before_clipboard_permission_change(
-                                                candidate.allow_clipboard_read,
-                                            );
-                                            self.config = candidate;
-                                            self.config_revision = Some(revision);
-                                            self.config_dirty = true;
-                                        }
                                         self.note_config_save_error(&error);
                                         self.push_toast(
                                             format!(
-                                                "Key file was stored securely, but config persistence needs attention: {message}"
+                                                "Key file was stored securely, but config persistence needs attention: {error}"
                                             ),
                                             ToastKind::Warning,
                                         );
@@ -24563,77 +24557,7 @@ impl Frost {
                 }
             }
             Message::ConfigReset => {
-                // Stage and durably persist first: a failed reset must not say
-                // "applied" while only mutating this process's memory.
-                let reset = Config::default();
-                let mut sidebar_request = None;
-                match reset.save_force_revision() {
-                    Ok(revision) => {
-                        let old_scale = self.scale_factor();
-                        self.task_panel.retire_panel_callbacks();
-                        self.prepare_organism_motion_config(reset.ascii_organism_motion);
-                        self.remote_host_editor.retire();
-                        self.before_clipboard_permission_change(reset.allow_clipboard_read);
-                        self.session_dirty = true;
-                        self.config = reset;
-                        self.config_revision = Some(revision);
-                        self.win_size = logical_viewport_after_scale(
-                            self.win_size,
-                            old_scale,
-                            self.scale_factor(),
-                        );
-                        self.config_dirty = false;
-                        self.config_save_retry.reset();
-                        self.config_write_blocked = false;
-                        self.config_diagnostic = None;
-                        self.ai_temperature_draft.clear();
-                        self.sync_tab_position_ui();
-                        self.apply_config();
-                        sidebar_request = self.reconcile_sidebar_remote_hosts();
-                        self.push_toast("Config reset to defaults", ToastKind::Info);
-                    }
-                    Err(error) => {
-                        if let Some(revision) = error.committed_revision().cloned() {
-                            // The reset inode is already visible even though
-                            // the final directory sync failed. Reflect it in
-                            // memory and retry it as dirty on the next tick.
-                            let old_scale = self.scale_factor();
-                            self.task_panel.retire_panel_callbacks();
-                            self.prepare_organism_motion_config(reset.ascii_organism_motion);
-                            self.remote_host_editor.retire();
-                            self.before_clipboard_permission_change(reset.allow_clipboard_read);
-                            self.session_dirty = true;
-                            self.config = reset;
-                            self.config_revision = Some(revision);
-                            self.win_size = logical_viewport_after_scale(
-                                self.win_size,
-                                old_scale,
-                                self.scale_factor(),
-                            );
-                            self.config_dirty = true;
-                            self.config_write_blocked = false;
-                            self.config_diagnostic = None;
-                            self.config_save_retry.reset();
-                            self.note_config_save_error(&error);
-                            self.ai_temperature_draft.clear();
-                            self.sync_tab_position_ui();
-                            self.apply_config();
-                            sidebar_request = self.reconcile_sidebar_remote_hosts();
-                            self.push_toast(
-                                format!(
-                                    "Config reset is visible but needs a durability retry: {error}"
-                                ),
-                                ToastKind::Warning,
-                            );
-                        } else {
-                            self.push_toast(
-                                format!("Reset not applied: {error}"),
-                                ToastKind::Warning,
-                            );
-                        }
-                    }
-                }
-                if let Some(request) = sidebar_request {
+                if let Some(request) = self.reset_config() {
                     return self.queue_sidebar_load(request);
                 }
             }
@@ -35466,10 +35390,7 @@ impl Frost {
             && !self.has_desktop_agent_sessions()
             && (!self.agent_sessions_idle_poll_needed()
                 || !agent_sessions_idle_poll_due(self.agent_sessions_polled_at, scheduled_at))
-            && (self.eva.is_none()
-                || (!self.config_panel_open
-                    && !(self.reference_inspector_visible()
-                        && self.reference_inspector_tab == native_shell::InspectorTab::Agent)))
+            && (self.eva.is_none() || !(self.config_panel_open || self.agent_inspector_visible()))
             && !self.legacy_organism_enabled()
             && self.observers.is_empty()
             && self.vim9_tabs.is_empty()
@@ -43209,19 +43130,12 @@ expect(b'.')
             .split_once("    fn reload_config_if_changed(")
             .unwrap()
             .1;
-        let reload = reload.split_once("self.config = config;").unwrap().0;
+        let reload = reload.split_once("self.replace_config(config);").unwrap().0;
         assert!(reload.contains("self.remote_host_editor.retire();"));
-        let reset = production
-            .split_once("            Message::ConfigReset => {")
-            .unwrap()
-            .1;
-        let reset = reset
-            .split_once("            Message::ConfigTick")
-            .unwrap()
-            .0;
-        assert_eq!(
-            reset.matches("self.remote_host_editor.retire();").count(),
-            2
+        let reset = config_reset_source(production);
+        assert!(
+            reset.find("self.remote_host_editor.retire();").unwrap()
+                < reset.find("self.replace_config(reset);").unwrap()
         );
         let blur = production
             .split_once("            Message::Focus(f) => {")
@@ -43314,6 +43228,18 @@ expect(b'.')
         assert!(save.contains("self.save_config_checked()"));
     }
 
+    fn config_reset_source(source: &str) -> &str {
+        let action = braced_block_after(source, "Message::ConfigReset => {");
+        assert!(action.contains("self.reset_config()"));
+        source
+            .split_once("    fn reset_config(")
+            .unwrap()
+            .1
+            .split_once("\n    fn ")
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn config_retry_keeps_live_changes_cas_and_manual_recovery_paths() {
         let source = include_str!("main.rs");
@@ -43336,16 +43262,21 @@ expect(b'.')
             .split_once("    fn save_config_checked(")
             .unwrap()
             .1
-            .split_once("    fn block_config_writes(")
+            .split_once("    fn reset_config(")
             .unwrap()
             .0;
-        assert!(checked.contains("self.config.clone().normalized()"));
+        assert!(checked.contains("self.save_config_candidate(self.config.clone().normalized())"));
         assert!(checked.contains("candidate.save_if_unchanged(self.config_revision.as_ref())"));
-        assert!(checked.contains("self.config_save_retry.reset();"));
-        let uncertain = checked
+        let (saved, failed) = checked.split_once("Err(error) => {").unwrap();
+        assert!(saved.contains("self.replace_config(candidate);"));
+        assert!(saved.contains("self.config_revision = Some(revision);"));
+        assert!(saved.contains("self.config_dirty = false;"));
+        assert!(saved.contains("self.config_save_retry.reset();"));
+        let uncertain = failed
             .split_once("if let Some(revision) = error.committed_revision().cloned()")
             .unwrap()
             .1;
+        assert!(uncertain.contains("self.replace_config(candidate);"));
         assert!(uncertain.contains("self.config_revision = Some(revision);"));
         assert!(uncertain.contains("self.config_dirty = true;"));
         let manual = source
@@ -43364,25 +43295,24 @@ expect(b'.')
                 < manual.find("self.save_config_checked()").unwrap()
         );
         assert!(!manual.contains(".ready("));
-        let reset = source
-            .split_once("            Message::ConfigReset => {")
-            .unwrap()
-            .1
-            .split_once("            Message::ConfigTick => {")
-            .unwrap()
-            .0;
-        assert_eq!(reset.matches("self.config_save_retry.reset();").count(), 2);
-        let partial_reset = reset
-            .split_once("if let Some(revision) = error.committed_revision().cloned()")
+        let reset = config_reset_source(source);
+        assert!(reset.contains("Ok(revision) => (revision, None)"));
+        assert!(reset.contains("(revision, Some(error))"));
+        assert!(reset.contains("self.config_dirty = retry.is_some();"));
+        assert!(reset.contains("self.config_save_retry.reset();"));
+        let failed = reset
+            .split_once("let Some(revision) = error.committed_revision().cloned() else {")
             .unwrap()
             .1;
         assert!(
-            partial_reset
+            failed.find("return None;").unwrap()
+                < failed.find("self.replace_config(reset);").unwrap()
+        );
+        assert!(
+            reset
                 .find("self.config_revision = Some(revision);")
                 .unwrap()
-                < partial_reset
-                    .find("self.note_config_save_error(&error);")
-                    .unwrap()
+                < reset.find("self.note_config_save_error(error);").unwrap()
         );
         let reload = source
             .split_once("    fn reload_config_if_changed(")
@@ -43400,7 +43330,7 @@ expect(b'.')
             .unwrap()
             .0;
         assert!(direct.contains("self.config_save_retry.reset();"));
-        assert!(direct.contains("candidate.save_if_unchanged(self.config_revision.as_ref())"));
+        assert!(direct.contains("self.save_config_candidate(candidate)"));
     }
 
     #[test]
@@ -43512,24 +43442,16 @@ expect(b'.')
             .split_once("    fn reload_config_if_changed(")
             .unwrap()
             .1;
-        let reload = reload.split_once("self.config = config;").unwrap().0;
+        let reload = reload.split_once("self.replace_config(config);").unwrap().0;
         assert!(reload.contains("self.prepare_organism_motion_config("));
         assert!(reload.contains("config.ascii_organism_motion"));
-        let reset = source
-            .split_once("            Message::ConfigReset => {")
-            .unwrap()
-            .1;
-        let reset = reset
-            .split_once("            Message::ConfigTick => {")
-            .unwrap()
-            .0;
-        assert_eq!(
+        let reset = config_reset_source(source);
+        assert!(
             reset
-                .matches("self.prepare_organism_motion_config(")
-                .count(),
-            2
+                .find("self.prepare_organism_motion_config(reset.ascii_organism_motion);")
+                .unwrap()
+                < reset.find("self.replace_config(reset);").unwrap()
         );
-        assert_eq!(reset.matches("reset.ascii_organism_motion").count(), 2);
         let control = source
             .split_once("            Message::SetOrganismMotion(choice) => {")
             .unwrap()
@@ -43590,16 +43512,22 @@ expect(b'.')
         assert!(blur.contains("self.organism.close_preview()"));
     }
 
+    fn organism_subscription_source(source: &str) -> &str {
+        let subscription = source.split_once("    fn subscription(&self)").unwrap().1;
+        let subscription = subscription.split_once("\n    fn ").unwrap().0;
+        subscription
+            .split_once("let preview_visible =")
+            .unwrap()
+            .1
+            .split_once("if self.sidebar_hovered && self.files_surface_visible()")
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn paused_demo_stops_only_preview_animation_and_scopes_all_preview_actions() {
         let source = include_str!("main.rs");
-        let subs = source
-            .split_once("        let preview_visible =")
-            .unwrap()
-            .1
-            .split_once("        // A right-press on a tab")
-            .unwrap()
-            .0;
+        let subs = organism_subscription_source(source);
         assert!(subs.contains("self.organism.preview_animation_enabled()"));
         assert!(subs.contains("if preview_visible && !preview_full"));
         assert!(subs.contains("self.organism.preview_deadline()"));
@@ -43862,18 +43790,14 @@ expect(b'.')
         assert!(layout.contains("self.pane_zoomed()"));
         assert!(layout.contains("self.layout_area()"));
         assert!(layout.contains("self.config.is_card_mode()"));
-        let view = source
-            .split_once(
-                "let panes_body: Element<'_, Message> = if self.is_split() && self.pane_zoomed()",
-            )
+        let view = source.split_once("    fn view(&self)").unwrap().1;
+        let view = view.split_once("\n    fn ").unwrap().0;
+        let zoomed = view
+            .split_once("let zoomed = self.is_split() && self.pane_zoomed();")
             .unwrap()
             .1;
-        assert!(view.starts_with(" {"));
-        assert!(view
-            .split_once("} else {")
-            .unwrap()
-            .0
-            .contains("self.pane_view(self.active)"));
+        let active = braced_block_after(zoomed, "let panes_body = if zoomed {");
+        assert!(active.contains("self.pane_view(self.active)"));
         let owner = source
             .split_once("    fn organism_observation_owner(")
             .unwrap()
@@ -44001,11 +43925,11 @@ expect(b'.')
         let subs = subs.split_once("\n    fn ").unwrap().0;
         assert!(!subs.contains("Message::MousePane"));
         assert!(!subs.contains("MouseInput::"));
-        let observer = subs
-            .split_once("// Observe without consuming or rerouting")
+        let observer = organism_subscription_source(source)
+            .split_once("if organism_pointer_observation_needed(")
             .unwrap()
             .1
-            .split_once("// A right-press on a tab")
+            .split_once("if self.organism_interaction_eligible()")
             .unwrap()
             .0;
         assert!(observer.contains("organism_pointer_event(event, true)"));
@@ -52494,11 +52418,11 @@ expect(b'.')
         ));
         organism_hover::update_pressed_button(&mut buttons, 1, true);
         greeting.cancel(&1);
-        assert!(!greeting
+        assert!(greeting
             .snapshot(Duration::ZERO, &1, input)
             .unwrap()
             .active
-            .is_some());
+            .is_none());
         // Press cancels the hold, but its truthful ledger keeps the listener.
         for motion in [
             None,
@@ -52546,13 +52470,7 @@ expect(b'.')
             .0;
         assert!(sync.contains("if !layout.presentable()"));
         assert!(!sync.contains("if !layout.glyph"));
-        let subs = source
-            .split_once("        let preview_visible =")
-            .unwrap()
-            .1
-            .split_once("        // A right-press on a tab")
-            .unwrap()
-            .0;
+        let subs = organism_subscription_source(source);
         assert!(subs.contains("organism_pointer_observation_needed("));
         assert!(subs.contains(".explicit_greeting_active(attention_facts)"));
         assert!(subs.contains("!self.organism_pointer_buttons.is_empty()"));
@@ -52755,13 +52673,7 @@ expect(b'.')
     #[test]
     fn organism_preview_retreat_and_completion_use_one_shot_deadlines() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
-        let subscription = source
-            .split_once("        let preview_visible =")
-            .unwrap()
-            .1
-            .split_once("        // A right-press on a tab")
-            .unwrap()
-            .0;
+        let subscription = organism_subscription_source(source);
         assert!(
             subscription.contains("organism_wake_plan::periodic(organism_wake_plan::ScheduleFacts")
         );
@@ -52826,13 +52738,10 @@ expect(b'.')
         assert!(expiry.contains("self.organism.reaction_deadline(owner)"));
         assert!(expiry.contains("reason: DeadlineReason::CompletionExpiry"));
         assert!(expiry.contains("generation: owner as u64"));
-        let dispatch = source
-            .split_once("        for wake in organism_wake_plan::deadlines(now, deadlines) {")
+        let dispatch = organism_subscription_source(source)
+            .split_once("for wake in organism_wake_plan::deadlines(now, deadlines) {")
             .unwrap()
-            .1
-            .split_once("        // A right-press on a tab")
-            .unwrap()
-            .0;
+            .1;
         assert!(dispatch.contains("organism_deadline_subscription(wake)"));
         assert!(!expiry.contains("time::every"));
         assert!(!expiry.contains("sessions.iter()"));
@@ -53873,22 +53782,15 @@ mod bounded_clipboard_lifecycle_tests {
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect();
-        let compact = compact.replace(",)", ")");
-        let marker = "self.config=";
-        let mut remaining = compact.as_str();
-        let mut replacements = 0;
-        while let Some((before, after)) = remaining.split_once(marker) {
-            let (value, rest) = after.split_once(';').unwrap();
-            let expected =
-                format!("self.before_clipboard_permission_change({value}.allow_clipboard_read);");
-            assert!(
-                before.ends_with(&expected),
-                "missing pre-replacement permission gate"
-            );
-            replacements += 1;
-            remaining = rest;
+        assert_eq!(compact.matches("self.config=").count(), 1);
+        assert!(compact.contains(concat!(
+            "fnreplace_config(&mutself,config:Config){",
+            "self.before_clipboard_permission_change(config.allow_clipboard_read);",
+            "self.config=config;}"
+        )));
+        for replacement in ["candidate", "config", "reset"] {
+            assert!(compact.contains(&format!("self.replace_config({replacement});")));
         }
-        assert_eq!(replacements, 7);
     }
 
     #[test]

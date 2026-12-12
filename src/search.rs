@@ -1,4 +1,5 @@
 /// 搜索功能模块
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use crate::terminal::{Color, RawRowId, SearchLine, TerminalCell, TerminalState};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -13,34 +14,6 @@ const MATCH_LIMIT_MESSAGE: &str = "Showing 20,000 matches (limit)";
 /// One-line find query budget, matching block search and the overlay pickers
 /// so a paste cannot compile an unbounded regex against scrollback.
 pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
-
-fn bound_query_text(query: impl Into<String>) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > MAX_SEARCH_QUERY_BYTES {
-        let mut end = MAX_SEARCH_QUERY_BYTES;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
-
-fn find_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
 
 /// Compiled-regex cache slot. Held by `SearchState` so consecutive
 /// `recompute_search` calls with the same pattern reuse the same `Regex`
@@ -351,8 +324,8 @@ impl SearchState {
     /// characters are dropped and the byte budget is enforced on a char
     /// boundary so iced `text_input` and the raw-key path share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_query_text(query);
-        if find_query_is_unsafe(&query) {
+        let query = bound_input_line(&query.into(), MAX_SEARCH_QUERY_BYTES);
+        if contains_spoofing_or_replacement(&query) {
             self.error_message = Some(crate::review_text::bound_query_error(
                 "Query contains control or visual-spoofing characters and was not saved",
             ));
@@ -508,10 +481,10 @@ impl SearchState {
         let Some(entry) = self.history.get(idx) else {
             return;
         };
-        let query = bound_query_text(entry.query.clone());
+        let query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
         let use_regex = entry.is_regex;
         let case_sensitive = entry.case_sensitive;
-        if find_query_is_unsafe(&query) {
+        if contains_spoofing_or_replacement(&query) {
             self.error_message = Some(crate::review_text::bound_query_error(
                 "Query contains control or visual-spoofing characters and was not restored",
             ));
@@ -668,7 +641,7 @@ impl SearchEngine {
         if query.is_empty() {
             return (Vec::new(), None);
         }
-        if find_query_is_unsafe(query) {
+        if contains_spoofing_or_replacement(query) {
             return (
                 Vec::new(),
                 Some(crate::review_text::bound_query_error(

@@ -36,40 +36,12 @@ pub const MAX_NAVIGATION_PATH_BYTES: usize = 4_096;
 pub const MAX_SIDEBAR_FILTER_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
 pub fn bound_sidebar_filter(query: impl Into<String>) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > MAX_SIDEBAR_FILTER_BYTES {
-        let mut end = MAX_SIDEBAR_FILTER_BYTES;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
-
-pub fn sidebar_filter_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
+    crate::review_text::bound_input_line(&query.into(), MAX_SIDEBAR_FILTER_BYTES)
 }
 
 pub fn accepted_sidebar_filter(query: impl Into<String>) -> Option<String> {
     let query = bound_sidebar_filter(query);
-    if sidebar_filter_is_unsafe(&query) {
-        None
-    } else {
-        Some(query)
-    }
+    (!crate::review_text::contains_spoofing_or_replacement(&query)).then_some(query)
 }
 
 /// Files-panel status/error chrome: interpolated names and backend errors
@@ -1765,40 +1737,12 @@ fn collect_stale_visible_directories(
 /// Bound the files-panel path bar so iced cannot hold more than the
 /// navigation validator will accept.
 pub fn bound_sidebar_path_input(input: impl Into<String>) -> String {
-    let mut input: String = input
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if input.len() > MAX_NAVIGATION_PATH_BYTES {
-        let mut end = MAX_NAVIGATION_PATH_BYTES;
-        while end > 0 && !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        input.truncate(end);
-    }
-    input
-}
-
-pub fn sidebar_path_input_is_unsafe(input: &str) -> bool {
-    input.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(input)
+    crate::review_text::bound_input_line(&input.into(), MAX_NAVIGATION_PATH_BYTES)
 }
 
 pub fn accepted_sidebar_path_input(input: impl Into<String>) -> Option<String> {
     let input = bound_sidebar_path_input(input);
-    if sidebar_path_input_is_unsafe(&input) {
-        None
-    } else {
-        Some(input)
-    }
+    (!crate::review_text::contains_spoofing_or_replacement(&input)).then_some(input)
 }
 
 /// Validate path-bar input before it can become filesystem authority. Remote
@@ -1859,10 +1803,10 @@ fn find_node_mut<'a>(node: &'a mut FileTreeNode, path: &Path) -> Option<&'a mut 
 fn invalidate_hidden_policy(node: &mut FileTreeNode, show_hidden: bool) {
     if !show_hidden {
         node.children.retain(|child| {
-            !child
+            child
                 .path
                 .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().first() == Some(&b'.'))
+                .is_none_or(|name| name.as_encoded_bytes().first() != Some(&b'.'))
         });
     }
     if matches!(

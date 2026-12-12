@@ -492,11 +492,7 @@ impl super::TerminalState {
         }
         #[cfg(test)]
         PREFLIGHT_SCANS.with(|count| count.set(count.get() + 1));
-        let result = if block_mode
-            && !self.vt.screen.use_alt_buffer
-            && !policy.is_identity()
-            && !(policy.chat && self.chat_plan_key(policy).is_none())
-        {
+        let result = if self.projection_is_transformed(block_mode, policy) {
             self.plan_preflight(self.vt.screen.grid.cols().max(1), policy)
         } else {
             self.cached_raw_preflight(
