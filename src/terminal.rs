@@ -5781,6 +5781,14 @@ impl TerminalState {
     }
 
     #[allow(dead_code)] // Used by the Stage A resolver before consumer wiring lands.
+    pub(crate) fn absolute_row_is_wrapped(&self, absolute_row: usize) -> Option<bool> {
+        if let Some(line) = self.scrollback.get(absolute_row) {
+            return Some(line.is_wrapped);
+        }
+        let row = absolute_row.checked_sub(self.scrollback.len())?;
+        self.vt.screen.grid.row_wrapped.get(row).copied()
+    }
+
     fn retained_raw_row(&self, absolute_row: usize) -> Option<(RawRowId, usize)> {
         if let Some(line) = self.scrollback.get(absolute_row) {
             return Some((line.raw_row_id(), line.columns()));

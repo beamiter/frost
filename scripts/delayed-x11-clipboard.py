@@ -25,6 +25,7 @@ if d.get_selection_owner(clipboard).id != window.id:
     raise RuntimeError('Synthetic selection ownership was not acquired')
 args.ready.write_text(str(window.id))
 sequence = 0
+payload = b'printf %s pasted-'
 with args.log.open('a', buffering=1) as log:
     while True:
         request = d.next_event()
@@ -39,8 +40,8 @@ with args.log.open('a', buffering=1) as log:
             request.requestor.change_property(property_atom, Xatom.ATOM, 32, [targets, utf8, Xatom.STRING])
         elif accepted and request.target in (utf8, Xatom.STRING):
             time.sleep(args.delay)
-            # Empty synthetic paste leaves the command line unchanged.
-            request.requestor.change_property(property_atom, request.target, 8, b'')
+            # The following keys must complete this prefix in input order.
+            request.requestor.change_property(property_atom, request.target, 8, payload)
         else:
             accepted = False
         reply = event.SelectionNotify(time=request.time, requestor=request.requestor,
@@ -50,4 +51,4 @@ with args.log.open('a', buffering=1) as log:
         d.flush()
         log.write(json.dumps({'phase': 'reply', 'request_id': sequence, 'text_transfer': request.target in (utf8, Xatom.STRING), 'target_atom': request.target, 'accepted': accepted,
                               'started_monotonic': started, 'completed_monotonic': time.monotonic(),
-                              'payload_bytes': 0}) + '\n')
+                              'payload_bytes': len(payload) if accepted and request.target in (utf8, Xatom.STRING) else 0}) + '\n')

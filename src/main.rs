@@ -98,6 +98,8 @@ mod pixel_mouse;
 mod preview_navigation;
 mod preview_syntax;
 mod pty;
+mod quick_select;
+mod quick_select_screen;
 #[cfg(all(test, unix))]
 mod readline_preservation_tests;
 mod recovery_report;
@@ -122,6 +124,7 @@ mod terminal_view;
 mod theme;
 mod transcript_canvas;
 mod ui_typography;
+mod underline;
 mod vim9_buffer;
 mod vim9_buffer_labels;
 mod vim9_ide;
@@ -1432,6 +1435,7 @@ fn projection_command_requires_mapping(command: &keybindings::Command) -> bool {
         || matches!(
             command,
             C::EditCopy
+                | C::QuickSelect
                 | C::EditCopyBlockOutput
                 | C::TerminalScrollUp
                 | C::TerminalScrollDown
@@ -1452,6 +1456,7 @@ fn command_targets_terminal(command: &keybindings::Command) -> bool {
                 | C::TerminalScrollDown
                 | C::EditPaste
                 | C::EditCopy
+                | C::QuickSelect
                 | C::EditCopyBlockOutput
         )
 }
@@ -5295,6 +5300,9 @@ enum Message {
     SearchReplaceClose,
     PaletteInput(std::sync::Arc<()>, String),
     PaletteExecute(std::sync::Arc<()>, usize),
+    QuickSelectCopy(std::sync::Arc<()>, usize),
+    QuickSelectSlot(std::sync::Arc<()>, usize),
+    QuickSelectMatches(std::sync::Arc<()>, String),
     ToggleConfigPanel,
     SetTheme(String),
     SetFontSize(f32),
@@ -12861,6 +12869,7 @@ impl Frost {
                 }
                 Task::none()
             }
+            C::QuickSelect => self.open_quick_select(),
             C::EditCopy | C::EditCopyBlockOutput => {
                 self.edit_copy_task(matches!(cmd, C::EditCopyBlockOutput))
             }
@@ -16942,6 +16951,35 @@ impl Frost {
         }
     }
 
+    fn open_quick_select(&mut self) -> Task<Message> {
+        if self.palette.is_open || !self.active_projection_interaction_allowed() {
+            return Task::none();
+        }
+        let session = &self.sessions[self.active];
+        let picker = quick_select::QuickSelect::from_frame(&session.projection, &session.terminal);
+        let focus = self.open_command_palette();
+        self.palette.set_quick_select(picker);
+        focus
+    }
+
+    fn finish_quick_select(&mut self, value: Option<String>) -> Task<Message> {
+        let Some(value) = value else {
+            return Task::none();
+        };
+        let current = self.sessions.get(self.active).is_some_and(|session| {
+            session.view_attachment.attached() && Some(session.id) == self.palette.greeting_target()
+        });
+        let close = self.finish_command_palette(None);
+        if !current {
+            self.push_toast(
+                "The source pane changed. Reopen Quick Select.",
+                ToastKind::Warning,
+            );
+            return close;
+        }
+        close.chain(iced::clipboard::write(value))
+    }
+
     fn finish_command_palette(
         &mut self,
         action: Option<command_palette::PaletteAction>,
@@ -16967,7 +17005,7 @@ impl Frost {
     }
 
     fn palette_page_selection(&mut self, delta: isize) {
-        let len = self.palette.filtered().len();
+        let len = self.palette.result_count();
         if len == 0 {
             self.palette.selected = 0;
             return;
@@ -17009,6 +17047,16 @@ impl Frost {
                 return Some(self.finish_command_palette(None));
             }
             Key::Named(Named::Enter) => {
+                if let Some(picker) = &self.palette.quick_select {
+                    let value = if mods == keyboard::Modifiers::CTRL {
+                        picker.copy_all()
+                    } else if mods.is_empty() {
+                        picker.copy_at(self.palette.selected)
+                    } else {
+                        None
+                    };
+                    return Some(self.finish_quick_select(value));
+                }
                 let action = self.palette.selected_action();
                 return Some(self.finish_command_palette(action));
             }
@@ -17033,7 +17081,7 @@ impl Frost {
                 return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::End) => {
-                self.palette.selected = self.palette.filtered().len().saturating_sub(1);
+                self.palette.selected = self.palette.result_count().saturating_sub(1);
                 return Some(self.reveal_palette_selection());
             }
             Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
@@ -17117,7 +17165,8 @@ impl Frost {
         use command_palette::PaletteAction;
         if matches!(
             action,
-            PaletteAction::BlockCompareSelected
+            PaletteAction::QuickSelect
+                | PaletteAction::BlockCompareSelected
                 | PaletteAction::BlockExportSelectedMarkdown
                 | PaletteAction::BlockExportSelectedJson
                 | PaletteAction::EvaExplainSelection
@@ -17176,6 +17225,7 @@ impl Frost {
                 Task::none()
             }
             PaletteAction::Copy => self.edit_copy_task(false),
+            PaletteAction::QuickSelect => self.open_quick_select(),
             PaletteAction::Paste => self
                 .sessions
                 .get_mut(self.active)
@@ -18914,7 +18964,7 @@ impl Frost {
             || !self.toasts.is_empty()
             || !self.observers.is_empty()
             || self.eva.is_some()
-            || self.legacy_organism_enabled()
+            || self.legacy_organism_may_paint()
             || self.agent.is_open
             || self.agent_runtime.has_any_activity()
             || self.has_desktop_agent_sessions()
@@ -18982,7 +19032,8 @@ impl Frost {
             &message,
             Message::TaskTick(scheduled_at) if self.hosted_poll_is_only_work(*scheduled_at)
         );
-        let poll_host_early = passive_host_poll && self.eva.is_none();
+        let poll_host_early =
+            passive_host_poll && self.eva.is_none() && !self.legacy_organism_enabled();
         if poll_host_early && !self.poll_agent_runtime() {
             iced_winit::redraw_control::unchanged();
             return Task::none();
@@ -19030,6 +19081,10 @@ impl Frost {
             .flatten();
         let was_focused = self.focused;
         let (task, host_poll_unchanged) = if passive_host_poll {
+            if self.legacy_organism_enabled() {
+                self.organism.freeze_watch(false);
+                self.sync_organism_context(false);
+            }
             (Task::none(), !poll_host_early && !self.poll_agent_runtime())
         } else {
             (self.update_message(message), false)
@@ -19114,9 +19169,10 @@ impl Frost {
             #[cfg(target_os = "linux")]
             self.register_eva_wayland_owner(),
         ]);
-        // A quiet host poll with shared Eva still runs its normal companion,
-        // terminal layout and motion maintenance before suppressing paint.
+        // Companion, layout and motion maintenance still run. Recheck the
+        // legacy surface after polling in case the update made it visible.
         let quiet_host_poll = host_poll_unchanged
+            && !self.legacy_organism_may_paint()
             && self.input_dock_hold == previous_input_dock
             && !layout_changed
             && !motion_changed;
@@ -19159,6 +19215,34 @@ impl Frost {
             );
         }
         task
+    }
+
+    fn legacy_organism_may_paint(&self) -> bool {
+        self.legacy_organism_enabled()
+            && native_companion::PollSurfaces {
+                card_mode: self.config.is_card_mode(),
+                active_block: self.organism_block_key().is_some(),
+                retained_body: self.organism_body_geometry.is_some(),
+                preview: self.organism_preview_visible(),
+            }
+            .may_paint()
+    }
+
+    fn sync_organism_context(&mut self, is_pty_output: bool) {
+        // Coordinate identity only: due attention is not accepted ahead of input.
+        self.sync_organism_attention_owner();
+        self.organism.set_enabled(self.legacy_organism_enabled());
+        self.organism
+            .set_care_reminders(self.config.ascii_organism_care_enabled);
+        if self.organism_observation_owner().is_none() {
+            self.organism.pause_clock();
+            self.organism_pointer_buttons.clear();
+        }
+        self.organism
+            .sync_preview_visibility(self.organism_preview_visible());
+        if !is_pty_output {
+            self.sync_organism_watch();
+        }
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
@@ -19242,20 +19326,7 @@ impl Frost {
         // an old completion cannot retire a newly published reader incarnation.
         // This scope is restored before every PtyOutput return below.
         self.organism.freeze_watch(is_pty_output);
-        // Coordinate identity only: due attention is not accepted ahead of input.
-        self.sync_organism_attention_owner();
-        self.organism.set_enabled(self.legacy_organism_enabled());
-        self.organism
-            .set_care_reminders(self.config.ascii_organism_care_enabled);
-        if self.organism_observation_owner().is_none() {
-            self.organism.pause_clock();
-            self.organism_pointer_buttons.clear();
-        }
-        self.organism
-            .sync_preview_visibility(self.organism_preview_visible());
-        if !is_pty_output {
-            self.sync_organism_watch();
-        }
+        self.sync_organism_context(is_pty_output);
         match message {
             Message::NativeWindowEvent(..)
             | Message::NativeWindowClosed
@@ -24076,6 +24147,26 @@ impl Frost {
                     self.palette.set_query(value);
                     return self.reveal_palette_selection();
                 }
+            }
+            Message::QuickSelectSlot(epoch, position) => {
+                if self.palette.accepts_epoch(&epoch)
+                    && !self.native_enter_ownership.lock().ime_composing()
+                {
+                    let value = self
+                        .palette
+                        .quick_select
+                        .as_ref()
+                        .and_then(|picker| picker.copy_at(position));
+                    return self.finish_quick_select(value);
+                }
+            }
+            Message::QuickSelectMatches(epoch, query) => {
+                let value = self.palette.copy_matches(&epoch, &query);
+                return self.finish_quick_select(value);
+            }
+            Message::QuickSelectCopy(epoch, id) => {
+                let value = self.palette.copy_at_row(&epoch, id);
+                return self.finish_quick_select(value);
             }
             Message::PaletteExecute(epoch, i) => {
                 if let Some(action) = self.palette.action_at(&epoch, i) {
@@ -32455,7 +32546,13 @@ impl Frost {
             panel_width < (26.0 * font_size).max(480.0) || panel_height < 12.0 * font_size;
         let accent = self.c_accent();
         let border_color = self.c_border();
-        let query = text_input("Type to filter…", self.palette.query())
+        let picker = self.palette.quick_select.as_ref();
+        let placeholder = if picker.is_some() {
+            "Filter by text or type (URL, Path, Hash, Address, UUID)…"
+        } else {
+            "Type to filter…"
+        };
+        let query = text_input(placeholder, self.palette.query())
             .style(self.popup_input_style())
             .font(self.mono)
             .id(PALETTE_INPUT_ID.clone())
@@ -32463,22 +32560,72 @@ impl Frost {
                 Message::PaletteInput(std::sync::Arc::clone(&input_epoch), value)
             })
             .size(font_size);
+        let query: Element<'_, Message> = if picker.is_some() {
+            let epoch = std::sync::Arc::clone(&epoch);
+            widget_identity_scope::alt_digit_shortcuts(
+                move |index| Message::QuickSelectSlot(epoch.clone(), index),
+                query,
+            )
+        } else {
+            query.into()
+        };
         let query_line = row![self.popup_text("›").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
+        let palette_row = |identity, selected, row_btn| {
+            let row_btn = container(row_btn);
+            let row_btn = if selected {
+                row_btn.id(PALETTE_SELECTED_ID)
+            } else {
+                row_btn
+            };
+            widget_identity_scope::scope(identity, row_btn)
+        };
         let mut list = column![].spacing(3);
         let filtered = self.palette.filtered();
-        if filtered.is_empty() {
+        if self.palette.result_count() == 0 {
+            let empty = if picker.is_some() {
+                "No matching paths, URLs, addresses, hashes or UUIDs"
+            } else {
+                "No commands match"
+            };
             list = list.push(
-                container(
-                    self.popup_text("No commands match")
-                        .color(self.c_text_dim()),
-                )
-                .width(Length::Fill)
-                .padding([20, 8])
-                .center_x(Length::Fill),
+                container(self.popup_text(empty).color(self.c_text_dim()))
+                    .width(Length::Fill)
+                    .padding([20, 8])
+                    .center_x(Length::Fill),
             );
+        } else if let Some(picker) = picker {
+            for (pos, (id, item)) in picker.results().enumerate() {
+                let selected = pos == self.palette.selected;
+                let label = self
+                    .popup_text(item.value.as_ref())
+                    .font(self.mono)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill);
+                let hint = self
+                    .popup_text(item.hint(pos))
+                    .size((font_size - 2.0).max(9.0))
+                    .color(self.c_text_dim());
+                let content = if compact {
+                    Element::from(column![label, hint])
+                } else {
+                    Element::from(
+                        row![label, hint]
+                            .spacing(10)
+                            .align_y(iced::Alignment::Center),
+                    )
+                };
+                let copy = button(content)
+                    .on_press(Message::QuickSelectCopy(std::sync::Arc::clone(&epoch), id))
+                    .width(Length::Fill)
+                    .padding([7, 9])
+                    .style(self.overlay_row_button_style(selected));
+                if let Some(identity) = self.palette.row_identity(id) {
+                    list = list.push(palette_row(identity, selected, Element::from(copy)));
+                }
+            }
         } else {
             for (pos, (idx, item)) in filtered.iter().enumerate() {
                 let selected = pos == self.palette.selected;
@@ -32543,18 +32690,14 @@ impl Frost {
                     row_btn.into()
                 };
                 if let Some(identity) = self.palette.row_identity(*idx) {
-                    let row_btn = container(row_btn);
-                    let row_btn = if selected {
-                        row_btn.id(PALETTE_SELECTED_ID)
-                    } else {
-                        row_btn
-                    };
-                    list = list.push(widget_identity_scope::scope(identity, row_btn));
+                    list = list.push(palette_row(identity, selected, row_btn));
                 }
             }
         }
 
-        let count_text = if filtered.len() == 1 {
+        let count_text = if let Some(picker) = picker {
+            picker.status()
+        } else if filtered.len() == 1 {
             "1 command".to_owned()
         } else {
             format!("{} commands", filtered.len())
@@ -32566,7 +32709,11 @@ impl Frost {
                 ..Default::default()
             });
         let hints = self
-            .popup_text("↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close")
+            .popup_text(if picker.is_some() {
+                "↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Esc close"
+            } else {
+                "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close"
+            })
             .size((font_size - 2.0).max(9.0))
             .wrapping(text::Wrapping::WordOrGlyph)
             .color(self.c_text_dim());
@@ -32574,30 +32721,65 @@ impl Frost {
             .popup_text(count_text)
             .size((font_size - 2.0).max(9.0))
             .color(self.c_text_dim());
-        let footer: Element<'_, Message> = if compact {
-            tooltip(count, hints, tooltip::Position::Top)
-                .style(self.popup_style())
-                .into()
-        } else {
-            row![hints.width(Length::Fill), count]
+        let results = scrollable(list).id(PALETTE_LIST_ID);
+        let (body, height) = if let Some(picker) = picker {
+            let copy = button(
+                self.popup_text("Copy matches")
+                    .size((font_size - 1.0).max(9.0)),
+            )
+            .on_press_maybe((picker.len() > 0).then(|| {
+                Message::QuickSelectMatches(epoch.clone(), self.palette.query().to_owned())
+            }))
+            .padding([5, 10])
+            .style(self.ghost_btn_style());
+            let heading = self.popup_text("Quick Select");
+            let title: Element<'_, Message> = if compact {
+                tooltip(heading.width(Length::Fill), count, tooltip::Position::Top)
+                    .style(self.popup_style())
+                    .into()
+            } else {
+                row![heading, count]
+                    .width(Length::Fill)
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center)
+                    .into()
+            };
+            let header = row![title, copy]
                 .spacing(8)
-                .align_y(iced::Alignment::Center)
-                .into()
+                .align_y(iced::Alignment::Center);
+            let mut body = column![header, query_line];
+            if !compact {
+                body = body.push(hints);
+            }
+            // Let the list claim only the space needed by the filtered rows.
+            // Keeping it last reserves the controls even with a very long URL.
+            (
+                body.push(results.spacing(4).height(Length::Shrink)),
+                Length::Shrink,
+            )
+        } else {
+            let footer: Element<'_, Message> = if compact {
+                tooltip(count, hints, tooltip::Position::Top)
+                    .style(self.popup_style())
+                    .into()
+            } else {
+                row![hints.width(Length::Fill), count]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center)
+                    .into()
+            };
+            (
+                column![query_line, results.height(Length::Fill), divider, footer],
+                Length::Fixed(panel_height),
+            )
         };
-        let inner = container(
-            column![
-                query_line,
-                scrollable(list).id(PALETTE_LIST_ID).height(Length::Fill),
-                divider,
-                footer
-            ]
-            .spacing(8),
-        )
-        .id(PALETTE_PANEL_ID)
-        .width(Length::Fixed(panel_width))
-        .height(Length::Fixed(panel_height))
-        .padding(12)
-        .style(self.popup_style());
+        let inner = container(body.spacing(8))
+            .id(PALETTE_PANEL_ID)
+            .width(Length::Fixed(panel_width))
+            .height(height)
+            .max_height(panel_height)
+            .padding(12)
+            .style(self.popup_style());
         let dismiss = mouse_area(
             container(Space::new())
                 .width(Length::Fill)
@@ -32605,7 +32787,9 @@ impl Frost {
                 .style(self.modal_scrim_style()),
         )
         .on_press(Message::PaletteClose(dismiss_epoch));
-        let centered = container(inner)
+        // The query stays at the same coordinates as results narrow.
+        let anchored = container(inner).align_top(Length::Fixed(panel_height));
+        let centered = container(anchored)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
         widget_identity_scope::scope(
@@ -35381,7 +35565,7 @@ impl Frost {
             && (!self.agent_sessions_idle_poll_needed()
                 || !agent_sessions_idle_poll_due(self.agent_sessions_polled_at, scheduled_at))
             && (self.eva.is_none() || !(self.config_panel_open || self.agent_inspector_visible()))
-            && !self.legacy_organism_enabled()
+            && !self.legacy_organism_may_paint()
             && self.observers.is_empty()
             && self.vim9_tabs.is_empty()
             && self.block_search.is_none()
@@ -41058,6 +41242,7 @@ mod tests {
         use crate::keybindings::Command as C;
         for command in [
             C::EditCopy,
+            C::QuickSelect,
             C::SearchNext,
             C::TerminalScrollUp,
             C::TerminalPromptNext,

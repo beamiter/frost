@@ -1,8 +1,8 @@
 {
-  "production_manifest_sha256": "3c7ddd516b366be1d3d87d2d0fc5551f38e7d628485903aa26adfb7bd4ddadd2",
+  "production_manifest_sha256": "19cb616a8103183f2a5358d01d81b4606d05590ebe323e1686dbd599e4c74862",
   "lockfiles": {
-    "Cargo.lock": "dd5a0f06757ab91679afa9a28a12efc08da13129b44d1b081a1d4250ad16ff33",
-    "scripts/provider-acceptance/Cargo.lock": "86a560d8cf6bcd2b22c7f652d9a37f3c2d41d4392e261433ed4688b4dd54c365",
+    "Cargo.lock": "23b01a07d0f3e1526abe4a46703db4f932980f80355624012a55445936c8510d",
+    "scripts/provider-acceptance/Cargo.lock": "18b540433b1f13eb51e7fc3ad07140886eb2b7868b78738ff02a3c5a0a3d521b",
     "scripts/provider-acceptance/smithay-tests.lock": "34ef355b65e38868f4ebd917bd7d6c3d7d7d0c74a415a006daf5ac8b8fe955a7"
   },
   "files": [
@@ -16,7 +16,7 @@
     },
     {
       "path": "scripts/native-desktop-smoke.py",
-      "sha256": "67c3a20b0f1e28aa14208ba78f972b1f40745ef20abb5e7cea388fa1f2db400d"
+      "sha256": "26286b68abe39b601aec729ab9b892c841b0279b38246c82d4683d422f630758"
     },
     {
       "path": "scripts/native-provider-acceptance.py",

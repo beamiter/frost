@@ -45,6 +45,22 @@ impl Observation {
     }
 }
 
+/// Only active blocks carry the live body in card mode. A previous body
+/// still needs a clearing paint, and the settings preview is independent.
+#[derive(Clone, Copy)]
+pub(crate) struct PollSurfaces {
+    pub card_mode: bool,
+    pub active_block: bool,
+    pub retained_body: bool,
+    pub preview: bool,
+}
+
+impl PollSurfaces {
+    pub(crate) fn may_paint(self) -> bool {
+        !self.card_mode || self.active_block || self.retained_body || self.preview
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BodyGuards {
     pub card_mode: bool,

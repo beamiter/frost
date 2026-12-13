@@ -22,6 +22,7 @@ pub enum PaletteAction {
     NextTab,
     PrevTab,
     Copy,
+    QuickSelect,
     Paste,
     OpenSearch,
     OpenSearchReplace,
@@ -133,6 +134,7 @@ impl PaletteItem {
 pub struct PaletteState {
     epoch: std::sync::Arc<()>,
     greeting_target: Option<usize>,
+    pub(crate) quick_select: Option<crate::quick_select::QuickSelect>,
     pub is_open: bool,
     query: String,
     /// 当前过滤结果中的高亮位置。
@@ -193,6 +195,13 @@ impl PaletteState {
                 binding: Some("edit:copy"),
                 shortcut: "",
                 action: PaletteAction::Copy,
+            },
+            PaletteItem {
+                name: "Quick Select",
+                description: "Copy paths, URLs, addresses, hashes and UUIDs from this pane",
+                binding: Some("edit:quick_select"),
+                shortcut: "",
+                action: PaletteAction::QuickSelect,
             },
             PaletteItem {
                 name: "Paste",
@@ -746,6 +755,7 @@ impl PaletteState {
         Self {
             epoch: std::sync::Arc::new(()),
             greeting_target: None,
+            quick_select: None,
             is_open: false,
             query: String::new(),
             selected: 0,
@@ -779,6 +789,9 @@ impl PaletteState {
     }
 
     pub fn open(&mut self) {
+        if self.quick_select.is_some() {
+            self.close();
+        }
         self.epoch = std::sync::Arc::new(());
         self.greeting_target = None;
         self.is_open = true;
@@ -788,6 +801,41 @@ impl PaletteState {
     pub fn close(&mut self) {
         self.greeting_target = None;
         self.is_open = false;
+        if self.quick_select.take().is_some() {
+            self.query.clear();
+            self.selected = 0;
+            self.rebuild_filtered();
+        }
+    }
+
+    /// The outer epoch separates openings. Within one opening, rows retain
+    /// their original identity even when a query hides earlier matches.
+    pub(crate) fn set_quick_select(&mut self, picker: crate::quick_select::QuickSelect) {
+        self.row_identities
+            .resize_with(self.all.len().max(picker.len()), || std::sync::Arc::new(()));
+        self.quick_select = Some(picker);
+        self.filtered_indices.clear();
+        self.selected = 0;
+    }
+
+    pub(crate) fn result_count(&self) -> usize {
+        self.quick_select
+            .as_ref()
+            .map_or_else(|| self.filtered_indices.len(), |picker| picker.len())
+    }
+
+    pub(crate) fn copy_at_row(&self, epoch: &std::sync::Arc<()>, id: usize) -> Option<String> {
+        if !self.accepts_epoch(epoch) {
+            return None;
+        }
+        self.quick_select.as_ref()?.copy_row(id)
+    }
+
+    pub(crate) fn copy_matches(&self, epoch: &std::sync::Arc<()>, query: &str) -> Option<String> {
+        if !self.accepts_epoch(epoch) || self.query != query {
+            return None;
+        }
+        self.quick_select.as_ref()?.copy_all()
     }
 
     pub fn bind_greeting_target(&mut self, target: Option<usize>) {
@@ -827,6 +875,10 @@ impl PaletteState {
         #[cfg(test)]
         {
             self.rebuild_count += 1;
+        }
+        if let Some(picker) = &mut self.quick_select {
+            picker.filter(&self.query);
+            return;
         }
         if self.query.is_empty() {
             // MRU first (preserving recency order), then everything else in
@@ -869,7 +921,7 @@ impl PaletteState {
 
     /// 高亮项下移（在过滤结果中循环）。
     pub fn select_next(&mut self) {
-        let len = self.filtered_indices.len();
+        let len = self.result_count();
         if len == 0 {
             self.selected = 0;
         } else {
@@ -879,7 +931,7 @@ impl PaletteState {
 
     /// 高亮项上移（在过滤结果中循环）。
     pub fn select_prev(&mut self) {
-        let len = self.filtered_indices.len();
+        let len = self.result_count();
         if len == 0 {
             self.selected = 0;
         } else {
@@ -961,6 +1013,48 @@ impl PaletteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_select_preserves_real_rows_but_rejects_stale_clicks_and_commands() {
+        let mut palette = PaletteState::new();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("/tmp/a https://example.test/?x=1 ./b");
+        palette.open();
+        let epoch = palette.epoch();
+        palette.bind_greeting_target(Some(73));
+        palette.set_quick_select(picker);
+        assert_eq!(palette.selected_action(), None);
+        assert_eq!(palette.action_at(&epoch, 0), None);
+        palette.select_prev();
+        assert_eq!(palette.selected, 2);
+        let before = palette.row_identity(1).unwrap();
+        palette.set_query("?x=");
+        assert_eq!(palette.result_count(), 1);
+        assert_eq!(palette.selected, 0);
+        assert_eq!(palette.copy_at_row(&epoch, 0), None);
+        assert_eq!(palette.copy_matches(&epoch, ""), None);
+        assert_eq!(
+            palette.copy_matches(&epoch, "?x=").as_deref(),
+            Some("https://example.test/?x=1")
+        );
+        assert_eq!(
+            palette.copy_at_row(&epoch, 1).as_deref(),
+            Some("https://example.test/?x=1")
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &before,
+            &palette.row_identity(1).unwrap()
+        ));
+        palette.close();
+        assert_eq!(palette.copy_matches(&epoch, ""), None);
+        assert_eq!(palette.copy_at_row(&epoch, 1), None);
+        assert_eq!(palette.query(), "");
+        palette.open();
+        assert!(palette.selected_action().is_some());
+        assert!(palette.quick_select.is_none());
+        assert!(!palette.accepts_epoch(&epoch));
+        assert!(palette.mru.is_empty());
+    }
 
     #[test]
     fn repaint_navigation_and_activation_reuse_one_query_match() {

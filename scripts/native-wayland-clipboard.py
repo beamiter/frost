@@ -102,7 +102,8 @@ try:
     # Keep seat capability stable; each additional wtype still changes focus/offer.
     s.spawn(['wtype', '-s', '600000', '-k', 'F24'], 'clipboard-seat-keyboard')
     cases = [('small', 'finite', b"printf ok > small-result", 0),
-             ('delayed', 'finite', b'', 2000),
+             ('delayed', 'finite', b'printf %s pasted-', 2000),
+             ('empty', 'finite', b'', 2000),
              ('stalled', 'stalled', b'', 0),
              ('oversized', 'finite', b'X' * (1024 * 1024 + 1), 0),
              ('continuous', 'continuous', b'', 0),
@@ -130,7 +131,8 @@ try:
             keys = ['wtype', '-s', '250', '-M', 'ctrl', '-M', 'shift', '-k', 'v',
                     '-m', 'shift', '-m', 'ctrl', '-']
             if case not in ('teardown', 'hotplug-cancel'):
-                keys += ['-d', '8', 'printf ok > ' + marker, '-k', 'Return']
+                suffix = 'true > ' if case == 'delayed' else 'printf ok > '
+                keys += ['-d', '8', suffix + marker, '-k', 'Return']
             # Parent owns termination after every transfer/input oracle; no key
             # follows this finite hold. An early exit is a test failure.
             keys += ['-s', '30000']
@@ -172,46 +174,69 @@ try:
             if case == 'revoked':
                 (control / 'revoke').touch()
                 revoke_ack = wait_event(log, 'revoked')
-            # This short command must execute before a delayed owner responds.
+            # Fast failures may finish before the first key. Start a fresh
+            # command only once the owner has observed the end of the read.
+            if case in ('revoked', 'continuous', 'oversized'):
+                m.wait_for(lambda: any(e['phase'] in ('complete', 'reader-closed') for e in events(log)),
+                           'clipboard transfer ends', 5)
             if case == 'hotplug-cancel':
                 # Deliberate replacement of the virtual keyboard must invalidate
                 # the old offer. Keep this negative separate from latency cases.
                 assert not any(e['phase'] == 'reader-closed' for e in events(log)), 'offer retired before deliberate hotplug'
                 keyboard.stdin.close()
+                entry['replacement_started_monotonic'] = time.monotonic()
+                # The replacement keymap invalidates the offer. Its queued
+                # suffix must not survive cancellation or join a fresh line.
+                s.text('printf ok > hotplug-queued')
+                s.key('Return')
+                wait_event(log, 'reader-closed', 2)
+                exact_pending_line(b'', 'hotplug-cancel-rejected')
+                assert not (out / 'hotplug-queued').exists(), 'cancelled input reached the shell'
                 entry['input_released_monotonic'] = time.monotonic()
-                entry['replacement_started_monotonic'] = entry['input_released_monotonic']
                 command('printf ok > ' + marker, marker)
             else:
                 entry['input_released_monotonic'] = time.monotonic()
                 keyboard.stdin.close()  # EOF only: no stdin text/keymap replacement.
-                m.wait_for((out / marker).exists, 'exact shell command ' + marker, 3)
-                assert (out / marker).read_bytes() == b'ok'
+                if case in ('delayed', 'empty', 'stalled'):
+                    # PTY writes are ordered behind the paste. A real resize
+                    # still reaches this PTY while the clipboard pipe is open.
+                    resized = s.resize_terminal(identity, 1120, 800)
+                    entry['request_to_resize_seconds'] = resized - request['monotonic']
+                    assert 0 <= entry['request_to_resize_seconds'] < 1.5, entry
+                    assert not (out / marker).exists(), 'input overtook the pending read'
+                if case in ('delayed', 'empty'):
+                    complete = wait_event(log, 'complete')
+                    assert complete['monotonic'] - request['monotonic'] >= 2
+                    assert resized < complete['monotonic']
+                if case == 'stalled':
+                    closed = wait_event(log, 'reader-closed')
+                    assert 2.5 <= closed['monotonic'] - request['monotonic'] < 5, closed
+                if case in ('stalled', 'empty'):
+                    # A failed read must discard the queued command and Return.
+                    exact_pending_line(b'', case + '-rejected')
+                    assert not (out / marker).exists(), 'failed paste released queued input'
+                    entry['queued_input_discarded'] = True
+                else:
+                    m.wait_for((out / marker).exists, 'exact shell command ' + marker, 3)
+                    expected = b'pasted-true' if case == 'delayed' else b'ok'
+                    assert (out / marker).read_bytes() == expected
                 assert keyboard.poll() is None, 'keyboard disappeared during transfer'
 
             observed = time.monotonic()
-            entry['shell_observed_monotonic'] = observed
-            entry['request_to_shell_seconds'] = observed - request['monotonic']
             assert request['monotonic'] <= request_observed <= observed
-            if keyboard is not None:
+            if not entry.get('queued_input_discarded'):
+                entry['shell_observed_monotonic'] = observed
+                entry['request_to_shell_seconds'] = observed - request['monotonic']
                 assert request_observed <= entry['input_released_monotonic'] <= observed
                 entry['queued_input_to_shell_seconds'] = observed - entry['input_released_monotonic']
-            if case in ('delayed', 'stalled', 'revoked'):
+            if case == 'revoked':
                 assert observed - request['monotonic'] < 1.5, entry
-            if case == 'delayed':
-                complete = wait_event(log, 'complete')
-                assert complete['monotonic'] - request['monotonic'] >= 2
-                assert observed < complete['monotonic'], 'input completed only after clipboard'
-            elif case == 'oversized':
-                m.wait_for(lambda: any(e['phase'] in ('complete', 'reader-closed') for e in events(log)), 'oversize transfer ends', 5)
-                time.sleep(0.5)
-            else:
+            if case in ('revoked', 'hotplug-cancel', 'continuous'):
                 closed = wait_event(log, 'reader-closed')
                 assert closed['monotonic'] - request['monotonic'] < 5, closed
                 if case == 'revoked':
                     assert closed['monotonic'] < request['monotonic'] + 2, 'old pipe survived until payload/deadline'
                     assert closed['monotonic'] - revoke_ack['monotonic'] < 1, 'revocation did not promptly close old pipe'
-                if case == 'stalled':
-                    assert closed['monotonic'] - request['monotonic'] >= 2.5, 'stalled read cancelled before deadline'
                 if case == 'hotplug-cancel':
                     assert closed['monotonic'] >= entry['replacement_started_monotonic'], 'offer retired before deliberate hotplug'
                     assert closed['monotonic'] - request['monotonic'] < 2, 'stale offer survived until provider reply'
@@ -220,9 +245,15 @@ try:
                     assert closed['bytes'] <= 1024 * 1024 + 262144, closed
             if keyboard is not None:
                 assert keyboard.poll() is None, 'keyboard disappeared before transfer oracle'
+            if 'request_to_resize_seconds' in entry:
+                s.resize_terminal(identity, 1280, 900)
             # No rejected/revoked prefix may leak into a later shell command.
-            marker = case + '-clean'
-            command('printf ok > ' + marker, marker)
+            clean = case + '-clean'
+            command('printf ok > ' + clean, clean)
+            if entry.get('queued_input_discarded'):
+                assert not (out / marker).exists(), 'late release after a failed paste'
+            if case == 'hotplug-cancel':
+                assert not (out / 'hotplug-queued').exists(), 'late release after hotplug'
         if keyboard is not None:
             assert keyboard.poll() is None, 'keyboard disappeared before all transfer/input oracles'
             keyboard.terminate()

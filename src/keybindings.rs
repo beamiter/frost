@@ -22,6 +22,7 @@ pub enum Command {
 
     // === 编辑操作 ===
     EditCopy,
+    QuickSelect,
     EditCopyBlockOutput,
     EditPaste,
 
@@ -167,6 +168,7 @@ impl std::fmt::Display for Command {
             Command::SessionJump(n) => write!(f, "session:jump:{}", n),
             Command::SessionLast => write!(f, "session:last"),
             Command::EditCopy => write!(f, "edit:copy"),
+            Command::QuickSelect => write!(f, "edit:quick_select"),
             Command::EditCopyBlockOutput => write!(f, "edit:copy_block_output"),
             Command::EditPaste => write!(f, "edit:paste"),
             Command::SearchOpen => write!(f, "search:open"),
@@ -267,6 +269,7 @@ impl std::str::FromStr for Command {
             "session:prev" => Ok(Command::SessionPrev),
             "session:last" => Ok(Command::SessionLast),
             "edit:copy" => Ok(Command::EditCopy),
+            "edit:quick_select" => Ok(Command::QuickSelect),
             "edit:copy_block_output" => Ok(Command::EditCopyBlockOutput),
             "edit:paste" => Ok(Command::EditPaste),
             "search:open" => Ok(Command::SearchOpen),
@@ -459,6 +462,10 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("ctrl+shift+c".to_string(), "edit:copy".to_string());
+        bindings.bindings.insert(
+            "ctrl+shift+space".to_string(),
+            "edit:quick_select".to_string(),
+        );
         bindings.bindings.insert(
             "ctrl+shift+alt+c".to_string(),
             "edit:copy_block_output".to_string(),
@@ -865,6 +872,21 @@ impl Default for KeyBindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_select_uses_the_family_chord_and_round_trips() {
+        let map = KeyBindings::default_bindings();
+        assert_eq!(
+            map.get_command("ctrl+shift+space"),
+            Some(Command::QuickSelect)
+        );
+        assert_eq!(map.get_command("ctrl+space"), None);
+        assert_eq!(Command::QuickSelect.to_string(), "edit:quick_select");
+        assert_eq!(
+            "edit:quick_select".parse::<Command>().unwrap(),
+            Command::QuickSelect
+        );
+    }
     use jterm_core::keybindings::{CommonAction, DEFAULT_CHORDS};
 
     fn write_private(path: &std::path::Path, contents: impl AsRef<[u8]>) {

@@ -3407,12 +3407,9 @@ impl Frost {
             .min(u64::MAX as u128) as u64;
         let compact = slot_size.is_some_and(|(width, height)| width < 240.0 || height < 242.0);
         let previous_glyph_revision = eva.body.glyph_revision();
-        let frame_changed = eva.body.update_body(
-            request,
-            work_pose,
-            compact,
-            eva.host.gate.local_calm_idle(),
-        );
+        let frame_changed =
+            eva.body
+                .update_body(request, work_pose, compact, eva.host.gate.local_calm_idle());
         if eva.body.glyph_revision() != previous_glyph_revision {
             eva.cache.clear();
         }
@@ -5060,7 +5057,10 @@ mod tests {
         assert!(body.update_resident(request, None));
         assert_eq!(body.glyph_revision(), revision);
         assert_eq!(body.frame().unwrap().cells, first.cells);
-        assert_ne!(body.frame().unwrap().accessible_label, first.accessible_label);
+        assert_ne!(
+            body.frame().unwrap().accessible_label,
+            first.accessible_label
+        );
         request.skin = atlas::Skin::Fox;
         assert!(body.update_resident(request, None));
         assert_ne!(body.glyph_revision(), revision);
@@ -5087,19 +5087,19 @@ mod tests {
         let mut request = atlas::Request::new(atlas::Skin::Fox, atlas::Pose::LookAt);
         request.motion = atlas::Motion::Full;
         request.elapsed_ms = 1_700;
-        let status = Some(shared::TaskStatus::NeedsReview);
-        assert!(body.update_resident(request, status));
+        let status = shared::TaskStatus::NeedsReview;
+        assert!(body.update_resident(request, Some(status)));
         let full = body.frame().unwrap().clone();
-        assert!(body.update_compact(request, status));
+        assert!(body.update_compact(request, Some(status)));
         let compact = body.frame().unwrap();
         assert_eq!((compact.width, compact.height), (16, 6));
         assert!(compact
             .accessible_label
-            .contains(shared::expressions::work_label(status.unwrap())));
-        assert!(body.update_resident(request, status));
+            .contains(shared::expressions::work_label(status)));
+        assert!(body.update_resident(request, Some(status)));
         assert_eq!(body.frame().unwrap(), &full);
         request.visible = false;
-        assert!(body.update_compact(request, status));
+        assert!(body.update_compact(request, Some(status)));
         assert!(body.frame().is_none());
     }
 
@@ -5362,7 +5362,7 @@ mod tests {
                 let pixel_height = bounds.height as u32;
                 let cache = canvas::Cache::new();
                 let glyphs = Glyphs {
-                    frame: Some(&frame),
+                    frame: Some(frame),
                     submission: None,
                     serial: 0,
                     cache: &cache,

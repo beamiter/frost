@@ -2625,6 +2625,59 @@ fn summary_label_clip(clip: Rectangle, left: f32, right: f32) -> Option<Rectangl
     })
 }
 
+/// Adjacent cells with the same effective background share a snapped
+/// rectangle. Inverse cells use the foreground palette including bold/dim.
+/// A gap, even one occupied by an unpainted cell, always ends the span.
+fn background_runs(
+    row: &[TerminalCell],
+    columns: std::ops::Range<usize>,
+    theme: &Theme,
+    palette: Option<&DynamicColorPalette>,
+    default_fg: Color,
+    default_bg: Color,
+    mut paint: impl FnMut(usize, usize, Color),
+) {
+    use crate::terminal::Color as Ansi;
+    let mut pending = None;
+    for (col, cell) in row.iter().enumerate().take(columns.end).skip(columns.start) {
+        if cell.flags.wide_continuation() {
+            continue;
+        }
+        let bg = if cell.flags.inverse() {
+            match cell.foreground {
+                Ansi::Default => default_fg,
+                color => resolve_fg_with_palette(
+                    color,
+                    theme,
+                    palette,
+                    cell.flags.bold(),
+                    cell.flags.dim(),
+                ),
+            }
+        } else {
+            match cell.background {
+                Ansi::Default => continue,
+                color => resolve_bg_with_palette(color, theme, palette),
+            }
+        };
+        if bg == default_bg {
+            continue;
+        }
+        let end = col + if cell.flags.wide() { 2 } else { 1 };
+        if let Some((start, right, color)) = pending {
+            if right == col && color == bg {
+                pending = Some((start, end, bg));
+                continue;
+            }
+            paint(start, right, color);
+        }
+        pending = Some((col, end, bg));
+    }
+    if let Some((start, end, color)) = pending {
+        paint(start, end, color);
+    }
+}
+
 fn solid_quad(bounds: Rectangle) -> Quad {
     Quad {
         bounds,
@@ -4259,6 +4312,51 @@ mod tests {
     }
 
     #[test]
+    fn background_runs_merge_paint_without_crossing_gaps_wide_cells_or_clips() {
+        use crate::terminal::{Color as Ansi, TerminalCell};
+        use iced::Color;
+        let mut row = vec![TerminalCell::default(); 120];
+        let red = Color::from_rgb8(240, 32, 0);
+        let blue = Color::from_rgb8(20, 32, 200);
+        let runs = |row: &[TerminalCell], range| {
+            let mut out = Vec::new();
+            super::background_runs(
+                row,
+                range,
+                &crate::theme::Theme::default(),
+                None,
+                red,
+                Color::BLACK,
+                |a, b, color| out.push((a, b, color)),
+            );
+            out
+        };
+        assert!(runs(&row, 0..120).is_empty());
+        for cell in &mut row {
+            cell.background = Ansi::Rgb(240, 32, 0);
+        }
+        assert_eq!(runs(&row, 0..120), [(0, 120, red)]);
+        row[2].flags.set_wide(true);
+        row[3].flags.set_wide_continuation(true);
+        row[4].background = Ansi::Default;
+        row[5].flags.set_inverse(true);
+        row[6].foreground = Ansi::Rgb(20, 32, 200);
+        row[6].flags.set_inverse(true);
+        row[7].background = Ansi::Rgb(20, 32, 200);
+        row[9].background = Ansi::Rgb(0, 0, 0);
+        assert_eq!(
+            runs(&row, 1..11),
+            [
+                (1, 4, red),
+                (5, 6, red),
+                (6, 8, blue),
+                (8, 9, red),
+                (10, 11, red)
+            ]
+        );
+    }
+
+    #[test]
     fn glyph_runs_require_measured_advance_primary_font_and_ascii() {
         let mut metrics = Metrics::new(10.0, 1.0, 2.0, false);
         let primary = iced::Font::with_name("Primary");
@@ -4453,49 +4551,25 @@ impl<Message> TermWidget<'_, Message> {
             }
             let visible_columns = clipped_cell_range(ox, cw, row.len(), clip.x, clip.width);
 
-            // Backgrounds.
-            for (col_idx, cell) in row
-                .iter()
-                .enumerate()
-                .take(visible_columns.end)
-                .skip(visible_columns.start)
-            {
-                if cell.flags.wide_continuation() {
-                    continue;
-                }
-                let mut bg = if cell.background == crate::terminal::Color::Default {
-                    default_bg
-                } else {
-                    resolve_bg_with_palette(cell.background, self.theme, self.dynamic_palette)
-                };
-                let mut fg = if cell.foreground == crate::terminal::Color::Default {
-                    default_fg
-                } else {
-                    resolve_fg_with_palette(
-                        cell.foreground,
-                        self.theme,
-                        self.dynamic_palette,
-                        cell.flags.bold(),
-                        cell.flags.dim(),
-                    )
-                };
-                if cell.flags.inverse() {
-                    std::mem::swap(&mut bg, &mut fg);
-                }
-                let span = if cell.flags.wide() { 2.0 } else { 1.0 };
-                if bg != default_bg {
-                    let x = ox + col_idx as f32 * cw;
+            background_runs(
+                row,
+                visible_columns.clone(),
+                self.theme,
+                self.dynamic_palette,
+                default_fg,
+                default_bg,
+                |left, right, color| {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
-                            x,
+                            x: ox + left as f32 * cw,
                             y,
-                            width: cw * span,
+                            width: cw * (right - left) as f32,
                             height: ch,
                         }),
-                        Background::Color(bg),
+                        Background::Color(color),
                     );
-                }
-            }
+                },
+            );
 
             // A legacy separator is only needed for non-card chrome. Card
             // boundaries are drawn once per contiguous segment below.
@@ -4576,6 +4650,8 @@ impl<Message> TermWidget<'_, Message> {
             // Cells covered by the active selection draw their glyphs in the
             // selection foreground color so text stays legible over the overlay.
             let sel_range = self.selection.get(row_idx).copied().flatten();
+            let row_links: &[&crate::link::Link] =
+                links_by_row.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
             let mut run_text = String::new();
             let mut run_len: usize = 0;
             let mut run_fg = Color::TRANSPARENT;
@@ -4622,6 +4698,40 @@ impl<Message> TermWidget<'_, Message> {
                     continue;
                 }
                 let glyph = cell.character;
+                let cluster = self
+                    .native_projection
+                    .and_then(|view| view.native_cluster_text(row_idx, col_idx));
+                let concealed = cell.flags.concealed();
+                let printable = (glyph != ' ' || cluster.is_some())
+                    && glyph != '\0'
+                    && (self.blink_on || !cell.flags.blink())
+                    && !concealed;
+                let link = row_links
+                    .iter()
+                    .find(|link| (link.col_start..link.col_end).contains(&col_idx));
+                let is_link = link.is_some();
+
+                // Backgrounds and selection are already painted. Blank cells
+                // still terminate a shaped run, and may carry decorations.
+                if concealed
+                    || (!printable
+                        && !is_link
+                        && cell.flags.underline() == UnderlineStyle::None
+                        && !cell.flags.strikethrough()
+                        && !cell.flags.overline())
+                {
+                    if run_len != 0 {
+                        emit_run(
+                            renderer,
+                            &mut run_text,
+                            &mut run_len,
+                            run_start,
+                            run_fg,
+                            run_font,
+                        );
+                    }
+                    continue;
+                }
                 let is_wide = cell.flags.wide();
                 let span = if is_wide { 2.0 } else { 1.0 };
                 let x = ox + col_idx as f32 * cw;
@@ -4664,31 +4774,10 @@ impl<Message> TermWidget<'_, Message> {
                     self.nerd_symbol,
                     cell.flags.italic(),
                 );
-                // Blink: during the off phase, blinking cells show no glyph.
-                let concealed = cell.flags.concealed();
-                let blink_hidden = cell.flags.blink() && !self.blink_on;
-
-                // Clickable links keep their terminal color unless hovered.
-                let row_links: &[&crate::link::Link] =
-                    links_by_row.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
-                let link = row_links
-                    .iter()
-                    .find(|link| (link.col_start..link.col_end).contains(&col_idx));
-                let is_link = link.is_some();
-                if let Some(link) = link {
-                    let is_hovered = hovered.is_some_and(|hover| hover.same_reference(link));
-                    if is_hovered {
-                        fg = hovered_link_color();
-                    }
+                if link.is_some_and(|link| hovered.is_some_and(|hover| hover.same_reference(link)))
+                {
+                    fg = hovered_link_color();
                 }
-
-                let cluster = self
-                    .native_projection
-                    .and_then(|view| view.native_cluster_text(row_idx, col_idx));
-                let printable = (glyph != ' ' || cluster.is_some())
-                    && glyph != '\0'
-                    && !blink_hidden
-                    && !concealed;
 
                 if let Some(cluster) = cluster.filter(|_| printable) {
                     emit_run(
@@ -4811,18 +4900,22 @@ impl<Message> TermWidget<'_, Message> {
                     }
                 }
 
-                if !concealed && (is_link || cell.flags.underline() != UnderlineStyle::None) {
+                let underline = match cell.flags.underline() {
+                    UnderlineStyle::None if is_link => UnderlineStyle::Single,
+                    style => style,
+                };
+                crate::underline::segments(underline, cw * span, is_wide, |offset, dy, width| {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
-                            x,
-                            y: y + ch - 2.0,
-                            width: cw * span,
+                            x: x + offset,
+                            y: y + ch - 2.0 + dy,
+                            width,
                             height: 1.0,
                         }),
                         Background::Color(fg),
                     );
-                }
-                if !concealed && cell.flags.strikethrough() {
+                });
+                if cell.flags.strikethrough() {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
                             x,
@@ -4833,7 +4926,7 @@ impl<Message> TermWidget<'_, Message> {
                         Background::Color(fg),
                     );
                 }
-                if !concealed && cell.flags.overline() {
+                if cell.flags.overline() {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
                             x,

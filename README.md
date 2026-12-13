@@ -153,6 +153,7 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 匹配被折叠输出隐藏时，查找栏的 **Reveal match** 可直接展开对应块并定位
 - 查找替换面板（`Ctrl+Alt+R`）：scrollback 是只读输出，替换作用于当前选中文本——结果复制到剪贴板，或不带回车回填到提示符；支持字面/正则、大小写、全词与全部替换
 - UTF-8、中文宽字符、True Color、256 色、鼠标报告、括号粘贴和扩展键盘协议
+- 支持单线、双线、波浪线、点线和虚线下划线（SGR `4:1` 到 `4:5`），宽字符和相邻的不同颜色片段保持对齐
 - Kitty 图像直接传输（`f=100` PNG、`f=24` RGB、`f=32` RGBA），协议的结构层与 anvil/2/4 共用 `jterm_core::kitty_graphics`；带传输、像素、解压内存和放置数量上限，并对带 `i=`/`I=` 的命令回送 `OK` / `EINVAL` / `ENOTSUP` / `ENOENT` 应答
 - 文件侧栏、路径插入、链接识别、命令面板、主题编辑和实时设置
 - OSC 8 显式超链接会随网格、scrollback 与 resize/reflow 保留；`Ctrl+单击` 打开时与文本
@@ -462,6 +463,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | Workflow 选择器 | `Ctrl+Shift+M`（带参数的模板进入逐参数表单；未声明 `default` 的参数必填，留空时 Insert 拒绝渲染；渲染结果只回填到提示符不执行） |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
 | 命令面板 | `Ctrl+Shift+P` |
+| 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
 | 快速切换标签 | `Ctrl+Shift+L` |
 | 标签 1–8 / 最后一个 | `Ctrl+1`…`Ctrl+8` / `Ctrl+9` |
@@ -476,6 +478,18 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 设置 | `Ctrl+Shift+O` |
 | 主内容放大 / 缩小 / 恢复默认字号 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | 窗口透明度增 / 减 | `Ctrl+Alt+=` / `Ctrl+Alt+-`（写回配置 `opacity`，设置面板也有滑块） |
+
+按 `Ctrl+Shift+Space` 或在命令面板选择 **Quick Select**，从当前窗格快速复制路径、
+链接、网络地址、哈希或 UUID。输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
+进行筛选。用 ↑/↓ 或 Page Up/Down 移动，`Enter` 复制选中项，`Alt+1` 至 `Alt+9` 直接复制
+筛选后的前九项之一。`Ctrl+Enter` 复制全部匹配项，去重后每行一项。`Esc` 取消。
+筛选只在本机进行，输入 `?` 也不会请求 AI。复制不会打开链接、回填或执行命令。
+
+列表在打开时固定，重新打开可刷新。优先读取终端网格，还可包含最近 32 条已完成命令的
+输出。备用屏幕只读取自身网格。每次最多扫描 128 KiB，列出 128 个不同结果，
+跳过超过 2,048 字节的单项。出现 **Limited snapshot** 也可能是因为存在截断行或
+隐藏文字。链接按屏幕上的文字匹配，复制时不会用隐藏的 OSC 8 目标替换标签。
+可在 `keybindings.toml` 中给 `edit:quick_select` 绑定其他按键。
 
 Block mode 的命令首行支持普通单击；`Shift+单击` 可从卡片任意行选择连续范围，
 `Ctrl+Shift+单击` 可从任意行切换单块。正文普通/双击/三击仍归终端原生文本选择，

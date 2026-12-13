@@ -40,11 +40,20 @@ fn wait_for(
     editor: &Vim9Session,
     mut ready: impl FnMut(&Vim9Snapshot) -> bool,
 ) -> Vim9Snapshot {
+    wait_for_session(session, editor, |_, state| ready(state))
+}
+
+#[track_caller]
+fn wait_for_session(
+    session: &mut Session,
+    editor: &Vim9Session,
+    mut ready: impl FnMut(&Session, &Vim9Snapshot) -> bool,
+) -> Vim9Snapshot {
     let until = Instant::now() + Duration::from_secs(12);
     loop {
         pump(session);
         let state = editor.snapshot();
-        if ready(&state) {
+        if ready(session, &state) {
             return state;
         }
         assert!(
@@ -265,6 +274,10 @@ fn embedded_body_first_focus_and_active_clicks_preserve_modified_vim_mouse_gestu
             "-i".into(),
             "NONE".into(),
             "-n".into(),
+            // A long TMPDIR can make the file-read message span two rows.
+            // Avoid Vim's hit-enter prompt in this mouse-input fixture.
+            "--cmd".into(),
+            "set shortmess+=F".into(),
             file.as_os_str().to_owned(),
         ]
         .into();
@@ -300,11 +313,11 @@ fn embedded_body_first_focus_and_active_clicks_preserve_modified_vim_mouse_gestu
             ready.display()
         ));
         assert!(ide.session.as_mut().unwrap().write_pty(setup.as_bytes()));
-        wait_for(ide.session.as_mut().unwrap(), &controller, |_| {
-            ready.exists()
+        // The file write and the PTY mouse-mode update arrive independently.
+        // An empty event queue right after the write does not imply readiness.
+        wait_for_session(ide.session.as_mut().unwrap(), &controller, |session, _| {
+            ready.exists() && session.terminal.is_mouse_enabled()
         });
-        pump(ide.session.as_mut().unwrap());
-        assert!(ide.session.as_ref().unwrap().terminal.is_mouse_enabled());
         ide.focus_embedded(index == 0);
         editors.push(ide);
         logs.push(log);

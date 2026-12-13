@@ -78,6 +78,7 @@ pub(crate) struct OutputMonitor {
     xwayland: bool,
     hardware_fifo: bool,
     pending: bool,
+    previous_cost: Option<Duration>,
 }
 
 impl OutputMonitor {
@@ -86,6 +87,7 @@ impl OutputMonitor {
             xwayland,
             hardware_fifo: false,
             pending: false,
+            previous_cost: None,
         }
     }
 
@@ -101,7 +103,37 @@ impl OutputMonitor {
     ) {
         self.hardware_fifo = hardware_fifo;
         self.pending = false;
+        self.previous_cost = None;
         let _ = self.update(refresh_rate, output);
+    }
+
+    /// On expensive surfaces, avoid paying for both a key-only frame and
+    /// its PTY echo. Two slow draws enable batching, two cheap ones retire it.
+    /// This measures the cost of draw + present, not display refresh. Only
+    /// the verified Xwayland FIFO path can impose spacing between presents.
+    pub(crate) fn presented(
+        &mut self,
+        started: Instant,
+        now: Instant,
+        output: &mut Option<TerminalOutput>,
+    ) {
+        if let Some(active) = output.as_mut() {
+            active.presented(now);
+        }
+        if self.xwayland && self.hardware_fifo {
+            return;
+        }
+
+        let cost = now.saturating_duration_since(started);
+        let Some(previous) = self.previous_cost.replace(cost) else {
+            return;
+        };
+        if output.is_none() && previous.min(cost) >= 2 * ECHO_WAIT {
+            *output = Some(TerminalOutput::new(Duration::ZERO));
+        } else if output.is_some() && previous.max(cost) <= ECHO_WAIT {
+            // begin_draw already consumed this window's pending deadline.
+            *output = None;
+        }
     }
 
     pub(crate) fn window_event(&mut self, event: &WindowEvent) {
@@ -183,7 +215,13 @@ impl TerminalOutput {
     }
 
     pub(crate) fn request(&mut self, now: Instant) -> bool {
-        self.waiting_for_echo = false;
+        if std::mem::take(&mut self.waiting_for_echo) && self.present_spacing.is_zero() {
+            // Show interactive feedback even in the middle of a busy stream.
+            self.deadline = None;
+            self.last_output = None;
+            self.consecutive = 0;
+            return true;
+        }
         let follows_output = self
             .last_output
             .replace(now)
@@ -226,7 +264,11 @@ impl TerminalOutput {
     }
 
     pub(crate) fn wait_for_echo(&mut self, now: Instant) {
-        if self.deadline.is_none() {
+        if self.present_spacing.is_zero() {
+            let due = now + ECHO_WAIT;
+            self.deadline = Some(self.deadline.map_or(due, |pending| pending.min(due)));
+            self.waiting_for_echo = true;
+        } else if self.deadline.is_none() {
             self.deadline = Some(now + ECHO_WAIT);
             self.waiting_for_echo = true;
         }
@@ -339,6 +381,74 @@ mod tests {
             &mut output,
         );
         assert!(output.is_none());
+    }
+
+    #[test]
+    fn expensive_frames_coalesce_only_after_confirmation_and_recover() {
+        let mut monitor = OutputMonitor::new(false);
+        let mut output = None;
+        let now = Instant::now();
+        let slow = 2 * ECHO_WAIT;
+        let cheap = ECHO_WAIT / 2;
+        for cost in [slow, cheap, slow] {
+            monitor.presented(now - cost, now, &mut output);
+            assert!(output.is_none());
+        }
+        monitor.presented(now - slow, now, &mut output);
+        let active = output.as_mut().unwrap();
+        assert_eq!(active.present_spacing, Duration::ZERO);
+        active.begin_draw(now);
+        monitor.presented(now, now + cheap, &mut output);
+        let active = output.as_mut().unwrap();
+        assert!(active.request(now + cheap));
+        active.mark_terminal_change();
+        assert!(!active.wait_for_terminal_order(now + cheap));
+        active.begin_draw(now + cheap);
+        monitor.presented(now + cheap, now + 2 * cheap, &mut output);
+        assert!(output.is_none());
+    }
+
+    #[test]
+    fn measured_cost_never_overrides_xwayland_fifo_or_crosses_configuration() {
+        let mut monitor = OutputMonitor::new(true);
+        let mut output = None;
+        let now = Instant::now();
+        let slow = 3 * ECHO_WAIT;
+        monitor.presented(now - slow, now, &mut output);
+        monitor.configured(false, || None, &mut output);
+        monitor.presented(now - slow, now, &mut output);
+        assert!(output.is_none());
+        monitor.configured(true, || Some(60_000), &mut output);
+        for cost in [slow, slow, Duration::ZERO, Duration::ZERO] {
+            monitor.presented(now - cost, now, &mut output);
+            assert!(output.as_ref().unwrap().present_spacing > Duration::ZERO);
+        }
+        monitor.configured(true, || None, &mut output);
+        for _ in 0..2 {
+            monitor.presented(now - slow, now, &mut output);
+            assert!(output.is_none());
+        }
+    }
+
+    #[test]
+    fn typing_interrupts_a_slow_burst_and_no_echo_has_one_bounded_redraw() {
+        let mut output = TerminalOutput::new(Duration::ZERO);
+        let now = Instant::now();
+        output.begin_draw(now);
+        assert!(output.request(now));
+        assert!(output.request(now));
+        assert!(!output.request(now));
+        assert_eq!(output.deadline, Some(now + OUTPUT_INTERVAL));
+        output.wait_for_echo(now);
+        output.wait_for_echo(now + ECHO_WAIT / 2);
+        assert_eq!(output.deadline, Some(now + ECHO_WAIT));
+        assert!(output.request(now + ECHO_WAIT / 2));
+        assert!(output.deadline.is_none());
+        assert!(!output.waiting_for_echo());
+        output.wait_for_echo(now + ECHO_WAIT);
+        assert!(!output.take_due(now + ECHO_WAIT));
+        assert!(output.take_due(now + 2 * ECHO_WAIT));
+        assert!(!output.take_due(now + 2 * ECHO_WAIT));
     }
 
     #[test]

@@ -1097,3 +1097,35 @@ fn shared_attention_coordinates_identity_without_accepting_before_input() {
     assert!(!admission::greeting_target(Some(7), Some(7), false));
     assert!(admission::greeting_target(Some(7), Some(7), true));
 }
+
+#[test]
+fn quiet_poll_suppresses_only_an_absent_card_companion() {
+    use admission::PollSurfaces;
+    let absent = PollSurfaces {
+        card_mode: true,
+        active_block: false,
+        retained_body: false,
+        preview: false,
+    };
+    assert!(!absent.may_paint());
+    for present in [
+        PollSurfaces {
+            card_mode: false,
+            ..absent
+        },
+        PollSurfaces {
+            active_block: true,
+            ..absent
+        },
+        PollSurfaces {
+            retained_body: true,
+            ..absent
+        },
+        PollSurfaces {
+            preview: true,
+            ..absent
+        },
+    ] {
+        assert!(present.may_paint());
+    }
+}

@@ -1190,12 +1190,12 @@ async fn run_instance<P>(
                         };
                         interact_span.finish();
 
+                        let draw_started = Instant::now();
                         if let Some(output) = window.terminal_output.as_mut() {
-                            let now = Instant::now();
-                            if output.wait_for_terminal_order(now) {
+                            if output.wait_for_terminal_order(draw_started) {
                                 continue;
                             }
-                            output.begin_draw(now);
+                            output.begin_draw(draw_started);
                         }
                         let draw_span = debug::draw(id);
                         presentation_observer::begin_draw(id);
@@ -1267,9 +1267,11 @@ async fn run_instance<P>(
                             if !known { presentation_observer::cancel(id, serial); }
                         }
                         if result.is_ok() {
-                            if let Some(output) = window.terminal_output.as_mut() {
-                                output.presented(Instant::now());
-                            }
+                            window.output_monitor.presented(
+                                draw_started,
+                                Instant::now(),
+                                &mut window.terminal_output,
+                            );
                         }
                         let mut rebuild_graphics = false;
                         match result {

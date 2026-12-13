@@ -21,6 +21,7 @@ pub(crate) fn transient_overlay<'a, Message: 'a, Theme: 'a, Renderer: renderer::
 struct Scope<'a, Message, Theme, Renderer, Key> {
     identity: Key,
     close_trace: bool,
+    alt_digit: Option<Box<dyn Fn(usize) -> Message + 'a>>,
     focus_pair: Option<FocusPair>,
     content: Element<'a, Message, Theme, Renderer>,
 }
@@ -92,8 +93,24 @@ pub(crate) fn scope_key<
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        alt_digit: None,
         identity,
         close_trace: false,
+        focus_pair: None,
+        content: content.into(),
+    })
+}
+
+/// iced's TextInput would otherwise append the digit before the application
+/// can handle the shortcut. Keep this policy local to the requesting editor.
+pub(crate) fn alt_digit_shortcuts<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
+    on_slot: impl Fn(usize) -> Message + 'a,
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(Scope {
+        identity: (),
+        close_trace: false,
+        alt_digit: Some(Box::new(on_slot)),
         focus_pair: None,
         content: content.into(),
     })
@@ -106,6 +123,7 @@ pub(crate) fn focus_pair<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rendere
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        alt_digit: None,
         identity: (),
         close_trace: false,
         focus_pair: Some(FocusPair {
@@ -123,6 +141,7 @@ pub(crate) fn close_button<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rende
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        alt_digit: None,
         identity: revision,
         close_trace: true,
         focus_pair: None,
@@ -220,6 +239,26 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let (
+            Some(on_slot),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(value),
+                modifiers,
+                repeat,
+                ..
+            }),
+        ) = (&self.alt_digit, event)
+        {
+            if *modifiers == keyboard::Modifiers::ALT {
+                if let [digit @ b'1'..=b'9'] = value.as_bytes() {
+                    if !repeat && !shell.is_event_captured() {
+                        shell.publish(on_slot(usize::from(*digit - b'1')));
+                    }
+                    shell.capture_event();
+                    return;
+                }
+            }
+        }
         let trace = self.close_trace
             && matches!(
                 event,

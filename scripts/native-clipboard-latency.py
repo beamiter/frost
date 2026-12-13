@@ -29,22 +29,25 @@ try:
     m.wait_for(s.app_window, 'Frost clipboard fixture')
     time.sleep(2)
     s.select_terminal()
-    s.command('ready')
+    identity = s.command('ready')
     for index, delay in enumerate((0, 2)):
         ready, log = out / f'owner-{index}.ready', out / f'owner-{index}.jsonl'
         owner = s.spawn(['python3', str(a.owner.resolve()), '--delay', str(delay), '--ready', str(ready), '--log', str(log)], f'owner-{index}')
         m.wait_for(ready.exists, 'synthetic clipboard owner')
         marker = out / f'input-{index}.txt'
-        # Read completes with an empty string, so queued input remains a standalone command.
+        # A premature Return would run "true" alone and create an empty file.
         start = time.monotonic()
         s.key('v', ('ctrl', 'shift'))
         injection = time.monotonic()
-        command = "printf 'received\\n' > " + shlex.quote(str(marker))
+        command = "true > " + shlex.quote(str(marker))
         s.run(['xdotool', 'type', '--clearmodifiers', '--delay', '0', '--', command])
         s.key('Return')
+        if delay:
+            resized = s.resize_terminal(identity, 960, 720)
+            assert not marker.exists(), 'shell input overtook the clipboard read'
         m.wait_for(marker.exists, 'input after clipboard request', timeout=10)
         observed = time.monotonic()
-        assert marker.read_text() == 'received\n'
+        assert marker.read_bytes() == b'pasted-true'
         measurement = {'provider_delay_seconds': delay, 'trigger_to_shell_seconds': observed - start,
                        'queued_input_to_shell_seconds': observed - injection, 'observed_monotonic': observed}
         result['measurements'].append(measurement)
@@ -54,18 +57,20 @@ try:
             current = [json.loads(line) for line in lines if line.endswith('\n')]
             measurement['events'] = current
             return [e for e in current if e.get('phase') == 'reply' and e.get('accepted') and e.get('text_transfer') and start <= e.get('started_monotonic', 0) <= observed and e.get('completed_monotonic', 0) - e.get('started_monotonic', 0) >= delay]
-        # An asynchronous read permits shell input before the provider completes.
-        # Keep the original input timestamp; provider waiting is not UI latency.
+        # The shell must wait for the text. A window resize can proceed independently.
         replies = m.wait_for(completed_replies, 'matching clipboard provider completion', timeout=delay + 3)
         events = measurement['events']
         if delay:
-            assert observed < min(reply['completed_monotonic'] for reply in replies), measurement
-            assert observed - injection < 1.5, measurement
+            reply = min(replies, key=lambda e: e['completed_monotonic'])
+            measurement['request_to_resize_seconds'] = resized - reply['started_monotonic']
+            assert 0 <= measurement['request_to_resize_seconds'] < 1.5, measurement
+            assert resized < reply['completed_monotonic'] <= observed, measurement
         for reply in replies:
             assert any(request.get('phase') == 'request' and request.get('request_id') == reply['request_id'] and request.get('text_transfer') for request in events)
         s.screenshot(f'clipboard-{index}')
         owner.terminate()
         owner.wait(timeout=5)
+    assert s.command('after-clipboard') == identity
     result['status'] = 'characterized'
     result['slow_minus_fast_seconds'] = result['measurements'][1]['queued_input_to_shell_seconds'] - result['measurements'][0]['queued_input_to_shell_seconds']
 except Exception as error:

@@ -180,6 +180,22 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
         else:
             self.run(['grim', target])
 
+    def resize_terminal(self, identity, width, height):
+        """Observe UI progress on the same PTY without overtaking queued input."""
+        _, tty = identity.split(':', 1)
+        assert re.fullmatch(r'/dev/pts/\d+', tty), tty
+        fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            before = os.get_terminal_size(fd)
+            if self.backend == 'x11':
+                self.run(['xdotool', 'windowsize', self.app_window(), str(width), str(height)])
+            else:
+                self.run(['swaymsg', 'output', '*', 'resolution', f'{width}x{height}'], capture_output=True)
+            wait_for(lambda: os.get_terminal_size(fd) != before, 'live PTY resize', timeout=1.5)
+            return time.monotonic()
+        finally:
+            os.close(fd)
+
     def observe_frame(self, label, enhanced=False):
         # Screenshots and OCR are read-only observations, never app messages.
         self._frame_number = getattr(self, '_frame_number', 0) + 1
