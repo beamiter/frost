@@ -6,7 +6,7 @@ use crate::eva_task_attention::{self as task_attention, Item as AttentionItem};
 use crate::{Frost, Message};
 #[path = "eva_x11_owner.rs"]
 mod x11_owner;
-use companion_host::{self as shared, atlas, Placement, Rect, Request};
+use companion_host::{self as shared, atlas, expressions::BodyGrid, Placement, Rect, Request};
 use iced::widget::{
     button, canvas, checkbox, column, container, pick_list, row, scrollable, text, text_editor,
     text_input,
@@ -64,8 +64,20 @@ fn navigation_slot(width: f32, height: f32) -> Option<(f32, f32)> {
         Some((240., 242.))
     } else if available.0 >= 120. && available.1 >= 121. {
         Some((120., 121.))
+    } else if available.0 >= MINI_SLOT.0 && available.1 >= MINI_SLOT.1 {
+        Some(MINI_SLOT)
     } else {
         None
+    }
+}
+
+const MINI_SLOT: (f32, f32) = (88., 62.);
+
+fn navigation_grid(size: Option<(f32, f32)>) -> BodyGrid {
+    match size {
+        Some(s) if s == MINI_SLOT => BodyGrid::Mini,
+        Some((w, h)) if w < 240. || h < 242. => BodyGrid::Compact,
+        _ => BodyGrid::Full,
     }
 }
 
@@ -3382,7 +3394,15 @@ impl Frost {
             });
             eva.metadata = Some(metadata);
         }
-        eva.placement = shared::choose(viewport, &candidates, &[], (240., 242.), (120., 121.));
+        // Use the actual offered slot for the small candidate. Do not let
+        // a stale small measurement admit a larger frame during a resize.
+        let grid = navigation_grid(slot_size);
+        let small = if grid == BodyGrid::Mini {
+            (f64::from(MINI_SLOT.0), f64::from(MINI_SLOT.1))
+        } else {
+            (120., 121.)
+        };
+        eva.placement = shared::choose(viewport, &candidates, &[], (240., 242.), small);
         let visible = eva.expression.is_none()
             && eva.registration.is_some()
             && eva.host.gate.token().is_some()
@@ -3405,11 +3425,11 @@ impl Frost {
             .elapsed()
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        let compact = slot_size.is_some_and(|(width, height)| width < 240.0 || height < 242.0);
         let previous_glyph_revision = eva.body.glyph_revision();
         let frame_changed =
             eva.body
-                .update_body(request, work_pose, compact, eva.host.gate.local_calm_idle());
+                .update_grid(request, work_pose, grid, eva.host.gate.local_calm_idle());
+
         if eva.body.glyph_revision() != previous_glyph_revision {
             eva.cache.clear();
         }
@@ -3465,7 +3485,7 @@ impl Frost {
                 text(
                     eva.body
                         .frame()
-                        .map_or(" ", |frame| frame.accessible_label.as_str()),
+                        .map_or(" ", shared::expressions::display_label),
                 )
                 .size(11),
             );
@@ -5213,6 +5233,15 @@ mod tests {
         assert_eq!(navigation_slot(280., 700.), Some((240., 242.)));
         assert_eq!(navigation_slot(240., 500.), Some((120., 121.)));
         assert_eq!(navigation_slot(280., 300.), None);
+        assert_eq!(navigation_slot(112., 322.), Some(MINI_SLOT));
+        assert_eq!(navigation_slot(112., 321.), None);
+        assert_eq!(navigation_slot(111., 322.), None);
+        assert_eq!(navigation_grid(navigation_slot(200., 350.)), BodyGrid::Mini);
+        assert_eq!(
+            navigation_grid(navigation_slot(200., 420.)),
+            BodyGrid::Compact
+        );
+        assert_eq!(navigation_grid(navigation_slot(280., 700.)), BodyGrid::Full);
         assert_eq!(navigation_slot(f32::NAN, 700.), None);
     }
     #[test]
