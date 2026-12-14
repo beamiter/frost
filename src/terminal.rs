@@ -127,18 +127,6 @@ thread_local! {
     };
 }
 
-/// Character class for word selection boundaries.
-#[derive(PartialEq)]
-enum CharClass {
-    Word,
-    Whitespace,
-    Symbol,
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
 /// Whether a cell is styled the way shells paint an inline suggestion.
 ///
 /// There is no protocol for "this text is a preview", only a convention, and
@@ -152,18 +140,67 @@ fn is_inline_suggestion_cell(cell: &TerminalCell) -> bool {
     cell.flags.dim() || matches!(cell.foreground, Color::Indexed(8) | Color::BrightBlack)
 }
 
-fn is_whitespace_char(c: char) -> bool {
-    c == ' ' || c == '\t' || c == '\0'
-}
-
-fn char_class(c: char) -> CharClass {
-    if is_word_char(c) {
-        CharClass::Word
-    } else if is_whitespace_char(c) {
-        CharClass::Whitespace
-    } else {
-        CharClass::Symbol
+/// Keep the pinned engine API while using its token policy and atomic wide cells.
+fn word_cell_span(line: &[TerminalCell], column: usize) -> Option<(usize, usize)> {
+    let head = |column: usize| -> Option<usize> {
+        let cell = line.get(column)?;
+        if cell.flags.wide_continuation() {
+            let previous = column.checked_sub(1)?;
+            line[previous].flags.wide().then_some(previous)
+        } else {
+            Some(column)
+        }
+    };
+    let start = head(column)?;
+    if let Some(span) = jterm_engine::selection::extended_token_span(line, start) {
+        return Some(span);
     }
+    let clicked = line[start].character;
+    let same = |column: usize| {
+        let value = line[column].character;
+        if clicked.is_alphanumeric() || clicked == '_' {
+            value.is_alphanumeric() || value == '_'
+        } else if clicked.is_whitespace() || clicked == '\0' {
+            value.is_whitespace() || value == '\0'
+        } else {
+            value == clicked
+        }
+    };
+    let mut left = start;
+    while left > 0 {
+        let Some(previous) = head(left - 1) else {
+            break;
+        };
+        if !same(previous) {
+            break;
+        }
+        left = previous;
+    }
+    let mut right = start;
+    loop {
+        let width = if line[right].flags.wide()
+            && line
+                .get(right + 1)
+                .is_some_and(|cell| cell.flags.wide_continuation())
+        {
+            2
+        } else {
+            1
+        };
+        let next = right + width;
+        if next >= line.len() || line[next].flags.wide_continuation() || !same(next) {
+            break;
+        }
+        right = next;
+    }
+    if line[right].flags.wide()
+        && line
+            .get(right + 1)
+            .is_some_and(|cell| cell.flags.wide_continuation())
+    {
+        right += 1;
+    }
+    Some((left, right))
 }
 
 const XTERM_VERSION_RESPONSE: &[u8] = b"\x1bP>|VTE(7802)\x1b\\";
@@ -3324,6 +3361,7 @@ pub struct TerminalState {
     pub scrollback: RetainedHistory<ScrollbackLine>,
     pub selection: Option<Selection>,
     projected_selection: Option<ProjectedSelection>,
+    word_selection_origin: Option<(u64, Option<Selection>, Option<ProjectedSelection>)>,
     inline_text_selection: Option<InlineTextSelection>,
     selection_link_text: Option<(String, String)>,
     pub scroll_offset: usize,
@@ -3631,6 +3669,7 @@ impl TerminalState {
             scrollback: RetainedHistory::default(),
             selection: None,
             projected_selection: None,
+            word_selection_origin: None,
             inline_text_selection: None,
             selection_link_text: None,
             scroll_offset: 0,
@@ -10753,6 +10792,7 @@ impl TerminalState {
     }
 
     pub fn clear_text_selection(&mut self) {
+        self.word_selection_origin = None;
         self.selection_link_text = None;
         self.selection = None;
         self.projected_selection = None;
@@ -11081,6 +11121,7 @@ impl TerminalState {
         viewport_pos: (usize, usize),
         mode: SelectionMode,
     ) {
+        self.word_selection_origin = None;
         self.selection_link_text = None;
         self.inline_text_selection = None;
         if !self.projection_interaction_allowed(projection) {
@@ -11269,6 +11310,21 @@ impl TerminalState {
         row: usize,
         col: usize,
     ) {
+        self.word_selection_origin = None;
+        self.select_word_in_projection_inner(projection, row, col);
+        self.word_selection_origin = Some((
+            self.grid_version,
+            self.selection,
+            self.projected_selection.clone(),
+        ));
+    }
+
+    fn select_word_in_projection_inner(
+        &mut self,
+        projection: &ProjectedViewport,
+        row: usize,
+        col: usize,
+    ) {
         self.selection_link_text = None;
         self.inline_text_selection = None;
         if !self.projection_interaction_allowed(projection) {
@@ -11276,10 +11332,7 @@ impl TerminalState {
             return;
         }
 
-        let Some(line) = projection.row_view().get(row) else {
-            return;
-        };
-        let Some((left, right)) = Self::word_columns_at(line, col) else {
+        let Some((start, end)) = Self::word_span_in_projection(projection, row, col) else {
             return;
         };
         if projection.mode() == ProjectionMode::Transformed {
@@ -11287,11 +11340,11 @@ impl TerminalState {
                 self.clear_text_selection();
                 return;
             };
-            let Some(anchor) = Self::projected_selection_point(projection, (row, left)) else {
+            let Some(anchor) = Self::projected_selection_point(projection, start) else {
                 self.clear_text_selection();
                 return;
             };
-            let Some(active) = Self::projected_selection_point(projection, (row, right)) else {
+            let Some(active) = Self::projected_selection_point(projection, end) else {
                 self.clear_text_selection();
                 return;
             };
@@ -11306,10 +11359,11 @@ impl TerminalState {
             return;
         }
         self.projected_selection = None;
-        let abs_row = self.projected_row_to_absolute(projection, row);
+        let first_row = self.projected_row_to_absolute(projection, start.0);
+        let last_row = self.projected_row_to_absolute(projection, end.0);
         self.selection = Some(Selection {
-            anchor: (abs_row, left),
-            active: (abs_row, right),
+            anchor: (first_row, start.1),
+            active: (last_row, end.1),
             mode: SelectionMode::Normal,
         });
     }
@@ -11326,73 +11380,43 @@ impl TerminalState {
         Some((abs_row, left, right))
     }
 
+    #[cfg(test)]
     fn word_columns_at(line: &[TerminalCell], col: usize) -> Option<(usize, usize)> {
-        let cols = line.len();
-        if col >= cols {
-            return None;
+        word_cell_span(line, col)
+    }
+
+    fn word_span_in_projection(
+        projection: &ProjectedViewport,
+        row: usize,
+        col: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let rows = projection.row_view();
+        rows.get(row)?.get(col)?;
+        let mut first = row;
+        while first > 0 && projection.row_wrapped().get(first - 1) == Some(&true) {
+            first -= 1;
         }
-
-        // Skip wide_continuation to find the real character
-        let mut start_col = col;
-        if line[start_col].flags.wide_continuation() && start_col > 0 {
-            start_col -= 1;
+        let mut last = row;
+        while last + 1 < rows.len() && projection.row_wrapped().get(last) == Some(&true) {
+            last += 1;
         }
-
-        if let Some((left, right)) = Self::select_extended_token_span(line, start_col) {
-            return Some((left, right));
-        }
-
-        let ch = line[start_col].character;
-        let class = char_class(ch);
-
-        // Expand left
-        let mut left = start_col;
-        while left > 0 {
-            let prev = left - 1;
-            let c = line[prev].character;
-            if line[prev].flags.wide_continuation() {
-                left = prev;
-                continue;
-            }
-            if char_class(c) != class {
-                break;
-            }
-            left = prev;
-        }
-
-        // Expand right
-        let mut right = start_col;
-        loop {
-            let next = if line[right].flags.wide() {
-                right + 2
-            } else {
-                right + 1
-            };
-            if next >= cols {
-                break;
-            }
-            if line[next].flags.wide_continuation() {
-                // shouldn't happen after a non-wide char, but skip
-                if next + 1 < cols {
-                    if char_class(line[next + 1].character) != class {
-                        break;
-                    }
-                    right = next + 1;
+        let mut cells = Vec::new();
+        let mut points = Vec::new();
+        for index in first..=last {
+            for (column, cell) in rows[index].iter().enumerate() {
+                if index < last
+                    && column + 1 == rows[index].len()
+                    && projection.wrap_margins().get(index) == Some(&WrapMargin::SyntheticGap)
+                {
                     continue;
                 }
-                break;
+                cells.push(cell.clone());
+                points.push((index, column));
             }
-            if char_class(line[next].character) != class {
-                break;
-            }
-            right = next;
         }
-        // If the selected end is a wide char, include its continuation cell
-        if line[right].flags.wide() && right + 1 < cols {
-            right += 1;
-        }
-
-        Some((left, right))
+        let at = points.iter().position(|point| *point == (row, col))?;
+        let (left, right) = word_cell_span(&cells, at)?;
+        Some((points[left], points[right]))
     }
 
     /// Extend an existing double-click selection using word boundaries.
@@ -11416,24 +11440,35 @@ impl TerminalState {
             return;
         }
 
-        let Some(line) = projection.row_view().get(row) else {
+        let Some((first, last)) = Self::word_span_in_projection(projection, row, col) else {
             return;
         };
-        let Some((target_left, target_right)) = Self::word_columns_at(line, col) else {
+        if self.word_selection_origin.is_none() {
+            self.word_selection_origin = Some((
+                self.grid_version,
+                self.selection,
+                self.projected_selection.clone(),
+            ));
+        }
+        let Some((version, raw_origin, projected_origin)) = self.word_selection_origin.clone()
+        else {
             return;
         };
+        if version != self.grid_version {
+            self.clear_text_selection();
+            return;
+        }
+        self.selection = raw_origin;
+        self.projected_selection = projected_origin;
         if projection.mode() == ProjectionMode::Transformed {
             let Some(plan_revision) = self.projection_selection_revision(projection) else {
                 self.clear_text_selection();
                 return;
             };
-            let Some(target_start) =
-                Self::projected_selection_point(projection, (row, target_left))
-            else {
+            let Some(target_start) = Self::projected_selection_point(projection, first) else {
                 return;
             };
-            let Some(target_end) = Self::projected_selection_point(projection, (row, target_right))
-            else {
+            let Some(target_end) = Self::projected_selection_point(projection, last) else {
                 return;
             };
             if !self.projected_selection_same_surface(target_start, target_end) {
@@ -11468,10 +11503,31 @@ impl TerminalState {
             selection.mode = SelectionMode::Normal;
             return;
         }
-        let target_row = self.projected_row_to_absolute(projection, row);
-        self.extend_word_selection_to_span(target_row, target_left, target_right);
+        let target_start = (self.projected_row_to_absolute(projection, first.0), first.1);
+        let target_end = (self.projected_row_to_absolute(projection, last.0), last.1);
+        let origin = self.selection.unwrap_or(Selection {
+            anchor: target_start,
+            active: target_end,
+            mode: SelectionMode::Normal,
+        });
+        let left = origin.anchor.min(origin.active);
+        let right = origin.anchor.max(origin.active);
+        self.selection = Some(if target_start < left {
+            Selection {
+                anchor: right,
+                active: target_start,
+                mode: SelectionMode::Normal,
+            }
+        } else {
+            Selection {
+                anchor: left,
+                active: target_end,
+                mode: SelectionMode::Normal,
+            }
+        });
     }
 
+    #[cfg(test)]
     fn extend_word_selection_to_span(
         &mut self,
         target_row: usize,
@@ -11614,6 +11670,7 @@ impl TerminalState {
     }
 
     pub fn select_line_in_projection(&mut self, projection: &ProjectedViewport, row: usize) {
+        self.word_selection_origin = None;
         self.selection_link_text = None;
         self.inline_text_selection = None;
         if !self.projection_interaction_allowed(projection) {
@@ -11658,6 +11715,8 @@ impl TerminalState {
         ));
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn select_extended_token_span(
         line: &[TerminalCell],
         start_col: usize,
@@ -11699,6 +11758,7 @@ impl TerminalState {
         link: &crate::link::Link,
         links: &[crate::link::Link],
     ) {
+        self.word_selection_origin = None;
         let (start, end) = link.selection_bounds(links);
         self.start_selection_in_projection(viewport, start, SelectionMode::Normal);
         if start != end {
@@ -23632,5 +23692,61 @@ fn switching_terminal_views_resets_only_presentation_flags() {
             assert_eq!(policy.command_bubbles, mode == TerminalMode::Chat);
             assert!(!policy.set_presentation(mode));
         }
+    }
+}
+
+#[cfg(test)]
+mod double_click_regressions {
+    use super::*;
+
+    #[test]
+    fn double_click_word_drag_shrinks_and_reverses_from_original_word() {
+        let mut terminal = TerminalState::new(48, 4);
+        terminal.process_input(b"zero one two three");
+        let view = terminal.get_projected_viewport(true);
+        terminal.select_word_in_projection(&view, 0, 6);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("one"));
+        terminal.extend_word_selection_in_projection(&view, 0, 15);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("one two three"));
+        terminal.extend_word_selection_in_projection(&view, 0, 10);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("one two"));
+        terminal.extend_word_selection_in_projection(&view, 0, 1);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("zero one"));
+        terminal.extend_word_selection_in_projection(&view, 0, 6);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn double_click_wide_cjk_punctuation_and_wrapped_url() {
+        let mut terminal = TerminalState::new(48, 4);
+        terminal.process_input("😀abc 中文测试 !!!???".as_bytes());
+        let view = terminal.get_projected_viewport(true);
+        for (column, expected) in [(3, "abc"), (7, "中文测试"), (16, "!!!"), (19, "???")] {
+            terminal.select_word_in_projection(&view, 0, column);
+            assert_eq!(
+                terminal.copy_selection().as_deref(),
+                Some(expected),
+                "column={column}"
+            );
+        }
+        let mut terminal = TerminalState::new(12, 7);
+        terminal.process_input(b"see https://example.com/path?a=1&b=2 now");
+        let view = terminal.get_projected_viewport(true);
+        terminal.select_word_in_projection(&view, 2, 3);
+        assert_eq!(
+            terminal.copy_selection().as_deref(),
+            Some("https://example.com/path?a=1&b=2")
+        );
+    }
+
+    #[test]
+    fn double_click_word_drag_rejects_changed_grid() {
+        let mut terminal = TerminalState::new(48, 4);
+        terminal.process_input(b"one two three");
+        let view = terminal.get_projected_viewport(true);
+        terminal.select_word_in_projection(&view, 0, 1);
+        terminal.process_batch(b" changed");
+        terminal.extend_word_selection_in_projection(&view, 0, 10);
+        assert!(terminal.copy_selection().is_none());
     }
 }

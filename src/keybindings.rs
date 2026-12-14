@@ -14,6 +14,11 @@ const MAX_KEYBINDINGS_BYTES: u64 = 256 * 1024;
 pub enum Command {
     // === 会话管理 ===
     SessionNew,
+    SessionNewShell,
+    SessionNewBlock,
+    SessionNewUnified,
+    SessionNewChat,
+
     SessionClose,
     SessionNext,
     SessionPrev,
@@ -162,6 +167,10 @@ impl std::fmt::Display for Command {
             Command::OrganismHello => write!(f, "organism:hello"),
             Command::RemoteDesktop => write!(f, "remote:desktop"),
             Command::SessionNew => write!(f, "session:new"),
+            Command::SessionNewShell => write!(f, "session:new_shell"),
+            Command::SessionNewBlock => write!(f, "session:new_block"),
+            Command::SessionNewUnified => write!(f, "session:new_unified"),
+            Command::SessionNewChat => write!(f, "session:new_chat"),
             Command::SessionClose => write!(f, "session:close"),
             Command::SessionNext => write!(f, "session:next"),
             Command::SessionPrev => write!(f, "session:prev"),
@@ -264,6 +273,10 @@ impl std::str::FromStr for Command {
             "organism:hello" => Ok(Command::OrganismHello),
             "remote:desktop" => Ok(Command::RemoteDesktop),
             "session:new" => Ok(Command::SessionNew),
+            "session:new_shell" => Ok(Command::SessionNewShell),
+            "session:new_block" => Ok(Command::SessionNewBlock),
+            "session:new_unified" => Ok(Command::SessionNewUnified),
+            "session:new_chat" => Ok(Command::SessionNewChat),
             "session:close" => Ok(Command::SessionClose),
             "session:next" => Ok(Command::SessionNext),
             "session:prev" => Ok(Command::SessionPrev),
@@ -1561,5 +1574,18 @@ mod tests {
         assert_eq!(keys.get_command("ctrl+alt+m"), Some(Command::BlockMenu));
         assert_eq!(keys.get_command("shift+f10"), None);
         assert_eq!(Command::BlockMenu.to_string(), "block:menu");
+    }
+}
+
+impl Command {
+    pub(crate) fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
+        use crate::config::TerminalMode;
+        match self {
+            Self::SessionNewShell => Some(TerminalMode::Shell),
+            Self::SessionNewBlock => Some(TerminalMode::Block),
+            Self::SessionNewUnified => Some(TerminalMode::Unified),
+            Self::SessionNewChat => Some(TerminalMode::Chat),
+            _ => None,
+        }
     }
 }

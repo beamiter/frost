@@ -804,6 +804,13 @@ impl Config {
         }
     }
 
+    /// Fresh PTYs start with their requested view or the saved new-tab default.
+    pub(crate) fn for_new_tab(&self, requested: Option<TerminalMode>) -> Self {
+        let mut config = self.clone();
+        config.active_tab_mode = Some(requested.unwrap_or_else(|| self.default_terminal_mode()));
+        config
+    }
+
     pub fn effective_terminal_mode(&self) -> TerminalMode {
         self.active_tab_mode
             .unwrap_or_else(|| self.default_terminal_mode())

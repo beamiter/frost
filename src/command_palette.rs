@@ -18,6 +18,7 @@ pub enum PaletteAction {
     EvaPauseCloud,
     RemoteDesktop,
     NewTab,
+    NewTabMode(crate::config::TerminalMode),
     CloseTab,
     NextTab,
     PrevTab,
@@ -167,6 +168,34 @@ impl PaletteState {
                 binding: Some("session:new"),
                 shortcut: "",
                 action: PaletteAction::NewTab,
+            },
+            PaletteItem {
+                name: "New Shell tab",
+                description: "Open a local Shell tab without changing the new-tab default",
+                binding: Some("session:new_shell"),
+                shortcut: "",
+                action: PaletteAction::NewTabMode(crate::config::TerminalMode::Shell),
+            },
+            PaletteItem {
+                name: "New Block tab",
+                description: "Open a local Block tab without changing the new-tab default",
+                binding: Some("session:new_block"),
+                shortcut: "",
+                action: PaletteAction::NewTabMode(crate::config::TerminalMode::Block),
+            },
+            PaletteItem {
+                name: "New Unified tab",
+                description: "Open a local Unified tab without changing the new-tab default",
+                binding: Some("session:new_unified"),
+                shortcut: "",
+                action: PaletteAction::NewTabMode(crate::config::TerminalMode::Unified),
+            },
+            PaletteItem {
+                name: "New Chat tab",
+                description: "Open a local Chat tab without changing the new-tab default",
+                binding: Some("session:new_chat"),
+                shortcut: "",
+                action: PaletteAction::NewTabMode(crate::config::TerminalMode::Chat),
             },
             PaletteItem {
                 name: "Close Tab",
@@ -1477,5 +1506,70 @@ mod tests {
         assert!(!palette.filtered().is_empty());
         palette.set_query("new\u{fffd}tab");
         assert_eq!(palette.query, "new");
+    }
+}
+
+#[cfg(test)]
+mod new_tab_mode_tests {
+    use super::*;
+    #[test]
+    fn new_tab_mode_palette_contract() {
+        use crate::config::TerminalMode;
+        use crate::keybindings::{Command, KeyBindings};
+        let palette = PaletteState::new();
+        let choices: Vec<_> = palette
+            .all
+            .iter()
+            .filter_map(|item| match item.action {
+                PaletteAction::NewTabMode(mode) => Some((item.name, mode, item.binding.unwrap())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|(label, mode, _)| (*label, *mode))
+                .collect::<Vec<_>>(),
+            vec![
+                ("New Shell tab", TerminalMode::Shell),
+                ("New Block tab", TerminalMode::Block),
+                ("New Unified tab", TerminalMode::Unified),
+                ("New Chat tab", TerminalMode::Chat),
+            ]
+        );
+        let mut filtered = PaletteState::new();
+        filtered.open();
+        for (label, mode, _) in &choices {
+            filtered.set_query(*label);
+            assert_eq!(
+                filtered.selected_action(),
+                Some(PaletteAction::NewTabMode(*mode))
+            );
+        }
+        let bindings = KeyBindings::default_bindings();
+        assert_eq!(
+            bindings.get_command("ctrl+shift+t"),
+            Some(Command::SessionNew)
+        );
+        for default in TerminalMode::PRESENTATIONS {
+            let config = crate::config::Config {
+                terminal_mode: Some(default),
+                active_tab_mode: Some(TerminalMode::Unified),
+                ..Default::default()
+            };
+            let saved = toml::to_string(&config).unwrap();
+            for (_, requested, id) in &choices {
+                let command: Command = id.parse().unwrap();
+                assert_eq!(command.new_tab_mode(), Some(*requested));
+                assert_eq!(command.to_string(), *id);
+                assert!(bindings.shortcut_label(id).is_none());
+                let new_tab = config.for_new_tab(Some(*requested));
+                assert_eq!(new_tab.effective_terminal_mode(), *requested);
+                assert_eq!(new_tab.default_terminal_mode(), default);
+                assert_eq!(config.effective_terminal_mode(), TerminalMode::Unified);
+                assert_eq!(toml::to_string(&config).unwrap(), saved);
+                assert_eq!(config.for_new_tab(None).effective_terminal_mode(), default);
+            }
+        }
     }
 }

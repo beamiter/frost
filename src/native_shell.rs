@@ -71,10 +71,6 @@ pub(crate) struct InputDockHold {
     pub generation: Option<u64>,
 }
 
-pub(crate) fn composer_border_color() -> Color {
-    rgb(color::LIGHT_BORDER).scale_alpha(0.6)
-}
-
 /// Live status dot: a calm green distinct from command success stripes.
 pub(crate) fn header_live() -> Color {
     Color::from_rgb8(74, 222, 128)
@@ -545,13 +541,8 @@ impl Frost {
 
     pub(crate) fn reference_theme(config: &Config) -> Theme {
         let mut theme = Theme::get_theme(&config.theme).unwrap_or_default();
-        // Custom terminal palettes stay under user control. The default shell
-        // combines dark chrome with the light conversation surface.
-        if matches!(config.theme.as_str(), "dark" | "light") {
-            theme.terminal.background = color::TERMINAL;
-            theme.terminal.foreground = color::CHROME_TEXT;
-            theme.terminal.cursor = color::CHROME_TEXT;
-        }
+        // Glass controls have their own chrome. Terminal colors, including
+        // the default and light presets, belong to the selected theme.
         theme.ui.window_bg = color::CANVAS;
         theme.ui.panel_bg = color::INSPECTOR_CARD;
         theme.ui.text = color::CHROME_TEXT;
@@ -2812,21 +2803,16 @@ impl Frost {
         let budget = self.reference_native_budget();
         let main_bottom = (self.win_size.height - layout.center.bottom()).max(0.0);
         let navigation_bottom = (self.win_size.height - layout.rail.bottom()).max(0.0);
+        let paper = Theme::rgb_to_color32(self.theme.terminal.background);
         let terminal = container(terminal)
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .style(move |theme| {
-                if budget.editor.is_some() {
-                    container::Style::default()
-                } else {
-                    container::Style {
-                        background: Some(
-                            shell::rgba(color::TERMINAL, theme.palette().background.a).into(),
-                        ),
-                        ..Default::default()
-                    }
-                }
+            // The dock and history are clips of one terminal. The editor
+            // changes geometry only, never the terminal's background.
+            .style(move |theme| container::Style {
+                background: Some(Color { a: theme.palette().background.a, ..paper }.into()),
+                ..Default::default()
             });
         let pane = container(terminal)
             .padding(iced::Padding {

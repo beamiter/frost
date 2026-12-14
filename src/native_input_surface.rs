@@ -245,26 +245,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Messa
         let (history_clip, input_clip) = clips(layout.bounds(), self.input_height());
         if let Some(clip) = history_clip.intersection(viewport) {
             renderer.with_layer(clip, |renderer| {
-                if self.dock.is_some() || self.held_input > 0.0 {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: history_clip,
-                            border: iced::Border {
-                                color: crate::glass_profile::rgba(
-                                    crate::glass_profile::color::LIGHT_BORDER,
-                                    theme.palette().background.a,
-                                ),
-                                width: 0.0,
-                                radius: crate::glass_shell_tokens::PANEL_RADIUS.into(),
-                            },
-                            ..Default::default()
-                        },
-                        iced::Background::Color(crate::glass_profile::rgba(
-                            crate::glass_profile::color::TERMINAL,
-                            theme.palette().background.a,
-                        )),
-                    );
-                }
+                // The parent paints the terminal theme once across the
+                // history and translated dock. A second fill would override
+                // the palette and compound the configured opacity.
                 if let Some(history) = &self.history {
                     history.as_widget().draw(
                         &tree.children[1],
@@ -301,41 +284,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Messa
         }
         if let Some(clip) = input_clip.intersection(viewport) {
             renderer.with_layer(clip, |renderer| {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: input_clip,
-                        border: iced::Border {
-                            color: crate::native_shell::composer_border_color(),
-                            width: 0.0,
-                            radius: iced::border::Radius {
-                                top_left: crate::glass_shell_tokens::PANEL_RADIUS,
-                                top_right: crate::glass_shell_tokens::PANEL_RADIUS,
-                                bottom_left: 0.0,
-                                bottom_right: 0.0,
-                            },
-                        },
-                        ..Default::default()
-                    },
-                    iced::Background::Color(crate::glass_profile::rgba(
-                        crate::glass_profile::color::COMPOSER,
-                        theme.palette().background.a,
-                    )),
-                );
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: input_clip.x + 1.0,
-                            y: input_clip.y + input_clip.height - 1.0,
-                            width: (input_clip.width - 2.0).max(0.0),
-                            height: 1.0,
-                        },
-                        ..Default::default()
-                    },
-                    iced::Background::Color(crate::glass_profile::rgba(
-                        crate::glass_profile::color::COMPOSER,
-                        theme.palette().background.a,
-                    )),
-                );
                 if self.dock.is_some() {
                     let native_clip = Rectangle {
                         width: (clip.width - crate::terminal_view::SCROLLBAR_WIDTH - 4.0).max(0.0),

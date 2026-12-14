@@ -19,6 +19,8 @@ frost 是一个面向 Linux 的现代终端模拟器，使用 Rust、iced 和 wg
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
+Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
+
 ## Agent Workspace
 
 左侧常驻会话导航统一列出 CLI 会话、共享 API 对话、任务和普通终端。点击后在中央打开对应的真实终端或原生对话；API 草稿、历史、置顶和阅读位置由共享存储管理。CLI 会话可用 **Ctrl+]** 脱离，并在另一终端界面重新连接同一受管 PTY。任务视图默认开启，显式关闭配置仍保留。
@@ -60,6 +62,8 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 - **Block** 按命令分块，底部保留输入区。
 - **Unified** 在连续滚屏中保留命令导航。
 - **Chat** 用气泡区分命令和输出，底部保留输入区。
+
+命令面板提供 **New Shell tab**、**New Block tab**、**New Unified tab** 和 **New Chat tab**，按指定模式新建本地标签，并保留原标签和已保存的默认模式。可选快捷键命令为 `session:new_shell`、`session:new_block`、`session:new_unified`、`session:new_chat`，默认不分配按键。
 
 配置文件的 `terminal_mode` 可选 `shell`、`block`、`unified`、`chat`。
 

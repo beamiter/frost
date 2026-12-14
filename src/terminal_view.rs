@@ -863,10 +863,8 @@ fn chat_card_visual(
     let command = role == ChatRole::Command;
     if role == ChatRole::Composer {
         return BlockCardVisual {
-            background: alpha(
-                crate::glass_profile::rgba(crate::glass_profile::color::COMPOSER, 1.0),
-                opacity,
-            ),
+            // The terminal underlay owns the current palette and opacity.
+            background: Color::TRANSPARENT,
             border: alpha(accent, 0.37),
             border_width: 1.0,
             shadow: Shadow::default(),
@@ -926,6 +924,9 @@ struct State {
     summary_press: Option<SummaryPress>,
     header_drag_press: Option<(MouseInput, ProjectionKey)>,
     link_press: Option<(MouseInput, Option<crate::link::Link>)>,
+    // Let a second press claim a word before a plain file preview can
+    // shrink the terminal and move the cell under the pointer.
+    pending_preview: Option<(Instant, MouseInput)>,
     organism_pointer: organism_block::Pointer<OrganismBodyGeometry>,
     body_geometry: Option<OrganismBodyGeometry>,
     body_frame: u64,
@@ -980,6 +981,7 @@ impl Default for State {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
+            pending_preview: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -4498,8 +4500,8 @@ impl<Message> TermWidget<'_, Message> {
                 && !segment.selection_active
                 && hovered_card != Some(segment.group)
             {
-                visual.background = alpha(Color::from_rgb8(14, 22, 33), self.opacity);
-                visual.border = Color::from_rgb8(41, 60, 87);
+                visual.background = Color::TRANSPARENT;
+                visual.border = alpha(default_fg, 0.18);
                 visual.border_width = 1.0;
             }
             if self.shared_shell
@@ -5104,8 +5106,8 @@ impl<Message> TermWidget<'_, Message> {
                 && !segment.selection_active
                 && hovered_card != Some(segment.group)
             {
-                visual.background = alpha(Color::from_rgb8(14, 22, 33), self.opacity);
-                visual.border = Color::from_rgb8(41, 60, 87);
+                visual.background = Color::TRANSPARENT;
+                visual.border = alpha(default_fg, 0.18);
                 visual.border_width = 1.0;
             }
             if self.shared_shell
@@ -6209,6 +6211,26 @@ where
             |input, col, row, pos| publish_mouse(input, self.cell_offset(pos, bounds, col, row));
         let state = tree.state.downcast_mut::<State>();
 
+        if let Some((due, press)) = state.pending_preview {
+            match event {
+                Event::Window(iced::window::Event::RedrawRequested(now)) if *now >= due => {
+                    state.pending_preview = None;
+                    if self.focused && self.local_file_click
+                        && matches!(press, MouseInput::Press { link_revision, .. }
+                            if link_revision == self.link_revision)
+                    {
+                        // The application rechecks the exact projection, link
+                        // target, active session and local preview eligibility.
+                        shell.publish(on_mouse(press));
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. })
+                | Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) => {
+                    state.pending_preview = None;
+                }
+                _ => shell.request_redraw_at(due),
+            }
+        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(btn)) => {
                 let Some(pos) = cursor.position_over(bounds) else {
@@ -6732,7 +6754,9 @@ where
                 // terminal could drag or route it to the PTY. Finish that
                 // gesture before offering the preview.
                 if let Some(press) = file_preview {
-                    shell.publish(on_mouse(press));
+                    let due = Instant::now() + std::time::Duration::from_millis(MULTI_CLICK_MS as u64);
+                    state.pending_preview = Some((due, press));
+                    shell.request_redraw_at(due);
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
@@ -6855,9 +6879,7 @@ where
             // background, so repainting it here would stack two alpha layers
             // and defeat transparency; only a per-pane OSC 11
             // override still needs its own (equally translucent) fill.
-            if self.opacity >= 1.0
-                && !(self.shared_shell && self.terminal_mode == crate::config::TerminalMode::Chat)
-            {
+            if self.opacity >= 1.0 {
                 renderer.fill_quad(solid_quad(bounds), Background::Color(default_bg));
             } else if self.dynamic_bg.is_some() {
                 renderer.fill_quad(
@@ -6993,6 +7015,7 @@ mod focus_state_tests {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
+            pending_preview: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -7744,17 +7767,46 @@ mod mode_gesture_tests {
             }
             widget.local_file_click = release_local;
             let release = send(&mut widget, &mut retained, release(), point);
+            assert!(matches!(release.as_slice(), [Output::Mouse(MouseInput::Release { .. })]));
+            let due = Instant::now() + std::time::Duration::from_secs(1);
+            let expired = Event::Window(iced::window::Event::RedrawRequested(due));
+            let delayed = send(&mut widget, &mut retained, expired, point);
             assert_eq!(
-                matches!(
-                    release.as_slice(),
-                    [
-                        Output::Mouse(MouseInput::Release { .. }),
-                        Output::Mouse(MouseInput::Press { link: true, .. })
-                    ]
-                ),
+                matches!(delayed.as_slice(), [Output::Mouse(MouseInput::Press { link: true, .. })]),
                 file && local && release_local && !drag,
             );
         }
+    }
+
+    #[test]
+    fn double_click_cancels_a_pending_plain_file_preview() {
+        let mut terminal = crate::terminal::TerminalState::new(80, 8);
+        let projection = terminal.get_projected_viewport(false);
+        let theme = Theme::default();
+        let point = Point::new(50.0, 25.0);
+        let widget = fixture(&projection, &theme, TerminalMode::Normal, 0);
+        let (col, row) = widget.cell_at(point, Rectangle::with_size(Size::new(600.0, 150.0)));
+        let links = [crate::link::Link {
+            group: None,
+            location: None,
+            line: row,
+            col_start: col,
+            col_end: col + 1,
+            link_type: crate::link::LinkType::FilePath,
+            text: "src/main.rs:42".into(),
+        }];
+        let mut widget = widget.links(&links, projection.view_revision()).local_file_click(true);
+        let mut retained = tree(&widget);
+        let _ = send(&mut widget, &mut retained, press(), point);
+        let _ = send(&mut widget, &mut retained, release(), point);
+        assert!(retained.state.downcast_ref::<State>().pending_preview.is_some());
+        let messages = send(&mut widget, &mut retained, press(), point);
+        assert!(matches!(messages.as_slice(), [Output::Mouse(MouseInput::Press { count: 2, link: false, .. })]));
+        let _ = send(&mut widget, &mut retained, release(), point);
+        assert!(retained.state.downcast_ref::<State>().pending_preview.is_none());
+        let due = Instant::now() + std::time::Duration::from_secs(1);
+        let expired = Event::Window(iced::window::Event::RedrawRequested(due));
+        assert!(send(&mut widget, &mut retained, expired, point).is_empty());
     }
 
     #[test]
@@ -7815,14 +7867,14 @@ mod mode_gesture_tests {
                 release.first(),
                 Some(Output::Mouse(MouseInput::Release { .. }))
             ));
+            assert_eq!(release.len(), 1);
+            // Apply the activation of the previously inactive pane.
+            widget.focused = true;
+            let due = Instant::now() + std::time::Duration::from_secs(1);
+            let expired = Event::Window(iced::window::Event::RedrawRequested(due));
+            let delayed = send(&mut widget, &mut retained, expired, point);
             assert_eq!(
-                matches!(
-                    release.as_slice(),
-                    [
-                        Output::Mouse(MouseInput::Release { .. }),
-                        Output::Mouse(MouseInput::Press { link: true, .. })
-                    ]
-                ),
+                matches!(delayed.as_slice(), [Output::Mouse(MouseInput::Press { link: true, .. })]),
                 expected,
             );
         }

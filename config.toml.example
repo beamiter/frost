@@ -13,6 +13,9 @@
 # ascii_organism_enabled = false
 # Default for new local tabs (Ctrl+Shift+T): shell, block, unified or chat.
 # terminal_mode = "block"
+# The command palette can open a one-off Shell, Block, Unified or Chat tab.
+# Optional keybinding IDs: session:new_shell, session:new_block,
+# session:new_unified, session:new_chat (no default shortcuts).
 # Drag either sidebar's inner edge to resize; omit to retain responsive defaults.
 # sidebar_width = 216.0  # navigation, 180..480 logical pixels
 # inspector_width = 288.0  # right inspector, 260..520 logical pixels

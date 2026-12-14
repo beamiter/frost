@@ -11272,11 +11272,21 @@ impl Frost {
         self.new_session_at(cwd.as_deref());
     }
 
+    fn new_session_with_mode(&mut self, mode: config::TerminalMode) {
+        let cwd = self.sessions.get(self.active).and_then(|s| s.cwd());
+        self.new_session_at_with_mode(cwd.as_deref(), Some(mode));
+    }
+
     /// Open an ordinary local shell at an explicit directory. Keeping this
     /// shared with `new_session` makes the Files-header action differ only in
     /// its cwd source, not tab placement, diagnostics, or persistence.
     fn new_session_at(&mut self, cwd: Option<&str>) {
-        match Session::spawn(&self.config, self.next_id, self.cols, self.rows, cwd) {
+        self.new_session_at_with_mode(cwd, None);
+    }
+
+    fn new_session_at_with_mode(&mut self, cwd: Option<&str>, mode: Option<config::TerminalMode>) {
+        let spawn_config = self.config.for_new_tab(mode);
+        match Session::spawn(&spawn_config, self.next_id, self.cols, self.rows, cwd) {
             Ok(session) => {
                 self.session_diagnostic = None;
                 self.next_id += 1;
@@ -11287,6 +11297,9 @@ impl Frost {
                 // A new session opens its own tab; it is never grafted into
                 // the current tab's split.
                 self.open_tab_with(insert);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.presentation = mode;
+                }
                 self.relayout();
                 self.refresh_active_context();
                 self.save_session_snapshot();
@@ -12879,6 +12892,13 @@ impl Frost {
         let task = match cmd {
             C::SessionNew => {
                 self.new_session();
+                Task::none()
+            }
+            command @ (C::SessionNewShell
+            | C::SessionNewBlock
+            | C::SessionNewUnified
+            | C::SessionNewChat) => {
+                self.new_session_with_mode(command.new_tab_mode().expect("explicit tab mode"));
                 Task::none()
             }
             // Closing "the session" from a keybinding means the tab, panes
@@ -16382,6 +16402,11 @@ impl Frost {
                                 self.links_cache_key == Some((sess.id, sess.projection.key()))
                                     && link.line == row
                                     && (link.col_start..link.col_end).contains(&col)
+                                    // A detected plain file path can include adjacent
+                                    // emoji or sentence punctuation. Keep the logical
+                                    // link for URLs and quoted paths containing spaces.
+                                    && (link.link_type != link::LinkType::FilePath
+                                        || link.text.contains(char::is_whitespace))
                             }) {
                                 sess.terminal.select_link_in_projection(
                                     &sess.projection,
@@ -17230,6 +17255,10 @@ impl Frost {
             }
             PaletteAction::NewTab => {
                 self.new_session();
+                Task::none()
+            }
+            PaletteAction::NewTabMode(mode) => {
+                self.new_session_with_mode(mode);
                 Task::none()
             }
             PaletteAction::InstallJsh => {
@@ -19758,6 +19787,10 @@ impl Frost {
                             if matches!(
                                 command,
                                 C::SessionNew
+                                    | C::SessionNewShell
+                                    | C::SessionNewBlock
+                                    | C::SessionNewUnified
+                                    | C::SessionNewChat
                                     | C::SessionClose
                                     | C::SessionNext
                                     | C::SessionPrev
