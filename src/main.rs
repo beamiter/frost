@@ -119,6 +119,7 @@ mod sidebar;
 mod sidebar_resize;
 mod terminal;
 mod terminal_attachment;
+mod terminal_entry;
 mod terminal_ime;
 mod terminal_view;
 mod theme;
@@ -4829,6 +4830,7 @@ enum Message {
     PaletteComposerFocus(std::sync::Arc<()>, u64, bool),
     ReferenceWorkspaceToggle,
     ReferenceFocusTerminal,
+    TerminalEntry(usize, terminal_entry::Action),
     TranscriptPause(usize, u64),
     TranscriptScroll(usize, u64, f64, bool),
     TranscriptFrame(usize, u64),
@@ -5626,6 +5628,7 @@ struct Session {
     /// Explicit argv owns this PTY as work, even if its root child is the
     /// foreground group. This comes from spawn admission, never a tab title.
     command_owned: bool,
+    entry: terminal_entry::Phase,
     /// Exact user/task launch argv identifies a direct agent without shell OSC.
     inline_agent_launch: bool,
     shell_identity: companion_host::shell_identity::ShellIdentity,
@@ -6211,6 +6214,11 @@ impl Session {
             last_pixel_motion: None,
             child_pid,
             command_owned: command_argv.is_some(),
+            entry: if command_argv.is_some() {
+                terminal_entry::Phase::Dismissed
+            } else {
+                terminal_entry::Phase::Welcome
+            },
             inline_agent_launch,
             shell_identity,
             master_fd,
@@ -7251,6 +7259,7 @@ impl Session {
         );
         if accepted {
             self.note_cli_keyboard_input(&bytes, true);
+            self.entry = terminal_entry::Phase::Dismissed;
             self.terminal.note_user_input(&bytes);
             if displayed.kind() == chat_mode::ControlKind::Submit {
                 self.terminal.note_chat_submit();
@@ -7322,6 +7331,7 @@ impl Session {
                 // The UI processes the possible echo only after this update
                 // returns, so prompt taint is visible before parser ingestion.
                 if taint_prompt {
+                    self.entry = terminal_entry::Phase::Dismissed;
                     self.terminal.note_user_input(data);
                 }
                 true
@@ -19501,6 +19511,26 @@ impl Frost {
                 if self.tab_switcher.take().is_none() {
                     self.tab_switcher = Some(TabSwitcherState::default());
                     return iced::widget::operation::focus(TAB_SWITCHER_INPUT_ID.clone());
+                }
+            }
+            Message::TerminalEntry(id, action) => {
+                use terminal_entry::{Action, Phase};
+                let Some(session) = self.sessions.get_mut(self.active).filter(|s| {
+                    s.id == id && s.entry == Phase::Welcome && s.view_attachment.attached()
+                }) else {
+                    return Task::none();
+                };
+                match action {
+                    Action::Focus => {
+                        session.entry = Phase::Compact;
+                        return self.update(Message::ReferenceFocusTerminal);
+                    }
+                    Action::New => return self.update(Message::NewSession),
+                    Action::Remote => {
+                        self.remote_picker =
+                            Some(RemotePickerState::new(&self.config.remote_hosts));
+                        return Self::reveal_remote_picker_selection();
+                    }
                 }
             }
             Message::ReferenceFocusTerminal => {

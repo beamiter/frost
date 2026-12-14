@@ -221,7 +221,7 @@ fn panel(
     }
 }
 
-fn control(
+pub(crate) fn control(
     selected: bool,
     light: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
@@ -313,7 +313,7 @@ fn mode_control(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> butt
             );
         }
         if selected {
-            style.background = Some(accent_pill_background());
+            style.background = Some(rgb([69, 105, 207]).into());
             style.border.color = rgb(color::ACCENT).scale_alpha(if pressed { 0.85 } else { 0.55 });
             style.border.width = 1.0;
         }
@@ -702,43 +702,39 @@ impl Frost {
                 } else {
                     ""
                 },
-                10.667,
+                16.0,
                 false,
-                false
-            ),
+                false,
+            )
+            .font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..iced::Font::with_name(shell::FONT_SANS)
+            }),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
-        let path = self.reference_cwd();
-        let path: Element<'_, Message> = if self.win_size.width >= 1050.0 && !compact {
-            tooltip(
-                container(self.chrome_label(
-                    if self.config.is_chat_mode() {
-                        "Chat"
-                    } else {
-                        "Block"
-                    },
-                    10.667,
-                    true,
-                    false,
-                ))
-                .width(Length::Fixed(90.0))
-                .clip(true),
-                self.chrome_label(path, 11.0, false, false),
-                tooltip::Position::Bottom,
-            )
-            .into()
+        let search_width = if compact || self.win_size.width < 850.0 {
+            32.0
         } else {
-            Space::new().into()
+            (self.win_size.width - 560.0).clamp(280.0, shell::SEARCH_WIDTH)
         };
         let search: Element<'_, Message> = if self.win_size.width >= 850.0 && !compact {
             button(
                 row![
                     vector_icon(Icon::Search, rgb(color::CHROME_MUTED), 16.0),
-                    self.chrome_label("Search or run a command…", 10.0, true, false),
+                    self.chrome_label(
+                        if search_width >= 390.0 && self.chrome_font_size() <= 14.0 {
+                            "Search commands, files, sessions…"
+                        } else {
+                            "Search"
+                        },
+                        12.0,
+                        true,
+                        false
+                    ),
                     Space::new().width(Length::Fill),
                     container(
-                        self.chrome_label("Ctrl ⇧ P", 9.0, true, false)
+                        self.chrome_label("Ctrl+Shift+P", 11.0, true, false)
                             .font(iced::Font::MONOSPACE)
                     )
                     .padding([2, 5])
@@ -753,13 +749,7 @@ impl Frost {
                 .align_y(iced::Alignment::Center),
             )
             .on_press(Message::ReferencePalette)
-            .width(Length::Fixed(if self.win_size.width >= 1500.0 {
-                shell::SEARCH_WIDTH
-            } else if self.win_size.width >= 1250.0 {
-                320.0
-            } else {
-                230.0
-            }))
+            .width(Length::Fixed(search_width))
             .height(crate::glass_layout::chrome_control_height(
                 self.chrome_font_size(),
             ))
@@ -772,7 +762,7 @@ impl Frost {
                     rgb(if hovered || pressed {
                         color::INSPECTOR_CARD
                     } else {
-                        color::NAVIGATION
+                        [14, 22, 37]
                     })
                     .into(),
                 );
@@ -795,17 +785,6 @@ impl Frost {
                 .into()
         };
         let mode = self.config.effective_terminal_mode();
-        let search_width = if compact {
-            32.0
-        } else if self.win_size.width >= 1500.0 {
-            shell::SEARCH_WIDTH
-        } else if self.win_size.width >= 1250.0 {
-            320.0
-        } else if self.win_size.width >= 850.0 {
-            230.0
-        } else {
-            32.0
-        };
         let search_x = (self.win_size.width - search_width) * 0.5 + shell::SEARCH_CENTER_OFFSET;
         let mode_width = shell::MODE_CONTROL_MIN_WIDTH * (self.chrome_font_size() / 14.0).max(1.0);
         let right_minimum = (if compact { 32.0 } else { mode_width * 2.0 })
@@ -824,12 +803,12 @@ impl Frost {
         } else {
             Space::new().into()
         };
-        let left = row![controls, identity, path]
+        let left = row![controls, identity]
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .width(left_width);
         let mode_button = |caption, mode, selected| {
-            button(container(self.chrome_label(caption, 11.0, false, false)).center_x(Length::Fill))
+            button(container(self.chrome_label(caption, 12.0, false, false)).center_x(Length::Fill))
                 .on_press(Message::SetTerminalMode(mode))
                 .width(mode_width)
                 .height(crate::glass_layout::chrome_control_height(
@@ -1480,13 +1459,19 @@ impl Frost {
             .is_block_mode()
             .then(|| self.block_reading_header())
             .flatten();
-        let reading_width = if reading.is_some() { 170.0 } else { 0.0 };
+        let reading_width = if reading.is_none() {
+            0.0
+        } else if self.block_reading_bar_compact() {
+            96.0
+        } else {
+            170.0
+        };
+        let show_tile = layout.header.width >= 460.0;
         // A single session title shares the row with its status and actions.
         // Truncate only the visible label; the complete title stays in a tooltip.
         let available = (layout.header.width
             - 2.0 * shell::COMPOSER_INSET
-            - tile_size
-            - 12.0
+            - if show_tile { tile_size + 12.0 } else { 0.0 }
             - reading_width
             - 3.0 * (action_size + 6.0))
             .max(0.0);
@@ -1522,10 +1507,15 @@ impl Frost {
             |location| format!("{presentation} session • {location}"),
         );
         let heading = tooltip(
-            container(column![heading, self.chrome_label(subtitle, 10.0, true, false)].spacing(2))
+            container(column![heading, self.chrome_label(subtitle, 11.0, true, false)].spacing(2))
                 .width(Length::Fill)
                 .clip(true),
-            self.chrome_label(full_title, 10.0, false, true),
+            self.chrome_label(
+                format!("{full_title}\n{}", self.reference_cwd()),
+                11.0,
+                false,
+                true,
+            ),
             iced::widget::tooltip::Position::Bottom,
         )
         .style(self.popup_style());
@@ -1564,9 +1554,12 @@ impl Frost {
                 .style(move |_| popup)
                 .into()
             };
-        let mut header = row![tile, heading]
-            .spacing(12)
-            .align_y(iced::Alignment::Center);
+        let mut header = if show_tile {
+            row![tile, heading]
+        } else {
+            row![heading]
+        }
+        .align_y(iced::Alignment::Center);
         if let Some(reading) = reading {
             header = header.push(reading);
         }
@@ -2676,6 +2669,11 @@ impl Frost {
         );
         let dock_y = self.metrics.padding + visible_start as f32 * self.metrics.cell_h - margin;
         let empty_history = !self.config.is_chat_mode()
+            && session.entry != terminal_entry::Phase::Dismissed
+            && session.view_attachment.attached()
+            && session.terminal.preedit_text.is_empty()
+            && session.terminal.command_zones.is_empty()
+            && session.terminal.agent_prompt_status().is_ready()
             && session
                 .projection
                 .row_view()
@@ -2688,27 +2686,13 @@ impl Frost {
                 self.effective_font_size(),
             ))
         } else if empty_history {
-            Some(
-                container(
-                    column![
-                        self.chrome_label(
-                            "Finished commands become reusable cards here.",
-                            10.0,
-                            false,
-                            false
-                        ),
-                        self.chrome_label(
-                            "Click a card header to select · Right-click for actions",
-                            9.0,
-                            true,
-                            false
-                        ),
-                    ]
-                    .spacing(6),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .into(),
+            terminal_entry::view(
+                session.id,
+                session.entry,
+                budget.raw.width,
+                budget.raw.height,
+                self.chrome_font_size() / 14.0,
+                &self.keybindings,
             )
         } else {
             None

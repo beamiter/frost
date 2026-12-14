@@ -530,18 +530,18 @@ mod tests {
         assert_eq!(
             p.composer,
             Rect {
-                x: 356.0,
+                x: 338.0,
                 y: 930.0,
-                width: 938.0,
+                width: 974.0,
                 height: 36.0
             }
         );
         assert_eq!(
             p.raw_rect(0.0, 0.0, false),
             Rect {
-                x: 356.0,
+                x: 338.0,
                 y: 101.0,
-                width: 938.0,
+                width: 974.0,
                 height: 821.0
             }
         );

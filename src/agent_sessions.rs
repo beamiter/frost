@@ -1684,7 +1684,7 @@ impl super::Frost {
         let state = &self.agent_sessions;
         let filter = state.workspace_filter();
         let workspace_error = filter.query_error();
-        let size = self.chrome_font_size();
+        let size = self.chrome_font_size() * (13.0 / 14.0);
         let visible = self.config.agent_workspace_enabled;
         let mut list = column![button(
             text(if visible {
@@ -1728,6 +1728,7 @@ impl super::Frost {
                             }
                         )
                         .placeholder("New")
+                        .width(Length::Fixed(7.0 * size))
                         .text_size(size)
                         .on_open(M::WorkspaceMenu(true))
                         .on_close(M::WorkspaceMenu(false)),
@@ -1746,6 +1747,7 @@ impl super::Frost {
                             }))
                         )
                         .placeholder("More")
+                        .width(Length::Fixed(7.0 * size))
                         .text_size(size)
                         .on_open(M::WorkspaceMenu(true))
                         .on_close(M::WorkspaceMenu(false)),
@@ -1767,7 +1769,8 @@ impl super::Frost {
             list = list.push(
                 button(text(format!("{project} ▾")).size(size))
                     .on_press(M::AgentSessionsProjectsToggle)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .style(crate::native_shell::control(false, true)),
             );
             if state.show_projects {
                 list = list.push(
@@ -1833,11 +1836,7 @@ impl super::Frost {
             let activity_button = |label, activity, active| {
                 button(text(label).size(size - 1.0))
                     .on_press(M::WorkspaceActivity(activity))
-                    .style(if active {
-                        button::primary
-                    } else {
-                        button::text
-                    })
+                    .style(crate::native_shell::control(active, false))
             };
             list = list.push(
                 row![
@@ -2141,7 +2140,15 @@ impl super::Frost {
             }
             list = list.push(conversations.width(Length::Fill));
         }
-        list = list.push(text("TERMINALS").size(size - 2.0).style(text::secondary));
+        list = list.push(
+            text("Terminals")
+                .size(size)
+                .font(iced::Font {
+                    weight: iced::font::Weight::Bold,
+                    ..iced::Font::with_name(crate::glass_profile::FONT_SANS)
+                })
+                .color(iced::Color::from_rgb8(164, 181, 205)),
+        );
         let terminal_dock = self.reference_layout().navigation.is_some();
         for (tab_index, tab) in self.tabs.iter().enumerate() {
             let title = self.tab_label(tab_index);
@@ -2177,11 +2184,7 @@ impl super::Frost {
                 let open = button(label)
                     .on_press(M::WorkspaceTerminal(session.id))
                     .width(Length::Fill)
-                    .style(if selected {
-                        button::primary
-                    } else {
-                        button::text
-                    });
+                    .style(crate::native_shell::control(selected, false));
                 let terminal: iced::Element<'_, M> = if !split && terminal_dock {
                     let grip = container(text("⠿").size(size).style(text::secondary))
                         .center_x(24)

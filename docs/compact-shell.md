@@ -5,17 +5,12 @@ user padding, native PTY, clipboard, selection and IME ownership remain under
 the existing terminal controls. The shell returns pixels to that native surface
 by reducing chrome rather than scaling the terminal.
 
-At the default 14px UI font, the top bar is 40px, rail 44px, navigation 216px,
-inspector 288px, center header 36px and tools row 42px. Outer insets are 4px;
-panel gaps are 6px. Terminal side insets are 8px and its top/footer gaps are 6px.
-The tools row has 32px controls, the header has 28px icon hit areas, and rail
-buttons have 32px hit areas with 18px glyphs. Major surfaces retain a subtle
-1px edge with 8px corners; controls use 6px corners. The canvas glow and nested
-terminal/tool frames are removed. The header contains one title and the existing
-session, search and palette actions. Its complete title remains in a tooltip.
-Navigation uses its actual recent-tab height rather than reserving five rows.
-The footer contains real New session, Terminal, Tools and native Send/Stop
-actions; unavailable attachment and model placeholders no longer take space.
+At the default 14px UI font, the top bar is 42px tall and the rail is 48px wide.
+The navigation panel starts at 280px and the inspector at 288px on wide windows.
+The session header uses 49px. The 36px tools row and the terminal share 10px
+side insets. The history and docked prompt are 8px apart. Both use the same
+native terminal widget. The welcome controls occupy only empty history space
+and leave the live prompt available for typing.
 
 Both sidebars keep the existing requested widths, resizing grips, collapse
 controls and narrow-window inspector drawer. The initial visibility preference
