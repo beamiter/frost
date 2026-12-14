@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,14 +31,25 @@ def function(source, name):
 # presenters and their obsolete footer-height formula. Shell-font pixel
 # behavior is separately verified against the real native shell.
 main = (ROOT / 'src/main.rs').read_text()
+terminal = (ROOT / 'src/terminal.rs').read_text()
+config = (ROOT / 'src/config.rs').read_text()
 assert 'Config::clamp_font_size(config.font_size)' in main
 for name in ['adjust_font_size', 'reset_font_size']:
     assert 'self.apply_config()' in function(main, name)
 apply = function(main, 'apply_config')
 assert 'self.effective_font_size()' in apply and 'self.relayout()' in apply
-for name, source in [('spawn_argv_env', function(main, 'spawn_argv_env')), ('apply_config', apply)]:
-    calls = re.findall(r'\.set_native_chrome\(([^)]*)\)', source)
-    assert [re.sub(r'\s+', '', args) for args in calls] == ['true,0'], name
+# Both new and restored panes get their chrome from the mode of the tab.
+spawn = function(main, 'spawn_argv_env')
+assert 'let mode = config.effective_terminal_mode();' in spawn
+assert spawn.count('projection_policy.set_presentation(mode)') == 1
+assert apply.count('self.sync_tab_presentation()') == 1
+sync = function(main, 'sync_tab_presentation')
+assert 'let mode = *tab.presentation.get_or_insert(default);' in sync
+assert sync.count('session.set_presentation(mode)') == 1
+assert 'self.projection_policy.set_presentation(mode)' in function(main, 'set_presentation')
+policy = function(terminal, 'set_presentation')
+assert policy.count('.set_native_chrome(') == policy.count('.set_native_chrome(mode.docked(), 0)') == 1
+assert 'matches!(self, Self::Block | Self::Chat)' in function(config, 'docked')
 assert re.search(r'\.organism_status\(\s*None,', function(main, 'pane_view'))
 # Non-window callers must immediately delegate; only native window resize may defer.
 relayout_wrapper = function(main, 'relayout')
@@ -82,7 +94,7 @@ assert 'scrollable::Direction::Both' in settings
 assert 'let buttons = buttons.wrap()' in settings
 
 core = Path(subprocess.check_output(
-    ['python3', str(ROOT / 'scripts/shared-core-path.py'), str(ROOT)], text=True).strip())
+    [sys.executable, str(ROOT / 'scripts/shared-core-path.py'), str(ROOT)], text=True).strip())
 code = 'extern crate self as jterm_core;\n'
 for name in ['reference_shell']:
     code += '#[path = ' + json.dumps(str(core / 'src' / (name + '.rs'))) + '] pub mod ' + name + ';\n'
@@ -117,9 +129,7 @@ def constant(source, name):
     return matches[0]
 
 
-terminal = (ROOT / 'src/terminal.rs').read_text()
 view = (ROOT / 'src/terminal_view.rs').read_text()
-config = (ROOT / 'src/config.rs').read_text()
 native_shell = (ROOT / 'src/native_shell.rs').read_text()
 input_surface = (ROOT / 'src/native_input_surface.rs').read_text()
 profile = (ROOT / 'src/glass_profile.rs').read_text()

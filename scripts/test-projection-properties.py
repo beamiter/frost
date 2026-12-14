@@ -36,6 +36,7 @@ code = '#![allow(dead_code)]\nuse smallvec::SmallVec;\n'
 shared_start = source.index('pub use jterm_engine::{')
 code += source[shared_start:source.index(';', shared_start) + 1] + '\n'
 code += 'use jterm_engine::HyperlinkId;\n'
+code += 'use jterm_engine::selection::wide_atomic_selection_columns;\n'
 code += 'use jterm_engine::grid::{RegionDirection, RegionWrapPolicy, StyleFlags, SearchLine}; use jterm_engine::WrapMargin; use jterm_engine::parser::{Parser, ParserLimits, ParserProfile};\n'
 code += 'use jterm_engine::retained_history::{RetainedHistory, RetainedRow};\n'
 code += 'use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, VecDeque}, sync::atomic::{AtomicU64, Ordering}};\n'
@@ -51,6 +52,15 @@ types = source[layout_start:source.index('#[derive(Clone, Debug, PartialEq, Eq)]
 canvas_tests = '#[cfg(test)]\n#[path = "terminal/canvas_tests.rs"]\nmod canvas_tests;\n'
 assert types.count(canvas_tests) == 1
 code += types.replace(canvas_tests, '')
+# The projection policy takes the production presentation mode. Include its
+# declaration and methods without pulling in the desktop configuration loader.
+config = (ROOT / 'src/config.rs').read_text()
+mode = config.index('pub enum TerminalMode {')
+start = config.rfind('#[derive', 0, mode)
+assert start >= 0
+code += '\nmod config {\nuse serde::{Deserialize, Serialize};\n'
+code += config[start:mode] + item('pub enum TerminalMode {', config) + '\n'
+code += item('impl TerminalMode {', config) + '\n}\n'
 # Viewport failure metadata now lives in the admission module. Keep its real
 # declarations, without importing the full admission/cache implementation into
 # this pure-kernel harness or substituting a test-only error type.
@@ -95,8 +105,14 @@ caller = item('fn copy_projected_selection_counted(')
 assert 'projection_plan_key_matches_current_source(plan_key)' in caller
 assert 'plan.plan_revision != selection.plan_revision' in caller
 assert 'copy_projected_cells_with_clusters(' in caller
-for evidence in ['&self.scrollback', '&self.vt.screen.grid', 'self.native_rich_enabled', 'self.native_wrap_growth_enabled', 'ledger']:
+for evidence in ['&self.scrollback', '&self.vt.screen.grid', 'self.native_rich_enabled',
+                 'self.omit_word_wrap_gap()', 'ledger']:
     assert evidence in caller, evidence
+# Ordinary selections use the native setting. The word gesture may also
+# omit a proven gap, but only while it belongs to the current grid.
+gap_policy = item('fn omit_word_wrap_gap(')
+for evidence in ['self.native_wrap_growth_enabled', '.word_selection_origin', '*version == self.grid_version']:
+    assert evidence in gap_policy, evidence
 with tempfile.TemporaryDirectory(prefix='frost-projection-') as temp:
     path = Path(temp)
     (path / 'src').mkdir()
@@ -107,6 +123,7 @@ name = "frost-projection-properties"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
 smallvec = "=1.15.2"
 [profile.test]
 opt-level = 1
