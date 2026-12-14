@@ -11,6 +11,7 @@ use jterm_engine::grid::{RegionDirection, StyleFlags};
 use jterm_engine::protocol_state::{ProtocolState, TerminalModes};
 use jterm_engine::retained_history::RetainedHistory;
 use jterm_engine::screen::{ScreenState, VerticalMotion};
+use jterm_engine::selection::wide_atomic_selection_columns;
 use jterm_engine::titles::FrostTitleState;
 use jterm_engine::FrostHyperlinkTable;
 mod visible_rows;
@@ -138,69 +139,6 @@ thread_local! {
 /// cursor inside genuinely grey text, which is a click that does nothing.
 fn is_inline_suggestion_cell(cell: &TerminalCell) -> bool {
     cell.flags.dim() || matches!(cell.foreground, Color::Indexed(8) | Color::BrightBlack)
-}
-
-/// Keep the pinned engine API while using its token policy and atomic wide cells.
-fn word_cell_span(line: &[TerminalCell], column: usize) -> Option<(usize, usize)> {
-    let head = |column: usize| -> Option<usize> {
-        let cell = line.get(column)?;
-        if cell.flags.wide_continuation() {
-            let previous = column.checked_sub(1)?;
-            line[previous].flags.wide().then_some(previous)
-        } else {
-            Some(column)
-        }
-    };
-    let start = head(column)?;
-    if let Some(span) = jterm_engine::selection::extended_token_span(line, start) {
-        return Some(span);
-    }
-    let clicked = line[start].character;
-    let same = |column: usize| {
-        let value = line[column].character;
-        if clicked.is_alphanumeric() || clicked == '_' {
-            value.is_alphanumeric() || value == '_'
-        } else if clicked.is_whitespace() || clicked == '\0' {
-            value.is_whitespace() || value == '\0'
-        } else {
-            value == clicked
-        }
-    };
-    let mut left = start;
-    while left > 0 {
-        let Some(previous) = head(left - 1) else {
-            break;
-        };
-        if !same(previous) {
-            break;
-        }
-        left = previous;
-    }
-    let mut right = start;
-    loop {
-        let width = if line[right].flags.wide()
-            && line
-                .get(right + 1)
-                .is_some_and(|cell| cell.flags.wide_continuation())
-        {
-            2
-        } else {
-            1
-        };
-        let next = right + width;
-        if next >= line.len() || line[next].flags.wide_continuation() || !same(next) {
-            break;
-        }
-        right = next;
-    }
-    if line[right].flags.wide()
-        && line
-            .get(right + 1)
-            .is_some_and(|cell| cell.flags.wide_continuation())
-    {
-        right += 1;
-    }
-    Some((left, right))
 }
 
 const XTERM_VERSION_RESPONSE: &[u8] = b"\x1bP>|VTE(7802)\x1b\\";
@@ -2232,32 +2170,6 @@ impl OriginSpan {
             col: self.view_col_start + origin.col - self.raw_col_start,
         })
     }
-}
-
-// Expand only against flags from the same selected row/plan that supplies text.
-// A clipped or malformed tail cannot be repaired by consulting a newer live row.
-fn wide_atomic_selection_columns(
-    mut left: usize,
-    mut right: usize,
-    mut flags_at: impl FnMut(usize) -> Option<StyleFlags>,
-) -> Option<(usize, usize)> {
-    if left > right {
-        return None;
-    }
-    if flags_at(left).is_some_and(|flags| flags.wide_continuation()) {
-        let head = left.checked_sub(1)?;
-        if !flags_at(head).is_some_and(|flags| flags.wide()) {
-            return None;
-        }
-        left = head;
-    }
-    if flags_at(right).is_some_and(|flags| flags.wide()) {
-        let tail = right.checked_add(1)?;
-        if flags_at(tail).is_some_and(|flags| flags.wide_continuation()) {
-            right = tail;
-        }
-    }
-    Some((left, right))
 }
 
 fn projected_copy_cell_flags(
@@ -11382,7 +11294,7 @@ impl TerminalState {
 
     #[cfg(test)]
     fn word_columns_at(line: &[TerminalCell], col: usize) -> Option<(usize, usize)> {
-        word_cell_span(line, col)
+        jterm_engine::selection::word_span(line, col)
     }
 
     fn word_span_in_projection(
@@ -11391,7 +11303,8 @@ impl TerminalState {
         col: usize,
     ) -> Option<((usize, usize), (usize, usize))> {
         let rows = projection.row_view();
-        rows.get(row)?.get(col)?;
+        let line = rows.get(row)?;
+        line.get(col)?;
         let mut first = row;
         while first > 0 && projection.row_wrapped().get(first - 1) == Some(&true) {
             first -= 1;
@@ -11400,23 +11313,32 @@ impl TerminalState {
         while last + 1 < rows.len() && projection.row_wrapped().get(last) == Some(&true) {
             last += 1;
         }
-        let mut cells = Vec::new();
-        let mut points = Vec::new();
-        for index in first..=last {
-            for (column, cell) in rows[index].iter().enumerate() {
-                if index < last
-                    && column + 1 == rows[index].len()
-                    && projection.wrap_margins().get(index) == Some(&WrapMargin::SyntheticGap)
-                {
-                    continue;
-                }
-                cells.push(cell.clone());
-                points.push((index, column));
-            }
+        // A single row needs no temporary cells or coordinate table.
+        if first == last {
+            let (left, right) = jterm_engine::selection::word_span(line, col)?;
+            return Some(((row, left), (row, right)));
         }
-        let at = points.iter().position(|point| *point == (row, col))?;
-        let (left, right) = word_cell_span(&cells, at)?;
-        Some((points[left], points[right]))
+        // Only row starts are needed to map the engine's inclusive span back
+        // to the viewport. A wide glyph's synthetic wrap gap has no source.
+        let mut cells = Vec::new();
+        let mut offsets = Vec::with_capacity(last - first + 1);
+        for (index, line) in rows.iter().enumerate().take(last + 1).skip(first) {
+            let gap = index < last
+                && projection.wrap_margins().get(index)
+                    == Some(&jterm_engine::WrapMargin::SyntheticGap);
+            let width = line.len().saturating_sub(usize::from(gap));
+            if index == row && col >= width {
+                return None;
+            }
+            offsets.push(cells.len());
+            cells.extend_from_slice(&line[..width]);
+        }
+        let (left, right) = jterm_engine::selection::word_span(&cells, offsets[row - first] + col)?;
+        let point = |column| {
+            let index = offsets.partition_point(|&start| start <= column) - 1;
+            (first + index, column - offsets[index])
+        };
+        Some((point(left), point(right)))
     }
 
     /// Extend an existing double-click selection using word boundaries.
@@ -11729,6 +11651,17 @@ impl TerminalState {
         self.copy_projected_selection_counted(None)
     }
 
+    // Word bounds are computed without the physical filler before a wide
+    // glyph. Copy the same logical word while preserving the configured
+    // policy for ordinary drags, inline history and rectangular selections.
+    fn omit_word_wrap_gap(&self) -> bool {
+        self.native_wrap_growth_enabled
+            || self
+                .word_selection_origin
+                .as_ref()
+                .is_some_and(|(version, _, _)| *version == self.grid_version)
+    }
+
     fn copy_projected_selection_counted(
         &self,
         ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
@@ -11747,7 +11680,7 @@ impl TerminalState {
             &self.scrollback,
             &self.vt.screen.grid,
             self.native_rich_enabled,
-            self.native_wrap_growth_enabled,
+            self.omit_word_wrap_gap(),
             ledger,
         )
     }
@@ -11935,7 +11868,7 @@ impl TerminalState {
             for row in copied.rows() {
                 if row < scrollback_len {
                     let line = decompress_history_row(&self.scrollback[row]);
-                    let trim = self.native_wrap_growth_enabled
+                    let trim = self.omit_word_wrap_gap()
                         && sel.mode == SelectionMode::Normal
                         && row < last_selected_row
                         && self.scrollback[row].is_wrapped
@@ -11965,7 +11898,7 @@ impl TerminalState {
                     let grid_row = row - scrollback_len;
                     let wrapped = self.vt.screen.grid.row_wrapped[grid_row];
                     let line = &self.vt.screen.grid[grid_row];
-                    let trim = self.native_wrap_growth_enabled
+                    let trim = self.omit_word_wrap_gap()
                         && sel.mode == SelectionMode::Normal
                         && row < last_selected_row
                         && wrapped
@@ -11995,25 +11928,18 @@ impl TerminalState {
         selection: Selection,
         ledger: Option<&std::cell::Cell<SelectedClipboardControls>>,
     ) -> Option<String> {
-        let (start, end) = (
-            selection.anchor.min(selection.active),
-            selection.anchor.max(selection.active),
-        );
+        use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
         let history_len = self.scrollback.len();
-        let row_end = end
-            .0
-            .saturating_add(1)
-            .min(history_len + self.vt.screen.grid.rows());
-        let left = selection.anchor.1.min(selection.active.1);
-        let right = selection
-            .anchor
-            .1
-            .max(selection.active.1)
-            .min(self.vt.screen.grid.row_len().saturating_sub(1));
-        let mut text = String::new();
-        for row in start.0..row_end {
-            // These are the same canonical selected rows used by the legacy
-            // copier. Do not request a replacement viewport for their flags.
+        let mut copied = SelectionCopy::new(
+            selection.anchor,
+            selection.active,
+            self.vt.screen.grid.row_len(),
+            history_len + self.vt.screen.grid.rows(),
+            true,
+            SoftWrapSpaces::Preserve,
+        );
+        for row in copied.rows() {
+            // Use the selected source row for both edge expansion and text.
             let history;
             let cells = if row < history_len {
                 history = decompress_history_row(&self.scrollback[row]);
@@ -12021,39 +11947,21 @@ impl TerminalState {
             } else {
                 &self.vt.screen.grid[row - history_len]
             };
-            if left <= right && left < cells.len() {
-                let (left, right) = wide_atomic_selection_columns(
-                    left,
-                    right.min(cells.len().saturating_sub(1)),
-                    |column| cells.get(column).map(|cell| cell.flags),
-                )?;
-                for (offset, cell) in cells[left..=right].iter().enumerate() {
-                    if !cell.flags.wide_continuation() {
-                        if let Some(cluster) = self
-                            .native_rich_enabled
-                            .then(|| {
-                                counted_native_copy_cluster(
-                                    &self.scrollback,
-                                    &self.vt.screen.grid,
-                                    row,
-                                    left + offset,
-                                    ledger,
-                                )
-                            })
-                            .flatten()
-                        {
-                            text.push_str(cluster);
-                        } else {
-                            text.push(cell.character);
-                        }
-                    }
-                }
-            }
-            if row + 1 < row_end {
-                text.push('\n');
-            }
+            copied.push_wide_rectangle_row_with_text(row, cells, |column| {
+                self.native_rich_enabled
+                    .then(|| {
+                        counted_native_copy_cluster(
+                            &self.scrollback,
+                            &self.vt.screen.grid,
+                            row,
+                            column,
+                            ledger,
+                        )
+                    })
+                    .flatten()
+            })?;
         }
-        Some(text)
+        Some(copied.finish())
     }
 
     pub fn scroll(&mut self, lines: isize) {
@@ -23737,6 +23645,26 @@ mod double_click_regressions {
             terminal.copy_selection().as_deref(),
             Some("https://example.com/path?a=1&b=2")
         );
+    }
+
+    #[test]
+    fn double_click_skips_only_proven_synthetic_spaces_in_a_wrapped_path() {
+        let mut terminal = TerminalState::new(8, 5);
+        terminal.process_input("   src/目录.rs".as_bytes());
+        let view = terminal.get_projected_viewport(true);
+        for (row, col) in [(0, 4), (1, 1), (1, 5)] {
+            terminal.select_word_in_projection(&view, row, col);
+            assert_eq!(terminal.copy_selection().as_deref(), Some("src/目录.rs"));
+        }
+
+        let mut terminal = TerminalState::new(8, 5);
+        terminal.process_input("   src/ 目录.rs".as_bytes());
+        let view = terminal.get_projected_viewport(true);
+        terminal.select_word_in_projection(&view, 1, 1);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("目录.rs"));
+        terminal.select_word_in_projection(&view, 0, 4);
+        terminal.extend_word_selection_in_projection(&view, 1, 3);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("src/ 目录.rs"));
     }
 
     #[test]

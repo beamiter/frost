@@ -6215,7 +6215,8 @@ where
             match event {
                 Event::Window(iced::window::Event::RedrawRequested(now)) if *now >= due => {
                     state.pending_preview = None;
-                    if self.focused && self.local_file_click
+                    if self.focused
+                        && self.local_file_click
                         && matches!(press, MouseInput::Press { link_revision, .. }
                             if link_revision == self.link_revision)
                     {
@@ -6224,7 +6225,9 @@ where
                         shell.publish(on_mouse(press));
                     }
                 }
-                Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. })
+                Event::Mouse(
+                    mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. },
+                )
                 | Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) => {
                     state.pending_preview = None;
                 }
@@ -6754,7 +6757,8 @@ where
                 // terminal could drag or route it to the PTY. Finish that
                 // gesture before offering the preview.
                 if let Some(press) = file_preview {
-                    let due = Instant::now() + std::time::Duration::from_millis(MULTI_CLICK_MS as u64);
+                    let due =
+                        Instant::now() + std::time::Duration::from_millis(MULTI_CLICK_MS as u64);
                     state.pending_preview = Some((due, press));
                     shell.request_redraw_at(due);
                 }
@@ -7767,12 +7771,18 @@ mod mode_gesture_tests {
             }
             widget.local_file_click = release_local;
             let release = send(&mut widget, &mut retained, release(), point);
-            assert!(matches!(release.as_slice(), [Output::Mouse(MouseInput::Release { .. })]));
+            assert!(matches!(
+                release.as_slice(),
+                [Output::Mouse(MouseInput::Release { .. })]
+            ));
             let due = Instant::now() + std::time::Duration::from_secs(1);
             let expired = Event::Window(iced::window::Event::RedrawRequested(due));
             let delayed = send(&mut widget, &mut retained, expired, point);
             assert_eq!(
-                matches!(delayed.as_slice(), [Output::Mouse(MouseInput::Press { link: true, .. })]),
+                matches!(
+                    delayed.as_slice(),
+                    [Output::Mouse(MouseInput::Press { link: true, .. })]
+                ),
                 file && local && release_local && !drag,
             );
         }
@@ -7795,15 +7805,32 @@ mod mode_gesture_tests {
             link_type: crate::link::LinkType::FilePath,
             text: "src/main.rs:42".into(),
         }];
-        let mut widget = widget.links(&links, projection.view_revision()).local_file_click(true);
+        let mut widget = widget
+            .links(&links, projection.view_revision())
+            .local_file_click(true);
         let mut retained = tree(&widget);
         let _ = send(&mut widget, &mut retained, press(), point);
         let _ = send(&mut widget, &mut retained, release(), point);
-        assert!(retained.state.downcast_ref::<State>().pending_preview.is_some());
+        assert!(retained
+            .state
+            .downcast_ref::<State>()
+            .pending_preview
+            .is_some());
         let messages = send(&mut widget, &mut retained, press(), point);
-        assert!(matches!(messages.as_slice(), [Output::Mouse(MouseInput::Press { count: 2, link: false, .. })]));
+        assert!(matches!(
+            messages.as_slice(),
+            [Output::Mouse(MouseInput::Press {
+                count: 2,
+                link: false,
+                ..
+            })]
+        ));
         let _ = send(&mut widget, &mut retained, release(), point);
-        assert!(retained.state.downcast_ref::<State>().pending_preview.is_none());
+        assert!(retained
+            .state
+            .downcast_ref::<State>()
+            .pending_preview
+            .is_none());
         let due = Instant::now() + std::time::Duration::from_secs(1);
         let expired = Event::Window(iced::window::Event::RedrawRequested(due));
         assert!(send(&mut widget, &mut retained, expired, point).is_empty());
@@ -7874,7 +7901,10 @@ mod mode_gesture_tests {
             let expired = Event::Window(iced::window::Event::RedrawRequested(due));
             let delayed = send(&mut widget, &mut retained, expired, point);
             assert_eq!(
-                matches!(delayed.as_slice(), [Output::Mouse(MouseInput::Press { link: true, .. })]),
+                matches!(
+                    delayed.as_slice(),
+                    [Output::Mouse(MouseInput::Press { link: true, .. })]
+                ),
                 expected,
             );
         }

@@ -882,6 +882,19 @@ impl Default for KeyBindings {
     }
 }
 
+impl Command {
+    pub(crate) fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
+        use crate::config::TerminalMode;
+        match self {
+            Self::SessionNewShell => Some(TerminalMode::Shell),
+            Self::SessionNewBlock => Some(TerminalMode::Block),
+            Self::SessionNewUnified => Some(TerminalMode::Unified),
+            Self::SessionNewChat => Some(TerminalMode::Chat),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1574,18 +1587,5 @@ mod tests {
         assert_eq!(keys.get_command("ctrl+alt+m"), Some(Command::BlockMenu));
         assert_eq!(keys.get_command("shift+f10"), None);
         assert_eq!(Command::BlockMenu.to_string(), "block:menu");
-    }
-}
-
-impl Command {
-    pub(crate) fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
-        use crate::config::TerminalMode;
-        match self {
-            Self::SessionNewShell => Some(TerminalMode::Shell),
-            Self::SessionNewBlock => Some(TerminalMode::Block),
-            Self::SessionNewUnified => Some(TerminalMode::Unified),
-            Self::SessionNewChat => Some(TerminalMode::Chat),
-            _ => None,
-        }
     }
 }

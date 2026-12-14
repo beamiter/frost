@@ -67,6 +67,10 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 
 配置文件的 `terminal_mode` 可选 `shell`、`block`、`unified`、`chat`。
 
+恢复会话时，每个标签及其分屏保留关闭前的模式。启动时指定 `frost --mode chat` 可为初始标签选择模式，
+支持与 `terminal_mode` 相同的四种名称。Ctrl+Shift+T 继续使用已保存的默认设置。
+`frost --mode shell --no-restore` 可打开临时窗口，关闭后原有会话记录保持不变。
+
 ### Chat 模式
 
 在设置中选择 Chat，或配置 `terminal_mode = "chat"`。短命令在右侧胶囊中显示，输出保持左侧完整列宽，当前 shell 的原始输入区固定在底部；查看历史不会把草稿带走。可选 ASCII 伙伴使用已有的本地状态与动作设置。

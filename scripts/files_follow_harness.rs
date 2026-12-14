@@ -72,6 +72,12 @@ mod config {
     pub struct Config {
         pub sidebar_width: Option<f32>,
         pub inspector_width: Option<f32>,
+        pub continuous: bool,
+    }
+    impl Config {
+        pub fn is_card_mode(&self) -> bool {
+            !self.continuous
+        }
     }
     pub fn default_remote_hosts() -> Vec<crate::jterm_core::jsh_remote::RemoteHostConfig> {
         vec![crate::jterm_core::jsh_remote::RemoteHostConfig {
@@ -858,7 +864,14 @@ fn actual_glass_inspector_boundaries_and_hidden_navigation_are_not_legacy_geomet
     assert_eq!(layout.titlebar.height, 42.0);
     assert_eq!(layout.center.x, 328.0);
     assert_eq!(layout.center.width, 994.0);
-    assert_eq!(layout.composer.width, 938.0);
+    assert_eq!(layout.composer.width, 974.0);
+    assert!(layout.composer.height > 0.0);
+    a.config.continuous = true;
+    let continuous = a.reference_layout();
+    assert_eq!(continuous.composer.height, 0.0);
+    assert_eq!(continuous.center.width, layout.center.width);
+    assert_eq!(continuous.inspector.is_some(), layout.inspector.is_some());
+    a.config.continuous = false;
     a.reference_inspector_open = false;
     let hidden = a.reference_layout();
     assert_eq!(hidden.center.width - layout.center.width, 290.0);

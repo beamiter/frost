@@ -127,6 +127,7 @@ fn run_child(root: &Path) {
         let make = || {
             let (mut app, _startup) = Frost::new(
                 config.clone(),
+                false,
                 None,
                 None,
                 Arc::new(parking_lot::Mutex::new(

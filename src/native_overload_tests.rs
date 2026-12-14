@@ -84,7 +84,7 @@ with open("captured", "wb", buffering=0) as output:
     config.vim9.auto_gui = false;
     config.shell = Some("/bin/sh".into());
     config.eva_companion_enabled = false;
-    let (mut host, startup) = Frost::new(config.clone(), None, None, Default::default());
+    let (mut host, startup) = Frost::new(config.clone(), false, None, None, Default::default());
     drop(startup); // Do not execute startup tasks (including update checks).
     for session in &mut host.sessions {
         session.pty.stop();

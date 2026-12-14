@@ -61,6 +61,7 @@ fn run_child() {
     };
     let (app, _startup) = Frost::new(
         config,
+        false,
         None,
         None,
         Arc::new(parking_lot::Mutex::new(

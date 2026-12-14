@@ -1,7 +1,7 @@
 {
-  "production_manifest_sha256": "6b7e7ef0fe67f1a7f046dfce3418d851d2a41605ea9e1aa070bfb2c0ec565626",
+  "production_manifest_sha256": "6974de5390137fd27f69af181058c4eda90df83ce04193d07682dcf71d4037c9",
   "lockfiles": {
-    "Cargo.lock": "3b68e63e2247069bd57d06977d9c81bb2891031a23bd5187263ccf9a25ac1513",
+    "Cargo.lock": "62ea8e6289bb2fd2155b18ceedae41c0b142c7987a8310ce683fd293f9078dcc",
     "scripts/provider-acceptance/Cargo.lock": "18b540433b1f13eb51e7fc3ad07140886eb2b7868b78738ff02a3c5a0a3d521b",
     "scripts/provider-acceptance/smithay-tests.lock": "34ef355b65e38868f4ebd917bd7d6c3d7d7d0c74a415a006daf5ac8b8fe955a7"
   },
@@ -16,7 +16,7 @@
     },
     {
       "path": "scripts/native-desktop-smoke.py",
-      "sha256": "26286b68abe39b601aec729ab9b892c841b0279b38246c82d4683d422f630758"
+      "sha256": "2d8005162028488c60a36656ff99646d5468314a7ceca3026155e1599d93ec01"
     },
     {
       "path": "scripts/native-provider-acceptance.py",

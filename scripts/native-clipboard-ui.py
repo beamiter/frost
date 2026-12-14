@@ -120,9 +120,18 @@ def stop(proc, control):
 
 def words(label):
     s.screenshot(label)
-    tsv = s.run(['tesseract', str(out / (label + '.png')), 'stdout', '--psm', '11', 'tsv'], text=True, capture_output=True).stdout
+    # Preserve the full source and exact tokens. Invert dark paper and scale
+    # both observations identically before mapping boxes back to client pixels.
+    processed = out / (label + '.ocr.png')
+    s.run(['convert', str(out / (label + '.png')), '-colorspace', 'Gray', '-negate',
+           '-filter', 'Lanczos', '-resize', '300%', str(processed)], capture_output=True)
+    tsv = s.run(['tesseract', str(processed), 'stdout', '--psm', '11', 'tsv'], text=True, capture_output=True).stdout
     (out / (label + '.tsv')).write_text(tsv)
-    return [row for row in csv.DictReader(io.StringIO(tsv), delimiter='\t', quoting=csv.QUOTE_NONE) if row['text'].strip()]
+    rows = [row for row in csv.DictReader(io.StringIO(tsv), delimiter='\t', quoting=csv.QUOTE_NONE) if row['text'].strip()]
+    for row in rows:
+        for key in ('left', 'top', 'width', 'height'):
+            row[key] = round(int(row[key]) / 3)
+    return rows
 
 
 def widget_words(label):
@@ -174,7 +183,11 @@ try:
     pointer = subprocess.Popen([str(a.pointer.resolve(strict=True))], env=s.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
     s.processes.append(pointer)
     reply('ready')
-    s.config.write_text('shell = "/bin/bash"\nterminal_mode = "normal"\nrestore_session = false\n')
+    # Use the same measured monospace fixture as the recovery report. Host
+    # fallback fonts can merge the caret with the final prompt character.
+    s.config.write_text('shell = "/bin/bash"\nterminal_mode = "block"\nrestore_session = false\n'
+                        'font_family = "DejaVu Sans Mono"\nfont_size = 14\nui_scale = 1\n')
+    s.config.chmod(0o600)
     app = s.spawn([str(s.binary)], 'frost')
     m.wait_for(s.app_window, 'clipboard UI window')
     time.sleep(1)

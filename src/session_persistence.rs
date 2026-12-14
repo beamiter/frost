@@ -200,6 +200,9 @@ pub struct TabSnapshot {
     /// Hide the real title in tab chrome while retaining it for later reveal.
     #[serde(default)]
     pub private_title: bool,
+    /// The tab owns its presentation. Absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::config::TerminalMode>,
 }
 
 /// 会话列表快照。
@@ -287,6 +290,7 @@ enum SnapshotField {
     Pinned,
     Marked,
     PrivateTitle,
+    Presentation,
     Unknown,
 }
 
@@ -329,6 +333,7 @@ impl serde::de::Visitor<'_> for SnapshotFieldVisitor {
             "pinned" => SnapshotField::Pinned,
             "marked" => SnapshotField::Marked,
             "private_title" => SnapshotField::PrivateTitle,
+            "presentation" => SnapshotField::Presentation,
             _ => SnapshotField::Unknown,
         })
     }
@@ -1272,6 +1277,7 @@ struct RawTab<'de> {
     pinned: bool,
     marked: bool,
     private_title: bool,
+    presentation: Option<crate::config::TerminalMode>,
 }
 
 struct RawTabSeed<'a> {
@@ -1305,6 +1311,7 @@ impl<'de> serde::de::Visitor<'de> for RawTabSeed<'_> {
         let mut pinned = None;
         let mut marked = None;
         let mut private_title = None;
+        let mut presentation = None;
         while let Some(key) = map.next_key::<SnapshotField>()? {
             match key {
                 SnapshotField::Tree => tree.read(&mut map)?,
@@ -1334,6 +1341,23 @@ impl<'de> serde::de::Visitor<'de> for RawTabSeed<'_> {
                     }
                     marked = Some(map.next_value::<bool>()?);
                 }
+                SnapshotField::Presentation => {
+                    if presentation.is_some() {
+                        return Err(A::Error::duplicate_field("presentation"));
+                    }
+                    // A newer client may write a mode this one cannot render.
+                    // Keep the tree and focus without retaining arbitrary text.
+                    let raw = map.next_value::<&serde_json::value::RawValue>()?;
+                    use crate::config::TerminalMode;
+                    presentation = Some(if raw.get().len() <= 64 {
+                        match serde_json::from_str::<TerminalMode>(raw.get()) {
+                            Ok(TerminalMode::Normal) => Some(TerminalMode::Block),
+                            result => result.ok(),
+                        }
+                    } else {
+                        None
+                    });
+                }
                 SnapshotField::PrivateTitle => {
                     if private_title.is_some() {
                         return Err(A::Error::duplicate_field("private_title"));
@@ -1352,6 +1376,7 @@ impl<'de> serde::de::Visitor<'de> for RawTabSeed<'_> {
             pinned: pinned.unwrap_or(false),
             marked: marked.unwrap_or(false),
             private_title: private_title.unwrap_or(false),
+            presentation: presentation.flatten(),
         })
     }
 }
@@ -1419,6 +1444,7 @@ fn decode_tab(
         pinned: staged.pinned,
         marked: staged.marked,
         private_title: staged.private_title,
+        presentation: staged.presentation,
     })
 }
 
@@ -1922,6 +1948,7 @@ pub fn prune_sessions(
             pinned: tab.pinned,
             marked: tab.marked,
             private_title: tab.private_title,
+            presentation: tab.presentation,
         });
     }
 
@@ -2136,6 +2163,35 @@ mod tests {
         let (mut snapshot, mut report) = decode_bounded_snapshot(contents).unwrap();
         report.merge(snapshot.sanitize());
         (snapshot, report)
+    }
+
+    #[test]
+    fn saved_presentation_round_trips_with_the_tab_and_ignores_unknown_modes() {
+        use crate::config::TerminalMode::{Block, Chat, Shell, Unified};
+        let legacy = r#"{"version":2,"sessions":[{"cwd":"/tmp"}],"tabs":[{"tree":{"kind":"leaf","session":0},"pinned":true}]}"#;
+        let (original, _) = decode_bounded_snapshot(legacy).unwrap();
+        assert_eq!(original.tabs[0].presentation, None);
+        for (wire, expected) in [
+            ("shell", Some(Shell)),
+            ("vte", Some(Shell)),
+            ("block", Some(Block)),
+            ("normal", Some(Block)),
+            ("unified", Some(Unified)),
+            ("chat", Some(Chat)),
+            ("future", None),
+            (&"x".repeat(1024), None),
+        ] {
+            let raw = legacy.replace(
+                r#""pinned":true"#,
+                &format!(r#""pinned":true,"presentation":"{wire}""#),
+            );
+            let (saved, _) = decode_bounded_snapshot(&raw).unwrap();
+            assert!(saved.tabs[0].pinned);
+            assert_eq!(saved.tabs[0].presentation, expected);
+            let (again, _) =
+                decode_bounded_snapshot(&serde_json::to_string(&saved).unwrap()).unwrap();
+            assert_eq!(again.tabs[0].presentation, expected);
+        }
     }
 
     #[test]
@@ -2826,6 +2882,7 @@ mod tests {
                 pinned: false,
                 marked: false,
                 private_title: true,
+                presentation: None,
                 tree: PaneTreeSnapshot::Split {
                     axis: "vertical".to_string(),
                     ratios: vec![0.6, 0.4],
@@ -2921,6 +2978,7 @@ mod tests {
                     pinned: false,
                     marked: false,
                     private_title: false,
+                    presentation: None,
                 };
                 MAX_RESTORED_TABS + 10
             ],
@@ -2960,6 +3018,7 @@ mod tests {
             pinned,
             marked,
             private_title: false,
+            presentation: None,
         };
         let snapshot = SessionsSnapshot {
             version: 2,
@@ -3074,6 +3133,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         };
         let snapshot = SessionsSnapshot {
             version: 2,
@@ -3418,6 +3478,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         }
     }
 

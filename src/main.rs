@@ -121,6 +121,7 @@ mod terminal;
 mod terminal_attachment;
 mod terminal_entry;
 mod terminal_ime;
+mod terminal_launch;
 mod terminal_view;
 mod theme;
 mod transcript_canvas;
@@ -1800,6 +1801,7 @@ impl Tab {
 /// that rides along with it. The caller validates every index before any of
 /// this becomes a live [`Tab`].
 struct RestoredTab {
+    presentation: Option<config::TerminalMode>,
     tree: PaneTree,
     focus: Option<usize>,
     title: Option<String>,
@@ -1813,6 +1815,7 @@ impl RestoredTab {
     /// single-tree snapshots, and the tests).
     fn plain(tree: PaneTree, focus: Option<usize>) -> Self {
         RestoredTab {
+            presentation: None,
             tree,
             focus,
             title: None,
@@ -4286,6 +4289,7 @@ fn restored_tab_candidates(
                     pinned: snapshot.pinned,
                     marked: snapshot.marked,
                     private_title: snapshot.private_title,
+                    presentation: snapshot.presentation,
                 })
             })
             .collect()
@@ -4361,6 +4365,7 @@ fn build_restored_tabs_with_report(
         let RestoredTab {
             tree,
             focus: saved_focus,
+            presentation,
             title,
             pinned,
             marked,
@@ -4394,7 +4399,7 @@ fn build_restored_tabs_with_report(
             restored_active_tab = Some(tabs.len());
         }
         tabs.push(Tab {
-            presentation: None,
+            presentation,
             id: next_id,
             tree,
             focus,
@@ -4707,11 +4712,13 @@ fn main() -> iced::Result {
     if let Some(result) = vim9_ide::run_if_requested() {
         return result;
     }
+    let launch = terminal_launch::Launch::current();
     let config::ConfigLoad {
-        config,
+        mut config,
         diagnostic: config_diagnostic,
         revision: config_revision,
     } = Config::load_with_diagnostics();
+    config.active_tab_mode = launch.mode;
     let win = iced::window::Settings {
         size: Size::new(config.initial_width, config.initial_height),
         // Without this the window ships an empty WM_CLASS/app_id, so neither
@@ -4759,6 +4766,7 @@ fn main() -> iced::Result {
             let (id, open) = iced::window::open(win.clone());
             let (mut state, boot) = Frost::new(
                 config.clone(),
+                launch.no_restore,
                 config_diagnostic.clone(),
                 config_revision.clone(),
                 Arc::clone(&native_enter_ownership),
@@ -8232,6 +8240,7 @@ struct Frost {
 impl Frost {
     fn new(
         config: Config,
+        no_restore: bool,
         config_diagnostic: Option<String>,
         config_revision: Option<persistence::FileRevision>,
         native_enter_ownership: native_enter::SharedOwnership,
@@ -8281,7 +8290,7 @@ impl Frost {
             diagnostic: session_diagnostic,
             startup_recovery,
             session_writes_blocked,
-        } = Self::restore_or_spawn(&config, cols, rows, is_first_instance);
+        } = Self::restore_or_spawn(&config, cols, rows, is_first_instance && !no_restore);
 
         // In Side mode the dock hosts the tab list and starts open (there is no
         // top bar to show tabs otherwise); in Top mode it starts collapsed.
@@ -8406,7 +8415,7 @@ impl Frost {
             last_session_save: None,
             pane_history: completed_history::PaneHistory::default(),
             session_dirty: true,
-            session_writes_blocked,
+            session_writes_blocked: session_writes_blocked || no_restore,
             last_ingest_us: 0,
             last_ingest_bytes: 0,
             // Placeholder; the real tabs are installed below, after the
@@ -8500,6 +8509,9 @@ impl Frost {
         // Re-apply the saved tabs once the sessions exist. The snapshot is
         // external input, so every index is validated before use.
         app.restore_tabs(saved_tabs, saved_active_tab, saved_tree, saved_split);
+        if let Some(mode) = app.config.active_tab_mode {
+            app.tabs[app.active_tab].presentation = Some(mode);
+        }
         app.sync_organism_motion(false);
         app.sync_organism_attention_owner();
         app.sync_theme_colors();
@@ -11217,6 +11229,7 @@ impl Frost {
                     pinned: tab.pinned,
                     marked: tab.marked,
                     private_title: tab.private_title,
+                    presentation: tab.presentation,
                 })
                 .collect(),
             Some(self.active),
@@ -24428,6 +24441,7 @@ impl Frost {
                     tab.presentation = Some(mode);
                     self.relayout();
                     self.refresh_active_context();
+                    self.save_session_snapshot();
                     return Self::focus_terminal_input_widget();
                 }
             }
@@ -26548,15 +26562,20 @@ impl Frost {
                 ToastKind::Success => ("✓", Color::from_rgb8(88, 214, 152)),
                 ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
             };
-            let stripe = container(Space::new().width(3).height(Length::Fill)).style(move |_| {
-                container::Style {
-                    background: Some(accent.into()),
-                    border: iced::Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
+            // A Fill child makes the dismissable row consume the whole
+            // window and intercepts terminal clicks behind a copy notice.
+            let stripe = container(
+                Space::new()
+                    .width(3)
+                    .height(self.effective_font_size() * 1.25),
+            )
+            .style(move |_| container::Style {
+                background: Some(accent.into()),
+                border: iced::Border {
+                    radius: 2.0.into(),
                     ..Default::default()
-                }
+                },
+                ..Default::default()
             });
             let style = move |_t: &iced::Theme| container::Style {
                 background: Some(iced::Background::Color(Color::from_rgba8(15, 23, 38, 0.96))),
@@ -49084,6 +49103,7 @@ expect(b'.')
         let restored = vec![
             RestoredTab::plain(PaneTree::Leaf(0), None),
             RestoredTab {
+                presentation: Some(config::TerminalMode::Unified),
                 tree: PaneTree::Leaf(1),
                 focus: None,
                 title: Some("build".to_string()),
@@ -49092,6 +49112,7 @@ expect(b'.')
                 private_title: true,
             },
             RestoredTab {
+                presentation: Some(config::TerminalMode::Chat),
                 tree: PaneTree::Leaf(2),
                 focus: None,
                 title: None,
@@ -49113,6 +49134,9 @@ expect(b'.')
         assert_eq!(tabs[2].title.as_deref(), Some("build"));
         assert!(tabs[2].marked);
         assert!(tabs[2].private_title);
+        assert_eq!(tabs[0].presentation, Some(config::TerminalMode::Chat));
+        assert_eq!(tabs[1].presentation, None);
+        assert_eq!(tabs[2].presentation, Some(config::TerminalMode::Unified));
         // The reorder followed the active tab instead of leaving the index put.
         assert_eq!(tabs[active].sessions(), vec![1]);
     }
@@ -54361,6 +54385,7 @@ mod layout_reference_recovery_tests {
 
     fn tab(tree: PaneTreeSnapshot, focus: Option<usize>) -> TabSnapshot {
         TabSnapshot {
+            presentation: None,
             tree,
             focus,
             title: None,

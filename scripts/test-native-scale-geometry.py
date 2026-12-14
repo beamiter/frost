@@ -103,8 +103,10 @@ class ExactGeometry(unittest.TestCase):
             for _ in range(height):data+=row
             return f'P6\n{width} {height}\n255\n'.encode()+data
         g.verify_shell_pixels(ppm(280,0),native,prod,[63,63,63])
+        # With panel alpha 250, a black backdrop differs from gray 63 by
+        # just one channel level. Use a backdrop outside the ±2 pixel budget.
         with self.assertRaises(AssertionError):
-            g.verify_shell_pixels(ppm(280,0),native,prod,[0,0,0])
+            g.verify_shell_pixels(ppm(280,0),native,prod,[255,255,255])
         for pixels in [ppm(0,0),ppm(280,288),ppm(100,0)]:
             with self.assertRaises(AssertionError):g.verify_shell_pixels(pixels,native,prod,[63,63,63])
 

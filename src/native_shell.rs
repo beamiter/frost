@@ -409,14 +409,17 @@ impl Frost {
     }
 
     pub(crate) fn reference_layout(&self) -> shell::Layout {
-        let mut layout = self.reference_eva_dock().unwrap_or_else(|| shell::Layout::with_panels(
-            self.win_size.width,
-            self.win_size.height,
-            self.config.sidebar_width,
-            self.config.inspector_width,
-            self.sidebar_open,
-            self.reference_inspector_open,
-        ).with_chrome_font_size(self.chrome_font_size()));
+        let mut layout = self.reference_eva_dock().unwrap_or_else(|| {
+            shell::Layout::with_panels(
+                self.win_size.width,
+                self.win_size.height,
+                self.config.sidebar_width,
+                self.config.inspector_width,
+                self.sidebar_open,
+                self.reference_inspector_open,
+            )
+            .with_chrome_font_size(self.chrome_font_size())
+        });
         if !self.config.is_card_mode() {
             layout.composer.height = 0.0;
             layout.composer.y = layout.center.bottom();
@@ -780,8 +783,11 @@ impl Frost {
         };
         let mode = self.config.effective_terminal_mode();
         let search_x = (self.win_size.width - search_width) * 0.5 + shell::SEARCH_CENTER_OFFSET;
-        let right_minimum = (if compact { 90.0 } else { mode_width * 4.0 + 18.0 })
-            + 32.0
+        let right_minimum = (if compact {
+            90.0
+        } else {
+            mode_width * 4.0 + 18.0
+        }) + 32.0
             + if self.eva.is_some() { 48.0 } else { 0.0 }
             + if self.win_size.width >= 500.0 {
                 28.0 + 4.0 * shell::METADATA_GAP
@@ -2811,7 +2817,13 @@ impl Frost {
             // The dock and history are clips of one terminal. The editor
             // changes geometry only, never the terminal's background.
             .style(move |theme| container::Style {
-                background: Some(Color { a: theme.palette().background.a, ..paper }.into()),
+                background: Some(
+                    Color {
+                        a: theme.palette().background.a,
+                        ..paper
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             });
         let pane = container(terminal)

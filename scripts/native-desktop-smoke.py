@@ -81,7 +81,7 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
     def run(self, args, **kwargs):
         return subprocess.run(args, env=self.env, check=True, timeout=30, **kwargs)
 
-    def spawn(self, args, label):
+    def spawn(self, args, label, *, pass_fds=()):
         log = open(self.out / (label + '.log'), 'w')
         self.logs.append(log)
         # Opt-in protocol metadata from the actual Frost child only.
@@ -90,14 +90,26 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
         if (self.backend == 'wayland' and env.get('FROST_SMOKE_WAYLAND_DEBUG') == '1'
                 and args and args[0] == str(self.binary)):
             env['WAYLAND_DEBUG'] = 'client'
-        proc = subprocess.Popen(args, env=env, stdout=log, stderr=log)
+        proc = subprocess.Popen(args, env=env, stdout=log, stderr=log, pass_fds=pass_fds)
         self.processes.append(proc)
         return proc
 
     def start_desktop(self, *, capture_backdrop=True):
         if self.backend == 'x11':
-            self.env['DISPLAY'] = ':99'
-            server = self.spawn(['Xvfb', ':99', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'], 'xvfb')
+            # Let the server reserve its own display before sending input.
+            # A parallel test or an existing desktop may already own :99.
+            reader, writer = os.pipe()
+            with os.fdopen(reader, 'rb') as display:
+                with os.fdopen(writer, 'wb'):
+                    server = self.spawn(['Xvfb', '-displayfd', str(writer), '-screen', '0',
+                                         '1280x900x24', '-nolisten', 'tcp', '-noreset'],
+                                        'xvfb', pass_fds=(writer,))
+                if not select.select([display], [], [], 10)[0]:
+                    raise TimeoutError('Xvfb did not allocate a private display')
+                number = display.readline(16).strip()
+                if not number.isdigit():
+                    raise RuntimeError('Invalid Xvfb display number')
+                self.env['DISPLAY'] = ':' + number.decode('ascii')
             deadline = time.monotonic() + 30
             readiness = self.out / 'x11-readiness.jsonl'
             def display_ready():
