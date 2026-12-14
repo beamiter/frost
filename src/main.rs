@@ -1735,6 +1735,7 @@ fn tab_split_commit_allowed(
 /// places, so a split spawned a tab and clicking a tab reached into a split to
 /// swap that session into the focused pane.
 struct Tab {
+    presentation: Option<config::TerminalMode>,
     /// Stable identity for UI events. Tab-bar gestures (drag, close, context
     /// menu) must survive index shifts *and* focus moving between this tab's
     /// panes, so they cannot key off a session id.
@@ -1762,6 +1763,7 @@ struct Tab {
 impl Tab {
     fn new(id: usize, session: usize) -> Self {
         Tab {
+            presentation: None,
             id,
             tree: PaneTree::Leaf(session),
             focus: session,
@@ -4392,6 +4394,7 @@ fn build_restored_tabs_with_report(
             restored_active_tab = Some(tabs.len());
         }
         tabs.push(Tab {
+            presentation: None,
             id: next_id,
             tree,
             focus,
@@ -5323,6 +5326,7 @@ enum Message {
     SetAllowRemoteClipboardWrite(bool),
     SetNotifyLongBlocks(bool),
     SetTerminalMode(config::TerminalMode),
+    SetDefaultTerminalMode(config::TerminalMode),
     ChatSubmit(chat_mode::ControlToken),
     ChatInterrupt(chat_mode::ControlToken),
     SetBlockCompact(bool),
@@ -6186,16 +6190,11 @@ impl Session {
         terminal.set_max_scrollback(config.scrollback_lines);
         terminal.set_disable_alt_screen(config.disable_alt_screen);
         let mut projection_policy = ProjectionPolicy::new();
-        projection_policy.set_chat(config.is_card_mode());
-        projection_policy.set_command_bubbles(config.is_chat_mode());
-        // Native metadata headers plus card-edge insets provide separation;
-        // a full synthetic terminal row between cards is unnecessary.
-        // The companion is a window-owned body. A synthetic status card in
-        // every pane would clone it and consume terminal transcript space.
-        projection_policy.set_native_chrome(true, 0);
+        let mode = config.effective_terminal_mode();
+        projection_policy.set_presentation(mode);
         let mut projection_view_state = ProjectionViewState::new();
         let projection = terminal.get_projected_viewport_with_state(
-            config.is_card_mode(),
+            mode != config::TerminalMode::Shell,
             &projection_policy,
             &mut projection_view_state,
         );
@@ -6228,7 +6227,7 @@ impl Session {
             projection,
             inline_text_frame: None,
             resize_repaint: None,
-            projection_block_mode: config.is_card_mode(),
+            projection_block_mode: mode != config::TerminalMode::Shell,
             projection_policy,
             projection_view_state,
             transcript_canvas: transcript_canvas::TranscriptCanvas::default(),
@@ -6530,6 +6529,17 @@ impl Session {
             self.resize_repaint = None;
         }
         self.refresh();
+    }
+
+    fn set_presentation(&mut self, mode: config::TerminalMode) {
+        let projected = mode != config::TerminalMode::Shell;
+        let mut changed = self.projection_block_mode != projected;
+        self.projection_block_mode = projected;
+        changed |= self.projection_policy.set_presentation(mode);
+        if changed {
+            self.block_selection.clear();
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {
@@ -8645,20 +8655,54 @@ impl Frost {
         )
     }
 
+    /// The whole split belongs to one tab. Only its visible presentation
+    /// changes on selection. Parked PTYs keep their own projection and draft.
+    fn sync_tab_presentation(&mut self) {
+        let default = self.config.default_terminal_mode();
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let mode = *tab.presentation.get_or_insert(default);
+        self.config.active_tab_mode = Some(mode);
+        let members = tab.sessions();
+        if mode != self.terminal_interaction_mode {
+            self.input_dock_hold = None;
+            self.close_block_search();
+            self.block_menu = None;
+            self.block_review = None;
+            self.block_clear_confirm = None;
+            for gesture in change_terminal_interaction_mode(
+                &mut self.terminal_interaction_mode,
+                mode,
+                &mut self.terminal_interaction_epoch,
+                &mut self.terminal_mouse_gestures,
+                &mut self.click_tracker,
+            ) {
+                self.finish_cancelled_terminal_mouse_gesture(gesture);
+            }
+            let previous = self.metrics;
+            self.metrics = Metrics::with_font(
+                self.mono,
+                self.effective_font_size(),
+                self.config.line_spacing,
+                self.config.padding,
+                mode.docked(),
+            );
+            self.click_tracker.geometry_changed(previous, self.metrics);
+        }
+        for index in members {
+            if let Some(session) = self.sessions.get_mut(index) {
+                session.set_presentation(mode);
+            }
+        }
+    }
+
     /// Single re-apply path for live config changes (Set*, Reset, hot reload):
     /// re-resolve the theme, rebuild metrics, and regrid every session.
     fn apply_config(&mut self) {
         self.finish_sidebar_resize();
         self.dock_width = self.reference_inspector_width();
-        for gesture in change_terminal_interaction_mode(
-            &mut self.terminal_interaction_mode,
-            self.config.effective_terminal_mode(),
-            &mut self.terminal_interaction_epoch,
-            &mut self.terminal_mouse_gestures,
-            &mut self.click_tracker,
-        ) {
-            self.finish_cancelled_terminal_mouse_gesture(gesture);
-        }
+        self.sync_tab_presentation();
         self.organism.set_enabled(self.legacy_organism_enabled());
         self.organism
             .set_care_reminders(self.config.ascii_organism_care_enabled);
@@ -8670,15 +8714,6 @@ impl Frost {
                     self.organism
                         .set_remote(sess.id, sess.observed_ssh_command().is_some());
                 }
-            }
-        }
-        if !self.config.is_block_mode() {
-            self.close_block_search();
-            self.block_menu = None;
-            self.block_review = None;
-            self.block_clear_confirm = None;
-            for sess in &mut self.sessions {
-                sess.block_selection.clear();
             }
         }
         self.theme = Self::reference_theme(&self.config);
@@ -8707,22 +8742,10 @@ impl Frost {
             self.rows = rows;
         }
         for sess in &mut self.sessions {
-            let dock_changed = sess.projection_policy.set_chat(self.config.is_card_mode());
-            let bubbles_changed = sess
-                .projection_policy
-                .set_command_bubbles(self.config.is_chat_mode());
-            let chat_mode_changed = dock_changed || bubbles_changed;
-            let projection_mode_changed =
-                sess.projection_block_mode != self.config.is_card_mode() || chat_mode_changed;
-            sess.projection_block_mode = self.config.is_card_mode();
             sess.terminal
                 .set_max_scrollback(self.config.scrollback_lines);
             sess.terminal
                 .set_disable_alt_screen(self.config.disable_alt_screen);
-            let chrome_changed = sess.projection_policy.set_native_chrome(true, 0);
-            if projection_mode_changed || chrome_changed {
-                sess.refresh();
-            }
         }
         self.sync_organism_geometry();
         self.relayout();
@@ -10658,7 +10681,7 @@ impl Frost {
     fn block_reading_bar_visible(&self) -> bool {
         let session = self.sessions.get(self.active);
         block_reading_bar_should_show(
-            self.config.is_block_mode(),
+            self.config.supports_command_navigation(),
             self.block_bar_user_hidden,
             session.is_some_and(|session| session.terminal.is_alt_buffer_active()),
             session.and_then(|session| session.terminal.running_command_text()),
@@ -12505,6 +12528,7 @@ impl Frost {
     }
 
     fn relayout_terminals(&mut self, window_resized: bool) {
+        self.sync_tab_presentation();
         // Legal owner activation/split already requested a relayout. Refresh
         // its own dimensions before the single visible-pane pass;
         // never add another pass or write through a retired owner callback.
@@ -12968,7 +12992,7 @@ impl Frost {
                             .collect();
                         sess.block_selection.retain(&ids);
                         ctrl_scroll_block_navigation(
-                            self.config.is_block_mode(),
+                            self.config.supports_command_navigation(),
                             older,
                             sess.terminal.is_alt_buffer_active(),
                             sess.terminal.is_command_running(),
@@ -13668,7 +13692,7 @@ impl Frost {
     /// mutate or read an invisible selection there.
     fn block_action_available(&self) -> bool {
         self.active_projection_interaction_allowed()
-            && self.config.is_block_mode()
+            && self.config.supports_command_navigation()
             && self
                 .sessions
                 .get(self.active)
@@ -13687,9 +13711,9 @@ impl Frost {
     }
 
     fn ensure_block_action_available(&mut self, action: &str) -> bool {
-        if !self.config.is_block_mode() {
+        if !self.config.supports_command_navigation() {
             self.push_toast(
-                format!("{action} unavailable: block mode is disabled"),
+                format!("{action} requires Block or Unified mode"),
                 ToastKind::Info,
             );
             return false;
@@ -14972,7 +14996,7 @@ impl Frost {
     ) -> Option<Task<Message>> {
         use keyboard::key::Named;
         use keyboard::Key;
-        if !self.config.is_block_mode()
+        if !self.config.supports_command_navigation()
             || self
                 .sessions
                 .get(self.active)
@@ -15741,7 +15765,7 @@ impl Frost {
             return chat_completed_zone_at_row(&sess.terminal, &sess.projection, row);
         }
         finalized_block_at_viewport_row(
-            self.config.is_block_mode(),
+            self.config.supports_command_navigation(),
             &sess.terminal,
             &sess.projection,
             row,
@@ -17634,7 +17658,7 @@ impl Frost {
         }
         let result = {
             let sess = self.sessions.get_mut(self.active)?;
-            if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+            if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
                 return None;
             }
             if sess.block_selection.is_empty() {
@@ -18441,7 +18465,7 @@ impl Frost {
     fn block_copy_selected_markdown_task(&mut self) -> Option<Task<Message>> {
         let result = {
             let sess = self.sessions.get_mut(self.active)?;
-            if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+            if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
                 return None;
             }
             if sess.block_selection.is_empty() {
@@ -22516,7 +22540,7 @@ impl Frost {
                         && block_key_context.is_some_and(
                             |(has_selection, alt_screen, command_running)| {
                                 block_escape_owns_key(
-                                    self.config.is_block_mode(),
+                                    self.config.supports_command_navigation(),
                                     has_selection,
                                     alt_screen,
                                     command_running,
@@ -22549,7 +22573,7 @@ impl Frost {
                     let selection_owns_keys = block_key_context.is_some_and(
                         |(has_selection, alt_screen, command_running)| {
                             block_selection_owns_keys(
-                                self.config.is_block_mode(),
+                                self.config.supports_command_navigation(),
                                 has_selection,
                                 alt_screen,
                                 command_running,
@@ -24367,9 +24391,16 @@ impl Frost {
                 sess.refresh();
             }
             Message::SetTerminalMode(mode) => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.presentation = Some(mode);
+                    self.relayout();
+                    self.refresh_active_context();
+                    return Self::focus_terminal_input_widget();
+                }
+            }
+            Message::SetDefaultTerminalMode(mode) => {
                 self.config.terminal_mode = Some(mode);
                 self.config_dirty = true;
-                self.apply_config();
             }
             Message::SetBlockCompact(compact) => {
                 // Density changes only card paint. Neither mode reserves a
@@ -28581,7 +28612,7 @@ impl Frost {
     /// not the escaped review display. Copy deliberately ignores prompt state.
     fn block_review_is_current(&self, review: &BlockReview, insertion: bool) -> bool {
         self.sessions.get(self.active).is_some_and(|sess| {
-            if !self.config.is_block_mode()
+            if !self.config.supports_command_navigation()
                 || sess.terminal.is_alt_buffer_active()
                 || sess.id != review.session_id
                 || (insertion && sess.terminal.is_bracketed_paste_enabled() != review.bracketed)
@@ -28657,7 +28688,7 @@ impl Frost {
         let live = self.sessions.get(self.active).is_some_and(|sess| {
             sess.id == review.session_id
                 && !sess.terminal.is_alt_buffer_active()
-                && (self.config.is_block_mode()
+                && (self.config.supports_command_navigation()
                     || (self.config.is_chat_mode() && review.commands.is_none()))
                 && review
                     .ids
@@ -33319,14 +33350,14 @@ impl Frost {
 
         let organism_settings = self.organism_settings();
 
-        let block_mode_row = responsive_control_row(
+        let new_tab_mode_row = responsive_control_row(
             compact,
             self.effective_font_size(),
-            "Terminal",
+            "New tab · Ctrl+Shift+T",
             pick_list(
-                [config::TerminalMode::Block, config::TerminalMode::Chat],
-                Some(self.config.effective_terminal_mode()),
-                Message::SetTerminalMode,
+                config::TerminalMode::PRESENTATIONS,
+                Some(self.config.default_terminal_mode()),
+                Message::SetDefaultTerminalMode,
             )
             .style(self.popup_picker_style())
             .menu_style(self.popup_menu_style())
@@ -33785,6 +33816,8 @@ impl Frost {
             panel_header,
             make_divider(),
             section_pill("Appearance & Terminal"),
+            new_tab_mode_row,
+            block_compact_row,
             theme_row,
             font_family_row,
             font_size,
@@ -33803,8 +33836,6 @@ impl Frost {
             repo_strip_row,
             bottom_bar_row,
             organism_settings,
-            block_mode_row,
-            block_compact_row,
             make_divider(),
             ai_header,
             ai_enable_row,
@@ -48483,6 +48514,7 @@ expect(b'.')
 
     fn split_tab(id: usize, sessions: &[usize]) -> Tab {
         Tab {
+            presentation: None,
             id,
             title: None,
             pinned: false,
@@ -48738,6 +48770,7 @@ expect(b'.')
     fn nested_split_pane_promotes_to_one_new_tab_and_collapses_its_source() {
         let mut tabs = vec![
             Tab {
+                presentation: None,
                 id: 7,
                 tree: PaneTree::Split {
                     axis: Axis::Vertical,
@@ -53912,7 +53945,7 @@ expect(b'.')
                 for running in [false, true] {
                     // These are the production block_action_available and
                     // block_binding_available predicates, with real Config mode semantics.
-                    let available = config.is_block_mode() && !alt && !running;
+                    let available = config.supports_command_navigation() && !alt && !running;
                     let target = block_menu_keyboard_target(available, "", Some(42), true);
                     assert_eq!(
                         target,
@@ -53941,7 +53974,7 @@ expect(b'.')
             .split_once("    fn ensure_block_action_available(")
             .unwrap()
             .0;
-        assert!(gate.contains("self.config.is_block_mode()"));
+        assert!(gate.contains("self.config.supports_command_navigation()"));
         assert!(gate.contains("!session.terminal.is_alt_buffer_active()"));
         assert!(gate.contains("!session.terminal.is_command_running()"));
     }

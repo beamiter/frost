@@ -1566,6 +1566,29 @@ impl ProjectionPolicy {
         true
     }
 
+    /// Shell uses ordinary rows. Unified retains command origins without
+    /// card chrome. Block and Chat dock the prompt and differ in bubble layout.
+    pub fn set_presentation(&mut self, mode: crate::config::TerminalMode) -> bool {
+        use crate::config::TerminalMode;
+        let mut changed = self.set_chat(mode.docked());
+        changed |= self.set_command_bubbles(mode == TerminalMode::Chat);
+        changed |= self.set_native_chrome(mode.docked(), 0);
+        changed |= self.set_retain_identity_canvas(mode == TerminalMode::Unified);
+        changed
+    }
+
+    fn set_retain_identity_canvas(&mut self, enabled: bool) -> bool {
+        if self.retain_identity_canvas == enabled {
+            return false;
+        }
+        let Some(revision) = self.revision.checked_add(1) else {
+            return false;
+        };
+        self.retain_identity_canvas = enabled;
+        self.revision = revision;
+        true
+    }
+
     pub fn set_native_chrome(&mut self, enabled: bool, organism_rows: usize) -> bool {
         let rows = organism_rows.min(8);
         if self.native_chrome == enabled && self.organism_rows == rows {
@@ -23594,3 +23617,20 @@ mod native_provenance_merge_oracles;
 #[cfg(test)]
 #[path = "terminal/retained_find_work_oracles.rs"]
 mod retained_find_work_oracles;
+
+#[test]
+fn switching_terminal_views_resets_only_presentation_flags() {
+    use crate::config::TerminalMode;
+    let mut policy = ProjectionPolicy::new();
+    for previous in TerminalMode::PRESENTATIONS {
+        for mode in TerminalMode::PRESENTATIONS {
+            policy.set_presentation(previous);
+            assert_eq!(policy.set_presentation(mode), mode != previous);
+            assert_eq!(policy.retain_identity_canvas, mode == TerminalMode::Unified);
+            assert_eq!(policy.native_chrome, mode.docked());
+            assert_eq!(policy.chat, mode.docked());
+            assert_eq!(policy.command_bubbles, mode == TerminalMode::Chat);
+            assert!(!policy.set_presentation(mode));
+        }
+    }
+}

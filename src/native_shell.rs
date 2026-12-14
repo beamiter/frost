@@ -413,18 +413,19 @@ impl Frost {
     }
 
     pub(crate) fn reference_layout(&self) -> shell::Layout {
-        if let Some(docked) = self.reference_eva_dock() {
-            return docked;
-        }
-        shell::Layout::with_panels(
+        let mut layout = self.reference_eva_dock().unwrap_or_else(|| shell::Layout::with_panels(
             self.win_size.width,
             self.win_size.height,
             self.config.sidebar_width,
             self.config.inspector_width,
             self.sidebar_open,
             self.reference_inspector_open,
-        )
-        .with_chrome_font_size(self.chrome_font_size())
+        ).with_chrome_font_size(self.chrome_font_size()));
+        if !self.config.is_card_mode() {
+            layout.composer.height = 0.0;
+            layout.composer.y = layout.center.bottom();
+        }
+        layout
     }
 
     fn reference_eva_dock(&self) -> Option<shell::Layout> {
@@ -649,7 +650,9 @@ impl Frost {
     }
 
     pub(crate) fn reference_topbar(&self) -> Element<'_, Message> {
-        let compact = self.win_size.width < 560.0 || self.chrome_font_size() > 24.0;
+        let mode_width = shell::MODE_CONTROL_MIN_WIDTH * (self.chrome_font_size() / 14.0).max(1.0);
+        let compact =
+            self.win_size.width < 420.0 + 4.0 * mode_width || self.chrome_font_size() > 24.0;
         let window_control = |glyph: &'static str, action: Message, close_btn: bool| {
             let btn = button(container(label(glyph, 16.0, false, false)).center(28))
                 .on_press(action)
@@ -713,12 +716,12 @@ impl Frost {
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
-        let search_width = if compact || self.win_size.width < 850.0 {
+        let search_width = if compact || self.win_size.width < 1020.0 {
             32.0
         } else {
-            (self.win_size.width - 560.0).clamp(280.0, shell::SEARCH_WIDTH)
+            (self.win_size.width - 880.0).clamp(260.0, shell::SEARCH_WIDTH)
         };
-        let search: Element<'_, Message> = if self.win_size.width >= 850.0 && !compact {
+        let search: Element<'_, Message> = if search_width > 32.0 {
             button(
                 row![
                     vector_icon(Icon::Search, rgb(color::CHROME_MUTED), 16.0),
@@ -786,8 +789,7 @@ impl Frost {
         };
         let mode = self.config.effective_terminal_mode();
         let search_x = (self.win_size.width - search_width) * 0.5 + shell::SEARCH_CENTER_OFFSET;
-        let mode_width = shell::MODE_CONTROL_MIN_WIDTH * (self.chrome_font_size() / 14.0).max(1.0);
-        let right_minimum = (if compact { 32.0 } else { mode_width * 2.0 })
+        let right_minimum = (if compact { 90.0 } else { mode_width * 4.0 + 18.0 })
             + 32.0
             + if self.eva.is_some() { 48.0 } else { 0.0 }
             + if self.win_size.width >= 500.0 {
@@ -822,41 +824,21 @@ impl Frost {
             .align_y(iced::Alignment::Center)
             .width(Length::Fill);
         if !compact {
-            right = right
-                .push(mode_button(
-                    "Block",
-                    config::TerminalMode::Block,
-                    mode != config::TerminalMode::Chat,
-                ))
-                .push(mode_button(
-                    "Chat",
-                    config::TerminalMode::Chat,
-                    mode == config::TerminalMode::Chat,
-                ));
+            for choice in config::TerminalMode::PRESENTATIONS {
+                right = right.push(mode_button(choice.label(), choice, mode == choice));
+            }
         } else {
-            let (caption, target) = if mode == config::TerminalMode::Chat {
-                ("Chat", config::TerminalMode::Block)
-            } else {
-                ("Block", config::TerminalMode::Chat)
-            };
-            right = right.push(tooltip(
-                self.vector_button(
-                    if mode == config::TerminalMode::Chat {
-                        Icon::from_key("conversation")
-                    } else {
-                        Icon::Terminal
-                    },
-                    Message::SetTerminalMode(target),
-                    true,
-                ),
-                self.chrome_label(
-                    format!("{caption} · Switch Block / Chat"),
-                    10.0,
-                    false,
-                    false,
-                ),
-                tooltip::Position::Bottom,
-            ));
+            right = right.push(
+                iced::widget::pick_list(
+                    config::TerminalMode::PRESENTATIONS,
+                    Some(mode),
+                    Message::SetTerminalMode,
+                )
+                .text_size(self.chrome_font_size().clamp(11.0, 15.0))
+                .padding([4, 6])
+                .style(self.popup_picker_style())
+                .menu_style(self.popup_menu_style()),
+            );
         }
         if self.win_size.width >= 500.0 {
             right =
@@ -1116,11 +1098,7 @@ impl Frost {
                 _ => Message::ToggleConfigPanel,
             };
             let title = if *key == "conversation" {
-                if self.config.is_chat_mode() {
-                    "Chat"
-                } else {
-                    "Block"
-                }
+                self.config.effective_terminal_mode().label()
             } else {
                 title
             };
@@ -1456,7 +1434,7 @@ impl Frost {
         let action_size = (tile_size - 4.0).clamp(24.0, 30.0);
         let reading = self
             .config
-            .is_block_mode()
+            .supports_command_navigation()
             .then(|| self.block_reading_header())
             .flatten();
         let reading_width = if reading.is_none() {
@@ -1497,11 +1475,7 @@ impl Frost {
                 weight: iced::font::Weight::Semibold,
                 ..iced::Font::with_name(shell::FONT_SANS)
             });
-        let presentation = if self.config.is_chat_mode() {
-            "Chat"
-        } else {
-            "Block"
-        };
+        let presentation = self.config.effective_terminal_mode().label();
         let subtitle = self.reference_session_location().map_or_else(
             || format!("{presentation} terminal"),
             |location| format!("{presentation} session • {location}"),
@@ -2910,7 +2884,8 @@ impl Frost {
         let cli_owns_input = self.sessions.get(self.active).is_some_and(|session| {
             session.terminal.is_alt_buffer_active() || self.agent_sessions.owns_terminal(session.id)
         });
-        let show_tools = !self.ai_chats.is_open
+        let show_tools = self.config.is_card_mode()
+            && !self.ai_chats.is_open
             && self.agent_sessions.workspace_task.is_none()
             && !cli_owns_input;
         let mut center_content = column![

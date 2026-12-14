@@ -109,22 +109,39 @@ pub enum ScrollbarVisibility {
     Always,
 }
 
-/// Public Block/Chat presentation. Legacy Normal remains a readable migration value.
+/// Display mode of a terminal tab.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalMode {
+    /// Older settings used Normal for what became the default Block view.
     Normal,
+    #[serde(alias = "vte")]
+    Shell,
     Block,
+    Unified,
     Chat,
+}
+
+impl TerminalMode {
+    pub const PRESENTATIONS: [Self; 4] = [Self::Shell, Self::Block, Self::Unified, Self::Chat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal | Self::Block => "Block",
+            Self::Shell => "Shell",
+            Self::Unified => "Unified",
+            Self::Chat => "Chat",
+        }
+    }
+
+    pub fn docked(self) -> bool {
+        matches!(self, Self::Block | Self::Chat)
+    }
 }
 
 impl std::fmt::Display for TerminalMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Normal => "Block",
-            Self::Block => "Block",
-            Self::Chat => "Chat",
-        })
+        f.write_str(self.label())
     }
 }
 
@@ -406,9 +423,12 @@ pub struct Config {
     #[serde(default = "default_block_mode")]
     pub block_mode: bool,
 
-    /// Independent opt-in Chat presentation; never serialized as `block`.
+    /// Saved default for new local tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_mode: Option<TerminalMode>,
+    /// Mirror of the active tab for input, layout and painting. Never persist it.
+    #[serde(skip)]
+    pub active_tab_mode: Option<TerminalMode>,
 
     /// Paint the same Block cards with the family's compact 4px inset / 6px
     /// radius. Frost's continuous terminal grid does not change dimensions;
@@ -767,6 +787,7 @@ impl Default for Config {
             click_moves_cursor: default_click_moves_cursor(),
             block_mode: default_block_mode(),
             terminal_mode: None,
+            active_tab_mode: None,
             block_compact: false,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
@@ -776,17 +797,27 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn effective_terminal_mode(&self) -> TerminalMode {
-        // Legacy Normal and block_mode=false remain readable, but public
-        // presentation now has only Block and Chat. Both retain the real PTY.
+    pub fn default_terminal_mode(&self) -> TerminalMode {
         match self.terminal_mode {
-            Some(TerminalMode::Chat) => TerminalMode::Chat,
-            Some(TerminalMode::Block | TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(mode) => mode,
         }
+    }
+
+    pub fn effective_terminal_mode(&self) -> TerminalMode {
+        self.active_tab_mode
+            .unwrap_or_else(|| self.default_terminal_mode())
     }
 
     pub fn is_block_mode(&self) -> bool {
         self.effective_terminal_mode() == TerminalMode::Block
+    }
+
+    pub fn supports_command_navigation(&self) -> bool {
+        matches!(
+            self.effective_terminal_mode(),
+            TerminalMode::Block | TerminalMode::Unified
+        )
     }
 
     pub fn is_chat_mode(&self) -> bool {
@@ -794,7 +825,7 @@ impl Config {
     }
 
     pub fn is_card_mode(&self) -> bool {
-        self.effective_terminal_mode() != TerminalMode::Normal
+        self.effective_terminal_mode().docked()
     }
 
     /// Parse and normalize configuration from TOML. Keeping this as the single
@@ -2114,6 +2145,8 @@ mod tests {
             assert!(!old.is_chat_mode());
             for (value, expected) in [
                 ("normal", TerminalMode::Block),
+                ("shell", TerminalMode::Shell),
+                ("unified", TerminalMode::Unified),
                 ("block", TerminalMode::Block),
                 ("chat", TerminalMode::Chat),
             ] {
@@ -2666,5 +2699,31 @@ deploy = "incognito"
         assert_eq!(hosts[0].ssh_args, ["-p", "22"]);
         assert!(!hosts[0].docker);
         assert!(hosts[1].docker);
+    }
+}
+
+#[cfg(test)]
+mod presentation_defaults {
+    use super::*;
+
+    #[test]
+    fn changing_a_live_tab_never_overwrites_the_default() {
+        for mode in TerminalMode::PRESENTATIONS {
+            let saved = mode.label().to_ascii_lowercase();
+            let mut config: Config = toml::from_str(&format!("terminal_mode = '{saved}'")).unwrap();
+            for live in TerminalMode::PRESENTATIONS {
+                config.active_tab_mode = Some(live);
+                assert_eq!(config.effective_terminal_mode(), live);
+                assert_eq!(config.default_terminal_mode(), mode);
+                let text = toml::to_string(&config).unwrap();
+                assert!(!text.contains("active_tab_mode"));
+                assert_eq!(
+                    toml::from_str::<Config>(&text)
+                        .unwrap()
+                        .effective_terminal_mode(),
+                    mode
+                );
+            }
+        }
     }
 }

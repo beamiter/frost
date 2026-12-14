@@ -449,12 +449,12 @@ fn companion_height_is_stable_and_tiny_terminal_viewports_are_nonnegative() {
 #[test]
 fn expanded_companion_reuses_one_snapshot_and_shared_geometry() {
     // Baseline fixture correction, not an Eva geometry change: the current
-    // glass profile has 28px side insets, a 10px top gap and a 36px tool row.
+    // glass profile has 10px side insets, a 10px top gap and a 36px tool row.
     // Keep exact pixel snapshots as well as the independent composer boundary.
     for (width, height, expected) in [
-        (1612.0, 976.0, (356.0, 101.0, 938.0, 821.0)),
-        (1356.0, 704.0, (356.0, 101.0, 682.0, 549.0)),
-        (800.0, 640.0, (356.0, 101.0, 416.0, 485.0)),
+        (1612.0, 976.0, (338.0, 101.0, 974.0, 821.0)),
+        (1356.0, 704.0, (338.0, 101.0, 718.0, 549.0)),
+        (800.0, 640.0, (338.0, 101.0, 452.0, 485.0)),
     ] {
         let layout = crate::glass_layout::Layout::for_size(width, height);
         let raw = crate::native_viewport::raw_rect(layout, 0.0, 0.0, None);
@@ -486,10 +486,10 @@ fn panel_toggles_return_native_columns_without_changing_rows_at_the_same_font() 
     // controls. Theme changes may widen navigation; hiding it must still return
     // columns to the same PTY without changing its font or vertical budget.
     for (width, height, expected_width, expected_height) in [
-        (1612.0, 976.0, 938.0, 821.0),
-        (1356.0, 704.0, 682.0, 549.0),
-        (800.0, 640.0, 416.0, 485.0),
-        (700.0, 400.0, 316.0, 245.0),
+        (1612.0, 976.0, 974.0, 821.0),
+        (1356.0, 704.0, 718.0, 549.0),
+        (800.0, 640.0, 452.0, 485.0),
+        (700.0, 400.0, 352.0, 245.0),
     ] {
         let layout = crate::glass_layout::Layout::for_size(width, height);
         let expanded =
