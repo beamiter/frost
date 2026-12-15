@@ -969,6 +969,25 @@ fn project_search_match(
     })
 }
 
+/// A highlighted hit already owns the counter and the next step should
+/// advance from it. A hidden or off-screen preview still needs its first
+/// explicit navigation, without scrolling the viewport as the user types.
+fn set_search_preview(
+    search: &mut search::SearchState,
+    terminal: &terminal::TerminalState,
+    projection: &ProjectedViewport,
+) {
+    if search
+        .current_match()
+        .and_then(|hit| project_search_match(terminal, projection, &hit))
+        .is_some()
+    {
+        search.mark_revealed();
+    } else {
+        search.preview_without_navigation();
+    }
+}
+
 fn project_visible_search_matches(
     terminal: &terminal::TerminalState,
     projection: &ProjectedViewport,
@@ -1775,6 +1794,20 @@ impl Tab {
 
     fn sessions(&self) -> Vec<usize> {
         self.tree.leaves()
+    }
+
+    fn rename_input<'a, R: iced::advanced::text::Renderer>(
+        &self,
+        draft: &str,
+    ) -> iced::widget::TextInput<'a, Message, iced::Theme, R> {
+        let id = self.id;
+        // Preserve the original edit and clear semantics without showing or
+        // copying a protected name into the host clipboard.
+        text_input("Tab name (empty = follow shell)", draft)
+            .secure(self.private_title)
+            .id(TAB_RENAME_INPUT_ID.clone())
+            .on_input(move |draft| Message::TabRenameInput(id, draft))
+            .on_submit(Message::TabRenameSubmit(id))
     }
 
     fn contains(&self, session: usize) -> bool {
@@ -5425,15 +5458,15 @@ enum Message {
     /// Right-click on a tab opened its context menu (close/duplicate/etc).
     TabMenuOpen(usize, iced::Point),
     /// Dismiss the tab context menu without an action.
-    TabMenuClose,
+    TabMenuClose(usize),
     /// Execute a menu action against the target tab.
-    TabMenuAction(TabMenuAction),
+    TabMenuAction(usize, TabMenuAction),
     /// Turn the open tab menu into a rename editor for that tab.
     TabRenameStart(usize),
     /// Rename draft edited.
-    TabRenameInput(String),
+    TabRenameInput(usize, String),
     /// Commit the rename draft (Enter or the Rename button).
-    TabRenameSubmit,
+    TabRenameSubmit(usize),
     /// Toast queue tick (drop expired entries).
     ToastTick,
     /// Dismiss a specific toast by index.
@@ -5543,16 +5576,16 @@ enum Message {
 /// Context-menu actions that target a stable tab id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabMenuAction {
-    Close(usize),
-    CloseOthers(usize),
-    CloseToRight(usize),
+    Close,
+    CloseOthers,
+    CloseToRight,
     /// Close every marked tab at once (marking is the multi-select model).
     CloseMarked,
-    Duplicate(usize),
+    Duplicate,
     NewTab,
-    TogglePinned(usize),
-    ToggleMarked(usize),
-    TogglePrivateTitle(usize),
+    TogglePinned,
+    ToggleMarked,
+    TogglePrivateTitle,
     /// Open a `[[remote_hosts]]` entry (by config index) in a new tab.
     ConnectRemote(usize),
 }
@@ -11672,7 +11705,8 @@ impl Frost {
         let emptied = owner.filter(|&tab| self.tabs[tab].tree.leaf_count() <= 1);
         if let Some(tab) = emptied {
             if self.tabs.len() > 1 {
-                self.tabs.remove(tab);
+                let removed = self.tabs.remove(tab);
+                self.dismiss_tab_menu(removed.id);
                 if tab < self.active_tab {
                     self.active_tab -= 1;
                 }
@@ -11953,38 +11987,38 @@ impl Frost {
         );
     }
 
+    // An ordinary shell can exit with its menu or rename field still open.
+    // Only the owning tab may retire this state, even after a reindex.
+    fn dismiss_tab_menu(&mut self, id: usize) -> bool {
+        if self.tab_menu != Some(id) {
+            return false;
+        }
+        self.tab_menu = None;
+        self.tab_rename = None;
+        true
+    }
+
     /// Apply a tab context-menu action. Close/CloseOthers/CloseToRight close
     /// whole tabs — every pane in them, PTYs included; Duplicate opens a new
     /// tab at the target's cwd next to it.
     ///
     /// The ids are tab ids, and every batch preflights each affected tab for a
     /// running foreground process before anything is torn down.
-    fn execute_tab_menu_action(&mut self, action: TabMenuAction) -> Task<Message> {
+    fn execute_tab_menu_action(&mut self, id: usize, action: TabMenuAction) -> Task<Message> {
+        let Some(tab) = self.tab_index_by_id(id) else {
+            return Task::none();
+        };
         match action {
-            TabMenuAction::Close(id) => {
-                let Some(tab) = self.tab_index_by_id(id) else {
-                    return Task::none();
-                };
-                self.request_close_tab(tab)
-            }
-            TabMenuAction::CloseOthers(keep_id) => {
-                let Some(keep) = self.tab_index_by_id(keep_id) else {
-                    return Task::none();
-                };
-                let targets: Vec<usize> = (0..self.tabs.len()).filter(|&i| i != keep).collect();
+            TabMenuAction::Close => self.request_close_tab(tab),
+            TabMenuAction::CloseOthers => {
+                let targets: Vec<usize> = (0..self.tabs.len()).filter(|&i| i != tab).collect();
                 self.close_tabs("Closed other tabs", targets)
             }
-            TabMenuAction::CloseToRight(anchor_id) => {
-                let Some(anchor) = self.tab_index_by_id(anchor_id) else {
-                    return Task::none();
-                };
-                let targets: Vec<usize> = ((anchor + 1)..self.tabs.len()).collect();
+            TabMenuAction::CloseToRight => {
+                let targets: Vec<usize> = ((tab + 1)..self.tabs.len()).collect();
                 self.close_tabs("Closed tabs to the right", targets)
             }
-            TabMenuAction::Duplicate(id) => {
-                let Some(tab) = self.tab_index_by_id(id) else {
-                    return Task::none();
-                };
+            TabMenuAction::Duplicate => {
                 // Duplicate copies the tab's selected pane, matching the label
                 // the user right-clicked.
                 let Some(source) = self.tab_focus(tab) else {
@@ -12043,10 +12077,7 @@ impl Frost {
                 self.new_session();
                 Task::none()
             }
-            TabMenuAction::TogglePinned(id) => {
-                let Some(tab) = self.tab_index_by_id(id) else {
-                    return Task::none();
-                };
+            TabMenuAction::TogglePinned => {
                 let pinned = !self.tabs[tab].pinned;
                 self.tabs[tab].pinned = pinned;
                 // Pinning reorders the strip, so the active tab has to be
@@ -12060,10 +12091,7 @@ impl Frost {
                 );
                 Task::none()
             }
-            TabMenuAction::ToggleMarked(id) => {
-                let Some(tab) = self.tab_index_by_id(id) else {
-                    return Task::none();
-                };
+            TabMenuAction::ToggleMarked => {
                 let marked = !self.tabs[tab].marked;
                 self.tabs[tab].marked = marked;
                 self.session_dirty = true;
@@ -12077,10 +12105,7 @@ impl Frost {
                 );
                 Task::none()
             }
-            TabMenuAction::TogglePrivateTitle(id) => {
-                let Some(tab) = self.tab_index_by_id(id) else {
-                    return Task::none();
-                };
+            TabMenuAction::TogglePrivateTitle => {
                 let private = !self.tabs[tab].private_title;
                 self.tabs[tab].private_title = private;
                 self.session_dirty = true;
@@ -12215,6 +12240,9 @@ impl Frost {
         if focused_session != self.active {
             self.close_block_search_on_session_change();
             self.active_session_changed_for_remote_follow();
+        }
+        if let Some((source_tab_id, _, _)) = request {
+            self.dismiss_tab_menu(source_tab_id);
         }
         self.active_tab = target_tab;
         self.active = focused_session;
@@ -16710,7 +16738,11 @@ impl Frost {
     /// `SearchRefreshTick` debounce and bounded newest-first window limit work.
     fn recompute_search(&mut self) {
         self.refresh_search_matches(false);
-        self.search.preview_without_navigation();
+        if let Some(sess) = self.sessions.get(self.active) {
+            if self.search.can_present(sess.id, self.search_dirty) {
+                set_search_preview(&mut self.search, &sess.terminal, &sess.projection);
+            }
+        }
     }
 
     fn active_history_reflow_pending(&self) -> bool {
@@ -24922,34 +24954,38 @@ impl Frost {
                     self.tab_menu_at = position;
                 }
             }
-            Message::TabMenuClose => {
-                self.tab_menu = None;
-                self.tab_rename = None;
+            Message::TabMenuClose(id) => {
+                self.dismiss_tab_menu(id);
             }
-            Message::TabMenuAction(action) => {
-                self.tab_menu = None;
-                self.tab_rename = None;
-                return self.execute_tab_menu_action(action);
+            Message::TabMenuAction(id, action) => {
+                if self.dismiss_tab_menu(id) {
+                    return self.execute_tab_menu_action(id, action);
+                }
             }
             Message::TabRenameStart(id) => {
+                if self.tab_menu != Some(id) {
+                    return Task::none();
+                }
                 let Some(tab) = self.tab_index_by_id(id) else {
                     return Task::none();
                 };
-                // Seed the editor with what the strip currently shows, so a
-                // rename starts from the label the user just right-clicked.
                 self.tab_rename = Some((id, self.tab_real_label(tab)));
                 return iced::widget::operation::focus(TAB_RENAME_INPUT_ID.clone());
             }
-            Message::TabRenameInput(draft) => {
-                if let Some((_, current)) = self.tab_rename.as_mut() {
+            Message::TabRenameInput(id, draft) => {
+                if let Some((_, current)) =
+                    self.tab_rename.as_mut().filter(|(owner, _)| *owner == id)
+                {
                     *current = crate::session_persistence::bound_tab_title_draft(draft);
                 }
             }
-            Message::TabRenameSubmit => {
-                if let Some((id, draft)) = self.tab_rename.take() {
-                    self.apply_tab_rename(id, draft);
+            Message::TabRenameSubmit(id) => {
+                if self.tab_menu == Some(id) {
+                    if let Some((_, draft)) = self.tab_rename.take() {
+                        self.apply_tab_rename(id, draft);
+                        self.tab_menu = None;
+                    }
                 }
-                self.tab_menu = None;
             }
             Message::ToastTick => self.expire_toasts(),
             Message::ToastDismiss(i) => {
@@ -25971,7 +26007,9 @@ impl Frost {
     fn tab_context_menu(&self, id: usize) -> Element<'_, Message> {
         // Everything here is keyed on the tab id, never on a session id: a tab
         // with several panes owns several sessions but only one strip entry.
-        let i = self.tab_index_by_id(id).unwrap_or(self.active_tab);
+        let Some(i) = self.tab_index_by_id(id) else {
+            return Space::new().into();
+        };
         let label = self.tab_label(i);
         let label = if label.is_empty() {
             format!("Tab {}", i + 1)
@@ -26029,27 +26067,25 @@ impl Frost {
         // stays one panel; Enter commits, Esc backs out to the items.
         if let Some((_, draft)) = self.tab_rename.as_ref().filter(|(target, _)| *target == id) {
             menu = menu.push(
-                text_input("Tab name (empty = follow shell)", draft)
+                self.tabs[i]
+                    .rename_input(draft)
                     .style(self.popup_input_style())
-                    .id(TAB_RENAME_INPUT_ID.clone())
-                    .on_input(Message::TabRenameInput)
-                    .on_submit(Message::TabRenameSubmit)
                     .font(self.mono)
                     .size(self.effective_font_size()),
             );
-            menu = menu.push(row_btn("Rename", Message::TabRenameSubmit));
-            menu = menu.push(row_btn("Cancel", Message::TabMenuClose));
+            menu = menu.push(row_btn("Rename", Message::TabRenameSubmit(id)));
+            menu = menu.push(row_btn("Cancel", Message::TabMenuClose(id)));
             // 3 rows: the input plus two buttons.
-            return self.float_tab_menu(menu, 3);
+            return self.float_tab_menu(id, menu, 3);
         }
 
         menu = menu.push(row_btn(
             "New Tab",
-            Message::TabMenuAction(TabMenuAction::NewTab),
+            Message::TabMenuAction(id, TabMenuAction::NewTab),
         ));
         menu = menu.push(row_btn(
             "Duplicate",
-            Message::TabMenuAction(TabMenuAction::Duplicate(id)),
+            Message::TabMenuAction(id, TabMenuAction::Duplicate),
         ));
         menu = menu.push(row_btn("Rename", Message::TabRenameStart(id)));
         menu = menu.push(row_btn(
@@ -26058,7 +26094,7 @@ impl Frost {
             } else {
                 "Hide Title Details"
             },
-            Message::TabMenuAction(TabMenuAction::TogglePrivateTitle(id)),
+            Message::TabMenuAction(id, TabMenuAction::TogglePrivateTitle),
         ));
         menu = menu.push(row_btn(
             if is_marked {
@@ -26066,33 +26102,33 @@ impl Frost {
             } else {
                 "Mark Important"
             },
-            Message::TabMenuAction(TabMenuAction::ToggleMarked(id)),
+            Message::TabMenuAction(id, TabMenuAction::ToggleMarked),
         ));
         menu = menu.push(row_btn(
             if pinned { "Unpin Tab" } else { "Pin Tab" },
-            Message::TabMenuAction(TabMenuAction::TogglePinned(id)),
+            Message::TabMenuAction(id, TabMenuAction::TogglePinned),
         ));
         menu = menu.push(make_divider());
         menu = menu.push(danger_row_btn(
             "Close",
-            Message::TabMenuAction(TabMenuAction::Close(id)),
+            Message::TabMenuAction(id, TabMenuAction::Close),
         ));
         if !only_one {
             menu = menu.push(danger_row_btn(
                 "Close Others",
-                Message::TabMenuAction(TabMenuAction::CloseOthers(id)),
+                Message::TabMenuAction(id, TabMenuAction::CloseOthers),
             ));
         }
         if i < last_idx {
             menu = menu.push(danger_row_btn(
                 "Close to Right",
-                Message::TabMenuAction(TabMenuAction::CloseToRight(id)),
+                Message::TabMenuAction(id, TabMenuAction::CloseToRight),
             ));
         }
         if marked_count > 0 {
             menu = menu.push(danger_row_btn(
                 &format!("Close Marked Tabs ({marked_count})"),
-                Message::TabMenuAction(TabMenuAction::CloseMarked),
+                Message::TabMenuAction(id, TabMenuAction::CloseMarked),
             ));
         }
         for (index, host) in self
@@ -26110,7 +26146,7 @@ impl Frost {
             }
             menu = menu.push(row_btn(
                 &format!("Remote: {label}"),
-                Message::TabMenuAction(TabMenuAction::ConnectRemote(index)),
+                Message::TabMenuAction(id, TabMenuAction::ConnectRemote(index)),
             ));
         }
 
@@ -26121,7 +26157,7 @@ impl Frost {
             + usize::from(i < last_idx)
             + usize::from(marked_count > 0)
             + self.config.remote_hosts.len().min(config::MAX_REMOTE_HOSTS);
-        self.float_tab_menu(menu, rows)
+        self.float_tab_menu(id, menu, rows)
     }
 
     /// Place an open tab menu at the pointer position that summoned it, over a
@@ -26135,6 +26171,7 @@ impl Frost {
     /// off only shifts a menu that was near the bottom edge anyway.
     fn float_tab_menu<'a>(
         &'a self,
+        id: usize,
         menu: iced::widget::Column<'a, Message>,
         rows: usize,
     ) -> Element<'a, Message> {
@@ -26170,12 +26207,12 @@ impl Frost {
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .on_press(Message::TabMenuClose);
+        .on_press(Message::TabMenuClose(id));
         let placed = container(panel)
             .align_left(Length::Fill)
             .align_top(Length::Fill)
             .padding(iced::Padding::from(0).top(y).left(x));
-        stack![Element::from(dismiss), Element::from(placed)].into()
+        widget_identity_scope::scope_key(id, stack![Element::from(dismiss), Element::from(placed)])
     }
 
     /// Floating file-ops menu opened by right-clicking a file-tree row (or the
@@ -46566,6 +46603,33 @@ expect(b'.')
     }
 
     #[test]
+    fn find_first_step_advances_from_a_visible_highlight_but_keeps_offscreen_hits() {
+        for (lines, expected_next) in [
+            (b"hit\r\nhit\r\nhit".as_slice(), 1),
+            (b"hit\r\nextra\r\nextra\r\nhit\r\nhit".as_slice(), 0),
+        ] {
+            let mut terminal = terminal::TerminalState::new(16, 3);
+            terminal.process_input(lines);
+            let projection = terminal.get_projected_viewport(true);
+            for previous in [false, true] {
+                let mut state = search::SearchState::new();
+                state.toggle();
+                state.set_query("hit");
+                state.refresh_matches(&terminal, 7, false);
+                assert_eq!(state.matches.len(), 3);
+                set_search_preview(&mut state, &terminal, &projection);
+                assert_eq!(state.current_match_index, 0);
+                let mut dirty = false;
+                state.navigate(&terminal, &mut dirty, 7, previous);
+                assert_eq!(
+                    state.current_match_index,
+                    if previous { 2 } else { expected_next }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn search_matches_use_exact_projected_origins_and_fail_closed() {
         let mut terminal = terminal::TerminalState::new(4, 3);
         let mut raw = vec![terminal::TerminalCell::default(); 8];
@@ -48913,6 +48977,54 @@ expect(b'.')
             assert_eq!(*axis, expected_axis, "{direction:?}");
             let all = tabs.iter().flat_map(Tab::sessions).collect::<Vec<_>>();
             assert_eq!(all.iter().filter(|session| **session == 0).count(), 1);
+        }
+    }
+
+    #[test]
+    fn tab_menu_rename_uses_secure_input_only_for_hidden_titles() {
+        use crate::test_renderer::{software_renderer, HeadlessRenderer, InputState};
+        use iced::advanced::{
+            input_method::{InputMethod, Purpose},
+            layout, mouse,
+            widget::Tree,
+            Layout, Shell,
+        };
+        let renderer = software_renderer();
+        let mut tab = Tab::new(10, 0);
+        for private in [false, true] {
+            tab.private_title = private;
+            let mut input: iced::Element<'_, Message, iced::Theme, HeadlessRenderer> =
+                tab.rename_input("项目 / hidden").into();
+            let mut tree = Tree::new(input.as_widget());
+            let viewport = iced::Rectangle::with_size(iced::Size::new(320.0, 50.0));
+            let node = input.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            tree.state.downcast_mut::<InputState>().focus();
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            input.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            let expected = if private {
+                Purpose::Secure
+            } else {
+                Purpose::Normal
+            };
+            assert!(
+                matches!(shell.input_method(), InputMethod::Enabled { purpose, .. } if *purpose == expected)
+            );
         }
     }
 

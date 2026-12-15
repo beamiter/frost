@@ -343,7 +343,8 @@ fn run_child(root: &Path) {
         app.tabs[1].private_title = false;
         assert_eq!(app.pane_close_label(pane_id), app.sessions[1].label());
         assert_eq!(app.pane_close_label(original.0), "Private");
-        let _ = app.execute_tab_menu_action(TabMenuAction::Duplicate(source_id));
+        let _ = app.update(Message::TabMenuOpen(source_id, iced::Point::ORIGIN));
+        let _ = app.update(Message::TabMenuAction(source_id, TabMenuAction::Duplicate));
         assert_eq!(app.tabs.len(), 3);
         assert_eq!(app.tab_label(0), "Private");
         assert_eq!(app.tab_label(app.active_tab), "Private");
@@ -354,7 +355,49 @@ fn run_child(root: &Path) {
         );
         assert!(!app.sessions[app.active].projection_block_mode);
         assert_eq!(snapshot(&mut app, 0, root), undone);
+        check_tab_menu_retirement(&mut app);
     }
+}
+
+fn check_tab_menu_retirement(app: &mut Frost) {
+    // Let the actual shell exit while its rename field owns the keyboard.
+    let index = app.active;
+    let gone = app.tabs[app.active_tab].id;
+    let survivor = app.tabs[0].id;
+    wait_prompt(app, index);
+    let _ = app.update(Message::TabMenuOpen(gone, iced::Point::ORIGIN));
+    let _ = app.update(Message::TabRenameStart(gone));
+    assert!(app.tab_rename.is_some());
+    send(app, index, b"exit\r");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.tab_index_by_id(gone).is_some() {
+        pump(app);
+        assert!(Instant::now() < deadline, "duplicate shell did not exit");
+    }
+    assert!(app.tab_menu.is_none());
+    assert!(app.tab_rename.is_none());
+
+    // Late events from the closed editor cannot mutate the new draft.
+    app.tabs[0].title = Some("项目".into());
+    let _ = app.update(Message::TabMenuOpen(survivor, iced::Point::ORIGIN));
+    let _ = app.update(Message::TabRenameStart(survivor));
+    let _ = app.update(Message::TabRenameInput(gone, "stale".into()));
+    let _ = app.update(Message::TabRenameSubmit(gone));
+    let _ = app.update(Message::TabMenuClose(gone));
+    let _ = app.update(Message::TabMenuAction(gone, TabMenuAction::NewTab));
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tab_menu, Some(survivor));
+    assert_eq!(app.tab_rename, Some((survivor, "项目".into())));
+    let _ = app.update(Message::TabRenameInput(survivor, "discard".into()));
+    let _ = app.update(Message::TabMenuClose(survivor));
+    assert_eq!(app.tabs[0].title.as_deref(), Some("项目"));
+    let _ = app.update(Message::TabMenuOpen(survivor, iced::Point::ORIGIN));
+    let _ = app.update(Message::TabRenameStart(survivor));
+    let _ = app.update(Message::TabRenameInput(survivor, String::new()));
+    let _ = app.update(Message::TabRenameSubmit(survivor));
+    assert_eq!(app.tabs[0].title, None);
+    assert_eq!(app.tab_label(0), "Private");
+    assert_eq!(app.tabs[0].presentation, Some(config::TerminalMode::Shell));
 }
 
 fn check_tab_switcher(app: &mut Frost) {
