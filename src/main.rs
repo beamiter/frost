@@ -1995,38 +1995,76 @@ impl<S> RestoredState<S> {
 /// State for the Ctrl+Shift+L quick tab switcher overlay.
 #[derive(Debug, Clone, Default)]
 struct TabSwitcherState {
+    /// Widget events only belong to the opening that rendered them.
+    identity: Arc<()>,
     query: String,
-    /// Highlighted row in the filtered list.
-    selected: usize,
+    /// The first hit is implicit until the user navigates. A shell title
+    /// update can change fuzzy rank without changing tab identity.
+    selected_id: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum TabSwitcherStep {
+    Next,
+    Previous,
+    PageDown,
+    PageUp,
+    First,
+    Last,
 }
 
 impl TabSwitcherState {
     /// One-line overlay query budget, shared with the other pickers.
     const MAX_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
-    fn set_query(&mut self, query: impl Into<String>) {
+    fn set_query(&mut self, query: impl Into<String>) -> bool {
         let query = crate::review_text::bound_input_line(&query.into(), Self::MAX_QUERY_BYTES);
-        if crate::review_text::contains_spoofing_or_replacement(&query) {
-            return;
+        if query == self.query || crate::review_text::contains_spoofing_or_replacement(&query) {
+            return false;
         }
         self.query = query;
-        self.selected = 0;
+        self.selected_id = None;
+        true
     }
 
     fn push_query_text(&mut self, text: &str) -> bool {
-        let previous = self.query.clone();
-        let mut query = previous.clone();
+        let mut query = self.query.clone();
         query.push_str(text);
-        self.set_query(query);
-        self.query != previous
+        self.set_query(query)
     }
 
     fn backspace(&mut self) -> bool {
         if self.query.pop().is_none() {
             return false;
         }
-        self.selected = 0;
+        self.selected_id = None;
         true
+    }
+
+    fn selected_position(&self, tabs: &[Tab], filtered: &[(usize, usize)]) -> Option<usize> {
+        match self.selected_id {
+            Some(id) => filtered
+                .iter()
+                .position(|&(_, index)| tabs.get(index).is_some_and(|tab| tab.id == id)),
+            None => (!filtered.is_empty()).then_some(0),
+        }
+    }
+
+    fn step(&mut self, tabs: &[Tab], filtered: &[(usize, usize)], step: TabSwitcherStep) {
+        use TabSwitcherStep::*;
+        let Some(last) = filtered.len().checked_sub(1) else {
+            return;
+        };
+        let current = self.selected_position(tabs, filtered);
+        let next = match step {
+            Next => current.map_or(0, |i| (i + 1) % filtered.len()),
+            Previous => current.and_then(|i| i.checked_sub(1)).unwrap_or(last),
+            PageDown => current.map_or(0, |i| i.saturating_add(6).min(last)),
+            PageUp => current.map_or(last, |i| i.saturating_sub(6)),
+            First => 0,
+            Last => last,
+        };
+        self.selected_id = tab_switcher_target_id(tabs, filtered, next);
     }
 }
 
@@ -4599,10 +4637,12 @@ fn move_plain_tab_into_split(
     }
 
     // Commit. All identities used below were proven unique above.
-    tabs.remove(source_index);
+    let source = tabs.remove(source_index);
     let target_index = target_index - usize::from(source_index < target_index);
     tabs[target_index].tree = next_tree;
     tabs[target_index].focus = source_session;
+    // The destination owns the view, but its title can now show either pane.
+    tabs[target_index].private_title |= source.private_title;
     Some((target_index, source_session))
 }
 
@@ -4652,7 +4692,12 @@ fn promote_split_pane_to_tab(
         .position(|tab| !tab.pinned)
         .unwrap_or(tabs.len());
     let insert_at = (anchor_index + 1).max(first_unpinned).min(tabs.len());
-    tabs.insert(insert_at, Tab::new(id, source_session));
+    let promoted = Tab {
+        presentation: tabs[owner_index].presentation,
+        private_title: tabs[owner_index].private_title,
+        ..Tab::new(id, source_session)
+    };
+    tabs.insert(insert_at, promoted);
     *next_tab_id = next_id;
     Some((insert_at, source_session))
 }
@@ -5394,11 +5439,11 @@ enum Message {
     /// Dismiss a specific toast by index.
     ToastDismiss(usize),
     /// Filter text changed in the tab switcher.
-    TabSwitcherInput(String),
+    TabSwitcherInput(Arc<()>, String),
     /// Cancel the tab switcher overlay.
-    TabSwitcherClose,
+    TabSwitcherClose(Arc<()>),
     /// Jump to the given stable tab id from the tab switcher (and close it).
-    TabSwitcherJump(usize),
+    TabSwitcherJump(Arc<()>, usize),
     /// Filter text changed in the history picker.
     HistoryPickerInput(String),
     HistoryPickerLoaded(std::sync::Weak<()>, Arc<history_picker::HistorySnapshot>),
@@ -11946,12 +11991,14 @@ impl Frost {
                     return Task::none();
                 };
                 let private_title = self.tabs[tab].private_title;
+                let presentation = self.tabs[tab].presentation;
+                let spawn_config = self.config.for_new_tab(presentation);
                 let cwd = self
                     .sessions
                     .get(source)
                     .and_then(|s| s.cwd_cache.clone().or_else(|| s.cwd()));
                 match Session::spawn(
-                    &self.config,
+                    &spawn_config,
                     self.next_id,
                     self.cols,
                     self.rows,
@@ -11967,6 +12014,7 @@ impl Frost {
                         self.active_tab = tab;
                         self.open_tab_with(insert);
                         self.tabs[self.active_tab].private_title = private_title;
+                        self.tabs[self.active_tab].presentation = presentation;
                         self.relayout();
                         self.refresh_active_context();
                         self.save_session_snapshot();
@@ -12292,6 +12340,24 @@ impl Frost {
             return "Private".to_string();
         }
         self.tab_real_label(tab)
+    }
+
+    // A split header and its close dialog both expose the shell's title.
+    // Resolve ownership again after each move, including background panes.
+    fn pane_title_details(&self, session: usize) -> Option<&Session> {
+        let owner = self.tab_of_session(session)?;
+        if self.tabs[owner].private_title {
+            return None;
+        }
+        self.sessions.get(session)
+    }
+
+    fn pane_close_label(&self, id: usize) -> String {
+        let Some(index) = self.session_index_by_id(id) else {
+            return format!("Session {}", id.saturating_add(1));
+        };
+        self.pane_title_details(index)
+            .map_or_else(|| "Private".into(), Session::label)
     }
 
     /// The title retained behind the privacy mask. Shell title updates and
@@ -13503,106 +13569,64 @@ impl Frost {
             self.tab_switcher = None;
             return Some(Task::none());
         }
-        let labels = self.tab_labels();
-        let state = self.tab_switcher.as_mut()?;
-        // Recompute the visible order once so Enter/arrows agree with what's drawn.
-        let filtered = tab_switcher_filtered(&labels, &state.query);
-        match key {
+        use TabSwitcherStep::*;
+        // A text edit or dismissal needs no ranking of the old query.
+        let step = match key {
             Key::Named(Named::Escape) => {
                 self.tab_switcher = None;
                 return Some(Task::none());
             }
-            Key::Named(Named::Enter) => {
-                let target = tab_switcher_target_id(&self.tabs, &filtered, state.selected);
-                self.tab_switcher = None;
-                return Some(match target {
-                    Some(id) => self.update(Message::TabSwitcherJump(id)),
-                    None => Task::none(),
-                });
+            Key::Named(Named::Enter) => None,
+            Key::Named(Named::ArrowDown) => Some(Next),
+            Key::Named(Named::ArrowUp) => Some(Previous),
+            Key::Named(Named::PageDown) => Some(PageDown),
+            Key::Named(Named::PageUp) => Some(PageUp),
+            Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => Some(First),
+            Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => Some(Last),
+            Key::Character(c)
+                if mods == keyboard::Modifiers::CTRL && c.eq_ignore_ascii_case("n") =>
+            {
+                Some(Next)
             }
-            Key::Named(Named::ArrowDown) => {
-                if !filtered.is_empty() {
-                    state.selected = (state.selected + 1) % filtered.len();
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
+            Key::Character(c)
+                if mods == keyboard::Modifiers::CTRL && c.eq_ignore_ascii_case("p") =>
+            {
+                Some(Previous)
             }
-            Key::Named(Named::ArrowUp) => {
-                if !filtered.is_empty() {
-                    state.selected = if state.selected == 0 {
-                        filtered.len() - 1
-                    } else {
-                        state.selected - 1
-                    };
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
-            }
-            Key::Named(Named::PageDown) => {
-                if !filtered.is_empty() {
-                    state.selected = state.selected.saturating_add(6).min(filtered.len() - 1);
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
-            }
-            Key::Named(Named::PageUp) => {
-                if !filtered.is_empty() {
-                    state.selected = state.selected.saturating_sub(6);
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
-            }
-            Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
-                if !filtered.is_empty() {
-                    state.selected = 0;
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
-            }
-            Key::Named(Named::End) if mods == keyboard::Modifiers::CTRL => {
-                if !filtered.is_empty() {
-                    state.selected = filtered.len() - 1;
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-                return Some(Task::none());
-            }
-            Key::Character(c) if mods == keyboard::Modifiers::CTRL => {
-                if !filtered.is_empty() {
-                    match c.to_ascii_lowercase().as_str() {
-                        "n" => {
-                            state.selected = (state.selected + 1) % filtered.len();
-                            return Some(Self::reveal_tab_switcher_selection());
-                        }
-                        "p" => {
-                            state.selected = if state.selected == 0 {
-                                filtered.len() - 1
-                            } else {
-                                state.selected - 1
-                            };
-                            return Some(Self::reveal_tab_switcher_selection());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Key::Named(Named::Backspace) => {
-                return Some(if state.backspace() {
+            _ => {
+                let state = self.tab_switcher.as_mut()?;
+                let changed = if matches!(key, Key::Named(Named::Backspace)) {
+                    state.backspace()
+                } else {
+                    !mods.control()
+                        && !mods.alt()
+                        && !mods.logo()
+                        && text.is_some_and(|value| state.push_query_text(value))
+                };
+                return Some(if changed {
                     Self::reveal_tab_switcher_selection()
                 } else {
                     Task::none()
                 });
             }
-            _ => {}
+        };
+        let labels = self.tab_labels();
+        let state = self.tab_switcher.as_mut()?;
+        let filtered = tab_switcher_filtered(&labels, &state.query);
+        if let Some(step) = step {
+            state.step(&self.tabs, &filtered, step);
+            return Some(Self::reveal_tab_switcher_selection());
         }
-        if !mods.control() && !mods.alt() {
-            if let Some(t) = text {
-                if state.push_query_text(t) {
-                    return Some(Self::reveal_tab_switcher_selection());
-                }
-            }
-        }
-        // Swallow all other keys while the overlay owns the keyboard.
-        Some(Task::none())
+        // Keep the query editable when the selected tab vanished or no
+        // results remain. Enter must not accept a different tab at its rank.
+        let target = state
+            .selected_position(&self.tabs, &filtered)
+            .and_then(|pos| tab_switcher_target_id(&self.tabs, &filtered, pos));
+        let opening = Arc::clone(&state.identity);
+        Some(match target {
+            Some(id) => self.update(Message::TabSwitcherJump(opening, id)),
+            None => Task::none(),
+        })
     }
 
     /// Open the history picker over a bounded recent slice of the persisted
@@ -22037,10 +22061,11 @@ impl Frost {
                         }
                     }
                 }
-                // These surfaces confirm/open reviewed commands. Search-only
-                // Enter navigation remains unchanged; all physical presses are
-                // still tracked for a later explicit recall transaction.
+                // A confirming Enter must stay owned through dismissal. In
+                // particular, a held switcher Enter must not submit the newly
+                // selected tab's prompt. Find-only navigation is unchanged.
                 let recall_surface_open = self.agent_sessions.open
+                    || self.tab_switcher.is_some()
                     || self.history_picker.is_some()
                     || self.palette.is_open
                     || self.workflow_overlay.is_some()
@@ -22428,6 +22453,11 @@ impl Frost {
                     // arrows to move, Esc/Ctrl+Shift+L to dismiss). Handle before
                     // generic keybindings so its toggle shortcut wins.
                     if self.tab_switcher.is_some() {
+                        if repeat
+                            && chrome_shortcut(&key, modifiers) == Some(ChromeShortcut::TabSwitcher)
+                        {
+                            return Task::none();
+                        }
                         if let Some(task) =
                             self.handle_tab_switcher_key(&key, modifiers, text.as_deref())
                         {
@@ -22704,6 +22734,13 @@ impl Frost {
                     if let Some(task) = self.handle_keybinding(&key, modifiers, retreat_before_key)
                     {
                         return task;
+                    }
+                    // Preserve explicit bindings above. Holding the default
+                    // toggle after dismissal must not reopen the switcher.
+                    if repeat
+                        && chrome_shortcut(&key, modifiers) == Some(ChromeShortcut::TabSwitcher)
+                    {
+                        return Task::none();
                     }
                     if let Some(task) =
                         self.handle_tab_shortcut(&key, modifiers, retreat_before_key)
@@ -24920,16 +24957,32 @@ impl Frost {
                     self.toasts.remove(i);
                 }
             }
-            Message::TabSwitcherClose => self.tab_switcher = None,
-            Message::TabSwitcherInput(q) => {
-                if let Some(s) = self.tab_switcher.as_mut() {
-                    s.set_query(q);
+            Message::TabSwitcherClose(opening) => {
+                if self
+                    .tab_switcher
+                    .as_ref()
+                    .is_some_and(|state| Arc::ptr_eq(&state.identity, &opening))
+                {
+                    self.tab_switcher = None;
+                }
+            }
+            Message::TabSwitcherInput(opening, q) => {
+                if self.tab_switcher.as_mut().is_some_and(|state| {
+                    Arc::ptr_eq(&state.identity, &opening) && state.set_query(q)
+                }) {
                     return Self::reveal_tab_switcher_selection();
                 }
             }
-            Message::TabSwitcherJump(id) => {
-                self.tab_switcher = None;
-                if let Some(tab) = self.tab_index_by_id(id) {
+            Message::TabSwitcherJump(opening, id) => {
+                if let Some(tab) = self.tab_index_by_id(id).filter(|&tab| {
+                    self.tab_switcher.as_ref().is_some_and(|state| {
+                        Arc::ptr_eq(&state.identity, &opening)
+                            && (state.query.is_empty()
+                                || !tab_switcher_filtered(&[self.tab_label(tab)], &state.query)
+                                    .is_empty())
+                    })
+                }) {
+                    self.tab_switcher = None;
                     if tab != self.active_tab {
                         self.activate_tab(tab);
                     }
@@ -26386,12 +26439,8 @@ impl Frost {
             PendingClose::Tab { tab_id } => self
                 .tab_index_by_id(tab_id)
                 .map_or_else(|| "Tab".to_owned(), |index| self.tab_label(index)),
-            _ => self
-                .sessions
-                .iter()
-                .find(|session| session.id == id)
-                .map(|s| s.label())
-                .unwrap_or_else(|| format!("Session {}", id + 1)),
+            PendingClose::Session { .. } => self.pane_close_label(id),
+            PendingClose::Window => String::new(),
         };
         let label = session_persistence::bound_tab_title_draft(label);
         let proc_name = session_persistence::bound_tab_title_draft(proc_name);
@@ -26778,15 +26827,17 @@ impl Frost {
 
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
-        let labels = self.tab_labels();
+        let mut labels = self.tab_labels();
         let filtered = tab_switcher_filtered(&labels, &state.query);
+        let selected_position = state.selected_position(&self.tabs, &filtered);
+        let opening = Arc::clone(&state.identity);
         let accent = self.c_accent();
 
         let query: Element<'_, Message> = text_input("Jump to tab…", &state.query)
             .style(self.popup_input_style())
             .font(self.mono)
             .id(TAB_SWITCHER_INPUT_ID.clone())
-            .on_input(Message::TabSwitcherInput)
+            .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
             .size(self.effective_font_size())
             .into();
         let query_line = row![self.popup_text("↦").color(accent), query]
@@ -26803,11 +26854,11 @@ impl Frost {
             );
         } else {
             for &(pos, idx) in filtered.iter() {
-                let selected = pos == state.selected;
+                let selected = Some(pos) == selected_position;
                 let Some(tab) = self.tabs.get(idx) else {
                     continue;
                 };
-                let label = self.tab_label(idx);
+                let label = std::mem::take(&mut labels[idx]);
                 let id = tab.id;
                 let index_chip = container(
                     self.popup_text(format!("{}", idx + 1))
@@ -26830,19 +26881,20 @@ impl Frost {
                     },
                     ..Default::default()
                 });
-                let info = row![
-                    index_chip,
-                    self.popup_text(label),
-                    Space::new().width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center);
+                let mut info = row![index_chip, self.popup_text(label).width(Length::Fill)]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
+                if idx == self.active_tab {
+                    info = info.push(self.popup_text("Active").color(accent));
+                }
                 let row_btn = button(info)
                     .width(Length::Fill)
                     .padding([5, 9])
                     .style(self.overlay_row_button_style(selected))
-                    .on_press(Message::TabSwitcherJump(id));
-                let row = container(row_btn);
+                    .on_press(Message::TabSwitcherJump(Arc::clone(&state.identity), id));
+                // A title update can replace the row between press and
+                // release. Never transfer the held button to its new owner.
+                let row = container(widget_identity_scope::scope_key(id, row_btn));
                 list = list.push(if selected {
                     row.id(TAB_SWITCHER_SELECTED_ID)
                 } else {
@@ -26856,9 +26908,15 @@ impl Frost {
         } else {
             format!("{} tabs", filtered.len())
         };
+        let hint = if filtered.is_empty() {
+            "Edit the filter · Esc close"
+        } else if selected_position.is_none() {
+            "Selection unavailable · ↑↓ choose a tab · Esc close"
+        } else {
+            "↑↓ navigate · PgUp/PgDn jump · Enter switch · Esc close"
+        };
         let footer = row![
-            self.popup_text("↑↓ navigate · PgUp/PgDn jump · Enter switch · Esc close")
-                .color(self.c_text_dim()),
+            self.popup_text(hint).color(self.c_text_dim()),
             Space::new().width(Length::Fill),
             self.popup_text(count_text).color(self.c_text_dim()),
         ]
@@ -26886,11 +26944,14 @@ impl Frost {
                 .height(Length::Fill)
                 .style(self.modal_scrim_style()),
         )
-        .on_press(Message::TabSwitcherClose);
+        .on_press(Message::TabSwitcherClose(Arc::clone(&state.identity)));
         let centered = container(panel)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
-        stack![Element::from(dismiss), Element::from(centered)].into()
+        widget_identity_scope::scope(
+            Arc::clone(&state.identity),
+            stack![Element::from(dismiss), Element::from(centered)],
+        )
     }
 
     /// Ctrl+Shift+S remote host picker overlay. Enter/click opens the entry
@@ -31693,28 +31754,28 @@ impl Frost {
             },
             ..Default::default()
         });
-        let mut line = row![
-            index_chip,
-            text(sess.pane_title()).size(self.effective_font_size())
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+        let details = self.pane_title_details(session);
+        let title = details.map_or_else(|| "Private".into(), Session::pane_title);
+        let cwd = details
+            .and_then(Session::cwd_display)
+            .filter(|cwd| cwd != &title);
+        let mut line = row![index_chip, text(title).size(self.effective_font_size())]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
 
         // The title is usually the directory's leaf; the full path only earns
         // its space when it says something the title does not.
-        if let Some(cwd) = sess.cwd_display() {
-            if cwd != sess.pane_title() {
-                line = line.push(
-                    text(cwd)
-                        .size(self.effective_font_size())
-                        .color(self.c_text_dim()),
-                );
-            }
+        if let Some(cwd) = cwd {
+            line = line.push(
+                text(cwd)
+                    .size(self.effective_font_size())
+                    .color(self.c_text_dim()),
+            );
         }
         // Branch/dirty strip for the pane's repo, straight from the session
         // cache (refreshed on the periodic tick and after command completion).
         if self.config.show_repo_strip {
-            if let Some(meta) = sess.git_meta_cache.as_ref() {
+            if let Some(meta) = details.and_then(|pane| pane.git_meta_cache.as_ref()) {
                 let git =
                     crate::review_text::bound_toast_text(jterm_core::git_meta::format_strip(meta));
                 line = line.push(text(git).size(self.effective_font_size()).color(blend(
@@ -31724,7 +31785,7 @@ impl Frost {
                 )));
             }
         }
-        if let Some(command) = sess.fg_proc_cache.as_deref() {
+        if let Some(command) = details.and_then(|pane| pane.fg_proc_cache.as_deref()) {
             let cmd_fg = blend(self.c_text_dim(), accent, 0.65);
             line = line.push(
                 container(
@@ -48856,6 +48917,36 @@ expect(b'.')
     }
 
     #[test]
+    fn tab_merge_and_detach_preserve_title_privacy_and_destination_mode() {
+        for source_private in [false, true] {
+            for target_private in [false, true] {
+                let mut tabs = vec![Tab::new(10, 0), Tab::new(20, 1)];
+                tabs[0].private_title = source_private;
+                tabs[0].presentation = Some(config::TerminalMode::Shell);
+                tabs[1].private_title = target_private;
+                tabs[1].presentation = Some(config::TerminalMode::Chat);
+                let masked = source_private || target_private;
+                assert_eq!(
+                    move_plain_tab_into_split(&mut tabs, 10, 1, PaneDirection::Left),
+                    Some((0, 0))
+                );
+                assert_eq!(tabs[0].private_title, masked);
+                assert_eq!(tabs[0].presentation, Some(config::TerminalMode::Chat));
+
+                let mut next_id = 21;
+                assert_eq!(
+                    promote_split_pane_to_tab(&mut tabs, &mut next_id, 0, None),
+                    Some((1, 0))
+                );
+                for tab in &tabs {
+                    assert_eq!(tab.private_title, masked);
+                    assert_eq!(tab.presentation, Some(config::TerminalMode::Chat));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_tab_to_split_drops_are_transactional_no_ops() {
         let mut split_source = vec![split_tab(10, &[0, 1]), Tab::new(20, 2)];
         let before = split_source
@@ -52538,12 +52629,12 @@ expect(b'.')
     #[test]
     fn tab_switcher_query_drops_controls_and_truncates_on_a_char_boundary() {
         let mut state = TabSwitcherState {
-            selected: 3,
+            selected_id: Some(3),
             ..Default::default()
         };
         assert!(state.push_query_text("ta\nb\u{1b}"));
         assert_eq!(state.query, "tab");
-        assert_eq!(state.selected, 0);
+        assert_eq!(state.selected_id, None);
         assert!(!state.push_query_text("\n"));
         assert_eq!(state.query, "tab");
 
@@ -53360,6 +53451,47 @@ expect(b'.')
     }
 
     #[test]
+    fn tab_switcher_follows_manual_choice_across_ranking_reorder_and_removal() {
+        use TabSwitcherStep::*;
+        let mut state = TabSwitcherState::default();
+        let mut tabs = vec![Tab::new(9, 0), Tab::new(7, 1), Tab::new(2, 2)];
+        assert!(state.set_query("a"));
+        let results = [(0, 0), (1, 1), (2, 2)];
+        assert_eq!(state.selected_position(&tabs, &results), Some(0));
+        state.step(&tabs, &results, Next);
+        assert_eq!(state.selected_id, Some(7));
+        assert!(!state.set_query("a"));
+        assert!(!state.push_query_text("\n"));
+        assert_eq!(state.selected_id, Some(7));
+        let reranked = [(0, 1), (1, 0), (2, 2)];
+        assert_eq!(state.selected_position(&tabs, &reranked), Some(0));
+        tabs.swap(1, 2);
+        assert_eq!(state.selected_position(&tabs, &reranked), Some(2));
+
+        // The old rank still names another valid row. Reject it until
+        // the next explicit navigation or a genuine query change.
+        let reduced = [(0, 1), (1, 0)];
+        assert_eq!(state.selected_position(&tabs, &reduced), None);
+        tabs.pop();
+        assert_eq!(state.selected_position(&tabs, &reduced), None);
+        state.step(&tabs, &reduced, Previous);
+        assert_eq!(state.selected_id, Some(9));
+        state.step(&tabs, &reduced, Next);
+        assert_eq!(state.selected_id, Some(2));
+        state.step(&tabs, &reduced, PageDown);
+        assert_eq!(state.selected_id, Some(9));
+        state.step(&tabs, &reduced, PageUp);
+        assert_eq!(state.selected_id, Some(2));
+        state.step(&tabs, &reduced, Last);
+        assert_eq!(state.selected_id, Some(9));
+        state.step(&tabs, &reduced, First);
+        assert_eq!(state.selected_id, Some(2));
+        assert!(state.set_query("ab"));
+        assert_eq!(state.selected_id, None);
+        assert_eq!(state.selected_position(&tabs, &[]), None);
+    }
+
+    #[test]
     fn tab_switcher_render_and_close_actions_keep_tab_semantics() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
         let view = source
@@ -53370,8 +53502,9 @@ expect(b'.')
             .unwrap()
             .0;
         assert!(view.contains("self.tabs.get(idx)"));
-        assert!(view.contains("let label = self.tab_label(idx);"));
+        assert!(view.contains("let mut labels = self.tab_labels();"));
         assert!(view.contains("let id = tab.id;"));
+        assert!(view.contains("widget_identity_scope::scope_key(id, row_btn)"));
         assert!(!view.contains("self.sessions.get(idx)"));
         let handler = source
             .split_once("    fn handle_tab_switcher_key(")
@@ -53380,9 +53513,9 @@ expect(b'.')
             .split_once("    fn open_history_picker(")
             .unwrap()
             .0;
-        assert!(handler.contains("tab_switcher_target_id(&self.tabs, &filtered, state.selected)"));
+        assert!(handler.contains("tab_switcher_target_id(&self.tabs, &filtered, pos)"));
         let jump = source
-            .split_once("            Message::TabSwitcherJump(id) => {")
+            .split_once("            Message::TabSwitcherJump(opening, id) => {")
             .unwrap()
             .1
             .split_once("            Message::HistoryPickerClose")

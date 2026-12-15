@@ -164,6 +164,13 @@ fn run_child(root: &Path) {
         let original_cols = app.sessions[0].terminal.vt.screen.grid.cols();
         assert!(app.sessions[0].terminal.scrollback_len() > 0);
 
+        check_tab_switcher(&mut app);
+        assert_eq!(
+            snapshot(&mut app, 0, root),
+            before,
+            "switcher keys stayed out of the shell"
+        );
+
         // Real command dispatch and reducers, not a source-text assertion.
         let _ = app
             .dispatch_command(keybindings::Command::SearchOpen)
@@ -311,7 +318,127 @@ fn run_child(root: &Path) {
         let _ = app.update(Message::SearchNextMatch);
         assert!(!app.search_dirty);
         assert!(app.search.can_present(original.0, app.search_dirty));
+        let _ = app.dispatch_command(keybindings::Command::SearchClose);
+
+        // Duplicate a background tab whose mode differs from both the saved
+        // default and the active view. Its protected title stays masked.
+        let _ = app.update(Message::SetTerminalMode(config::TerminalMode::Shell));
+        app.tabs[0].private_title = true;
+        let source_id = app.tabs[0].id;
+        let pane_id = app.sessions[1].id;
+        assert!(app.pane_title_details(1).is_none());
+        assert_eq!(app.pane_close_label(pane_id), "Private");
+        app.pane_drag = Some(PaneDrag {
+            session_id: app.sessions[1].id,
+            target: None,
+        });
+        app.finish_pane_promotion(None);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tab_label(1), "Private");
+        assert_eq!(
+            app.config.effective_terminal_mode(),
+            config::TerminalMode::Shell
+        );
+        let _ = app.update(Message::SetTerminalMode(config::TerminalMode::Unified));
+        app.tabs[1].private_title = false;
+        assert_eq!(app.pane_close_label(pane_id), app.sessions[1].label());
+        assert_eq!(app.pane_close_label(original.0), "Private");
+        let _ = app.execute_tab_menu_action(TabMenuAction::Duplicate(source_id));
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tab_label(0), "Private");
+        assert_eq!(app.tab_label(app.active_tab), "Private");
+        assert_eq!(app.config.default_terminal_mode(), mode);
+        assert_eq!(
+            app.config.effective_terminal_mode(),
+            config::TerminalMode::Shell
+        );
+        assert!(!app.sessions[app.active].projection_block_mode);
+        assert_eq!(snapshot(&mut app, 0, root), undone);
     }
+}
+
+fn check_tab_switcher(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Location, Modifiers,
+    };
+    let press = |key: Key, code, modifiers, repeat| {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            },
+            None,
+        )
+    };
+    let toggle = |repeat| {
+        press(
+            Key::Character("l".into()),
+            Code::KeyL,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            repeat,
+        )
+    };
+    let enter = |repeat| {
+        press(
+            Key::Named(Named::Enter),
+            Code::Enter,
+            Modifiers::NONE,
+            repeat,
+        )
+    };
+    let release = || {
+        Message::Key(
+            keyboard::Event::KeyReleased {
+                key: Key::Named(Named::Enter),
+                modified_key: Key::Named(Named::Enter),
+                physical_key: Physical::Code(Code::Enter),
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+            },
+            None,
+        )
+    };
+
+    let id = app.tabs[0].id;
+    let _ = app.update(toggle(false));
+    let old = Arc::clone(&app.tab_switcher.as_ref().unwrap().identity);
+    let _ = app.update(toggle(true));
+    assert!(app.tab_switcher.is_some());
+    let _ = app.update(toggle(false));
+    let _ = app.update(toggle(true));
+    assert!(app.tab_switcher.is_none());
+    let _ = app.update(toggle(false));
+    let opening = Arc::clone(&app.tab_switcher.as_ref().unwrap().identity);
+    let _ = app.update(Message::TabSwitcherInput(old.clone(), "stale".into()));
+    let _ = app.update(Message::TabSwitcherJump(old.clone(), id));
+    let _ = app.update(Message::TabSwitcherClose(old));
+    assert!(app.tab_switcher.as_ref().unwrap().query.is_empty());
+
+    let saved_title = app.tabs[0].title.replace("Sensitive project".into());
+    app.tabs[0].private_title = true;
+    let _ = app.update(Message::TabSwitcherInput(
+        opening.clone(),
+        "Sensitive".into(),
+    ));
+    let _ = app.update(Message::TabSwitcherJump(opening.clone(), id));
+    let _ = app.update(enter(false));
+    let _ = app.update(release());
+    assert_eq!(app.tab_switcher.as_ref().unwrap().query, "Sensitive");
+    let _ = app.update(Message::TabSwitcherInput(opening, "Private".into()));
+    let _ = app.update(enter(false));
+    assert!(app.tab_switcher.is_none());
+    assert_ne!(app.prompt_recall_enter_latch.owned, 0);
+    let _ = app.update(enter(true));
+    let _ = app.update(release());
+    assert_eq!(app.prompt_recall_enter_latch.owned, 0);
+    app.tabs[0].private_title = false;
+    app.tabs[0].title = saved_title;
 }
 
 // Run the native Task mapping without opening a desktop clipboard. Only the

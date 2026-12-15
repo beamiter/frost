@@ -12,7 +12,14 @@ FIXTURE = r'''
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Timer { Tasks, Catalog }
+enum Timer { Tasks, Catalog, Wake }
+
+// An event-driven wake has no polling interval. Keep it distinct from
+// both periodic subscriptions in the controlled-clock fixture.
+struct WorkspaceWake;
+impl WorkspaceWake {
+    fn subscription(&self) -> (Timer, Duration) { (Timer::Wake, Duration::ZERO) }
+}
 
 enum Message {
     TaskTick(Instant),
@@ -53,6 +60,7 @@ struct Panel { pending_creation: Option<()>, diff: Diff, prompt_poll: bool }
 impl Panel { fn prompt_poll_active(&self) -> bool { self.prompt_poll } }
 
 struct App {
+    workspace_wake: Option<WorkspaceWake>,
     focused: bool,
     config: Config,
     tasks_visible: bool,
@@ -93,6 +101,7 @@ POLL_DEADLINE
 
 fn app() -> App {
     App {
+        workspace_wake: None,
         focused: true,
         config: Config { experimental_task_sidebar: true },
         tasks_visible: false,
@@ -105,6 +114,22 @@ fn app() -> App {
         task_ticks: 0,
         catalog_ticks: 0,
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_wake_does_not_add_or_replace_periodic_work() {
+    let mut a = app();
+    a.workspace_wake = Some(WorkspaceWake);
+    assert_eq!(a.subscriptions(), vec![(Timer::Wake, Duration::ZERO)]);
+    a.agent_runtime.hosted = true;
+    a.catalog_busy = true;
+    let mut subscriptions = a.subscriptions();
+    let count = subscriptions.len();
+    subscriptions.retain(|(timer, _)| *timer != Timer::Wake);
+    assert_eq!(count, subscriptions.len() + 1);
+    a.workspace_wake = None;
+    assert_eq!(subscriptions, a.subscriptions());
 }
 
 #[test]
