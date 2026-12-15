@@ -296,6 +296,21 @@ fn run_child(root: &Path) {
             "Undo stayed with original PTY"
         );
         check_paste_order(&mut app, root, &undone);
+
+        // Resize the live grid without changing width. No history-reflow
+        // tick is scheduled, and we deliberately do not pump PTY output.
+        let _ = app
+            .dispatch_command(keybindings::Command::SearchOpen)
+            .unwrap();
+        let _ = app.update(Message::SearchInput("needle".into()));
+        assert!(!app.search_dirty);
+        let (cols, rows) = app.sessions[0].terminal.get_dimensions();
+        assert!(app.resize_session(0, cols, rows + 1).is_none());
+        assert!(app.search_dirty);
+        assert!(!app.search.can_present(original.0, app.search_dirty));
+        let _ = app.update(Message::SearchNextMatch);
+        assert!(!app.search_dirty);
+        assert!(app.search.can_present(original.0, app.search_dirty));
     }
 }
 

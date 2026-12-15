@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-const MAX_SEARCH_MATCHES: usize = 20_000;
+pub(crate) const MAX_SEARCH_MATCHES: usize = 20_000;
 pub(crate) const MAX_RETAINED_FIND_ROWS: usize = 8192;
 pub(crate) const MAX_RETAINED_FIND_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MATCH_LIMIT_MESSAGE: &str = "Showing 20,000 matches (limit)";
@@ -35,6 +35,12 @@ pub struct SearchMatch {
     pub col_start: usize,
     /// 列结束位置（不含）
     pub col_end: usize,
+}
+
+pub(crate) struct FindFeedback<'a> {
+    pub status: String,
+    pub error: Option<&'a str>,
+    pub can_navigate: bool,
 }
 
 /// 搜索功能的完整状态
@@ -97,6 +103,22 @@ impl Default for SearchState {
 }
 
 impl SearchState {
+    fn results_for(&self, session_id: usize) -> bool {
+        self.results_session_id == Some(session_id)
+            && self
+                .results_criteria
+                .as_ref()
+                .is_some_and(|(query, regex, case)| {
+                    query == &self.query && *regex == self.use_regex && *case == self.case_sensitive
+                })
+    }
+
+    /// Coordinates from before a PTY batch or pane switch can point at
+    /// unrelated text while the debounced refresh is pending.
+    pub(crate) fn can_present(&self, session_id: usize, dirty: bool) -> bool {
+        self.is_open && !dirty && self.results_for(session_id)
+    }
+
     /// Reuse the ordinary bounded search for both the timer and explicit navigation.
     pub(crate) fn refresh_matches(
         &mut self,
@@ -104,18 +126,9 @@ impl SearchState {
         session_id: usize,
         preserve_match: bool,
     ) -> bool {
-        let criteria_changed = self.results_session_id != Some(session_id)
-            || self
-                .results_criteria
-                .as_ref()
-                .is_none_or(|(query, regex, case)| {
-                    query != &self.query || *regex != self.use_regex || *case != self.case_sensitive
-                });
+        let criteria_changed = !self.results_for(session_id);
         let selected = self.current_match_anchor.filter(|(_, found)| {
-            !criteria_changed
-                && preserve_match
-                && self.results_session_id == Some(session_id)
-                && self.current_match() == Some(*found)
+            !criteria_changed && preserve_match && self.current_match() == Some(*found)
         });
         let mut window = (!self.query.is_empty()).then(|| {
             terminal.retained_find_window(MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES)
@@ -200,7 +213,7 @@ impl SearchState {
         session_id: usize,
         previous: bool,
     ) {
-        if *dirty || self.results_session_id != Some(session_id) {
+        if *dirty || !self.results_for(session_id) {
             let retained = self.refresh_matches(terminal, session_id, true);
             *dirty = false;
             if !retained {
@@ -257,14 +270,57 @@ impl SearchState {
         self.navigation_pending = true;
     }
 
-    pub(crate) fn coverage_status(&self, ordinary: String) -> String {
+    pub(crate) fn feedback(&self, dirty: bool, reveal_available: bool) -> FindFeedback<'_> {
+        if dirty
+            && self.coverage.is_some()
+            && !self.query.is_empty()
+            && (self.error_message.is_none() || !self.matches.is_empty())
+        {
+            // Navigation performs an immediate refresh, even when no hits
+            // were present before the latest output arrived.
+            return FindFeedback {
+                status: "Updating…".into(),
+                error: None,
+                can_navigate: true,
+            };
+        }
+        let error = self
+            .error_message
+            .as_deref()
+            .filter(|message| *message != MATCH_LIMIT_MESSAGE && !reveal_available);
+        let summary = if let Some(error) = error {
+            crate::review_text::find_error_summary(error).to_owned()
+        } else if !self.matches.is_empty() {
+            format!("{}/{}", self.current_match_index + 1, self.matches.len())
+        } else if !self.query.is_empty() {
+            "No matches".into()
+        } else {
+            String::new()
+        };
+        FindFeedback {
+            status: self.coverage_status(summary),
+            error,
+            can_navigate: !self.matches.is_empty(),
+        }
+    }
+
+    pub(crate) fn coverage_status(&self, mut ordinary: String) -> String {
         if !self.query.is_empty()
             && self.results_session_id.is_none()
             && self.error_message.is_none()
         {
             return "Search source unavailable".into();
         }
-        let Some(coverage) = self.coverage.as_ref().filter(|coverage| coverage.partial()) else {
+        // Preserve the current position even when capped. A location
+        // diagnostic may have replaced the engine's match-limit warning.
+        if self.matches.len() == MAX_SEARCH_MATCHES {
+            ordinary.push_str(" (limit)");
+        }
+        let Some(coverage) = self
+            .coverage
+            .as_ref()
+            .filter(|coverage| coverage.partial() || coverage.rows_visited < coverage.rows())
+        else {
             return ordinary;
         };
         if self.error_message.is_some() && self.matches.is_empty() {
@@ -277,8 +333,7 @@ impl SearchState {
         };
         format!(
             "{base} · Partial: latest {} of {} rows",
-            coverage.rows(),
-            coverage.total_rows
+            coverage.rows_visited, coverage.total_rows
         )
     }
 
@@ -1078,6 +1133,17 @@ mod tests {
             state.refresh_matches(&terminal, 1, false);
             assert_eq!(state.matches.len(), MAX_SEARCH_MATCHES);
             assert_eq!(state.error_message.as_deref(), Some(MATCH_LIMIT_MESSAGE));
+            let coverage = state.coverage.as_ref().unwrap();
+            assert!(coverage.rows_visited < coverage.rows());
+            let feedback = state.feedback(false, false);
+            assert!(feedback.can_navigate && feedback.error.is_none());
+            assert_eq!(
+                feedback.status,
+                format!(
+                    "1/20000 (limit) · Partial: latest {} of {} rows",
+                    coverage.rows_visited, coverage.total_rows
+                )
+            );
             assert!(state.matches[0].line > 0);
             assert!(state.matches.windows(2).all(|pair| {
                 (pair[0].line, pair[0].col_start) < (pair[1].line, pair[1].col_start)
@@ -1104,6 +1170,59 @@ mod tests {
             state.navigate(&terminal, &mut dirty, 1, false);
             assert_eq!(state.current_match().as_ref(), state.matches.first());
         }
+    }
+
+    #[test]
+    fn highlights_and_navigation_require_the_current_query_and_pane() {
+        let mut terminal = TerminalState::new(24, 4);
+        terminal.process_input(b"one\r\ntwo\r\nTWO");
+        let mut state = SearchState::new();
+        state.toggle();
+        state.set_query("one");
+        state.refresh_matches(&terminal, 7, false);
+        assert!(state.can_present(7, false));
+        assert!(!state.can_present(8, false));
+        assert!(!state.can_present(7, true));
+        let feedback = state.feedback(true, false);
+        assert_eq!(feedback.status, "Updating…");
+        assert!(feedback.can_navigate && feedback.error.is_none());
+
+        state.set_query("two");
+        assert!(!state.can_present(7, false));
+        let mut dirty = false;
+        state.navigate(&terminal, &mut dirty, 7, true);
+        assert_eq!(state.current_match().unwrap().line, 2);
+        assert!(state.can_present(7, false));
+        state.toggle_case_sensitive();
+        assert!(!state.can_present(7, false));
+        state.navigate(&terminal, &mut dirty, 7, false);
+        assert_eq!(state.current_match().unwrap().line, 1);
+        assert_eq!(state.matches.len(), 1);
+        state.close();
+        assert!(!state.can_present(7, false));
+    }
+
+    #[test]
+    fn pending_search_can_navigate_new_hits_but_preserves_invalid_pattern_feedback() {
+        let mut terminal = TerminalState::new(24, 4);
+        let mut search = SearchState::new();
+        search.toggle();
+        search.set_query("needle");
+        search.refresh_matches(&terminal, 7, false);
+        assert!(!search.feedback(false, false).can_navigate);
+        terminal.process_input(b"needle");
+        assert!(search.feedback(true, false).can_navigate);
+        let mut dirty = true;
+        search.navigate(&terminal, &mut dirty, 7, false);
+        assert_eq!(search.feedback(dirty, false).status, "1/1");
+
+        search.set_query("[");
+        search.toggle_regex();
+        search.refresh_matches(&terminal, 7, false);
+        let invalid = search.feedback(true, false);
+        assert!(invalid.error.is_some());
+        assert!(!invalid.can_navigate);
+        assert_eq!(invalid.status, search.feedback(false, false).status);
     }
 
     #[test]

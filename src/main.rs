@@ -1339,7 +1339,9 @@ fn search_reveal_target(
     projection: &terminal::ProjectedViewport,
     policy: &terminal::ProjectionPolicy,
 ) -> Option<SearchRevealTarget> {
-    if !terminal.projection_interaction_allowed(projection) || !search.is_open || dirty {
+    if !search.can_present(session_id, dirty)
+        || !terminal.projection_interaction_allowed(projection)
+    {
         return None;
     }
     let found = search.current_match()?;
@@ -1363,7 +1365,7 @@ fn search_reveal_target(
 
 fn apply_search_reveal(
     target: &SearchRevealTarget,
-    search: &search::SearchState,
+    search: &mut search::SearchState,
     dirty: bool,
     session_id: usize,
     terminal: &terminal::TerminalState,
@@ -1375,16 +1377,11 @@ fn apply_search_reveal(
     {
         return false;
     }
-    // A click is rare: recheck the actual bounded search instead of granting
-    // mutation authority to a cached row whose contents may have changed.
-    let (matches, error) = search::SearchEngine::search_lines(
-        terminal.search_lines(),
-        &search.query,
-        search.use_regex,
-        search.case_sensitive,
-        &mut search.regex_cache.clone(),
-    );
-    error.is_none() && matches.contains(&target.found) && policy.expand(target.zone_id)
+    // Revalidate the selected hit in the same newest-first window as Find.
+    // Reaching the match cap is informational and still leaves usable hits.
+    search.refresh_matches(terminal, session_id, true)
+        && search.current_match() == Some(target.found)
+        && policy.expand(target.zone_id)
 }
 
 fn clear_stale_hidden_match_diagnostic(error: &mut Option<String>) {
@@ -12505,6 +12502,11 @@ impl Frost {
             let grid_changed = old_dimensions != (cols, rows);
             if grid_changed {
                 sess.terminal.on_resize(cols, rows);
+                // A height-only resize can shift or drop hits without
+                // scheduling width normalization or causing new PTY output.
+                if index == self.active && self.search.is_open {
+                    self.search_dirty = true;
+                }
             }
             let resized = if scale.is_some() {
                 let width = width.clamp(1, u16::MAX.into()) as u16;
@@ -16673,7 +16675,7 @@ impl Frost {
         true
     }
 
-    /// Re-run the search over the active session's full scrollback + live grid.
+    /// Re-run the search over the active session's bounded history + live grid.
     /// Match rows remain absolute, so scrolling does not invalidate them.
     ///
     /// This stays a full re-scan rather than an incremental tail scan on
@@ -16681,8 +16683,7 @@ impl Frost {
     /// (`\r` progress lines, cursor-addressed redraws), and no cheap revision
     /// signal distinguishes pure appends from those rewrites, so a tail-only
     /// refresh could leave stale matches behind indefinitely. The 300 ms
-    /// `SearchRefreshTick` debounce plus the zero-copy `search_lines` text
-    /// keep the full refresh cheap enough.
+    /// `SearchRefreshTick` debounce and bounded newest-first window limit work.
     fn recompute_search(&mut self) {
         self.refresh_search_matches(false);
         self.search.preview_without_navigation();
@@ -16733,7 +16734,7 @@ impl Frost {
         self.reveal_current_search_match();
     }
 
-    /// Reveal the active full-buffer search result and refresh the session's
+    /// Reveal the active search result and refresh the session's
     /// visible snapshot. Kept separate from recomputation so streaming PTY
     /// output never steals the user's manually chosen scroll position.
     fn reveal_current_search_match(&mut self) {
@@ -16785,7 +16786,7 @@ impl Frost {
         let changed = self.sessions.get_mut(self.active).is_some_and(|session| {
             let changed = apply_search_reveal(
                 target,
-                &self.search,
+                &mut self.search,
                 self.search_dirty,
                 session.id,
                 &session.terminal,
@@ -16799,7 +16800,8 @@ impl Frost {
         });
         if changed {
             self.session_dirty = true;
-            self.recompute_search();
+            // The reveal guard already refreshed Find. Expanding a block
+            // changes the projection only, so keep that exact selected hit.
             self.reveal_current_search_match();
             self.recompute_links();
         }
@@ -30534,7 +30536,9 @@ impl Frost {
             };
         // Only paint match highlights while the search bar is open; otherwise
         // stale matches (whose line indices drift as the grid scrolls) linger.
-        let (search_matches, current) = if projection_available && is_active && self.search.is_open
+        let (search_matches, current) = if projection_available
+            && is_active
+            && self.search.can_present(session_id, self.search_dirty)
         {
             let visible = project_visible_search_matches(
                 &sess.terminal,
@@ -32264,30 +32268,12 @@ impl Frost {
             )
         });
         let accent = self.c_accent();
-        let error = self.search.error_message.as_deref();
+        let search::FindFeedback {
+            status,
+            error,
+            can_navigate,
+        } = self.search.feedback(self.search_dirty, reveal.is_some());
         let has_error = error.is_some();
-        let has_matches = reveal.is_some() || !self.search.matches.is_empty();
-        let status = if reveal.is_some() {
-            format!(
-                "{}/{}",
-                self.search.current_match_index + 1,
-                self.search.matches.len()
-            )
-        } else if let Some(error) = error {
-            crate::review_text::find_error_summary(error).to_owned()
-        } else if !self.search.matches.is_empty() {
-            format!(
-                "{}/{}",
-                self.search.current_match_index + 1,
-                self.search.matches.len()
-            )
-        } else if !self.search.query.is_empty() {
-            "No matches".to_string()
-        } else {
-            String::new()
-        };
-
-        let status = self.search.coverage_status(status);
 
         // Clickable mode toggles (also bound to Ctrl+R / Ctrl+I).
         let regex_btn = button(text(".*").size(self.effective_font_size()))
@@ -32306,14 +32292,38 @@ impl Frost {
             } else {
                 button::secondary
             });
-        let prev_btn = button(text("↑").size(self.effective_font_size()))
-            .on_press_maybe(has_matches.then_some(Message::SearchPrevMatch))
-            .padding([3, 7])
-            .style(button::secondary);
-        let next_btn = button(text("↓").size(self.effective_font_size()))
-            .on_press_maybe(has_matches.then_some(Message::SearchNextMatch))
-            .padding([3, 7])
-            .style(button::secondary);
+        let f3_available = |modifiers| {
+            search_workspace_navigation_command(
+                &self.keybindings,
+                &keyboard::Key::Named(keyboard::key::Named::F3),
+                modifiers,
+            )
+            .is_none()
+        };
+        let prev_btn = iced::widget::tooltip(
+            button(text("↑").size(self.effective_font_size()))
+                .on_press_maybe(can_navigate.then_some(Message::SearchPrevMatch))
+                .padding([3, 7])
+                .style(button::secondary),
+            if f3_available(keyboard::Modifiers::SHIFT) {
+                "Previous match (Shift+F3 / Shift+Enter)"
+            } else {
+                "Previous match (Shift+Enter)"
+            },
+            iced::widget::tooltip::Position::Bottom,
+        );
+        let next_btn = iced::widget::tooltip(
+            button(text("↓").size(self.effective_font_size()))
+                .on_press_maybe(can_navigate.then_some(Message::SearchNextMatch))
+                .padding([3, 7])
+                .style(button::secondary),
+            if f3_available(keyboard::Modifiers::empty()) {
+                "Next match (F3 / Enter)"
+            } else {
+                "Next match (Enter)"
+            },
+            iced::widget::tooltip::Position::Bottom,
+        );
         let close_btn = button(text("✕").size(self.effective_font_size()))
             .on_press(Message::SearchDismiss)
             .padding([3, 7])
@@ -32323,16 +32333,7 @@ impl Frost {
         // shadow Find. Its input may still retain widget focus underneath.
         let reveal_key = reveal.clone();
         let shortcuts = move |event: &keyboard::Event| {
-            if find_focus::reveal_chord(event) {
-                if let Some(target) = &reveal_key {
-                    return Some(Message::SearchRevealKey(
-                        Box::new(target.clone()),
-                        event.clone(),
-                    ));
-                }
-            }
-            search_workspace_navigation_command(&self.keybindings, event)
-                .map(Message::SearchWorkspaceNavigation)
+            focused_find_shortcut(&self.keybindings, event, reveal_key.as_ref())
         };
         let input = find_focus::input(
             SEARCH_INPUT_ID.clone(),
@@ -32355,7 +32356,7 @@ impl Frost {
                     Color::from_rgba8(245, 118, 118, 0.48),
                     Color::from_rgb8(252, 148, 148),
                 )
-            } else if has_matches {
+            } else if can_navigate {
                 (
                     Color { a: 0.20, ..accent },
                     Color { a: 0.45, ..accent },
@@ -39552,7 +39553,7 @@ impl Frost {
         if self.search.is_open && self.search_dirty && !self.active_history_reflow_pending() {
             // Live search refreshes are debounced to 300 ms (ember's
             // LIVE_SEARCH_REFRESH_INTERVAL) instead of re-running the
-            // full-buffer search every 50 ms during streaming output.
+            // retained search every 50 ms during streaming output.
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(300))
                     .map(|_| Message::SearchRefreshTick),
@@ -40644,18 +40645,49 @@ fn resolve_keybinding_command(
     .then_some(keybindings::Command::EditCopyBlockOutput)
 }
 
-fn search_workspace_navigation_command(
+/// Only the focused Find input routes these chords. Its input wrapper
+/// suppresses repeats and lets active IME composition own candidate keys.
+fn focused_find_shortcut(
     bindings: &keybindings::KeyBindings,
     event: &keyboard::Event,
-) -> Option<keybindings::Command> {
-    use keybindings::Command as C;
-    use keyboard::key::Named;
+    reveal: Option<&SearchRevealTarget>,
+) -> Option<Message> {
+    if find_focus::reveal_chord(event) {
+        return reveal
+            .map(|target| Message::SearchRevealKey(Box::new(target.clone()), event.clone()));
+    }
     let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return None;
     };
-    // Find and the native keyboard layer already own these physical keys.
+    if let Some(command) = search_workspace_navigation_command(bindings, key, *modifiers) {
+        return Some(Message::SearchWorkspaceNavigation(command));
+    }
+    if !matches!(key, keyboard::Key::Named(keyboard::key::Named::F3)) {
+        return None;
+    }
+    if modifiers.is_empty() {
+        Some(Message::SearchNextMatch)
+    } else if *modifiers == keyboard::Modifiers::SHIFT {
+        Some(Message::SearchPrevMatch)
+    } else {
+        None
+    }
+}
+
+fn search_workspace_navigation_command(
+    bindings: &keybindings::KeyBindings,
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<keybindings::Command> {
+    use keybindings::Command as C;
+    use keyboard::key::Named;
+    // Preserve configured pane/tab navigation on F3 and Shift+F3. Other
+    // unmodified keys stay with text editing and native key handling.
     if matches!(key, keyboard::Key::Named(Named::Enter | Named::Escape))
-        || !(modifiers.control() || modifiers.alt() || modifiers.logo())
+        || !(matches!(key, keyboard::Key::Named(Named::F3))
+            || modifiers.control()
+            || modifiers.alt()
+            || modifiers.logo())
     {
         return None;
     }
@@ -40666,7 +40698,7 @@ fn search_workspace_navigation_command(
     {
         return None;
     }
-    resolve_keybinding_command(bindings, key, *modifiers).filter(|command| {
+    resolve_keybinding_command(bindings, key, modifiers).filter(|command| {
         matches!(
             command,
             C::PaneFocusLeft
@@ -46251,7 +46283,7 @@ expect(b'.')
         let raw = fixture.terminal.vt.screen.grid.to_vec();
         assert!(apply_search_reveal(
             &fixture.target,
-            &fixture.search,
+            &mut fixture.search,
             false,
             7,
             &fixture.terminal,
@@ -46281,6 +46313,56 @@ expect(b'.')
                 .locate_raw_cell_in_projection(&revealed, fixture.target.origin),
             terminal::ProjectedRawCellLocation::Visible(_)
         ));
+    }
+
+    #[test]
+    fn search_reveal_rechecks_only_the_retained_window_even_at_the_match_limit() {
+        let mut terminal = terminal::TerminalState::new(40, 10);
+        let rows = search::MAX_RETAINED_FIND_ROWS + 128;
+        terminal.set_max_scrollback(rows + 16);
+        terminal.process_input(&b"needle needle needle\r\n".repeat(rows));
+        terminal.process_input(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07recent\r\n\x1b]133;C\x07needle\r\n\x1b]133;D;0\x07",
+        );
+        let zone = terminal.command_zones.back().unwrap().id;
+        for regex in [false, true] {
+            let mut policy = terminal::ProjectionPolicy::new();
+            assert!(policy.collapse(zone));
+            let projection = terminal.get_projected_viewport_with_state(
+                true,
+                &policy,
+                &mut terminal::ProjectionViewState::default(),
+            );
+            let mut search = search::SearchState::new();
+            search.toggle();
+            search.set_query(if regex { "n[e]edle" } else { "needle" });
+            search.use_regex = regex;
+            search.refresh_matches(&terminal, 7, false);
+            assert_eq!(search.matches.len(), search::MAX_SEARCH_MATCHES);
+            search.preview_without_navigation();
+            let mut dirty = false;
+            search.navigate(&terminal, &mut dirty, 7, true);
+            let target = search_reveal_target(&search, false, 7, &terminal, &projection, &policy)
+                .expect("most recent hit is in the collapsed output");
+
+            terminal::FIND_SOURCE_ROWS.with(|count| count.set(0));
+            assert!(apply_search_reveal(
+                &target,
+                &mut search,
+                false,
+                7,
+                &terminal,
+                &projection,
+                &mut policy,
+            ));
+            let reads = terminal::FIND_SOURCE_ROWS.with(|count| count.get());
+            let window = search.coverage.as_ref().unwrap();
+            assert!(window.partial());
+            assert_eq!(reads, window.rows_visited);
+            assert!(reads <= search::MAX_RETAINED_FIND_ROWS);
+            assert_eq!(search.current_match(), Some(target.found));
+            assert!(!policy.is_collapsed(zone));
+        }
     }
 
     #[test]
@@ -46321,7 +46403,7 @@ expect(b'.')
             assert!(
                 !apply_search_reveal(
                     &fixture.target,
-                    &fixture.search,
+                    &mut fixture.search,
                     dirty,
                     session_id,
                     &fixture.terminal,

@@ -7731,6 +7731,7 @@ impl TerminalState {
     /// Plain history rows are borrowed as text (no cell materialization),
     /// encoded history rows are decompressed lazily, and live-grid rows stay
     /// borrowed — a full-buffer search no longer rebuilds every row.
+    #[cfg(test)]
     pub fn search_lines(&self) -> impl Iterator<Item = SearchLine<'_>> + '_ {
         self.scrollback.iter().map(search_history_row).chain(
             self.vt

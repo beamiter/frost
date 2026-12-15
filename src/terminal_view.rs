@@ -1474,7 +1474,17 @@ impl<'a, Message> TermWidget<'a, Message> {
     }
 
     /// Supply search matches (and the active match identity) to highlight.
-    pub fn search(mut self, matches: Vec<SearchMatch>, current: Option<(usize, usize)>) -> Self {
+    pub fn search(
+        mut self,
+        mut matches: Vec<SearchMatch>,
+        current: Option<(usize, usize)>,
+    ) -> Self {
+        // The projected coordinates drive the paint sweep, independently
+        // of the original hit order used by Find navigation.
+        let position = |hit: &SearchMatch| (hit.line, hit.col_start);
+        if !matches.is_sorted_by_key(position) {
+            matches.sort_by_key(position);
+        }
         self.search_matches = matches;
         self.current_match = current;
         self
@@ -2588,6 +2598,52 @@ fn run_layout_width(cw: f32, len: usize) -> f32 {
     cw * (len + 1) as f32
 }
 
+/// Walk the sorted projected hits once per paint pass. A clipped row can
+/// skip earlier matches without revisiting them for each remaining row.
+fn take_search_row<'a>(remaining: &mut &'a [SearchMatch], row: usize) -> &'a [SearchMatch] {
+    let skip = remaining.iter().take_while(|hit| hit.line < row).count();
+    let hits = &remaining[skip..];
+    let count = hits.iter().take_while(|hit| hit.line == row).count();
+    let (current, rest) = hits.split_at(count);
+    *remaining = rest;
+    current
+}
+
+/// Draw a union of half-open intervals, splitting out the selected hit.
+/// Every cell receives exactly one tint even for overlapping literal hits.
+fn search_highlight_runs(
+    hits: &[SearchMatch],
+    current: Option<(usize, usize)>,
+    mut draw: impl FnMut(usize, usize, bool),
+) {
+    let selected = |hit: &SearchMatch| current == Some((hit.line, hit.col_start));
+    let mut hits = hits
+        .iter()
+        .filter(|hit| hit.col_start < hit.col_end)
+        .peekable();
+    while let Some(first) = hits.next() {
+        let mut active = selected(first).then_some(first);
+        let mut end = first.col_end;
+        while let Some(hit) = hits.next_if(|hit| hit.col_start <= end) {
+            end = end.max(hit.col_end);
+            if selected(hit) {
+                active = Some(hit);
+            }
+        }
+        if let Some(hit) = active {
+            if first.col_start < hit.col_start {
+                draw(first.col_start, hit.col_start, false);
+            }
+            draw(hit.col_start, hit.col_end, true);
+            if hit.col_end < end {
+                draw(hit.col_end, end, false);
+            }
+        } else {
+            draw(first.col_start, end, false);
+        }
+    }
+}
+
 /// Limit CPU shaping to cells near the actual paint clip. Native Vim split
 /// views call the terminal painter only for the remaining separators/status
 /// bands; shaping the entire hidden grid for every band would multiply work
@@ -2705,6 +2761,46 @@ mod tests {
         BLOCK_CARD_INSET, BLOCK_CARD_RADIUS, BLOCK_GUTTER_WIDTH,
     };
     use iced::{Color, Point, Rectangle};
+
+    #[test]
+    fn search_row_paint_skips_clipped_rows_and_preserves_overlapping_hits() {
+        let hits = [0, 1, 1, 3, 5, 5, 5, 6].map(|line| super::SearchMatch {
+            line,
+            col_start: 1,
+            col_end: 3,
+        });
+        let mut remaining = hits.as_slice();
+        for row in [1, 2, 4, 5, 7, 8] {
+            let expected: Vec<_> = hits.iter().copied().filter(|hit| hit.line == row).collect();
+            assert_eq!(super::take_search_row(&mut remaining, row), expected);
+            assert!(remaining.iter().all(|hit| hit.line > row));
+        }
+    }
+
+    #[test]
+    fn search_highlight_runs_tint_overlaps_once_and_never_cover_the_active_hit() {
+        let hits = [(0, 2), (1, 3), (2, 4), (6, 6), (7, 9), (9, 10)].map(|(col_start, col_end)| {
+            super::SearchMatch {
+                line: 2,
+                col_start,
+                col_end,
+            }
+        });
+        let runs = |current| {
+            let mut result = Vec::new();
+            super::search_highlight_runs(&hits, current, |start, end, active| {
+                result.push((start, end, active));
+            });
+            result
+        };
+        assert_eq!(
+            runs(Some((2, 1))),
+            [(0, 1, false), (1, 3, true), (3, 4, false), (7, 10, false)]
+        );
+        for other in [None, Some((1, 1)), Some((2, 6))] {
+            assert_eq!(runs(other), [(0, 4, false), (7, 10, false)]);
+        }
+    }
 
     #[test]
     fn native_style_advance_cache_binds_every_font_attribute_size_and_failure() {
@@ -4546,6 +4642,7 @@ impl<Message> TermWidget<'_, Message> {
             buckets
         };
 
+        let mut remaining_matches = self.search_matches.as_slice();
         for (row_idx, row) in self.grid.iter().enumerate() {
             let y = self.row_y(bounds, row_idx);
             if !belongs(row_idx) || y + ch <= clip.y || y >= clip.y + clip.height {
@@ -4614,30 +4711,28 @@ impl<Message> TermWidget<'_, Message> {
             }
 
             // Search match highlights (semi-transparent overlay).
-            if !self.search_matches.is_empty() {
-                let last = row.len().saturating_sub(1);
-                for m in self.search_matches.iter().filter(|m| m.line == row_idx) {
-                    let start = m.col_start.min(last);
-                    let end = m.col_end.saturating_sub(1).min(last);
-                    if end >= start {
-                        let color = if self.current_match == Some((m.line, m.col_start)) {
-                            self.theme.search_current_color()
-                        } else {
-                            self.theme.search_match_color()
-                        };
-                        let x = ox + start as f32 * cw;
-                        let width = (end - start + 1) as f32 * cw;
-                        renderer.fill_quad(
-                            solid_quad(Rectangle {
-                                x,
-                                y,
-                                width,
-                                height: ch,
-                            }),
-                            Background::Color(color),
-                        );
+            if !remaining_matches.is_empty() {
+                let hits = take_search_row(&mut remaining_matches, row_idx);
+                search_highlight_runs(hits, self.current_match, |start, end, active| {
+                    let end = end.min(row.len());
+                    if start >= end {
+                        return;
                     }
-                }
+                    let color = if active {
+                        self.theme.search_current_color()
+                    } else {
+                        self.theme.search_match_color()
+                    };
+                    renderer.fill_quad(
+                        solid_quad(Rectangle {
+                            x: ox + start as f32 * cw,
+                            y,
+                            width: (end - start) as f32 * cw,
+                            height: ch,
+                        }),
+                        Background::Color(color),
+                    );
+                });
             }
 
             // Glyphs + decorations. When `cell_w` is the primary font's

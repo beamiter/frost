@@ -42,19 +42,16 @@ impl FindWidget {
         target: Option<SearchRevealTarget>,
         enabled: bool,
     ) -> Element<'static, Message, iced::Theme, HeadlessRenderer> {
-        let callback = target.map(|target| {
-            Box::new(move |event: &keyboard::Event| {
-                find_focus::reveal_chord(event)
-                    .then(|| Message::SearchRevealKey(Box::new(target.clone()), event.clone()))
-            }) as Box<dyn Fn(&keyboard::Event) -> Option<Message>>
-        });
+        let bindings = keybindings::KeyBindings::new();
         find_focus::input(
             iced::advanced::widget::Id::new("find-key-test"),
             "needle",
             text_input("", "needle")
                 .width(200)
                 .on_input(Message::SearchInput),
-            callback,
+            Some(Box::new(move |event| {
+                focused_find_shortcut(&bindings, event, target.as_ref())
+            })),
             enabled,
         )
     }
@@ -144,6 +141,71 @@ fn target(fixture: &SearchRevealFixture, dirty: bool) -> Option<SearchRevealTarg
         &fixture.projection,
         &fixture.policy,
     )
+}
+
+#[test]
+fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
+    use iced::advanced::input_method::Event as Ime;
+    let f3 = |modifiers, repeat| {
+        let key = keyboard::Key::Named(keyboard::key::Named::F3);
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F3),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        })
+    };
+    let mut bindings = keybindings::KeyBindings::default_bindings();
+    bindings.bindings.insert("f3".into(), "session:next".into());
+    bindings
+        .bindings
+        .insert("shift+f3".into(), "pane:focus_prev".into());
+    for mods in [keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT] {
+        let Event::Keyboard(event) = f3(mods, false) else {
+            unreachable!()
+        };
+        let expected = if mods.shift() {
+            keybindings::Command::PaneFocusPrev
+        } else {
+            keybindings::Command::SessionNext
+        };
+        assert!(matches!(
+            focused_find_shortcut(&bindings, &event, None),
+            Some(Message::SearchWorkspaceNavigation(command)) if command == expected
+        ));
+        let mut unfocused = FindWidget::new(None, false);
+        assert!(unfocused.event(f3(mods, false)).0.is_empty());
+        let mut widget = FindWidget::new(None, true);
+        let (messages, captured) = widget.event(f3(mods, false));
+        assert!(captured);
+        if mods.shift() {
+            assert!(matches!(&messages[..], [Message::SearchPrevMatch]));
+        } else {
+            assert!(matches!(&messages[..], [Message::SearchNextMatch]));
+        }
+        let (messages, captured) = widget.event(f3(mods, true));
+        assert!(captured && messages.is_empty());
+        for extra in [
+            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::ALT,
+            keyboard::Modifiers::LOGO,
+        ] {
+            assert!(widget.event(f3(mods | extra, false)).0.is_empty());
+        }
+        widget.event(Event::InputMethod(Ime::Opened));
+        for text in ["候选", ""] {
+            widget.event(Event::InputMethod(Ime::Preedit(text.into(), None)));
+            let (messages, captured) = widget.event(f3(mods, false));
+            assert!(captured && messages.is_empty());
+        }
+        widget.event(Event::InputMethod(Ime::Closed));
+        assert_eq!(widget.event(f3(mods, false)).0.len(), 1);
+        widget.rebuild(false);
+        assert!(widget.event(f3(mods, false)).0.is_empty());
+    }
 }
 
 #[test]
@@ -248,7 +310,7 @@ fn keyboard_reveal_uses_current_target_and_changes_only_its_collapse_policy() {
     };
     assert!(apply_search_reveal(
         target,
-        &fixture.search,
+        &mut fixture.search,
         false,
         7,
         &fixture.terminal,
@@ -263,7 +325,7 @@ fn keyboard_reveal_uses_current_target_and_changes_only_its_collapse_policy() {
     let revision = fixture.policy.revision();
     assert!(!apply_search_reveal(
         target,
-        &fixture.search,
+        &mut fixture.search,
         false,
         7,
         &fixture.terminal,
@@ -325,7 +387,7 @@ fn keyboard_message_revalidates_stale_identity_before_expansion() {
         assert!(
             !apply_search_reveal(
                 &target,
-                &fixture.search,
+                &mut fixture.search,
                 dirty,
                 session,
                 &fixture.terminal,
