@@ -144,6 +144,59 @@ fn target(fixture: &SearchRevealFixture, dirty: bool) -> Option<SearchRevealTarg
 }
 
 #[test]
+fn recent_tab_shortcut_keeps_repeats_out_of_find_after_modifiers_lift() {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location, Modifiers,
+    };
+    let key = Key::Character("p".into());
+    let press = |repeat, modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key: Physical::Code(Code::KeyP),
+            location: Location::Standard,
+            modifiers,
+            text: Some("p".into()),
+            repeat,
+        })
+    };
+    let bindings = keybindings::KeyBindings::default_bindings();
+    let element = find_focus::input(
+        iced::advanced::widget::Id::new("recent-find"),
+        "needle",
+        text_input("", "needle").on_input(Message::SearchInput),
+        Some(Box::new(move |event| {
+            focused_find_shortcut(&bindings, event, None)
+        })),
+        true,
+    );
+    let mut widget = FindWidget::with_element(element, None);
+    widget.focus("recent-find");
+    let chord = Modifiers::CTRL | Modifiers::ALT;
+    let (messages, captured) = widget.event(press(false, chord));
+    assert!(captured);
+    assert!(matches!(
+        &messages[..],
+        [Message::SearchWorkspaceNavigation(
+            keybindings::Command::SessionRecent
+        )]
+    ));
+    for modifiers in [chord, Modifiers::CTRL, Modifiers::NONE] {
+        let (messages, captured) = widget.event(press(true, modifiers));
+        assert!(captured && messages.is_empty());
+    }
+    // A new, ordinary press must work even if the release went elsewhere.
+    for repeat in [false, true] {
+        let (messages, captured) = widget.event(press(repeat, Modifiers::NONE));
+        assert!(
+            captured
+                && matches!(&messages[..], [Message::SearchInput(query)] if query.contains('p'))
+        );
+    }
+}
+
+#[test]
 fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
     use iced::advanced::input_method::Event as Ime;
     let f3 = |modifiers, repeat| {

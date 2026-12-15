@@ -2727,9 +2727,7 @@ mod tests {
             .unwrap();
         let blocks = keys.find(".filter(|_| !task_input)").unwrap();
         let block_context = keys.find("let block_key_context = self").unwrap();
-        let binding = keys
-            .find("if let Some(task) = self.handle_keybinding(&key, modifiers, retreat_before_key)")
-            .unwrap();
+        let binding = keys.find("self.handle_keybinding(").unwrap();
         let chrome = keys
             .find("self.handle_tab_shortcut(&key, modifiers, retreat_before_key)")
             .unwrap();

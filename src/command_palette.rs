@@ -22,6 +22,7 @@ pub enum PaletteAction {
     CloseTab,
     NextTab,
     PrevTab,
+    RecentTab,
     Copy,
     QuickSelect,
     Paste,
@@ -217,6 +218,13 @@ impl PaletteState {
                 binding: Some("session:prev"),
                 shortcut: "",
                 action: PaletteAction::PrevTab,
+            },
+            PaletteItem {
+                name: "Switch to Last Used Tab",
+                description: "Return to the most recently visited other tab",
+                binding: Some("session:recent"),
+                shortcut: "",
+                action: PaletteAction::RecentTab,
             },
             PaletteItem {
                 name: "Copy",

@@ -498,6 +498,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
 | 快速切换标签 | `Ctrl+Shift+L` |
+| 返回最近使用的另一个标签 | `Ctrl+Alt+P`，命令面板中的 **Switch to Last Used Tab**，可重绑为 `session:recent`。同一标签内切换窗格、标签重排和拖动预览不会改变访问顺序。 |
 | 标签 1–8 / 最后一个 | `Ctrl+1`…`Ctrl+8` / `Ctrl+9` |
 | 左右 / 上下分屏 | `Ctrl+Shift+E` / `Ctrl+Shift+D`（拆分聚焦 pane；同向并入同级，异向嵌套子分屏，最多 12 个 pane） |
 | 方向聚焦 Pane | `Ctrl+Alt+方向键`（按几何位置跨嵌套跳转，边缘不回绕） |

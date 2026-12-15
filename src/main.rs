@@ -2030,6 +2030,7 @@ impl<S> RestoredState<S> {
 struct TabSwitcherState {
     /// Widget events only belong to the opening that rendered them.
     identity: Arc<()>,
+    keys: find_focus::SwitcherKeys,
     query: String,
     /// The first hit is implicit until the user navigates. A shell title
     /// update can change fuzzy rank without changing tab identity.
@@ -4507,7 +4508,13 @@ fn build_restored_tabs_with_report(
 ///
 /// Session indices are global, so an insert in the middle shifts the panes of
 /// every tab, not just the active one.
-fn reindex_tabs_for_insert(tabs: &mut [Tab], inserted: usize) {
+fn reindex_tabs_for_insert(tabs: &mut Vec<Tab>, inserted: usize, session_count: usize) {
+    // A failed startup leaves a placeholder so layout() still has a root.
+    // The first successful spawn replaces it when open_tab_with runs next.
+    if session_count == 1 {
+        tabs.clear();
+        return;
+    }
     let remap = |s: usize| if s >= inserted { s + 1 } else { s };
     for tab in tabs {
         tab.tree.remap_sessions(&remap);
@@ -8114,6 +8121,10 @@ struct Frost {
     /// range, and `active == tabs[active_tab].focus`.
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// Oldest first, at most one entry per open tab. Never persist history
+    /// or cache titles, PTY indices, or positions in the strip.
+    recent_tab_ids: Vec<usize>,
+    recent_tab_key: find_focus::ShortcutHold,
     /// Monotonic source of `Tab::id`.
     next_tab_id: usize,
     /// Active custom-theme editor overlay, or `None` when closed.
@@ -8497,6 +8508,8 @@ impl Frost {
             // snapshot has been validated against the sessions that spawned.
             tabs: vec![Tab::new(0, active)],
             active_tab: 0,
+            recent_tab_ids: Vec::new(),
+            recent_tab_key: find_focus::ShortcutHold::default(),
             next_tab_id: 1,
             theme_editor: None,
             sidebar: sidebar::Sidebar::new(),
@@ -11706,7 +11719,7 @@ impl Frost {
         if let Some(tab) = emptied {
             if self.tabs.len() > 1 {
                 let removed = self.tabs.remove(tab);
-                self.dismiss_tab_menu(removed.id);
+                self.retire_tab(removed.id);
                 if tab < self.active_tab {
                     self.active_tab -= 1;
                 }
@@ -11922,6 +11935,40 @@ impl Frost {
     fn prev_session(&mut self) {
         if self.tabs.len() > 1 {
             self.activate_tab((self.active_tab + self.tabs.len() - 1) % self.tabs.len());
+        }
+    }
+
+    fn retire_tab(&mut self, id: usize) {
+        self.dismiss_tab_menu(id);
+        self.recent_tab_ids.retain(|&old| old != id);
+    }
+
+    fn remember_active_tab(&mut self) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let Some(id) = self.tabs.get(self.active_tab).map(|tab| tab.id) else {
+            return;
+        };
+        if self.recent_tab_ids.last() != Some(&id) {
+            self.recent_tab_ids.retain(|&old| old != id);
+            self.recent_tab_ids.push(id);
+        }
+    }
+
+    fn switch_to_recent_tab(&mut self) {
+        if self.dragging_tab.is_some() || self.pane_drag.is_some() {
+            return;
+        }
+        let current = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let target = self
+            .recent_tab_ids
+            .iter()
+            .rev()
+            .find(|&&id| Some(id) != current)
+            .and_then(|&id| self.tab_index_by_id(id));
+        if let Some(tab) = target {
+            self.activate_tab(tab);
         }
     }
 
@@ -12242,7 +12289,7 @@ impl Frost {
             self.active_session_changed_for_remote_follow();
         }
         if let Some((source_tab_id, _, _)) = request {
-            self.dismiss_tab_menu(source_tab_id);
+            self.retire_tab(source_tab_id);
         }
         self.active_tab = target_tab;
         self.active = focused_session;
@@ -12474,6 +12521,7 @@ impl Frost {
             build_restored_tabs(migrated, self.sessions.len(), self.active, saved_active_tab);
         self.tabs = tabs;
         self.active_tab = active_tab;
+        self.recent_tab_ids = vec![self.tabs[active_tab].id];
         self.next_tab_id = next_tab_id;
         self.active = self.tabs[active_tab].focus;
     }
@@ -12508,7 +12556,13 @@ impl Frost {
     /// Session indices are global, so an insert in the middle shifts the panes
     /// of every tab, not just the active one.
     fn reindex_tabs_after_insert(&mut self, inserted: usize) {
-        reindex_tabs_for_insert(&mut self.tabs, inserted);
+        reindex_tabs_for_insert(&mut self.tabs, inserted, self.sessions.len());
+        if self.tabs.is_empty() {
+            self.active = inserted;
+            self.active_tab = 0;
+            self.recent_tab_ids.clear();
+            return;
+        }
         self.active = if self.active >= inserted {
             self.active + 1
         } else {
@@ -12709,6 +12763,11 @@ impl Frost {
     /// `axis` the new pane joins as a sibling; otherwise the leaf becomes a
     /// nested split. Capped at [`MAX_PANES`] total leaves as a PTY guard.
     fn split(&mut self, axis: Axis) {
+        if self.sessions.is_empty() {
+            // Retrying from the diagnostic screen has no pane to split.
+            self.new_session();
+            return;
+        }
         if self.layout().leaf_count() >= MAX_PANES {
             self.push_toast(
                 format!("Split limit reached ({MAX_PANES} panes)"),
@@ -12937,10 +12996,17 @@ impl Frost {
     fn handle_keybinding(
         &mut self,
         key: &keyboard::Key,
+        physical_key: keyboard::key::Physical,
         mods: keyboard::Modifiers,
         retreat_before_key: Option<std::time::Instant>,
     ) -> Option<Task<Message>> {
         let cmd = resolve_keybinding_command(&self.keybindings, key, mods)?;
+        if cmd == keybindings::Command::SessionRecent {
+            self.recent_tab_key.claim(physical_key);
+            if self.native_enter_ownership.lock().ime_composing() {
+                return Some(Task::none());
+            }
+        }
         if cmd == keybindings::Command::OrganismHello {
             // This key is an application action after all higher-priority owners
             // have declined it. Keep prior real input retreat, but do not let
@@ -13020,6 +13086,10 @@ impl Frost {
             }
             C::SessionPrev => {
                 self.prev_session();
+                Task::none()
+            }
+            C::SessionRecent => {
+                self.switch_to_recent_tab();
                 Task::none()
             }
             C::SessionJump(n) => {
@@ -15713,7 +15783,10 @@ impl Frost {
         } else if let Some(original) = self.sessions.iter().position(|session| session.id == id) {
             // The write was admitted to the form's original PTY. Return to
             // that pane so the user can review the draft before running it.
-            self.focus_session(original);
+            if self.focus_session(original) {
+                self.relayout();
+                self.refresh_active_context();
+            }
         }
         Task::none()
     }
@@ -15726,6 +15799,7 @@ impl Frost {
     fn handle_workflow_overlay_key(
         &mut self,
         key: &keyboard::Key,
+        physical_key: keyboard::key::Physical,
         mods: keyboard::Modifiers,
         text: Option<&str>,
     ) -> Option<Task<Message>> {
@@ -15746,6 +15820,7 @@ impl Frost {
             if let Some(
                 command @ (C::SessionNext
                 | C::SessionPrev
+                | C::SessionRecent
                 | C::PaneFocusNext
                 | C::PaneFocusPrev
                 | C::PaneFocusLeft
@@ -15754,6 +15829,9 @@ impl Frost {
                 | C::PaneFocusDown),
             ) = command
             {
+                if command == C::SessionRecent {
+                    self.recent_tab_key.claim(physical_key);
+                }
                 return self.dispatch_command(command);
             }
         }
@@ -17356,6 +17434,10 @@ impl Frost {
             }
             PaletteAction::PrevTab => {
                 self.prev_session();
+                Task::none()
+            }
+            PaletteAction::RecentTab => {
+                self.switch_to_recent_tab();
                 Task::none()
             }
             PaletteAction::Copy => self.edit_copy_task(false),
@@ -19033,6 +19115,25 @@ impl Frost {
             }
             message => message,
         };
+        // End the switcher's ordered key handoff even when IME ownership or
+        // another modal consumes Return before the switcher can act on it.
+        if let Some(state) = &self.tab_switcher {
+            if let Message::WindowKey(_, event, _)
+            | Message::CapturedEnterPress(_, event)
+            | Message::Key(event, _) = &message
+            {
+                if matches!(
+                    event,
+                    keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        repeat: false,
+                        ..
+                    }
+                ) {
+                    state.keys.handled();
+                }
+            }
+        }
         let active_navigation = |app: &Self| {
             (
                 app.active_tab,
@@ -19045,6 +19146,11 @@ impl Frost {
         let previous_navigation = active_navigation(self);
         let was_dragging = self.dragging_tab.is_some() || self.pane_drag.is_some();
         let task = self.update_owner(message);
+        // Record the final target of the event. Hover previews and temporary
+        // selections used for inserting or sorting tabs are not visits.
+        if self.dragging_tab.is_none() && self.pane_drag.is_none() {
+            self.remember_active_tab();
+        }
         self.refresh_observers();
         // Only follow a focus or geometry transition. Ordinary terminal output
         // and wheel events must leave the user's browsing position alone.
@@ -19844,9 +19950,20 @@ impl Frost {
                 // Keep configurable workspace tab shortcuts while Vim owns
                 // editing keys. Only the active editor can dispatch them.
                 if self.sessions.get(self.active).is_some_and(|s| s.id == id) {
+                    if let vim9_ide::Message::Keyboard(_, event, _, _) = message.as_ref() {
+                        if self.recent_tab_key.consumes_repeat(event) {
+                            return Task::none();
+                        }
+                    }
                     if let vim9_ide::Message::Keyboard(
                         _,
-                        keyboard::Event::KeyPressed { key, modifiers, .. },
+                        keyboard::Event::KeyPressed {
+                            key,
+                            physical_key,
+                            modifiers,
+                            repeat,
+                            ..
+                        },
                         false,
                         _,
                     ) = message.as_ref()
@@ -19855,6 +19972,12 @@ impl Frost {
                             resolve_keybinding_command(&self.keybindings, key, *modifiers)
                         {
                             use keybindings::Command as C;
+                            if command == C::SessionRecent {
+                                if *repeat {
+                                    return Task::none();
+                                }
+                                self.recent_tab_key.claim(*physical_key);
+                            }
                             if matches!(
                                 command,
                                 C::SessionNew
@@ -19867,6 +19990,7 @@ impl Frost {
                                     | C::SessionPrev
                                     | C::SessionJump(_)
                                     | C::SessionLast
+                                    | C::SessionRecent
                                     | C::TerminalClosePane
                                     | C::WindowClose
                                     | C::FontZoomIn
@@ -21978,6 +22102,7 @@ impl Frost {
             }
             Message::CapturedKeyRelease(id, physical) => {
                 if self.owner_window.is_none_or(|owner| owner == id) {
+                    self.recent_tab_key.release(physical);
                     self.keyboard_reports.discard(physical);
                 }
             }
@@ -22001,6 +22126,9 @@ impl Frost {
                 return self.update(Message::Key(event, native_keyboard));
             }
             Message::Key(event, native_keyboard) => {
+                if self.recent_tab_key.consumes_repeat(&event) {
+                    return Task::none();
+                }
                 self.terminal_ime.observe_keyboard_text(&event);
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
@@ -22265,6 +22393,13 @@ impl Frost {
                     ..
                 } = event
                 {
+                    // A held toggle must not cycle back on autorepeat.
+                    if repeat
+                        && resolve_keybinding_command(&self.keybindings, &key, modifiers)
+                            == Some(keybindings::Command::SessionRecent)
+                    {
+                        return Task::none();
+                    }
                     if self.task_composer_visible() {
                         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
                             && self
@@ -22516,9 +22651,12 @@ impl Frost {
                     // (picker: Enter accepts, Esc/Ctrl+Shift+M dismisses;
                     // argument form: Tab traverses, Enter submits, Esc closes).
                     if self.workflow_overlay.is_some() {
-                        if let Some(task) =
-                            self.handle_workflow_overlay_key(&key, modifiers, text.as_deref())
-                        {
+                        if let Some(task) = self.handle_workflow_overlay_key(
+                            &key,
+                            physical_key,
+                            modifiers,
+                            text.as_deref(),
+                        ) {
                             return task;
                         }
                     }
@@ -22763,7 +22901,8 @@ impl Frost {
                             _ => {}
                         }
                     }
-                    if let Some(task) = self.handle_keybinding(&key, modifiers, retreat_before_key)
+                    if let Some(task) =
+                        self.handle_keybinding(&key, physical_key, modifiers, retreat_before_key)
                     {
                         return task;
                     }
@@ -23335,6 +23474,7 @@ impl Frost {
             }
             Message::Focus(f) => {
                 if !f {
+                    self.recent_tab_key = find_focus::ShortcutHold::default();
                     if let Some(eva) = self.eva.as_mut() {
                         eva.cancel_key_focus_lost();
                     }
@@ -24994,11 +25134,9 @@ impl Frost {
                 }
             }
             Message::TabSwitcherClose(opening) => {
-                if self
-                    .tab_switcher
-                    .as_ref()
-                    .is_some_and(|state| Arc::ptr_eq(&state.identity, &opening))
-                {
+                if self.tab_switcher.as_ref().is_some_and(|state| {
+                    Arc::ptr_eq(&state.identity, &opening) && !state.keys.pending()
+                }) {
                     self.tab_switcher = None;
                 }
             }
@@ -25013,6 +25151,7 @@ impl Frost {
                 if let Some(tab) = self.tab_index_by_id(id).filter(|&tab| {
                     self.tab_switcher.as_ref().is_some_and(|state| {
                         Arc::ptr_eq(&state.identity, &opening)
+                            && !state.keys.pending()
                             && (state.query.is_empty()
                                 || !tab_switcher_filtered(&[self.tab_label(tab)], &state.query)
                                     .is_empty())
@@ -26870,13 +27009,16 @@ impl Frost {
         let opening = Arc::clone(&state.identity);
         let accent = self.c_accent();
 
-        let query: Element<'_, Message> = text_input("Jump to tab…", &state.query)
-            .style(self.popup_input_style())
-            .font(self.mono)
-            .id(TAB_SWITCHER_INPUT_ID.clone())
-            .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
-            .size(self.effective_font_size())
-            .into();
+        let query: Element<'_, Message> = find_focus::switcher_input(
+            TAB_SWITCHER_INPUT_ID.clone(),
+            &state.query,
+            text_input("Jump to tab…", &state.query)
+                .style(self.popup_input_style())
+                .font(self.mono)
+                .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
+                .size(self.effective_font_size()),
+            state.keys.clone(),
+        );
         let query_line = row![self.popup_text("↦").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -34308,6 +34450,7 @@ impl Frost {
                 "Jump to tab 1-8 (first .. eighth)"
             ),
             bound("session:last", "Jump to last tab"),
+            bound("session:recent", "Switch to last used tab"),
             kb("Ctrl+Shift+L", "Fuzzy tab switcher"),
             section("Splits / Panes"),
             bound(
@@ -40809,6 +40952,7 @@ fn search_workspace_navigation_command(
                 | C::SessionPrev
                 | C::SessionJump(_)
                 | C::SessionLast
+                | C::SessionRecent
         )
     })
 }
@@ -43303,6 +43447,14 @@ expect(b'.')
                 < delivery.find("if !accepted").unwrap()
         );
         assert!(delivery.contains("Some text may have reached the terminal"));
+        let success = delivery
+            .split_once("if self.focus_session(original)")
+            .unwrap()
+            .1;
+        assert!(
+            success.find("self.relayout();").unwrap()
+                < success.find("self.refresh_active_context();").unwrap()
+        );
     }
 
     #[test]
@@ -49280,10 +49432,23 @@ expect(b'.')
     }
 
     #[test]
+    fn first_session_retry_replaces_startup_placeholder_before_reindexing() {
+        let mut tabs = vec![Tab::new(0, 0)];
+        reindex_tabs_for_insert(&mut tabs, 0, 1);
+        let at = new_unpinned_tab_index(&tabs, 0);
+        tabs.insert(at, Tab::new(1, 0));
+
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, 1);
+        assert_eq!(tabs[0].sessions(), vec![0]);
+        assert_eq!(tabs[0].focus, 0);
+    }
+
+    #[test]
     fn inserting_a_session_shifts_every_tab_not_just_the_active_one() {
         let mut tabs = vec![Tab::new(0, 0), split_tab(1, &[1, 2])];
 
-        reindex_tabs_for_insert(&mut tabs, 1);
+        reindex_tabs_for_insert(&mut tabs, 1, 4);
 
         assert_eq!(tabs[0].sessions(), vec![0]);
         assert_eq!(tabs[1].sessions(), vec![2, 3]);
@@ -53177,15 +53342,11 @@ expect(b'.')
         assert!(key.contains("self.organism.retreat()"));
         assert!(
             key.find("self.handle_sidebar_files_key").unwrap()
-                < key
-                    .find("self.handle_keybinding(&key, modifiers, retreat_before_key)")
-                    .unwrap()
+                < key.find("self.handle_keybinding(").unwrap()
         );
         assert!(
             key.find("let block_key_context =").unwrap()
-                < key
-                    .find("self.handle_keybinding(&key, modifiers, retreat_before_key)")
-                    .unwrap()
+                < key.find("self.handle_keybinding(").unwrap()
         );
     }
 
@@ -53229,8 +53390,7 @@ expect(b'.')
                 < key.find("self.organism.retreat()").unwrap()
         );
         assert!(
-            key.find("self.handle_keybinding(&key, modifiers, retreat_before_key)")
-                .unwrap()
+            key.find("self.handle_keybinding(").unwrap()
                 < key
                     .find("self.handle_tab_shortcut(&key, modifiers, retreat_before_key)")
                     .unwrap()

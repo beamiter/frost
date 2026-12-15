@@ -6,6 +6,10 @@ use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell,
 use iced::widget::text_input::{self, Value};
 use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 use std::any::Any;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 type Shortcut<'a, Message> = Box<dyn Fn(&keyboard::Event) -> Option<Message> + 'a>;
 
@@ -15,6 +19,24 @@ struct Input<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
+    switcher: Option<SwitcherKeys>,
+}
+
+/// An Iced event batch reaches the current editor before any of its
+/// uncaptured keys reach the subscription. After Return, keep subsequent
+/// presses on that same ordered stream until the switcher handles Return.
+/// Each opening owns its own flag, including across intervening redraws.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SwitcherKeys(Arc<AtomicBool>);
+
+impl SwitcherKeys {
+    pub(crate) fn handled(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 enum Composition {
@@ -52,7 +74,42 @@ pub(crate) fn composition_owns_focus_traversal(state: &mut dyn Any) -> bool {
         .is_some_and(Composition::owns_key)
 }
 
+/// Once a shortcut is accepted, its physical key can autorepeat as
+/// plain text if the modifiers lift first. A fresh press always recovers
+/// from a missed release, such as a focus transfer between widgets.
+#[derive(Default)]
+pub(crate) struct ShortcutHold(Option<keyboard::key::Physical>);
+
+impl ShortcutHold {
+    pub(crate) fn claim(&mut self, key: keyboard::key::Physical) {
+        self.0 = Some(key);
+    }
+
+    pub(crate) fn release(&mut self, key: keyboard::key::Physical) {
+        if self.0 == Some(key) {
+            self.0 = None;
+        }
+    }
+
+    pub(crate) fn consumes_repeat(&mut self, event: &keyboard::Event) -> bool {
+        match event {
+            keyboard::Event::KeyPressed {
+                physical_key,
+                repeat: true,
+                ..
+            } => {
+                return self.0 == Some(*physical_key);
+            }
+            keyboard::Event::KeyReleased { physical_key, .. }
+            | keyboard::Event::KeyPressed { physical_key, .. } => self.release(*physical_key),
+            _ => {}
+        }
+        false
+    }
+}
+
 struct InputState {
+    shortcut_hold: ShortcutHold,
     composition: Composition,
     window_focused: bool,
 }
@@ -98,6 +155,28 @@ pub(crate) fn input<
         content: content.id(id).into(),
         shortcut,
         interaction_enabled,
+        switcher: None,
+    })
+}
+
+pub(crate) fn switcher_input<
+    'a,
+    Message: Clone + 'a,
+    Theme: text_input::Catalog + 'a,
+    Renderer: text::Renderer + 'a,
+>(
+    id: Id,
+    value: &str,
+    content: text_input::TextInput<'a, Message, Theme, Renderer>,
+    keys: SwitcherKeys,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(Input {
+        id: id.clone(),
+        value: Value::new(value),
+        content: content.id(id).into(),
+        shortcut: None,
+        interaction_enabled: true,
+        switcher: Some(keys),
     })
 }
 
@@ -110,6 +189,7 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
 
     fn state(&self) -> tree::State {
         tree::State::new(InputState {
+            shortcut_hold: ShortcutHold::default(),
             composition: Composition::Idle,
             window_focused: true,
         })
@@ -203,6 +283,53 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         let owns_input =
             sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
         let state = tree.state.downcast_mut::<InputState>();
+        if let Some(keys) = &self.switcher {
+            use keyboard::{key::Named, Key, Modifiers};
+            match event {
+                Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
+                    if !state.window_focused =>
+                {
+                    // The field can retain its caret while the window has
+                    // lost focus. Never let a queued press accept a tab.
+                    shell.capture_event();
+                    return;
+                }
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                }) if owns_input => {
+                    let enter = matches!(key, Key::Named(Named::Enter));
+                    let edge = *modifiers == Modifiers::CTRL
+                        && matches!(key, Key::Named(Named::Home | Named::End));
+                    if keys.pending() {
+                        // Do not carry a held filter key across the switch.
+                        if *repeat && !enter {
+                            shell.capture_event();
+                        }
+                        return;
+                    }
+                    if enter || edge {
+                        if state.composition.owns_key() {
+                            shell.capture_event();
+                        } else if enter && !repeat {
+                            keys.0.store(true, Ordering::Relaxed);
+                        }
+                        // Leave it Ignored so WindowKey owns the press,
+                        // including the native Return latch and key metadata.
+                        return;
+                    }
+                }
+                Event::InputMethod(_) if keys.pending() => {
+                    // A late candidate belongs to the outgoing editor. Never
+                    // reinterpret it as terminal text or a new filter.
+                    shell.capture_event();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event {
             Event::InputMethod(iced::advanced::input_method::Event::Preedit(text, _))
                 if owns_input && state.window_focused =>
@@ -221,15 +348,26 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             ) => state.composition = Composition::Idle,
             Event::Window(iced::window::Event::Unfocused) => {
                 state.window_focused = false;
+                state.shortcut_hold = ShortcutHold::default();
                 state.composition.cancel();
             }
             Event::Window(iced::window::Event::Focused) => state.window_focused = true,
             Event::Keyboard(event) if owns_input && state.window_focused => {
+                if state.shortcut_hold.consumes_repeat(event) {
+                    shell.capture_event();
+                    return;
+                }
                 if let Some(message) = self.shortcut.as_ref().and_then(|shortcut| shortcut(event)) {
-                    if matches!(event, keyboard::Event::KeyPressed { repeat: false, .. })
-                        && !state.composition.owns_key()
+                    if let keyboard::Event::KeyPressed {
+                        repeat: false,
+                        physical_key,
+                        ..
+                    } = event
                     {
-                        shell.publish(message);
+                        if !state.composition.owns_key() {
+                            state.shortcut_hold.claim(*physical_key);
+                            shell.publish(message);
+                        }
                     }
                     // A captured shortcut must never also edit the query or
                     // reach the terminal input route.
@@ -337,6 +475,122 @@ mod tests {
         tree.children[0].children[0]
             .state
             .downcast_mut::<InputState>()
+    }
+
+    #[test]
+    fn tab_switcher_editor_keeps_paste_and_ime_before_routing_return() {
+        use iced::advanced::{clipboard, input_method::Event as Ime};
+        use keyboard::{
+            key::{Code, Named, Physical},
+            Key, Location, Modifiers,
+        };
+        struct Clipboard;
+        impl iced::advanced::Clipboard for Clipboard {
+            fn read(&self, _: clipboard::Kind) -> Option<String> {
+                Some("模拟".into())
+            }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+        let keys = SwitcherKeys::default();
+        let renderer = software_renderer();
+        let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = switcher_input(
+            Id::new("switcher"),
+            "",
+            text_input("", "").on_input(Message::Input),
+            keys.clone(),
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        tree.children[0].state.downcast_mut::<InputState>().focus();
+        let mut messages = Vec::new();
+        let mut captured = |event| {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut Clipboard,
+                &mut shell,
+                &viewport,
+            );
+            shell.is_event_captured()
+        };
+        let key = |key: Key, code, modifiers, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let enter = || {
+            key(
+                Key::Named(Named::Enter),
+                Code::Enter,
+                Modifiers::NONE,
+                false,
+            )
+        };
+        captured(Event::Window(iced::window::Event::Unfocused));
+        assert!(captured(enter()));
+        assert!(captured(Event::InputMethod(Ime::Commit("stale".into()))));
+        assert!(!keys.pending());
+        captured(Event::Window(iced::window::Event::Focused));
+        for (named, code) in [(Named::Home, Code::Home), (Named::End, Code::End)] {
+            assert!(captured(key(
+                Key::Named(named),
+                code,
+                Modifiers::NONE,
+                false
+            )));
+            assert!(!captured(key(
+                Key::Named(named),
+                code,
+                Modifiers::CTRL,
+                false
+            )));
+        }
+        captured(Event::Keyboard(keyboard::Event::ModifiersChanged(
+            Modifiers::CTRL,
+        )));
+        assert!(captured(key(
+            Key::Character("v".into()),
+            Code::KeyV,
+            Modifiers::CTRL,
+            false
+        )));
+        captured(Event::Keyboard(keyboard::Event::ModifiersChanged(
+            Modifiers::NONE,
+        )));
+        captured(Event::InputMethod(Ime::Preedit("候".into(), None)));
+        assert!(captured(enter()));
+        assert!(!keys.pending());
+        assert!(captured(Event::InputMethod(Ime::Commit("候".into()))));
+        assert!(!captured(enter()));
+        assert!(keys.pending());
+        assert!(captured(key(
+            Key::Character("a".into()),
+            Code::KeyA,
+            Modifiers::NONE,
+            true
+        )));
+        assert!(captured(Event::InputMethod(Ime::Commit("迟到".into()))));
+        keys.handled();
+        assert!(captured(Event::InputMethod(Ime::Commit("补".into()))));
+        assert_eq!(
+            messages,
+            ["模拟", "模拟候", "模拟候补"].map(|value| Message::Input(value.into()))
+        );
     }
 
     #[test]

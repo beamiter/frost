@@ -24,6 +24,7 @@ pub enum Command {
     SessionPrev,
     SessionJump(usize), // 跳转到第 N 个会话 (0-8; defaults expose 0-7)
     SessionLast,
+    SessionRecent,
 
     // === 编辑操作 ===
     EditCopy,
@@ -176,6 +177,7 @@ impl std::fmt::Display for Command {
             Command::SessionPrev => write!(f, "session:prev"),
             Command::SessionJump(n) => write!(f, "session:jump:{}", n),
             Command::SessionLast => write!(f, "session:last"),
+            Command::SessionRecent => write!(f, "session:recent"),
             Command::EditCopy => write!(f, "edit:copy"),
             Command::QuickSelect => write!(f, "edit:quick_select"),
             Command::EditCopyBlockOutput => write!(f, "edit:copy_block_output"),
@@ -281,6 +283,7 @@ impl std::str::FromStr for Command {
             "session:next" => Ok(Command::SessionNext),
             "session:prev" => Ok(Command::SessionPrev),
             "session:last" => Ok(Command::SessionLast),
+            "session:recent" => Ok(Command::SessionRecent),
             "edit:copy" => Ok(Command::EditCopy),
             "edit:quick_select" => Ok(Command::QuickSelect),
             "edit:copy_block_output" => Ok(Command::EditCopyBlockOutput),
@@ -470,6 +473,9 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("ctrl+9".to_string(), "session:last".to_string());
+        bindings
+            .bindings
+            .insert("ctrl+alt+p".to_string(), "session:recent".to_string());
 
         // 编辑操作
         bindings
@@ -1148,6 +1154,7 @@ mod tests {
     fn frost_chords_beyond_the_family_contract() {
         let bindings = KeyBindings::default_bindings();
         let cases = [
+            ("ctrl+alt+p", Command::SessionRecent),
             ("ctrl+alt+shift+c", Command::EditCopyBlockOutput),
             ("ctrl+shift+a", Command::BlockSelectAll),
             ("ctrl+shift+k", Command::BlockClear),

@@ -165,13 +165,16 @@ fn run_child(root: &Path) {
         assert!(app.sessions[0].terminal.scrollback_len() > 0);
 
         check_tab_switcher(&mut app);
+        assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
         assert_eq!(
             snapshot(&mut app, 0, root),
             before,
             "switcher keys stayed out of the shell"
         );
 
-        // Real command dispatch and reducers, not a source-text assertion.
+        // snapshot pumps asynchronous Bash redraws. Compare the live cursor
+        // across each UI operation without crossing a separate PTY read.
+        let cursor = app.sessions[0].terminal.get_cursor_pos();
         let _ = app
             .dispatch_command(keybindings::Command::SearchOpen)
             .unwrap();
@@ -355,8 +358,76 @@ fn run_child(root: &Path) {
         );
         assert!(!app.sessions[app.active].projection_block_mode);
         assert_eq!(snapshot(&mut app, 0, root), undone);
+        check_recent_tabs(&mut app);
+        assert_eq!(snapshot(&mut app, 0, root), undone);
         check_tab_menu_retirement(&mut app);
+        check_tab_switcher_batch(&mut app, root);
     }
+}
+
+fn check_recent_tabs(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location, Modifiers,
+    };
+    let chord = Modifiers::CTRL | Modifiers::ALT;
+    let press = |repeat, modifiers| {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: Key::Character("p".into()),
+                modified_key: Key::Character("p".into()),
+                physical_key: Physical::Code(Code::KeyP),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            },
+            None,
+        )
+    };
+    let release = || {
+        Message::Key(
+            keyboard::Event::KeyReleased {
+                key: Key::Character("p".into()),
+                modified_key: Key::Character("p".into()),
+                physical_key: Physical::Code(Code::KeyP),
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+            },
+            None,
+        )
+    };
+    // The duplicate was inserted next to its source, while the previous
+    // tab was a different shell. Reordering must not retarget the shortcut.
+    let duplicate = app.tabs[app.active_tab].id;
+    let previous = app.tabs[2].id;
+    let previous_session = app.sessions[app.tabs[2].focus].id;
+    let duplicate_session = app.sessions[app.active].id;
+    app.reorder_tab(2, 0);
+    let _ = app.update(press(false, chord));
+    assert_eq!(app.tabs[app.active_tab].id, previous);
+    assert_eq!(app.sessions[app.active].id, previous_session);
+    for modifiers in [chord, Modifiers::CTRL, Modifiers::NONE] {
+        let _ = app.update(press(true, modifiers));
+        assert_eq!(app.tabs[app.active_tab].id, previous);
+    }
+    assert_eq!(app.tabs[app.active_tab].id, previous);
+    let _ = app.update(release());
+    app.reorder_tab(0, 2);
+    let _ = app.update(press(false, chord));
+    let _ = app.update(release());
+    assert_eq!(app.tabs[app.active_tab].id, duplicate);
+    assert_eq!(app.sessions[app.active].id, duplicate_session);
+    assert_eq!(app.recent_tab_ids.len(), 3);
+    let visits = app.recent_tab_ids.clone();
+    let _ = app.update(Message::TabDragStart(previous));
+    app.activate_tab(0);
+    let _ = app.update(Message::TabDragLeavePaneArea);
+    assert_eq!(app.recent_tab_ids, visits);
+    app.tab_drag_moved = true;
+    let _ = app.update(Message::TabDragEnd(previous));
+    assert_eq!(app.tabs[app.active_tab].id, duplicate);
+    assert_eq!(app.recent_tab_ids, visits);
 }
 
 fn check_tab_menu_retirement(app: &mut Frost) {
@@ -376,6 +447,7 @@ fn check_tab_menu_retirement(app: &mut Frost) {
     }
     assert!(app.tab_menu.is_none());
     assert!(app.tab_rename.is_none());
+    assert!(!app.recent_tab_ids.contains(&gone));
 
     // Late events from the closed editor cannot mutate the new draft.
     app.tabs[0].title = Some("项目".into());
@@ -580,5 +652,117 @@ fn snapshot(app: &mut Frost, index: usize, root: &Path) -> (usize, String) {
             Instant::now() < deadline,
             "readline snapshot binding did not run"
         );
+    }
+}
+
+// Match Iced's single-frame order: the old widget sees every event first.
+// Its messages are reduced before the WindowKey subscription sees Ignored keys.
+fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
+    use crate::test_renderer::{software_renderer, HeadlessRenderer, InputState};
+    use iced::advanced::{layout, mouse, widget::Tree, Layout, Shell};
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Location, Modifiers,
+    };
+    let window = iced::window::Id::unique();
+    let press = |key: Key, code, text, modifiers| keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: Physical::Code(code),
+        location: Location::Standard,
+        modifiers,
+        text,
+        repeat: false,
+    };
+    let letter = |ch: char| {
+        let value = ch.to_string();
+        press(
+            Key::Character(value.as_str().into()),
+            Code::KeyX,
+            Some(value.into()),
+            Modifiers::NONE,
+        )
+    };
+    app.activate_tab(0);
+    app.tabs[1].title = Some("original".into());
+    let source = snapshot(app, 0, root);
+    let before = snapshot(app, 1, root);
+    for (query, accepted) in [("zxqx", false), ("orig", true)] {
+        let state = TabSwitcherState::default();
+        let opening = Arc::clone(&state.identity);
+        let mut input: iced::Element<'_, Message, iced::Theme, HeadlessRenderer> =
+            find_focus::switcher_input(
+                TAB_SWITCHER_INPUT_ID.clone(),
+                "",
+                text_input("", "")
+                    .on_input(move |value| Message::TabSwitcherInput(opening.clone(), value)),
+                state.keys.clone(),
+            );
+        app.tab_switcher = Some(state);
+        let renderer = software_renderer();
+        let mut tree = Tree::new(input.as_widget());
+        let viewport = iced::Rectangle::with_size(iced::Size::new(320.0, 48.0));
+        let node = input.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        tree.children[0].state.downcast_mut::<InputState>().focus();
+        let mut direct = Vec::new();
+        let mut subscription = Vec::new();
+        let suffix = "mark confirmed";
+        for event in query
+            .chars()
+            .map(letter)
+            .chain([
+                press(Key::Named(Named::Enter), Code::Enter, None, Modifiers::NONE),
+                keyboard::Event::KeyReleased {
+                    key: Key::Named(Named::Enter),
+                    modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter),
+                    location: Location::Standard,
+                    modifiers: Modifiers::NONE,
+                },
+            ])
+            .chain(suffix.chars().map(letter))
+        {
+            let mut shell = Shell::new(&mut direct);
+            input.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            if !shell.is_event_captured() {
+                subscription.push(Message::WindowKey(window, event, None));
+            }
+        }
+        assert_eq!(direct.len(), query.len());
+        // A queued click or dismissal must not send the still-unhandled
+        // Return to a terminal, even if the old row is a valid target.
+        let opening = app.tab_switcher.as_ref().unwrap().identity.clone();
+        direct.push(Message::TabSwitcherJump(opening.clone(), app.tabs[1].id));
+        direct.push(Message::TabSwitcherClose(opening));
+        for message in direct.into_iter().chain(subscription) {
+            let _ = app.update(message);
+        }
+        assert_eq!(snapshot(app, 0, root), source);
+        if accepted {
+            assert!(app.tab_switcher.is_none());
+            assert_eq!(app.active_tab, 1);
+            let mut expected = before.clone();
+            expected.1.insert_str(expected.0, suffix);
+            expected.0 += suffix.len();
+            assert_eq!(snapshot(app, 1, root), expected);
+        } else {
+            let state = app.tab_switcher.as_ref().unwrap();
+            assert_eq!(state.query, format!("{query}{suffix}"));
+            assert!(!state.keys.pending());
+            assert_eq!(snapshot(app, 1, root), before);
+        }
     }
 }
