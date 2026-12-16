@@ -482,15 +482,8 @@ pub fn ctrl_link_eligible(
     link_surface && button == MouseButton::Left && count == 1 && ctrl && !shift
 }
 
-pub fn plain_file_link_eligible(
-    button: MouseButton,
-    count: u32,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    link_surface: bool,
-) -> bool {
-    link_surface && button == MouseButton::Left && count == 1 && !ctrl && !shift && !alt
+pub fn ctrl_hover_eligible(ctrl: bool, shift: bool, alt: bool) -> bool {
+    ctrl && !shift && !alt
 }
 
 /// Block-mode chrome for one visible grid row, precomputed by the app the
@@ -924,9 +917,6 @@ struct State {
     summary_press: Option<SummaryPress>,
     header_drag_press: Option<(MouseInput, ProjectionKey)>,
     link_press: Option<(MouseInput, Option<crate::link::Link>)>,
-    // Let a second press claim a word before a plain file preview can
-    // shrink the terminal and move the cell under the pointer.
-    pending_preview: Option<(Instant, MouseInput)>,
     organism_pointer: organism_block::Pointer<OrganismBodyGeometry>,
     body_geometry: Option<OrganismBodyGeometry>,
     body_frame: u64,
@@ -981,7 +971,6 @@ impl Default for State {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
-            pending_preview: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -1192,7 +1181,6 @@ pub struct TermWidget<'a, Message> {
     /// Detected clickable links in visible-grid coordinates (line = grid row).
     links: &'a [crate::link::Link],
     link_revision: u64,
-    local_file_click: bool,
     /// Kitty-graphics placements to paint over the grid.
     images: Vec<KittyRender>,
     /// When false (Auto), the scrollbar is only drawn while scrolled up; when
@@ -1327,7 +1315,6 @@ impl<'a, Message> TermWidget<'a, Message> {
             projection_key: None,
             links: &[],
             link_revision: 0,
-            local_file_click: false,
             images: Vec::new(),
             scrollbar_always: true,
             preedit: None,
@@ -1386,9 +1373,8 @@ impl<'a, Message> TermWidget<'a, Message> {
         self
     }
 
-    pub fn local_file_click(mut self, enabled: bool) -> Self {
-        self.local_file_click = enabled;
-        self
+    fn ctrl_hover_active(&self) -> bool {
+        ctrl_hover_eligible(self.ctrl, self.shift, self.alt)
     }
 
     pub fn dynamic_palette(mut self, palette: &'a DynamicColorPalette) -> Self {
@@ -4508,10 +4494,15 @@ impl<Message> TermWidget<'_, Message> {
         Renderer: text::Renderer<Font = iced::Font>
             + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
     {
-        // The link currently under the pointer (brightened on hover).
-        let hovered: Option<&crate::link::Link> = cursor
-            .position_over(bounds)
-            .and_then(|position| self.link_at_position(position, bounds));
+        // The link currently under the pointer (brightened only while Ctrl is held).
+        let hovered: Option<&crate::link::Link> = self
+            .ctrl_hover_active()
+            .then(|| {
+                cursor
+                    .position_over(bounds)
+                    .and_then(|position| self.link_at_position(position, bounds))
+            })
+            .flatten();
         let pad = self.metrics.padding;
         let cw = self.metrics.cell_w;
         let ch = self.metrics.cell_h;
@@ -6306,29 +6297,6 @@ where
             |input, col, row, pos| publish_mouse(input, self.cell_offset(pos, bounds, col, row));
         let state = tree.state.downcast_mut::<State>();
 
-        if let Some((due, press)) = state.pending_preview {
-            match event {
-                Event::Window(iced::window::Event::RedrawRequested(now)) if *now >= due => {
-                    state.pending_preview = None;
-                    if self.focused
-                        && self.local_file_click
-                        && matches!(press, MouseInput::Press { link_revision, .. }
-                            if link_revision == self.link_revision)
-                    {
-                        // The application rechecks the exact projection, link
-                        // target, active session and local preview eligibility.
-                        shell.publish(on_mouse(press));
-                    }
-                }
-                Event::Mouse(
-                    mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. },
-                )
-                | Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) => {
-                    state.pending_preview = None;
-                }
-                _ => shell.request_redraw_at(due),
-            }
-        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(btn)) => {
                 let Some(pos) = cursor.position_over(bounds) else {
@@ -6545,21 +6513,10 @@ where
                 let link_candidate = block.is_none()
                     && !alt
                     && ctrl_link_eligible(button, count, ctrl, shift, link_eligible);
-                let file_candidate = block.is_none()
-                    && self.local_file_click
-                    && state.wheel_modifiers.is_none_or(|mods| !mods.logo())
-                    && plain_file_link_eligible(button, count, ctrl, shift, alt, link_eligible);
-                let target = (link_candidate || file_candidate)
+                let target = link_candidate
                     .then(|| self.link_at(col, row))
                     .flatten();
                 let link = link_candidate && target.is_some();
-                // An inactive pane receives its links once this press focuses
-                // it. Its release must still match the original projection
-                // and grid cell before opening a file.
-                let plain_file = file_candidate
-                    && target.map_or(!self.focused, |link| {
-                        link.link_type == crate::link::LinkType::FilePath
-                    });
                 let consumed = block.is_some() || link;
                 if consumed {
                     state.consumed_presses[button.slot()] = true;
@@ -6613,7 +6570,7 @@ where
                         state.header_drag_press = Some((text_press, key));
                     }
                 }
-                if link || (link_candidate && !app_eligible) || plain_file {
+                if link || (link_candidate && !app_eligible) {
                     state.link_press = Some((press, target.cloned()));
                 }
                 if !link {
@@ -6707,7 +6664,6 @@ where
                     mouse::Button::Right => MouseButton::Right,
                     _ => return,
                 };
-                let mut file_preview = None;
                 if button == MouseButton::Left {
                     state.header_drag_press = None;
                     if let Some(press) = state.summary_press.take() {
@@ -6767,37 +6723,23 @@ where
                                 else {
                                     return false;
                                 };
-                                if !*ctrl && !self.local_file_click {
+                                if !*ctrl {
                                     return false;
                                 }
                                 let same_cell = *link_revision == self.link_revision
                                     && (*pressed_col, *pressed_row) == (col, row);
                                 let valid = match (target.as_ref(), self.link_at(col, row)) {
                                     (Some(target), Some(current)) => current.same_reference(target),
-                                    (None, Some(current)) => {
-                                        same_cell
-                                            && (*ctrl
-                                                || current.link_type
-                                                    == crate::link::LinkType::FilePath)
-                                    }
-                                    // Iced can deliver both events before applying the
-                                    // press's focus change. The app then resolves the
-                                    // same cell against that pane's current file links.
-                                    (None, None) => !*ctrl && !self.focused && same_cell,
-                                    (Some(_), None) => false,
+                                    (None, Some(_)) => same_cell,
+                                    (_, None) => false,
                                 };
                                 if valid {
                                     *pressed_col = col;
                                     *pressed_row = row;
                                     *link_revision = self.link_revision;
                                     *link = true;
-                                    if *ctrl {
-                                        shell.publish(on_mouse(press));
-                                        true
-                                    } else {
-                                        file_preview = Some(press);
-                                        false
-                                    }
+                                    shell.publish(on_mouse(press));
+                                    true
                                 } else {
                                     false
                                 }
@@ -6848,15 +6790,6 @@ where
                     .position_over(bounds)
                     .and_then(|at| self.cell_offset(at, bounds, col, row));
                 shell.publish(publish_mouse(release, offset));
-                // A plain file click began as an ordinary press so the
-                // terminal could drag or route it to the PTY. Finish that
-                // gesture before offering the preview.
-                if let Some(press) = file_preview {
-                    let due =
-                        Instant::now() + std::time::Duration::from_millis(MULTI_CLICK_MS as u64);
-                    state.pending_preview = Some((due, press));
-                    shell.request_redraw_at(due);
-                }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let (shift, ctrl, alt) = tree
@@ -7070,7 +7003,7 @@ where
             {
                 return mouse::Interaction::Pointer;
             }
-            if self.link_at_position(p, layout.bounds()).is_some() {
+            if self.ctrl_hover_active() && self.link_at_position(p, layout.bounds()).is_some() {
                 return mouse::Interaction::Pointer;
             }
         }
@@ -7114,7 +7047,6 @@ mod focus_state_tests {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
-            pending_preview: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -7815,7 +7747,7 @@ mod mode_gesture_tests {
     }
 
     #[test]
-    fn plain_local_file_click_waits_for_release_without_consuming_a_drag() {
+    fn plain_local_file_click_never_opens_preview_while_ctrl_click_opens_on_release() {
         use crate::link::LinkType;
 
         let mut terminal = crate::terminal::TerminalState::new(80, 8);
@@ -7825,184 +7757,64 @@ mod mode_gesture_tests {
         let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
         let (col, row) =
             fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
-        let target = |kind, text: &str| crate::link::Link {
+        let links = [crate::link::Link {
             group: None,
             location: None,
             line: row,
             col_start: 0,
             col_end: col + 1,
-            link_type: kind,
-            text: text.into(),
-        };
-        for (link, local, release_local, drag) in [
-            (LinkType::FilePath, true, true, false),
-            (LinkType::FilePath, true, true, true),
-            (LinkType::FilePath, true, false, false),
-            (LinkType::FilePath, false, false, false),
-            (LinkType::Url, true, true, false),
-        ] {
-            let file = link == LinkType::FilePath;
-            let text = if file {
-                "./src/main.rs:12"
-            } else {
-                "https://example.test"
-            };
-            let links = [target(link, text)];
-            let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
-                .links(&links, projection.view_revision())
-                .local_file_click(local);
-            let mut retained = tree(&widget);
-            let press = send(&mut widget, &mut retained, press(), point);
-            assert!(matches!(
-                press.as_slice(),
-                [Output::Mouse(MouseInput::Press { link: false, .. })]
-            ));
-            if drag {
-                let farther = Point::new(point.x + 35.0, point.y);
-                let messages = send(&mut widget, &mut retained, moved(farther), farther);
-                assert!(messages
-                    .iter()
-                    .any(|message| matches!(message, Output::Mouse(MouseInput::Drag { .. }))));
-            }
-            widget.local_file_click = release_local;
-            let release = send(&mut widget, &mut retained, release(), point);
-            assert!(matches!(
-                release.as_slice(),
-                [Output::Mouse(MouseInput::Release { .. })]
-            ));
-            let due = Instant::now() + std::time::Duration::from_secs(1);
-            let expired = Event::Window(iced::window::Event::RedrawRequested(due));
-            let delayed = send(&mut widget, &mut retained, expired, point);
-            assert_eq!(
-                matches!(
-                    delayed.as_slice(),
-                    [Output::Mouse(MouseInput::Press { link: true, .. })]
-                ),
-                file && local && release_local && !drag,
-            );
-        }
-    }
-
-    #[test]
-    fn double_click_cancels_a_pending_plain_file_preview() {
-        let mut terminal = crate::terminal::TerminalState::new(80, 8);
-        let projection = terminal.get_projected_viewport(false);
-        let theme = Theme::default();
-        let point = Point::new(50.0, 25.0);
-        let widget = fixture(&projection, &theme, TerminalMode::Normal, 0);
-        let (col, row) = widget.cell_at(point, Rectangle::with_size(Size::new(600.0, 150.0)));
-        let links = [crate::link::Link {
-            group: None,
-            location: None,
-            line: row,
-            col_start: col,
-            col_end: col + 1,
-            link_type: crate::link::LinkType::FilePath,
-            text: "src/main.rs:42".into(),
+            link_type: LinkType::FilePath,
+            text: "./src/main.rs:12".into(),
         }];
-        let mut widget = widget
-            .links(&links, projection.view_revision())
-            .local_file_click(true);
-        let mut retained = tree(&widget);
-        let _ = send(&mut widget, &mut retained, press(), point);
-        let _ = send(&mut widget, &mut retained, release(), point);
-        assert!(retained
-            .state
-            .downcast_ref::<State>()
-            .pending_preview
-            .is_some());
-        let messages = send(&mut widget, &mut retained, press(), point);
+
+        // Plain single-click must stay on ordinary press/release path and never emit link: true.
+        let mut plain_widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
+            .links(&links, projection.view_revision());
+        let mut plain_tree = tree(&plain_widget);
+        let p = send(&mut plain_widget, &mut plain_tree, press(), point);
         assert!(matches!(
-            messages.as_slice(),
-            [Output::Mouse(MouseInput::Press {
-                count: 2,
-                link: false,
-                ..
-            })]
+            p.as_slice(),
+            [Output::Mouse(MouseInput::Press { link: false, .. })]
         ));
-        let _ = send(&mut widget, &mut retained, release(), point);
-        assert!(retained
-            .state
-            .downcast_ref::<State>()
-            .pending_preview
-            .is_none());
-        let due = Instant::now() + std::time::Duration::from_secs(1);
-        let expired = Event::Window(iced::window::Event::RedrawRequested(due));
-        assert!(send(&mut widget, &mut retained, expired, point).is_empty());
+        let r = send(&mut plain_widget, &mut plain_tree, release(), point);
+        assert!(matches!(
+            r.as_slice(),
+            [Output::Mouse(MouseInput::Release { .. })]
+        ));
+
+        // Ctrl+Click opens immediately on release without drag, and cancels if dragged.
+        for drag in [false, true] {
+            let mut ctrl_widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
+                .links(&links, projection.view_revision())
+                .modifiers(false, false, true);
+            let mut ctrl_tree = tree(&ctrl_widget);
+            let p = send(&mut ctrl_widget, &mut ctrl_tree, press(), point);
+            assert!(p.is_empty());
+            if drag {
+                let farther = Point::new(point.x + 35.0, point.y);
+                let _ = send(&mut ctrl_widget, &mut ctrl_tree, moved(farther), farther);
+            }
+            let r = send(&mut ctrl_widget, &mut ctrl_tree, release(), point);
+            assert_eq!(
+                matches!(
+                    r.as_slice(),
+                    [Output::Mouse(MouseInput::Press {
+                        link: true,
+                        ctrl: true,
+                        ..
+                    })]
+                ),
+                !drag,
+            );
+        }
     }
 
     #[test]
-    fn inactive_pane_file_click_requires_same_projection_after_focus() {
-        use crate::link::LinkType;
-
-        let mut terminal = crate::terminal::TerminalState::new(80, 8);
-        let projection = terminal.get_projected_viewport(false);
-        let revision = projection.view_revision();
-        let theme = Theme::default();
-        let point = Point::new(50.0, 25.0);
-        let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
-        let (col, row) =
-            fixture(&projection, &theme, TerminalMode::Normal, 0).cell_at(point, bounds);
-        for (kind, release_revision, drag, expected) in [
-            (Some(LinkType::FilePath), revision, false, true),
-            (None, revision, false, true),
-            (Some(LinkType::FilePath), revision + 1, false, false),
-            (None, revision + 1, false, false),
-            (Some(LinkType::FilePath), revision, true, false),
-            (None, revision, true, false),
-            (Some(LinkType::Url), revision, false, false),
-        ] {
-            let link = kind.map(|kind| crate::link::Link {
-                group: None,
-                location: None,
-                line: row,
-                col_start: col,
-                col_end: col + 1,
-                link_type: kind,
-                text: if kind == LinkType::FilePath {
-                    "./pane-origin.png"
-                } else {
-                    "https://example.test"
-                }
-                .into(),
-            });
-            let mut widget = fixture(&projection, &theme, TerminalMode::Normal, 0)
-                .links(&[], revision)
-                .local_file_click(true);
-            widget.focused = false;
-            let mut retained = tree(&widget);
-            let press = send(&mut widget, &mut retained, press(), point);
-            assert!(matches!(
-                press.as_slice(),
-                [Output::Mouse(MouseInput::Press { link: false, .. })]
-            ));
-
-            widget = widget.links(link.as_slice(), release_revision);
-            widget.focused = link.is_some();
-            diff(&mut retained, &widget);
-            if drag {
-                let farther = Point::new(point.x + 35.0, point.y);
-                let _ = send(&mut widget, &mut retained, moved(farther), farther);
-            }
-            let release = send(&mut widget, &mut retained, release(), point);
-            assert!(matches!(
-                release.first(),
-                Some(Output::Mouse(MouseInput::Release { .. }))
-            ));
-            assert_eq!(release.len(), 1);
-            // Apply the activation of the previously inactive pane.
-            widget.focused = true;
-            let due = Instant::now() + std::time::Duration::from_secs(1);
-            let expired = Event::Window(iced::window::Event::RedrawRequested(due));
-            let delayed = send(&mut widget, &mut retained, expired, point);
-            assert_eq!(
-                matches!(
-                    delayed.as_slice(),
-                    [Output::Mouse(MouseInput::Press { link: true, .. })]
-                ),
-                expected,
-            );
-        }
+    fn link_hover_affordance_requires_ctrl_only() {
+        assert!(!ctrl_hover_eligible(false, false, false));
+        assert!(ctrl_hover_eligible(true, false, false));
+        assert!(!ctrl_hover_eligible(true, true, false));
+        assert!(!ctrl_hover_eligible(true, false, true));
     }
 
     #[test]

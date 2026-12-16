@@ -16358,22 +16358,13 @@ impl Frost {
                 .filter(|session| {
                     link_projection_matches(link_revision, session.projection.view_revision())
                 })
-                .and_then(|session| {
-                    let ctrl_link = terminal_view::ctrl_link_eligible(
-                        button,
-                        count,
-                        ctrl,
-                        shift,
-                        link_eligible,
-                    );
-                    let plain_file = !self.modifiers.logo()
-                        && session.allows_plain_file_preview()
-                        && terminal_view::plain_file_link_eligible(
+                .and_then(|_| {
+                    let ctrl_link = !alt
+                        && terminal_view::ctrl_link_eligible(
                             button,
                             count,
                             ctrl,
                             shift,
-                            alt,
                             link_eligible,
                         );
                     self.links
@@ -16381,9 +16372,7 @@ impl Frost {
                         .find(|link| {
                             link.line == row && col >= link.col_start && col < link.col_end
                         })
-                        .filter(|link| {
-                            ctrl_link || (plain_file && link.link_type == link::LinkType::FilePath)
-                        })
+                        .filter(|_| ctrl_link)
                         .cloned()
                 });
             if ctrl || current_link.is_some() {
@@ -30963,7 +30952,6 @@ impl Frost {
         .block_markers(block_markers)
         .block_bookmark_markers(block_bookmark_markers)
         .links(links, sess.projection.view_revision())
-        .local_file_click(!self.modifiers.logo() && sess.allows_plain_file_preview())
         .dynamic_palette(sess.terminal.palette_overrides())
         .dynamic_defaults(
             sess.terminal.foreground_override(),
