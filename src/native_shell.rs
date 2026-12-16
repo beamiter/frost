@@ -2664,6 +2664,8 @@ impl Frost {
                 budget.raw.height,
                 self.chrome_font_size() / 14.0,
                 &self.keybindings,
+                self.config.show_welcome_on_startup,
+                self.welcome_aura_phase,
             )
         } else {
             None

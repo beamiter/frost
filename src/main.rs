@@ -5420,6 +5420,8 @@ enum Message {
     ChatSubmit(chat_mode::ControlToken),
     ChatInterrupt(chat_mode::ControlToken),
     SetBlockCompact(bool),
+    SetShowWelcomeOnStartup(bool),
+    WelcomeAuraTick,
     SetShowRepoStrip(bool),
     SetBottomBar(bool),
     SetAsciiOrganism(bool),
@@ -6303,11 +6305,7 @@ impl Session {
             last_pixel_motion: None,
             child_pid,
             command_owned: command_argv.is_some(),
-            entry: if command_argv.is_some() {
-                terminal_entry::Phase::Dismissed
-            } else {
-                terminal_entry::Phase::Welcome
-            },
+            entry: terminal_entry::Phase::Dismissed,
             inline_agent_launch,
             shell_identity,
             master_fd,
@@ -8083,6 +8081,8 @@ struct Frost {
     /// 设置面板中待存储的 API key 明文；提交后立即清空，从不落入配置。
     ai_key_draft: String,
     config_dirty: bool,
+    welcome_aura_started: std::time::Instant,
+    welcome_aura_phase: f32,
     config_save_retry: config_retry::ConfigSaveRetry,
     file_preview: file_preview::Panel,
     link_detector: link::LinkDetector,
@@ -8484,6 +8484,8 @@ impl Frost {
             ai_temperature_draft,
             ai_key_draft: String::new(),
             config_dirty: false,
+            welcome_aura_started: std::time::Instant::now(),
+            welcome_aura_phase: 0.85,
             config_save_retry: config_retry::ConfigSaveRetry::default(),
             file_preview: Default::default(),
             link_detector: link::LinkDetector::new(link::LinkDetectionConfig::default()),
@@ -11106,10 +11108,13 @@ impl Frost {
         is_first_instance: bool,
     ) -> RestoredState {
         let default = |id_start: usize| {
-            RestoredState::from_spawn_result(
-                Session::spawn(config, id_start, cols, rows, None),
-                id_start,
-            )
+            let spawned = Session::spawn(config, id_start, cols, rows, None).map(|mut session| {
+                if config.show_welcome_on_startup {
+                    session.entry = terminal_entry::Phase::Welcome;
+                }
+                session
+            });
+            RestoredState::from_spawn_result(spawned, id_start)
         };
         if !config.restore_session || !is_first_instance {
             return default(0);
@@ -19752,14 +19757,23 @@ impl Frost {
                 };
                 match action {
                     Action::Focus => {
-                        session.entry = Phase::Compact;
+                        session.entry = Phase::Dismissed;
                         return self.update(Message::ReferenceFocusTerminal);
                     }
-                    Action::New => return self.update(Message::NewSession),
+                    Action::New => {
+                        session.entry = Phase::Dismissed;
+                        return self.update(Message::NewSession);
+                    }
                     Action::Remote => {
+                        session.entry = Phase::Dismissed;
                         self.remote_picker =
                             Some(RemotePickerState::new(&self.config.remote_hosts));
                         return Self::reveal_remote_picker_selection();
+                    }
+                    Action::ToggleWelcomeOnStartup(enabled) => {
+                        self.config.show_welcome_on_startup = enabled;
+                        self.config_dirty = true;
+                        self.persist_live_config();
                     }
                 }
             }
@@ -24667,6 +24681,13 @@ impl Frost {
                 self.config_dirty = true;
                 self.sync_organism_geometry();
                 self.refresh_active_context();
+            }
+            Message::SetShowWelcomeOnStartup(enabled) => {
+                self.config.show_welcome_on_startup = enabled;
+                self.config_dirty = true;
+            }
+            Message::WelcomeAuraTick => {
+                self.welcome_aura_phase = 0.85 + self.welcome_aura_started.elapsed().as_secs_f32();
             }
             Message::SetShowRepoStrip(show) => {
                 self.config.show_repo_strip = show;
@@ -33669,6 +33690,17 @@ impl Frost {
                 .into(),
         );
 
+        let show_welcome_row = responsive_control_row(
+            compact,
+            self.effective_font_size(),
+            "Startup welcome",
+            checkbox(self.config.show_welcome_on_startup)
+                .label("Show welcome page on startup")
+                .text_size(self.effective_font_size())
+                .on_toggle(Message::SetShowWelcomeOnStartup)
+                .into(),
+        );
+
         let accent = self.c_accent();
         let border_color = self.c_border();
         let section_pill = |label: &'static str| -> Element<'_, Message> {
@@ -34111,6 +34143,7 @@ impl Frost {
             section_pill("Appearance & Terminal"),
             new_tab_mode_row,
             block_compact_row,
+            show_welcome_row,
             theme_row,
             font_family_row,
             font_size,
@@ -39822,6 +39855,25 @@ impl Frost {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(250))
                     .map(|_| Message::ToastTick),
+            );
+        }
+        let welcome_aura_visible = self.focused
+            && !self.is_split()
+            && self.config.is_card_mode()
+            && !self.config.is_chat_mode()
+            && self.organism_motion_control.resolution().effective
+                != jterm_core::organism_motion::Motion::Static
+            && self.sessions.get(self.active).is_some_and(|session| {
+                session.entry == terminal_entry::Phase::Welcome
+                    && session.view_attachment.attached()
+                    && session.terminal.preedit_text.is_empty()
+                    && session.terminal.command_zones.is_empty()
+                    && !self.vim9_tabs.contains_key(&session.id)
+            });
+        if welcome_aura_visible {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(33))
+                    .map(|_| Message::WelcomeAuraTick),
             );
         }
         Subscription::batch(subs)

@@ -436,6 +436,10 @@ pub struct Config {
     #[serde(default)]
     pub block_compact: bool,
 
+    /// Show the startup welcome screen once when opening Frost.
+    #[serde(default = "default_true")]
+    pub show_welcome_on_startup: bool,
+
     /// Append each OSC 133 completed command to the family-shared JSONL
     /// history index (same keys and file format as anvil/forge), so the
     /// Ctrl+Shift+H picker can recall commands across restarts. Only the
@@ -789,6 +793,7 @@ impl Default for Config {
             terminal_mode: None,
             active_tab_mode: None,
             block_compact: false,
+            show_welcome_on_startup: true,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
