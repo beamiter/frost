@@ -1,7 +1,9 @@
 //! Read-only, bounded previews bound to their original local or remote source.
-use crate::preview_navigation::{match_background, ImageZoom, SourceMatches};
+use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches};
 use crate::preview_syntax::{
-    format_byte_size, parse_markdown_blocks, tokenize_single_line, Language, MdBlock,
+    extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
+    precompute_line_states, tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline,
+    OutlineItem,
 };
 use crate::{native_shell::InspectorTab, remote_fs, sidebar, Frost, Message, ToastKind};
 use iced::widget::{
@@ -419,25 +421,31 @@ pub(crate) enum Action {
     CopyPath,
     CopyText,
     CopyLine,
+    CopySnippet(String),
     EditLine(String),
     Jump,
+    JumpToLine(usize),
     SelectLine(usize),
     ToggleWrap,
     ToggleMarkdown,
+    ToggleOutline,
     ToggleFind,
     EditFind(String),
     SetMatchCase(bool),
+    SetWholeWord(bool),
     FindStep {
         previous: bool,
     },
     Scrolled {
         x: f32,
         y: f32,
+        viewport_width: f32,
         viewport_height: f32,
     },
     SetZoom(ImageZoom),
     ZoomIn,
     ZoomOut,
+    ToggleFitActual,
     ToggleCheckerboard,
 }
 
@@ -461,13 +469,19 @@ struct Page {
     find_open: bool,
     find_query: String,
     match_case: bool,
+    whole_word: bool,
     matches: SourceMatches,
+    line_states: Vec<LineLexState>,
+    markdown_blocks: Vec<MdBlock>,
+    outline: Vec<OutlineItem>,
     scroll_x: f32,
     scroll_y: f32,
+    viewport_width: f32,
     viewport_height: f32,
     zoom: ImageZoom,
     wrap_enabled: bool,
     markdown_rendered: bool,
+    outline_open: bool,
     checkerboard: bool,
 }
 
@@ -496,7 +510,12 @@ impl Page {
             ..
         }) = &self.phase
         {
-            self.matches.update(text, &self.find_query, self.match_case);
+            self.matches.update_with_options(
+                text,
+                &self.find_query,
+                self.match_case,
+                self.whole_word,
+            );
         }
     }
 
@@ -556,8 +575,38 @@ impl Page {
             self.reported_column = column;
         }
         match &preview.content {
-            Content::Text(text) => self.matches.update(text, &self.find_query, self.match_case),
-            Content::Image { .. } => self.matches = SourceMatches::default(),
+            Content::Text(text) => {
+                let lang = Language::detect(&preview.path);
+                self.matches.update_with_options(
+                    text,
+                    &self.find_query,
+                    self.match_case,
+                    self.whole_word,
+                );
+                self.line_states = if text.len() <= 300_000 {
+                    let lines =
+                        (0..preview.lines.len()).map(|idx| source_line(text, &preview.lines, idx));
+                    precompute_line_states(lines, lang)
+                } else {
+                    Vec::new()
+                };
+                self.markdown_blocks = if lang.is_markdown() {
+                    parse_markdown_blocks(text)
+                } else {
+                    Vec::new()
+                };
+                self.outline = extract_outline(text, lang);
+                if self.outline.is_empty() {
+                    self.outline_open = false;
+                }
+            }
+            Content::Image { .. } => {
+                self.matches = SourceMatches::default();
+                self.line_states.clear();
+                self.markdown_blocks.clear();
+                self.outline.clear();
+                self.outline_open = false;
+            }
         }
         let reveal = preview.location.is_some();
         self.phase = Phase::Ready(preview);
@@ -724,6 +773,14 @@ fn find_input_id(token: u64) -> iced::widget::Id {
     iced::widget::Id::from(format!("local-file-preview-find-{token}"))
 }
 
+fn line_input_id(token: u64) -> iced::widget::Id {
+    iced::widget::Id::from(format!("local-file-preview-line-{token}"))
+}
+
+fn vertical_only() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::default())
+}
+
 fn both_axes() -> scrollable::Direction {
     scrollable::Direction::Both {
         vertical: scrollable::Scrollbar::default(),
@@ -763,8 +820,8 @@ impl Frost {
         let composing =
             self.file_preview.owns_keyboard() && self.native_enter_ownership.lock().ime_composing();
         match self.file_preview.route_escape(event, composing) {
-            EscapeAction::Pass => None,
-            EscapeAction::Consume => Some(Task::none()),
+            EscapeAction::Pass => {}
+            EscapeAction::Consume => return Some(Task::none()),
             EscapeAction::Close => {
                 if let Some(page) = self
                     .file_preview
@@ -775,9 +832,93 @@ impl Frost {
                     page.find_open = false;
                     return Some(Task::none());
                 }
-                Some(self.close_file_preview_from_input())
+                return Some(self.close_file_preview_from_input());
             }
         }
+        if !self.file_preview.owns_keyboard() || composing {
+            return None;
+        }
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let (token, view_token, has_text, has_image, find_open, can_reload) = {
+            let page = self.file_preview.page.as_ref()?;
+            let (has_text, has_image) = match &page.phase {
+                Phase::Ready(Preview {
+                    content: Content::Text(t),
+                    ..
+                }) => (!t.is_empty(), false),
+                Phase::Ready(Preview {
+                    content: Content::Image { .. },
+                    ..
+                }) => (false, true),
+                _ => (false, false),
+            };
+            let can_reload = matches!(page.phase, Phase::Ready(_) | Phase::Failed(_));
+            (
+                page.token,
+                page.view_token,
+                has_text,
+                has_image,
+                page.find_open,
+                can_reload,
+            )
+        };
+        let ctrl = (modifiers.control() || modifiers.command()) && !modifiers.alt();
+        if ctrl && !modifiers.shift() {
+            if let keyboard::Key::Character(ch) = key {
+                match ch.to_ascii_lowercase().as_str() {
+                    "f" if has_text => {
+                        if let Some(page) = self.file_preview.page.as_mut() {
+                            page.markdown_rendered = false;
+                            page.find_open = true;
+                        }
+                        return Some(iced::widget::operation::focus(find_input_id(view_token)));
+                    }
+                    "g" if has_text => {
+                        if let Some(page) = self.file_preview.page.as_mut() {
+                            page.markdown_rendered = false;
+                        }
+                        return Some(iced::widget::operation::focus(line_input_id(view_token)));
+                    }
+                    "r" if can_reload => {
+                        return Some(self.update_file_preview(token, Action::Reload));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ctrl && !modifiers.alt() {
+            if matches!(key, keyboard::Key::Named(keyboard::key::Named::F3)) && find_open {
+                return Some(self.update_file_preview(
+                    token,
+                    Action::FindStep {
+                        previous: modifiers.shift(),
+                    },
+                ));
+            }
+            if has_image {
+                if let keyboard::Key::Character(ch) = key {
+                    match ch.as_str() {
+                        "+" | "=" => return Some(self.update_file_preview(token, Action::ZoomIn)),
+                        "-" => return Some(self.update_file_preview(token, Action::ZoomOut)),
+                        "0" => {
+                            return Some(
+                                self.update_file_preview(token, Action::SetZoom(ImageZoom::Fit)),
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn close_file_preview_from_input(&mut self) -> Task<Message> {
@@ -914,13 +1055,19 @@ impl Frost {
             find_open: false,
             find_query: String::new(),
             match_case: true,
+            whole_word: false,
             matches: SourceMatches::default(),
+            line_states: Vec::new(),
+            markdown_blocks: Vec::new(),
+            outline: Vec::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
+            viewport_width: 340.0,
             viewport_height: (self.win_size.height - 240.0).max(80.0),
             zoom: ImageZoom::Fit,
             wrap_enabled: false,
             markdown_rendered: false,
+            outline_open: false,
             checkerboard: true,
         });
         self.show_file_inspector();
@@ -1075,6 +1222,10 @@ impl Frost {
                     return iced::clipboard::write(copied);
                 }
             }
+            Action::CopySnippet(snippet) => {
+                self.push_toast("Copied code block", ToastKind::Info);
+                return iced::clipboard::write(snippet);
+            }
             Action::EditLine(value) => {
                 page.line_input = value.chars().take(20).collect();
             }
@@ -1091,6 +1242,16 @@ impl Frost {
                     page.notice = Some(format!("Choose a line from 1 to {count}."));
                 }
             }
+            Action::JumpToLine(line) => {
+                if let Phase::Ready(preview) = &page.phase {
+                    if (1..=preview.lines.len()).contains(&line) {
+                        page.markdown_rendered = false;
+                        page.select_line(line);
+                        page.matches.clear_active();
+                        return self.reveal_file_preview_line();
+                    }
+                }
+            }
             Action::SelectLine(line) => {
                 if let Phase::Ready(preview) = &page.phase {
                     if (1..=preview.lines.len()).contains(&line) {
@@ -1100,12 +1261,21 @@ impl Frost {
             }
             Action::ToggleWrap => {
                 page.wrap_enabled = !page.wrap_enabled;
+                if page.wrap_enabled {
+                    page.scroll_x = 0.0;
+                }
+                if page.selected_line.is_some() {
+                    return self.reveal_file_preview_line();
+                }
             }
             Action::ToggleMarkdown => {
                 page.markdown_rendered = !page.markdown_rendered;
                 if page.markdown_rendered {
                     page.find_open = false;
                 }
+            }
+            Action::ToggleOutline => {
+                page.outline_open = !page.outline_open;
             }
             Action::ToggleFind => {
                 page.find_open = !page.find_open;
@@ -1122,6 +1292,10 @@ impl Frost {
                 page.match_case = case;
                 page.update_matches();
             }
+            Action::SetWholeWord(word) => {
+                page.whole_word = word;
+                page.update_matches();
+            }
             Action::FindStep { previous } if page.find_open => {
                 if let Some(hit) = page.matches.step(page.selected_line, previous) {
                     page.select_line(hit.line);
@@ -1131,10 +1305,14 @@ impl Frost {
             Action::Scrolled {
                 x,
                 y,
+                viewport_width,
                 viewport_height,
             } => {
                 page.scroll_x = x.max(0.0);
                 page.scroll_y = y.max(0.0);
+                if viewport_width > 40.0 {
+                    page.viewport_width = viewport_width;
+                }
                 if viewport_height > 1.0 {
                     page.viewport_height = viewport_height;
                 }
@@ -1142,10 +1320,16 @@ impl Frost {
             Action::SetZoom(zoom) => page.zoom = zoom,
             Action::ZoomIn => page.zoom = page.zoom.zoom_in(),
             Action::ZoomOut => page.zoom = page.zoom.zoom_out(),
+            Action::ToggleFitActual => page.zoom = page.zoom.toggle_fit_actual(),
             Action::ToggleCheckerboard => page.checkerboard = !page.checkerboard,
             _ => {}
         }
         Task::none()
+    }
+
+    fn preview_is_light(&self) -> bool {
+        let [r, g, b] = self.theme.ui.window_bg;
+        (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) > 140.0
     }
 
     fn preview_line_height(&self) -> f32 {
@@ -1167,12 +1351,34 @@ impl Frost {
         };
         let stride = row_height + sidebar::SIDEBAR_TREE_ROW_GAP;
         let viewport = page.viewport_height.max(stride);
-        let max_offset = (count as f32 * stride - viewport).max(0.0);
-        let centered = (line - 1) as f32 * stride - (viewport - stride) / 2.0;
-        page.scroll_x = page.reveal_prefix().map_or(0.0, |prefix| {
-            (source_text_width(&prefix, font_size) - 28.0).max(0.0)
-        });
-        page.scroll_y = centered.clamp(0.0, max_offset);
+        if page.wrap_enabled {
+            let Content::Text(value) = &preview.content else {
+                return Task::none();
+            };
+            let digits = count.to_string().len().max(2);
+            let offsets = wrapped_line_offsets(
+                value,
+                &preview.lines,
+                digits,
+                font_size,
+                row_height,
+                page.viewport_width,
+            );
+            let total = offsets.last().copied().unwrap_or(0.0);
+            let max_offset = (total - viewport).max(0.0);
+            let row_top = offsets.get(line - 1).copied().unwrap_or(0.0);
+            let row_bottom = offsets.get(line).copied().unwrap_or(row_top + stride);
+            let centered = row_top - (viewport - (row_bottom - row_top)) / 2.0;
+            page.scroll_x = 0.0;
+            page.scroll_y = centered.clamp(0.0, max_offset);
+        } else {
+            let max_offset = (count as f32 * stride - viewport).max(0.0);
+            let centered = (line - 1) as f32 * stride - (viewport - stride) / 2.0;
+            page.scroll_x = page.reveal_prefix().map_or(0.0, |prefix| {
+                (source_text_width(&prefix, font_size) - 28.0).max(0.0)
+            });
+            page.scroll_y = centered.clamp(0.0, max_offset);
+        }
         self.restore_file_preview_scroll()
     }
 
@@ -1211,6 +1417,17 @@ impl Frost {
             return self.sidebar_files_view();
         };
         let event = |action| Message::FilePreviewAction(page.token, action);
+        let light = self.preview_is_light();
+        let heading_fg = if light {
+            Color::from_rgb8(15, 23, 42)
+        } else {
+            Color::from_rgb8(238, 244, 255)
+        };
+        let muted_fg = if light {
+            Color::from_rgb8(100, 116, 139)
+        } else {
+            Color::from_rgb8(142, 160, 188)
+        };
         let chrome_size = self.chrome_font_size().max(11.0);
         let control = |label: &'static str, toggled: bool| {
             button(text(label).size(chrome_size - 0.5))
@@ -1233,10 +1450,10 @@ impl Frost {
         let header = row![
             text(filename)
                 .size(chrome_size + 1.5)
-                .color(Color::from_rgb8(238, 244, 255))
+                .color(heading_fg)
                 .width(Length::Fill)
                 .wrapping(text::Wrapping::None),
-            preview_chip(source_pill, true, chrome_size - 2.0),
+            preview_chip(source_pill, true, light, chrome_size - 2.0),
             control("Close", false).on_press(event(Action::Close)),
         ]
         .spacing(6)
@@ -1252,14 +1469,14 @@ impl Frost {
                 text(display_path(&exact))
                     .size(chrome_size - 0.5)
                     .font(iced::Font::MONOSPACE)
-                    .color(Color::from_rgb8(216, 228, 248)),
+                    .color(heading_fg),
             ]
                 .spacing(8);
             if let Some(location) = page.target.location {
                 disclosure = disclosure.push(
                     text(location_label(location.line, location.column))
                         .size(chrome_size - 0.5)
-                        .color(Color::from_rgb8(162, 186, 224)),
+                        .color(muted_fg),
                 );
             } else if let Some((file, line, column)) = &page.target.fallback {
                 disclosure = disclosure.push(
@@ -1278,7 +1495,8 @@ impl Frost {
                     .on_press(event(Action::Confirm)),
             );
             if let Some(notice) = &page.notice {
-                disclosure = disclosure.push(preview_banner(notice, true, chrome_size - 0.5));
+                disclosure =
+                    disclosure.push(preview_banner(notice, true, light, chrome_size - 0.5));
             }
             let card = container(disclosure)
                 .padding(10)
@@ -1290,7 +1508,7 @@ impl Frost {
         let path_hint = text(sidebar::bound_sidebar_path_label(&path))
             .size(chrome_size - 1.5)
             .font(iced::Font::MONOSPACE)
-            .color(Color::from_rgb8(142, 160, 188));
+            .color(muted_fg);
         let reading = self.file_preview.reader == Some((page.session, page.token));
         let mut details = column![iced::widget::tooltip(
             path_hint,
@@ -1299,21 +1517,26 @@ impl Frost {
         )]
         .spacing(4);
         if reading && matches!(page.phase, Phase::Ready(_)) {
-            details = details.push(preview_banner("Reloading file…", false, chrome_size - 1.0));
+            details = details.push(preview_banner(
+                "Reloading file…",
+                false,
+                light,
+                chrome_size - 1.0,
+            ));
         }
         if let Some(notice) = &page.notice {
-            details = details.push(preview_banner(notice, true, chrome_size - 1.0));
+            details = details.push(preview_banner(notice, true, light, chrome_size - 1.0));
         }
         body = body.push(details);
 
         match &page.phase {
             Phase::Reading => body
-                .push(preview_banner("Reading file…", false, chrome_size))
+                .push(preview_banner("Reading file…", false, light, chrome_size))
                 .into(),
             Phase::Failed(error) => {
                 let body = body.push(control("Retry", false).on_press(event(Action::Reload)));
                 if let Some(error) = error {
-                    body.push(preview_banner(error, true, chrome_size - 0.5))
+                    body.push(preview_banner(error, true, light, chrome_size - 0.5))
                         .into()
                 } else {
                     body.into()
@@ -1333,12 +1556,19 @@ impl Frost {
                             preview_chip(
                                 lang.label(&preview.path).to_string(),
                                 true,
+                                light,
                                 chrome_size - 2.0
                             ),
-                            preview_chip(format_byte_size(value.len()), false, chrome_size - 2.0),
+                            preview_chip(
+                                format_byte_size(value.len()),
+                                false,
+                                light,
+                                chrome_size - 2.0
+                            ),
                             preview_chip(
                                 format!("{} lines", preview.lines.len()),
                                 false,
+                                light,
                                 chrome_size - 2.0
                             ),
                         ]
@@ -1351,6 +1581,12 @@ impl Frost {
                                 tools = tools.push(
                                     control("Rendered", page.markdown_rendered)
                                         .on_press(event(Action::ToggleMarkdown)),
+                                );
+                            }
+                            if !page.outline.is_empty() {
+                                tools = tools.push(
+                                    control("Outline", page.outline_open)
+                                        .on_press(event(Action::ToggleOutline)),
                                 );
                             }
                             if !page.markdown_rendered {
@@ -1367,22 +1603,23 @@ impl Frost {
                             ));
                         body = body.push(tools.wrap());
 
+                        if page.outline_open && !page.outline.is_empty() {
+                            body = body.push(self.file_preview_outline(page, light, chrome_size));
+                        }
+
                         if value.is_empty() {
                             return body
-                                .push(
-                                    text("Empty file")
-                                        .size(chrome_size)
-                                        .color(Color::from_rgb8(142, 160, 188)),
-                                )
+                                .push(text("Empty file").size(chrome_size).color(muted_fg))
                                 .into();
                         }
                         if page.markdown_rendered && lang.is_markdown() {
                             return body
-                                .push(self.file_preview_markdown(value, chrome_size))
+                                .push(self.file_preview_markdown(page, light, chrome_size))
                                 .height(Length::Fill)
                                 .into();
                         }
                         let line_input = text_input("Line #", &page.line_input)
+                            .id(line_input_id(page.view_token))
                             .size(chrome_size - 0.5)
                             .width(Length::Fixed(72.0))
                             .on_input(move |value| event(Action::EditLine(value)))
@@ -1422,6 +1659,10 @@ impl Frost {
                                         .label("Aa")
                                         .text_size(chrome_size - 1.0)
                                         .on_toggle(move |value| event(Action::SetMatchCase(value))),
+                                    checkbox(page.whole_word)
+                                        .label("W")
+                                        .text_size(chrome_size - 1.0)
+                                        .on_toggle(move |value| event(Action::SetWholeWord(value))),
                                 ]
                                 .spacing(4)
                                 .wrap(),
@@ -1430,7 +1671,7 @@ impl Frost {
                                 search = search.push(
                                     text(page.matches.status())
                                         .size(chrome_size - 1.5)
-                                        .color(Color::from_rgb8(162, 184, 214)),
+                                        .color(muted_fg),
                                 );
                             }
                         }
@@ -1438,9 +1679,9 @@ impl Frost {
                             .push(
                                 text(source_status(page, preview.lines.len()))
                                     .size(chrome_size - 1.5)
-                                    .color(Color::from_rgb8(142, 160, 188)),
+                                    .color(muted_fg),
                             )
-                            .push(self.file_preview_source(page, preview, value, lang))
+                            .push(self.file_preview_source(page, preview, value, lang, light))
                             .height(Length::Fill)
                             .into()
                     }
@@ -1455,16 +1696,26 @@ impl Frost {
                             .and_then(|s| s.to_str())
                             .map(|s| s.to_ascii_uppercase())
                             .unwrap_or_else(|| "IMAGE".into());
-                        let meta = row![
-                            preview_chip(ext, true, chrome_size - 2.0),
+                        let mut meta = row![
+                            preview_chip(ext, true, light, chrome_size - 2.0),
                             preview_chip(
-                                format!("{width} × {height} pixels"),
+                                format!("{width} × {height} px"),
                                 false,
+                                light,
                                 chrome_size - 2.0
                             ),
                         ]
-                        .spacing(4)
-                        .wrap();
+                        .spacing(4);
+                        let mp = (*width as f64 * *height as f64) / 1_000_000.0;
+                        if mp >= 0.1 {
+                            meta = meta.push(preview_chip(
+                                format!("{mp:.1} MP"),
+                                false,
+                                light,
+                                chrome_size - 2.0,
+                            ));
+                        }
+                        let meta = meta.wrap();
                         let zoom = pick_list(
                             ImageZoom::OPTIONS.as_slice(),
                             Some(page.zoom),
@@ -1475,12 +1726,26 @@ impl Frost {
                             control("−", false).on_press(event(Action::ZoomOut)),
                             zoom,
                             control("+", false).on_press(event(Action::ZoomIn)),
+                            control(
+                                if page.zoom == ImageZoom::Fit {
+                                    "100%"
+                                } else {
+                                    "Fit"
+                                },
+                                false,
+                            )
+                            .on_press(event(Action::ToggleFitActual)),
                             control("Grid", page.checkerboard)
                                 .on_press(event(Action::ToggleCheckerboard)),
                         ]
                         .spacing(4)
                         .wrap();
-                        let image = iced::widget::image(handle.clone());
+                        let filter = if page.zoom.is_pixelated() {
+                            iced::widget::image::FilterMethod::Nearest
+                        } else {
+                            iced::widget::image::FilterMethod::Linear
+                        };
+                        let image = iced::widget::image(handle.clone()).filter_method(filter);
                         let image_body: Element<'_, Message> =
                             if let Some(scale) = page.zoom.scale() {
                                 let scale = scale / self.scale_factor();
@@ -1538,10 +1803,87 @@ impl Frost {
         }
     }
 
-    fn file_preview_markdown(&self, value: &str, chrome_size: f32) -> Element<'_, Message> {
-        let blocks = parse_markdown_blocks(value);
+    fn file_preview_outline<'a>(
+        &self,
+        page: &'a Page,
+        light: bool,
+        chrome_size: f32,
+    ) -> Element<'a, Message> {
+        let token = page.token;
+        let label_fg = if light {
+            Color::from_rgb8(30, 41, 59)
+        } else {
+            Color::from_rgb8(204, 217, 236)
+        };
+        let muted_fg = if light {
+            Color::from_rgb8(100, 116, 139)
+        } else {
+            Color::from_rgb8(126, 150, 186)
+        };
+        let mut list = column![].spacing(2).padding(4);
+        for item in &page.outline {
+            let indent = f32::from(item.level.saturating_sub(1).min(4)) * 10.0;
+            let row_content = row![
+                Space::new().width(indent),
+                text(item.label.clone())
+                    .size(chrome_size - 1.0)
+                    .color(label_fg)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
+                text(format!(":{}", item.line))
+                    .size(chrome_size - 2.0)
+                    .font(iced::Font::MONOSPACE)
+                    .color(muted_fg),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+            list = list.push(
+                button(row_content)
+                    .padding([3, 6])
+                    .width(Length::Fill)
+                    .style(preview_button_style(false))
+                    .on_press(Message::FilePreviewAction(
+                        token,
+                        Action::JumpToLine(item.line),
+                    )),
+            );
+        }
+        container(scrollable(list).height(Length::Shrink))
+            .max_height(150.0)
+            .width(Length::Fill)
+            .style(preview_surface_style)
+            .into()
+    }
+
+    fn file_preview_markdown<'a>(
+        &self,
+        page: &'a Page,
+        light: bool,
+        chrome_size: f32,
+    ) -> Element<'a, Message> {
+        let token = page.token;
+        let heading_fg = if light {
+            Color::from_rgb8(15, 23, 42)
+        } else {
+            Color::from_rgb8(240, 245, 255)
+        };
+        let body_fg = if light {
+            Color::from_rgb8(51, 65, 85)
+        } else {
+            Color::from_rgb8(204, 217, 236)
+        };
+        let muted_fg = if light {
+            Color::from_rgb8(100, 116, 139)
+        } else {
+            Color::from_rgb8(142, 160, 188)
+        };
+        let quote_fg = if light {
+            Color::from_rgb8(71, 85, 105)
+        } else {
+            Color::from_rgb8(170, 190, 216)
+        };
         let mut content = column![].spacing(6).padding(8);
-        for block in blocks {
+        for block in &page.markdown_blocks {
             match block {
                 MdBlock::Heading {
                     level,
@@ -1552,69 +1894,135 @@ impl Frost {
                         2 => chrome_size + 2.5,
                         _ => chrome_size + 1.0,
                     };
-                    content = content.push(
-                        text(heading)
-                            .size(size)
-                            .color(Color::from_rgb8(240, 245, 255)),
-                    );
+                    content = content.push(md_inline_rich_text(heading, size, heading_fg, light));
                 }
                 MdBlock::Paragraph(body) => {
-                    content = content.push(
-                        text(body)
-                            .size(chrome_size)
-                            .color(Color::from_rgb8(204, 217, 236)),
-                    );
+                    content = content.push(md_inline_rich_text(body, chrome_size, body_fg, light));
                 }
                 MdBlock::Bullet(item) => {
                     content = content.push(
-                        container(
-                            text(format!("•  {item}"))
-                                .size(chrome_size)
-                                .color(Color::from_rgb8(204, 217, 236)),
-                        )
+                        container(md_inline_rich_text(
+                            &format!("•  {item}"),
+                            chrome_size,
+                            body_fg,
+                            light,
+                        ))
+                        .padding(iced::Padding::new(0.0).left(8.0)),
+                    );
+                }
+                MdBlock::Task {
+                    checked,
+                    text: item,
+                } => {
+                    let prefix = if *checked { "☑" } else { "☐" };
+                    let fg = if *checked { muted_fg } else { body_fg };
+                    content = content.push(
+                        container(md_inline_rich_text(
+                            &format!("{prefix}  {item}"),
+                            chrome_size,
+                            fg,
+                            light,
+                        ))
                         .padding(iced::Padding::new(0.0).left(8.0)),
                     );
                 }
                 MdBlock::Ordered { marker, text: item } => {
                     content = content.push(
-                        container(
-                            text(format!("{marker}  {item}"))
-                                .size(chrome_size)
-                                .color(Color::from_rgb8(204, 217, 236)),
-                        )
+                        container(md_inline_rich_text(
+                            &format!("{marker}  {item}"),
+                            chrome_size,
+                            body_fg,
+                            light,
+                        ))
                         .padding(iced::Padding::new(0.0).left(8.0)),
                     );
                 }
                 MdBlock::Quote(quote) => {
                     content = content.push(
-                        container(
-                            text(quote)
-                                .size(chrome_size - 0.5)
-                                .color(Color::from_rgb8(170, 190, 216)),
-                        )
+                        container(md_inline_rich_text(
+                            quote,
+                            chrome_size - 0.5,
+                            quote_fg,
+                            light,
+                        ))
                         .padding([5, 8])
                         .width(Length::Fill)
                         .style(preview_quote_style),
                     );
                 }
                 MdBlock::Code { lang, code } => {
-                    let mut card = column![].spacing(4);
-                    if !lang.is_empty() {
-                        card = card.push(
-                            text(lang)
-                                .size(chrome_size - 2.0)
-                                .color(Color::from_rgb8(126, 150, 186)),
-                        );
-                    }
-                    card = card.push(
-                        text(code)
-                            .size(chrome_size - 0.5)
-                            .font(iced::Font::MONOSPACE)
-                            .color(Color::from_rgb8(204, 222, 248)),
-                    );
+                    let tag = if lang.is_empty() {
+                        "code"
+                    } else {
+                        lang.as_str()
+                    };
+                    let code_header = row![
+                        text(tag.to_owned())
+                            .size(chrome_size - 2.0)
+                            .color(muted_fg)
+                            .width(Length::Fill),
+                        button(text("Copy").size(chrome_size - 2.0))
+                            .padding([2, 6])
+                            .style(preview_button_style(false))
+                            .on_press(Message::FilePreviewAction(
+                                token,
+                                Action::CopySnippet(code.clone()),
+                            )),
+                    ]
+                    .align_y(iced::Alignment::Center);
+                    let code_el = md_code_rich_text(code, lang, chrome_size - 0.5, light);
+                    let card = column![
+                        code_header,
+                        scrollable(code_el)
+                            .direction(scrollable::Direction::Horizontal(
+                                scrollable::Scrollbar::default(),
+                            ))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(4);
                     content = content.push(
                         container(card)
                             .padding(8)
+                            .width(Length::Fill)
+                            .style(preview_code_block_style),
+                    );
+                }
+                MdBlock::Table { headers, rows } => {
+                    let mut table_col = column![].spacing(4);
+                    let mut head_row = row![].spacing(10);
+                    for head in headers {
+                        head_row = head_row.push(
+                            container(md_inline_rich_text(
+                                head,
+                                chrome_size - 0.5,
+                                heading_fg,
+                                light,
+                            ))
+                            .width(Length::FillPortion(1)),
+                        );
+                    }
+                    table_col = table_col.push(head_row).push(
+                        container(Space::new().height(1.0).width(Length::Fill))
+                            .style(preview_rule_style),
+                    );
+                    for cells in rows {
+                        let mut r = row![].spacing(10);
+                        for cell in cells {
+                            r = r.push(
+                                container(md_inline_rich_text(
+                                    cell,
+                                    chrome_size - 0.5,
+                                    body_fg,
+                                    light,
+                                ))
+                                .width(Length::FillPortion(1)),
+                            );
+                        }
+                        table_col = table_col.push(r);
+                    }
+                    content = content.push(
+                        container(table_col)
+                            .padding(6)
                             .width(Length::Fill)
                             .style(preview_code_block_style),
                     );
@@ -1640,16 +2048,30 @@ impl Frost {
         preview: &'a Preview,
         value: &'a str,
         lang: Language,
+        light: bool,
     ) -> Element<'a, Message> {
         let row_height = self.preview_line_height();
-        let (start, count, pad_top, pad_bottom) = sidebar::sidebar_tree_window(
-            page.scroll_y,
-            page.viewport_height,
-            preview.lines.len(),
-            row_height,
-        );
         let font_size = self.chrome_font_size().max(12.0);
         let digits = preview.lines.len().to_string().len().max(2);
+        let (start, count, pad_top, pad_bottom) = if page.wrap_enabled {
+            wrapped_tree_window(
+                value,
+                &preview.lines,
+                digits,
+                font_size,
+                row_height,
+                page.viewport_width,
+                page.scroll_y,
+                page.viewport_height,
+            )
+        } else {
+            sidebar::sidebar_tree_window(
+                page.scroll_y,
+                page.viewport_height,
+                preview.lines.len(),
+                row_height,
+            )
+        };
         let active = page.matches.active();
         let token = page.token;
         let wrapping = if page.wrap_enabled {
@@ -1668,7 +2090,13 @@ impl Frost {
                 &[]
             };
             let gutter_color = if is_selected {
-                Color::from_rgb8(255, 209, 122)
+                if light {
+                    Color::from_rgb8(180, 83, 9)
+                } else {
+                    Color::from_rgb8(255, 209, 122)
+                }
+            } else if light {
+                Color::from_rgb8(148, 163, 184)
             } else {
                 Color::from_rgb8(104, 122, 148)
             };
@@ -1676,7 +2104,17 @@ impl Frost {
             let reported_col = page
                 .reported_column_range(row, line)
                 .filter(|_| hits.is_empty());
-            push_highlighted_spans(&mut spans, line, lang, hits, active, reported_col);
+            let entry_state = page.line_states.get(index).copied().unwrap_or_default();
+            push_highlighted_spans(
+                &mut spans,
+                line,
+                lang,
+                entry_state,
+                light,
+                hits,
+                active,
+                reported_col,
+            );
             let label = rich_text::<(), Message, _, _>(spans)
                 .size(font_size)
                 .font(iced::Font::MONOSPACE)
@@ -1704,7 +2142,11 @@ impl Frost {
         }
         let scroll = scrollable(lines.push(Space::new().height(pad_bottom)))
             .id(source_scroll_id(page.view_token))
-            .direction(both_axes())
+            .direction(if page.wrap_enabled {
+                vertical_only()
+            } else {
+                both_axes()
+            })
             .width(Length::Fill)
             .height(Length::Fill)
             .on_scroll(move |viewport| {
@@ -1713,6 +2155,7 @@ impl Frost {
                     Action::Scrolled {
                         x: viewport.absolute_offset().x,
                         y: viewport.absolute_offset().y,
+                        viewport_width: viewport.bounds().width,
                         viewport_height: viewport.bounds().height,
                     },
                 )
@@ -1726,6 +2169,152 @@ impl Frost {
     }
 }
 
+fn wrapped_line_offsets(
+    value: &str,
+    lines: &[usize],
+    digits: usize,
+    font_size: f32,
+    row_height: f32,
+    viewport_width: f32,
+) -> Vec<f32> {
+    let char_w = (font_size * 0.62).max(6.0);
+    let usable = (viewport_width - 30.0).max(80.0);
+    let cols = ((usable / char_w).floor() as usize).max(12);
+    let gutter_cols = digits + 3;
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    let mut y = 0.0_f32;
+    offsets.push(0.0);
+    for idx in 0..lines.len() {
+        let line = source_line(value, lines, idx);
+        let visual_cols = gutter_cols + line.chars().count();
+        let rows = visual_cols.div_ceil(cols).max(1) as f32;
+        y += rows * row_height + sidebar::SIDEBAR_TREE_ROW_GAP;
+        offsets.push(y);
+    }
+    offsets
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrapped_tree_window(
+    value: &str,
+    lines: &[usize],
+    digits: usize,
+    font_size: f32,
+    row_height: f32,
+    viewport_width: f32,
+    scroll_y: f32,
+    viewport_height: f32,
+) -> (usize, usize, f32, f32) {
+    let total = lines.len();
+    if total == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let offsets = wrapped_line_offsets(value, lines, digits, font_size, row_height, viewport_width);
+    let total_height = offsets[total];
+    let overscan = 10usize;
+    let first = offsets
+        .partition_point(|&y| y <= scroll_y)
+        .saturating_sub(1)
+        .saturating_sub(overscan);
+    let last = (offsets.partition_point(|&y| y < scroll_y + viewport_height.max(120.0)) + overscan)
+        .min(total);
+    let start = first.min(total - 1);
+    let end = last.max(start + 1).min(total);
+    let pad_top = offsets[start];
+    let pad_bottom = (total_height - offsets[end]).max(0.0);
+    (start, end - start, pad_top, pad_bottom)
+}
+
+fn md_inline_rich_text<'a>(
+    text: &str,
+    size: f32,
+    base_fg: Color,
+    light: bool,
+) -> Element<'a, Message> {
+    let heading_fg = if light {
+        Color::from_rgb8(15, 23, 42)
+    } else {
+        Color::from_rgb8(244, 248, 255)
+    };
+    let code_fg = if light {
+        Color::from_rgb8(15, 118, 110)
+    } else {
+        Color::from_rgb8(125, 207, 255)
+    };
+    let code_bg = if light {
+        Color::from_rgb8(226, 232, 240)
+    } else {
+        Color::from_rgb8(22, 34, 54)
+    };
+    let muted_fg = if light {
+        Color::from_rgb8(100, 116, 139)
+    } else {
+        Color::from_rgb8(142, 160, 188)
+    };
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    for item in parse_markdown_inlines(text) {
+        match item {
+            MdInline::Plain(s) => spans.push(span(s).color(base_fg)),
+            MdInline::Bold(s) => spans.push(span(s).color(heading_fg).font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..iced::Font::DEFAULT
+            })),
+            MdInline::Italic(s) => spans.push(span(s).color(base_fg).font(iced::Font {
+                style: iced::font::Style::Italic,
+                ..iced::Font::DEFAULT
+            })),
+            MdInline::Code(s) => spans.push(
+                span(format!(" {s} "))
+                    .color(code_fg)
+                    .background(code_bg)
+                    .font(iced::Font::MONOSPACE),
+            ),
+            MdInline::Strike(s) => spans.push(span(s).color(muted_fg).strikethrough(true)),
+        }
+    }
+    rich_text::<(), Message, _, _>(spans).size(size).into()
+}
+
+fn md_code_rich_text<'a>(
+    code: &'a str,
+    lang_tag: &str,
+    size: f32,
+    light: bool,
+) -> Element<'a, Message> {
+    let default_fg = if light {
+        Color::from_rgb8(30, 41, 59)
+    } else {
+        Color::from_rgb8(204, 222, 248)
+    };
+    let Some(lang) = Language::from_fence_tag(lang_tag) else {
+        return text(code)
+            .size(size)
+            .font(iced::Font::MONOSPACE)
+            .color(default_fg)
+            .wrapping(text::Wrapping::None)
+            .into();
+    };
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    let mut state = LineLexState::default();
+    for (idx, line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            spans.push(span("\n").color(default_fg));
+        }
+        push_highlighted_spans(&mut spans, line, lang, state, light, &[], None, None);
+        let _ = tokenize_line_stateful(line, lang, &mut state);
+    }
+    rich_text::<(), Message, _, _>(spans)
+        .size(size)
+        .font(iced::Font::MONOSPACE)
+        .wrapping(text::Wrapping::None)
+        .into()
+}
+
+fn is_light_iced_theme(theme: &iced::Theme) -> bool {
+    let bg = theme.palette().background;
+    (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) > 0.55
+}
+
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
@@ -1734,10 +2323,13 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_highlighted_spans<'a>(
     spans: &mut Vec<iced::widget::text::Span<'a, (), iced::Font>>,
     line: &'a str,
     lang: Language,
+    mut entry_state: LineLexState,
+    light: bool,
     hits: &[crate::preview_navigation::Occurrence],
     active: Option<crate::preview_navigation::Occurrence>,
     reported_col: Option<Range<usize>>,
@@ -1745,12 +2337,16 @@ fn push_highlighted_spans<'a>(
     if line.is_empty() {
         return;
     }
-    let tokens = tokenize_single_line(line, lang);
+    let tokens = tokenize_line_stateful(line, lang, &mut entry_state);
     let mut cursor = 0usize;
     let mut tok_idx = 0usize;
     let mut hit_idx = 0usize;
     let n = line.len();
-    let default_fg = Color::from_rgb8(215, 226, 242);
+    let default_fg = if light {
+        Color::from_rgb8(30, 41, 59)
+    } else {
+        Color::from_rgb8(215, 226, 242)
+    };
 
     while cursor < n {
         while tok_idx < tokens.len() && tokens[tok_idx].range.end <= cursor {
@@ -1791,7 +2387,7 @@ fn push_highlighted_spans<'a>(
         }
         let chunk = &line[cursor..next];
         if let Some((_, _, hit)) = active_hit.filter(|(hs, he, _)| cursor >= *hs && next <= *he) {
-            let [red, green, blue] = match_background(active == Some(hit));
+            let [red, green, blue] = match_background_themed(active == Some(hit), light);
             spans.push(
                 span(chunk)
                     .background(Color::from_rgb8(red, green, blue))
@@ -1805,7 +2401,7 @@ fn push_highlighted_spans<'a>(
             );
         } else if let Some(tok) = cur_tok.filter(|t| cursor >= t.range.start && next <= t.range.end)
         {
-            let [r, g, b] = tok.kind.rgb();
+            let [r, g, b] = tok.kind.rgb_for_theme(light);
             spans.push(span(chunk).color(Color::from_rgb8(r, g, b)));
         } else {
             spans.push(span(chunk).color(default_fg));
@@ -1814,29 +2410,31 @@ fn push_highlighted_spans<'a>(
     }
 }
 
-fn preview_chip<'a>(label: String, accent: bool, size: f32) -> Element<'a, Message> {
-    let fg = if accent {
-        Color::from_rgb8(162, 198, 255)
-    } else {
-        Color::from_rgb8(169, 187, 214)
+fn preview_chip<'a>(label: String, accent: bool, light: bool, size: f32) -> Element<'a, Message> {
+    let fg = match (accent, light) {
+        (true, true) => Color::from_rgb8(29, 78, 216),
+        (false, true) => Color::from_rgb8(51, 65, 85),
+        (true, false) => Color::from_rgb8(162, 198, 255),
+        (false, false) => Color::from_rgb8(169, 187, 214),
+    };
+    let bg = match (accent, light) {
+        (true, true) => Color::from_rgb8(219, 234, 254),
+        (false, true) => Color::from_rgb8(226, 232, 240),
+        (true, false) => Color::from_rgb8(28, 45, 74),
+        (false, false) => Color::from_rgb8(23, 36, 56),
+    };
+    let border = match (accent, light) {
+        (true, true) => Color::from_rgb8(147, 197, 253),
+        (false, true) => Color::from_rgb8(203, 213, 225),
+        (true, false) => Color::from_rgb8(68, 100, 156),
+        (false, false) => Color::from_rgb8(45, 62, 89),
     };
     container(text(label).size(size).color(fg))
         .padding([2, 6])
         .style(move |_| container::Style {
-            background: Some(
-                if accent {
-                    Color::from_rgb8(28, 45, 74)
-                } else {
-                    Color::from_rgb8(23, 36, 56)
-                }
-                .into(),
-            ),
+            background: Some(bg.into()),
             border: iced::Border {
-                color: if accent {
-                    Color::from_rgb8(68, 100, 156)
-                } else {
-                    Color::from_rgb8(45, 62, 89)
-                },
+                color: border,
                 width: 1.0,
                 radius: 8.0.into(),
             },
@@ -1845,30 +2443,41 @@ fn preview_chip<'a>(label: String, accent: bool, size: f32) -> Element<'a, Messa
         .into()
 }
 
-fn preview_banner<'a>(message: &str, is_error: bool, size: f32) -> Element<'a, Message> {
-    let fg = if is_error {
-        Color::from_rgb8(255, 182, 198)
-    } else {
-        Color::from_rgb8(198, 214, 238)
+fn preview_banner<'a>(
+    message: &str,
+    is_error: bool,
+    light: bool,
+    size: f32,
+) -> Element<'a, Message> {
+    let (fg, bg, border) = match (is_error, light) {
+        (true, true) => (
+            Color::from_rgb8(153, 27, 27),
+            Color::from_rgb8(254, 226, 226),
+            Color::from_rgb8(220, 38, 38),
+        ),
+        (false, true) => (
+            Color::from_rgb8(30, 58, 138),
+            Color::from_rgb8(219, 234, 254),
+            Color::from_rgb8(147, 197, 253),
+        ),
+        (true, false) => (
+            Color::from_rgb8(255, 182, 198),
+            Color::from_rgb8(46, 24, 34),
+            Color::from_rgb8(122, 54, 74),
+        ),
+        (false, false) => (
+            Color::from_rgb8(198, 214, 238),
+            Color::from_rgb8(22, 36, 58),
+            Color::from_rgb8(49, 72, 107),
+        ),
     };
     container(text(message.to_owned()).size(size).color(fg))
         .padding([5, 8])
         .width(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(
-                if is_error {
-                    Color::from_rgb8(46, 24, 34)
-                } else {
-                    Color::from_rgb8(22, 36, 58)
-                }
-                .into(),
-            ),
+            background: Some(bg.into()),
             border: iced::Border {
-                color: if is_error {
-                    Color::from_rgb8(122, 54, 74)
-                } else {
-                    Color::from_rgb8(49, 72, 107)
-                },
+                color: border,
                 width: 1.0,
                 radius: 6.0.into(),
             },
@@ -1880,33 +2489,66 @@ fn preview_banner<'a>(message: &str, is_error: bool, size: f32) -> Element<'a, M
 fn preview_button_style(
     active: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
-    move |_, status| {
+    move |theme, status| {
+        let light = is_light_iced_theme(theme);
         let disabled = matches!(status, button::Status::Disabled);
         let hovered = matches!(status, button::Status::Hovered);
-        let bg = if disabled {
-            Color::from_rgb8(20, 31, 48)
-        } else if active {
-            Color::from_rgb8(40, 61, 111)
-        } else if hovered {
-            Color::from_rgb8(36, 57, 92)
+        let (bg, border_color, text_color) = if light {
+            (
+                if disabled {
+                    Color::from_rgb8(241, 245, 249)
+                } else if active {
+                    Color::from_rgb8(219, 234, 254)
+                } else if hovered {
+                    Color::from_rgb8(226, 232, 240)
+                } else {
+                    Color::from_rgb8(248, 250, 252)
+                },
+                if disabled {
+                    Color::from_rgb8(226, 232, 240)
+                } else if active {
+                    Color::from_rgb8(59, 130, 246)
+                } else if hovered {
+                    Color::from_rgb8(148, 163, 184)
+                } else {
+                    Color::from_rgb8(203, 213, 225)
+                },
+                if disabled {
+                    Color::from_rgb8(148, 163, 184)
+                } else if active {
+                    Color::from_rgb8(29, 78, 216)
+                } else {
+                    Color::from_rgb8(30, 41, 59)
+                },
+            )
         } else {
-            Color::from_rgb8(24, 38, 59)
-        };
-        let border_color = if disabled {
-            Color::from_rgb8(36, 51, 74)
-        } else if active {
-            Color::from_rgb8(92, 126, 240)
-        } else if hovered {
-            Color::from_rgb8(75, 109, 168)
-        } else {
-            Color::from_rgb8(48, 66, 95)
-        };
-        let text_color = if disabled {
-            Color::from_rgb8(106, 126, 155)
-        } else if active || hovered {
-            Color::from_rgb8(244, 248, 255)
-        } else {
-            Color::from_rgb8(205, 219, 240)
+            (
+                if disabled {
+                    Color::from_rgb8(20, 31, 48)
+                } else if active {
+                    Color::from_rgb8(40, 61, 111)
+                } else if hovered {
+                    Color::from_rgb8(36, 57, 92)
+                } else {
+                    Color::from_rgb8(24, 38, 59)
+                },
+                if disabled {
+                    Color::from_rgb8(36, 51, 74)
+                } else if active {
+                    Color::from_rgb8(92, 126, 240)
+                } else if hovered {
+                    Color::from_rgb8(75, 109, 168)
+                } else {
+                    Color::from_rgb8(48, 66, 95)
+                },
+                if disabled {
+                    Color::from_rgb8(106, 126, 155)
+                } else if active || hovered {
+                    Color::from_rgb8(244, 248, 255)
+                } else {
+                    Color::from_rgb8(205, 219, 240)
+                },
+            )
         };
         button::Style {
             background: Some(bg.into()),
@@ -1921,11 +2563,23 @@ fn preview_button_style(
     }
 }
 
-fn preview_surface_style(_theme: &iced::Theme) -> container::Style {
+fn preview_surface_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgb8(10, 17, 29).into()),
+        background: Some(
+            if light {
+                Color::from_rgb8(248, 250, 252)
+            } else {
+                Color::from_rgb8(10, 17, 29)
+            }
+            .into(),
+        ),
         border: iced::Border {
-            color: Color::from_rgb8(39, 55, 79),
+            color: if light {
+                Color::from_rgb8(203, 213, 225)
+            } else {
+                Color::from_rgb8(39, 55, 79)
+            },
             width: 1.0,
             radius: 7.0.into(),
         },
@@ -1933,9 +2587,17 @@ fn preview_surface_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-fn preview_selected_row_style(_theme: &iced::Theme) -> container::Style {
+fn preview_selected_row_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgba8(64, 98, 168, 0.30).into()),
+        background: Some(
+            if light {
+                Color::from_rgba8(59, 130, 246, 0.16)
+            } else {
+                Color::from_rgba8(64, 98, 168, 0.30)
+            }
+            .into(),
+        ),
         border: iced::Border {
             radius: 3.0.into(),
             ..Default::default()
@@ -1944,11 +2606,23 @@ fn preview_selected_row_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-fn preview_confirm_card_style(_theme: &iced::Theme) -> container::Style {
+fn preview_confirm_card_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgb8(27, 36, 51).into()),
+        background: Some(
+            if light {
+                Color::from_rgb8(254, 243, 199)
+            } else {
+                Color::from_rgb8(27, 36, 51)
+            }
+            .into(),
+        ),
         border: iced::Border {
-            color: Color::from_rgb8(98, 82, 48),
+            color: if light {
+                Color::from_rgb8(217, 119, 6)
+            } else {
+                Color::from_rgb8(98, 82, 48)
+            },
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -1956,11 +2630,23 @@ fn preview_confirm_card_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-fn preview_quote_style(_theme: &iced::Theme) -> container::Style {
+fn preview_quote_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgb8(18, 30, 48).into()),
+        background: Some(
+            if light {
+                Color::from_rgb8(241, 245, 249)
+            } else {
+                Color::from_rgb8(18, 30, 48)
+            }
+            .into(),
+        ),
         border: iced::Border {
-            color: Color::from_rgb8(76, 112, 186),
+            color: if light {
+                Color::from_rgb8(59, 130, 246)
+            } else {
+                Color::from_rgb8(76, 112, 186)
+            },
             width: 1.0,
             radius: 5.0.into(),
         },
@@ -1968,11 +2654,23 @@ fn preview_quote_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-fn preview_code_block_style(_theme: &iced::Theme) -> container::Style {
+fn preview_code_block_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgb8(7, 13, 23).into()),
+        background: Some(
+            if light {
+                Color::from_rgb8(241, 245, 249)
+            } else {
+                Color::from_rgb8(7, 13, 23)
+            }
+            .into(),
+        ),
         border: iced::Border {
-            color: Color::from_rgb8(40, 56, 82),
+            color: if light {
+                Color::from_rgb8(203, 213, 225)
+            } else {
+                Color::from_rgb8(40, 56, 82)
+            },
             width: 1.0,
             radius: 6.0.into(),
         },
@@ -1980,9 +2678,17 @@ fn preview_code_block_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-fn preview_rule_style(_theme: &iced::Theme) -> container::Style {
+fn preview_rule_style(theme: &iced::Theme) -> container::Style {
+    let light = is_light_iced_theme(theme);
     container::Style {
-        background: Some(Color::from_rgb8(45, 62, 89).into()),
+        background: Some(
+            if light {
+                Color::from_rgb8(203, 213, 225)
+            } else {
+                Color::from_rgb8(45, 62, 89)
+            }
+            .into(),
+        ),
         ..Default::default()
     }
 }
@@ -1996,24 +2702,30 @@ impl canvas::Program<Message> for CheckerboardCanvas {
         &self,
         _state: &Self::State,
         renderer: &iced::Renderer,
-        _theme: &iced::Theme,
+        theme: &iced::Theme,
         bounds: iced::Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let dark = Color::from_rgb8(26, 35, 48);
-        let light = Color::from_rgb8(42, 54, 72);
+        let (dark, light_tile) = if is_light_iced_theme(theme) {
+            (
+                Color::from_rgb8(226, 232, 240),
+                Color::from_rgb8(241, 245, 249),
+            )
+        } else {
+            (Color::from_rgb8(26, 35, 48), Color::from_rgb8(42, 54, 72))
+        };
         frame.fill_rectangle(iced::Point::ORIGIN, bounds.size(), dark);
         let cell = 10.0_f32;
-        let cols = ((bounds.width / cell).ceil() as usize).min(200);
-        let rows = ((bounds.height / cell).ceil() as usize).min(200);
+        let cols = (bounds.width / cell).ceil().max(0.0) as usize;
+        let rows = (bounds.height / cell).ceil().max(0.0) as usize;
         for r in 0..rows {
             for c in 0..cols {
                 if (r + c) % 2 == 0 {
                     frame.fill_rectangle(
                         iced::Point::new(c as f32 * cell, r as f32 * cell),
                         iced::Size::new(cell, cell),
-                        light,
+                        light_tile,
                     );
                 }
             }
