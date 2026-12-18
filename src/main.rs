@@ -22160,15 +22160,29 @@ impl Frost {
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
                 }
-                if self.codex_ide.is_some()
-                    && !self.config_panel_open
-                    && !self.palette.is_open
-                    && !self.help_open
-                {
-                    if let keyboard::Event::KeyReleased { physical_key, .. } = event {
-                        self.keyboard_reports.discard(physical_key);
+                if let Some(panel) = &self.codex_ide {
+                    if !self.config_panel_open && !self.palette.is_open && !self.help_open {
+                        if let keyboard::Event::KeyReleased { physical_key, .. } = event {
+                            self.keyboard_reports.discard(physical_key);
+                        } else if matches!(
+                            &event,
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                repeat: false,
+                                ..
+                            }
+                        ) {
+                            let next_action = if panel.history_open() {
+                                crate::codex_workspace::Action::History
+                            } else if panel.is_running() {
+                                crate::codex_workspace::Action::Stop
+                            } else {
+                                crate::codex_workspace::Action::Close
+                            };
+                            return self.codex_action(next_action);
+                        }
+                        return Task::none();
                     }
-                    return Task::none();
                 }
                 if self.eva_closing() {
                     self.native_enter_ownership.lock().claim_held();
@@ -22235,15 +22249,38 @@ impl Frost {
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
                 }
-                if self.codex_ide.is_some()
-                    && !self.config_panel_open
-                    && !self.palette.is_open
-                    && !self.help_open
-                {
-                    if let keyboard::Event::KeyReleased { physical_key, .. } = event {
-                        self.keyboard_reports.discard(physical_key);
+                if let Some(panel) = &self.codex_ide {
+                    if !self.config_panel_open && !self.palette.is_open && !self.help_open {
+                        match &event {
+                            keyboard::Event::KeyReleased { physical_key, .. } => {
+                                self.keyboard_reports.discard(*physical_key);
+                            }
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                repeat: false,
+                                ..
+                            } => {
+                                let next_action = if panel.history_open() {
+                                    crate::codex_workspace::Action::History
+                                } else if panel.is_running() {
+                                    crate::codex_workspace::Action::Stop
+                                } else {
+                                    crate::codex_workspace::Action::Close
+                                };
+                                return self.codex_action(next_action);
+                            }
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                                modifiers,
+                                repeat: false,
+                                ..
+                            } if modifiers.command() && panel.can_submit_shortcut() => {
+                                return self.codex_action(crate::codex_workspace::Action::Send);
+                            }
+                            _ => {}
+                        }
+                        return Task::none();
                     }
-                    return Task::none();
                 }
                 if self.remote_desktop.is_some() {
                     self.native_enter_ownership.lock().claim_held();

@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
-use jterm_core::codex_ide::{Client, Snapshot};
+use jterm_core::codex_ide::{Approval, Client, Snapshot};
 use std::{
     collections::HashSet,
     path::Path,
@@ -24,19 +24,24 @@ pub(crate) enum Action {
     Tick,
     Root(String),
     Connect,
+    Reconnect,
     Disconnect,
     Edit(text_editor::Action),
     Send,
     Stop,
     New,
+    Refresh,
+    Older,
     Resume(String),
     Decide(u64, bool),
+    Copy(String),
     Expand(u64),
     Preview(u64, String),
     Raw(usize, Option<u64>),
     Fold(usize, Option<u64>, u64),
     File(usize, Option<u64>, String),
 }
+
 #[derive(Default)]
 pub(crate) struct Reader {
     direct: bool,
@@ -47,6 +52,7 @@ pub(crate) struct Reader {
     last: Option<Instant>,
     pub(crate) dirty: bool,
 }
+
 impl Reader {
     pub(crate) fn new(direct: bool) -> Self {
         Self {
@@ -54,6 +60,7 @@ impl Reader {
             ..Default::default()
         }
     }
+
     pub(crate) fn capture(&mut self, t: &TerminalState) {
         let Some((floor, epoch)) = t.inline_text_scope() else {
             if self.scope.is_some() {
@@ -95,12 +102,11 @@ impl Reader {
             return;
         }
         let (input, _) = t.rows_text(split, end, 16 * 1024);
-        let (body, truncated) = t.rows_text(floor.max(split.saturating_sub(240)), split, 96 * 1024);
+        let (body, _) = t.rows_text(floor.max(split.saturating_sub(240)), split, 96 * 1024);
         let project =
             |s: &str| conversation::project(&s.lines().map(str::to_owned).collect::<Vec<_>>());
         let mut model = project(&body);
-        if truncated
-            || project(&input).blocked
+        if project(&input).blocked
             || model.blocked
             || (model.groups == 0 && conversation::links(&body).is_empty())
         {
@@ -110,7 +116,7 @@ impl Reader {
             model
                 .items
                 .iter()
-                .any(|v| matches!(v,Item::Activity{id:i,..} if i==id))
+                .any(|v| matches!(v, Item::Activity { id: i, .. } if i == id))
         });
         self.model = model;
     }
@@ -125,10 +131,28 @@ pub(crate) struct Panel {
     error: Option<String>,
     history: bool,
 }
+
 impl Panel {
     pub(crate) fn connected(&self) -> bool {
         self.client.is_some()
     }
+
+    pub(crate) fn can_submit_shortcut(&self) -> bool {
+        self.connected()
+            && self.state.ready
+            && !self.state.running
+            && self.state.approval.is_none()
+            && !self.input.text().trim().is_empty()
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.running
+    }
+
+    pub(crate) fn history_open(&self) -> bool {
+        self.history
+    }
+
     fn new(root: String) -> Self {
         Self {
             root,
@@ -140,6 +164,7 @@ impl Panel {
             history: false,
         }
     }
+
     fn refresh(&mut self) -> bool {
         let Some(client) = &self.client else {
             return false;
@@ -157,12 +182,14 @@ impl Panel {
         true
     }
 }
+
 fn control(label: impl Into<String>, a: Action) -> iced::widget::Button<'static, Message> {
     button(text(label.into()).size(13))
         .padding([6, 10])
         .style(button::secondary)
         .on_press(Message::Codex(a))
 }
+
 fn bubble<'a>(value: &str, accent: Color) -> Element<'a, Message> {
     container(
         container(text(value.to_owned()).size(15))
@@ -176,11 +203,65 @@ fn bubble<'a>(value: &str, accent: Color) -> Element<'a, Message> {
     .align_right(Length::Fill)
     .into()
 }
+
+fn diff_or_mono_block<'a>(content: String) -> Element<'a, Message> {
+    let looks_diff = content.lines().any(|l| {
+        l.starts_with("--- ")
+            || l.starts_with("@@")
+            || (l.starts_with('+') && !l.starts_with("+++"))
+    });
+    if !looks_diff {
+        return text(content)
+            .size(13)
+            .font(iced::Font::MONOSPACE)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into();
+    }
+    let mut col = column![].spacing(1);
+    for line in content.lines().take(400) {
+        let mut t = text(line.to_owned())
+            .size(13)
+            .font(iced::Font::MONOSPACE)
+            .wrapping(text::Wrapping::WordOrGlyph);
+        if line.starts_with("@@") {
+            t = t.color(Color::from_rgb8(96, 165, 250));
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            t = t.color(Color::from_rgb8(74, 222, 128));
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            t = t.color(Color::from_rgb8(248, 113, 113));
+        }
+        col = col.push(t);
+    }
+    col.into()
+}
+
+fn format_approval(approval: &Approval) -> String {
+    let mut parts = Vec::new();
+    if !approval.summary.is_empty() {
+        parts.push(approval.summary.clone());
+    }
+    if !approval.cwd.is_empty() {
+        parts.push(format!("目录：{}", approval.cwd));
+    }
+    if !approval.command.is_empty() {
+        parts.push(format!("$ {}", approval.command));
+    }
+    if !approval.diff.is_empty() {
+        parts.push(approval.diff.clone());
+    }
+    if parts.is_empty() {
+        approval.text.clone()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
 fn activity<'a>(
     summary: &str,
     detail: impl FnOnce() -> String,
     expanded: bool,
     toggle: Action,
+    allow_copy: bool,
 ) -> Element<'a, Message> {
     let mut col = column![control(
         format!("{}  {}", if expanded { "▾" } else { "▸" }, summary),
@@ -189,19 +270,23 @@ fn activity<'a>(
     .style(button::text)]
     .spacing(4);
     if expanded {
+        let body_text = detail();
+        let mut inner = column![diff_or_mono_block(body_text.clone())].spacing(6);
+        if allow_copy && !body_text.is_empty() {
+            inner = inner.push(
+                container(control("复制详情", Action::Copy(body_text)).style(button::text))
+                    .align_right(Length::Fill),
+            );
+        }
         col = col.push(
-            container(
-                text(detail())
-                    .size(13)
-                    .font(iced::Font::MONOSPACE)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            )
-            .padding([8, 12])
-            .style(container::rounded_box),
+            container(inner)
+                .padding([8, 12])
+                .style(container::rounded_box),
         );
     }
     col.into()
 }
+
 /// Keep the visible caption for local Markdown references. The actual
 /// destination is shown by its preview control and confirmed separately.
 fn prose(raw: &str, paths: impl IntoIterator<Item = impl AsRef<str>>) -> String {
@@ -238,8 +323,9 @@ fn prose(raw: &str, paths: impl IntoIterator<Item = impl AsRef<str>>) -> String 
 }
 
 fn file_button<'a>(path: &str, action: Action) -> Element<'a, Message> {
+    let (clean, _, _) = conversation::strip_line_col(path);
     let label = path.rsplit('/').next().unwrap_or(path);
-    let image = Path::new(path)
+    let image = Path::new(clean)
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| {
@@ -264,9 +350,8 @@ impl Frost {
                 if self.codex_ide.is_some() {
                     return self.codex_action(Action::Close);
                 }
-                if self.ai_chats.is_open || self.agent_sessions.workspace_task.is_some() {
-                    return Task::none();
-                }
+                self.ai_chats.is_open = false;
+                self.agent_sessions.workspace_task = None;
                 let root = self
                     .sessions
                     .get(self.active)
@@ -278,6 +363,9 @@ impl Frost {
             Action::Close => {
                 self.codex_ide = None;
                 return Self::focus_terminal_input_widget();
+            }
+            Action::Copy(content) => {
+                return iced::clipboard::write(content);
             }
             Action::Tick => {
                 let mut changed = self.codex_ide.as_mut().is_some_and(Panel::refresh);
@@ -326,6 +414,7 @@ impl Frost {
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
                     Action::Connect if !panel.connected() => {
+                        panel.root = panel.root.trim().to_owned();
                         match Client::launch(Path::new(&panel.root)) {
                             Ok(c) => {
                                 panel.state = c.snapshot();
@@ -335,7 +424,27 @@ impl Frost {
                             Err(e) => panel.error = Some(e),
                         }
                     }
-                    Action::Disconnect => *panel = Panel::new(panel.root.clone()),
+                    Action::Reconnect => {
+                        panel.client = None;
+                        panel.root = panel.root.trim().to_owned();
+                        match Client::launch(Path::new(&panel.root)) {
+                            Ok(c) => {
+                                panel.state = c.snapshot();
+                                panel.client = Some(c);
+                                panel.error = None;
+                                panel.expanded.clear();
+                                panel.history = false;
+                            }
+                            Err(e) => panel.error = Some(e),
+                        }
+                    }
+                    Action::Disconnect => {
+                        panel.client = None;
+                        panel.state = Arc::default();
+                        panel.expanded.clear();
+                        panel.error = None;
+                        panel.history = false;
+                    }
                     Action::Edit(a) => panel.input.perform(a),
                     Action::Expand(id) => {
                         if !panel.expanded.insert(id) {
@@ -365,11 +474,15 @@ impl Frost {
                             Action::Stop => c.interrupt(),
                             Action::Decide(t, b) => c.decide(t, b),
                             Action::New => c.new_thread(),
-                            Action::Resume(id) => c.resume(&id),
+                            Action::Refresh => c.refresh_threads(),
+                            Action::Older => c.load_older_turns(),
+                            Action::Resume(ref id) => c.resume(id),
                             _ => return Task::none(),
                         };
                         panel.error = result.err();
-                        panel.history = false;
+                        if !matches!(cmd, Action::Refresh) {
+                            panel.history = false;
+                        }
                         panel.refresh();
                     }
                 }
@@ -433,6 +546,7 @@ impl Frost {
                             || details.join("\n"),
                             open,
                             Action::Fold(id, epoch, *key),
+                            false,
                         ));
                         if open {
                             paths = conversation::links(&details.join("\n"));
@@ -507,16 +621,31 @@ impl Frost {
 
     pub(crate) fn codex_ide_view<'a>(&'a self, p: &'a Panel) -> Element<'a, Message> {
         let state = &p.state;
+        let idle = state.ready && !state.running && state.approval.is_none();
+        let disconnected = p.connected() && !state.ready && !state.running && state.error.is_some();
         let mut header = row![text("Codex IDE").size(19), Space::new().width(Length::Fill)]
             .align_y(Alignment::Center)
             .spacing(6);
         if p.connected() {
+            let history_btn = control("历史", Action::History).style(if p.history {
+                button::primary
+            } else {
+                button::secondary
+            });
             header = header
-                .push(control("新对话", Action::New).on_press_maybe(
-                    (state.ready && !state.running).then_some(Message::Codex(Action::New)),
-                ))
-                .push(control("历史", Action::History))
-                .push(control("断开", Action::Disconnect));
+                .push(
+                    control("刷新", Action::Refresh)
+                        .on_press_maybe(idle.then_some(Message::Codex(Action::Refresh))),
+                )
+                .push(
+                    control("新对话", Action::New)
+                        .on_press_maybe(idle.then_some(Message::Codex(Action::New))),
+                )
+                .push(history_btn);
+            if disconnected {
+                header = header.push(control("重连", Action::Reconnect).style(button::primary));
+            }
+            header = header.push(control("断开", Action::Disconnect));
         }
         header = header.push(control("返回终端", Action::Close));
         let mut main = column![header]
@@ -527,32 +656,101 @@ impl Frost {
             main = main.push(text(err).size(13).style(text::danger));
         }
         if !p.connected() {
-            main=main.push(container(column![
-                text("连接本地项目").size(22),
-                text("使用本机 Codex CLI 的登录状态。Codex 可以修改工作区文件，需审批的操作将单独询问。").size(14),
-                text_input("/path/to/project",&p.root).on_input(|s|Message::Codex(Action::Root(s))).size(15).padding(10),
-                control("启动 Codex App Server",Action::Connect).style(button::primary),
-                text("workspace-write   ·   on-request").size(12).color(self.c_text_dim())
-            ].spacing(15).max_width(540)).center(Length::Fill));
-        } else {
             main = main.push(
+                container(
+                    column![
+                        text("连接本地项目").size(22),
+                        text("使用本机 Codex CLI 的登录状态。Codex 可以修改工作区文件，需审批的操作将单独询问。").size(14),
+                        text_input("/path/to/project", &p.root)
+                            .on_input(|s| Message::Codex(Action::Root(s)))
+                            .on_submit(Message::Codex(Action::Connect))
+                            .size(15)
+                            .padding(10),
+                        control("启动 Codex App Server", Action::Connect).style(button::primary),
+                        text("workspace-write   ·   on-request   ·   Enter 启动")
+                            .size(12)
+                            .color(self.c_text_dim())
+                    ]
+                    .spacing(15)
+                    .max_width(540),
+                )
+                .center(Length::Fill),
+            );
+        } else {
+            let mut status_row = row![
                 text(format!("{}  ·  {}", state.status, state.root))
                     .size(13)
                     .color(self.c_text_dim()),
-            );
-            if p.history {
-                let mut list = column![text("最近的项目对话").size(14)].spacing(4);
-                for t in &state.threads {
-                    list = list.push(
-                        control(t.title.clone(), Action::Resume(t.id.clone())).width(Length::Fill),
+                Space::new().width(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8);
+            if let Some(summary) = &state.token_summary {
+                status_row = status_row.push(text(summary).size(12).color(self.c_text_dim()));
+            }
+            main = main.push(status_row);
+            if let Some(plan) = &state.active_plan {
+                main = main.push(
+                    container(
+                        column![
+                            text("当前计划").size(13).color(self.c_text_dim()),
+                            text(plan).size(13).wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(4),
                     )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+                );
+            }
+            if p.history {
+                let mut list = column![text("最近的项目对话").size(14)].spacing(6);
+                if state.threads.is_empty() {
+                    list = list.push(
+                        text("当前项目暂无历史对话。")
+                            .size(13)
+                            .color(self.c_text_dim()),
+                    );
+                } else {
+                    for t in &state.threads {
+                        let active = state.thread_id.as_deref() == Some(t.id.as_str());
+                        let label = if active {
+                            format!("●  {}", t.title)
+                        } else {
+                            t.title.clone()
+                        };
+                        list = list.push(
+                            button(text(label).size(13))
+                                .padding([8, 12])
+                                .width(Length::Fill)
+                                .style(if active {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                })
+                                .on_press_maybe(
+                                    idle.then_some(Message::Codex(Action::Resume(t.id.clone()))),
+                                ),
+                        );
+                    }
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
             } else {
                 let mut transcript = column![].spacing(12).padding([6, 10]).width(Length::Fill);
+                if state.has_more_turns {
+                    transcript = transcript.push(
+                        container(
+                            control("加载更早的对话记录", Action::Older)
+                                .on_press_maybe(idle.then_some(Message::Codex(Action::Older))),
+                        )
+                        .center_x(Length::Fill),
+                    );
+                }
                 if state.entries.is_empty() {
-                    transcript =
-                        transcript.push(text("在这个项目中开始对话，或从历史记录继续。").size(15));
+                    transcript = transcript.push(
+                        text("在这个项目中开始对话，或从历史记录继续（Ctrl+Enter 发送 · Esc 中断/返回）。")
+                            .size(15),
+                    );
                 }
                 for e in &state.entries {
                     let block: Element<'_, Message> = match e.kind.as_str() {
@@ -562,11 +760,30 @@ impl Frost {
                             || e.details.clone(),
                             p.expanded.contains(&e.id),
                             Action::Expand(e.id),
+                            true,
                         ),
-                        _ => text(prose(&e.text, &e.paths))
-                            .size(15)
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .into(),
+                        _ => {
+                            let label = if e.item_type == "plan" {
+                                "Codex · 计划"
+                            } else {
+                                "Codex"
+                            };
+                            let display_text = prose(&e.text, &e.paths);
+                            column![
+                                row![
+                                    text(label).size(12).color(self.c_text_dim()),
+                                    Space::new().width(Length::Fill),
+                                    control("复制", Action::Copy(e.text.clone()))
+                                        .style(button::text),
+                                ]
+                                .align_y(Alignment::Center),
+                                text(display_text)
+                                    .size(15)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            ]
+                            .spacing(4)
+                            .into()
+                        }
                     };
                     transcript = transcript.push(block);
                     if !e.paths.is_empty() && (e.kind != "activity" || p.expanded.contains(&e.id)) {
@@ -581,13 +798,21 @@ impl Frost {
                 main = main.push(scrollable(transcript).anchor_bottom().height(Length::Fill));
             }
             if let Some(approval) = &state.approval {
+                let pending = state.approvals_pending.max(1);
+                let heading = if pending > 1 {
+                    format!("Codex 请求批准 · 1 / {pending}")
+                } else {
+                    "Codex 请求批准".into()
+                };
                 main = main.push(
                     container(
                         column![
-                            text("Codex 请求批准").size(16),
-                            scrollable(text(&approval.text).font(iced::Font::MONOSPACE).size(13))
-                                .height(Length::Fixed(115.0)),
+                            text(heading).size(16),
+                            scrollable(diff_or_mono_block(format_approval(approval)))
+                                .height(Length::Fixed(130.0)),
                             row![
+                                control("停止回合", Action::Stop).style(button::danger),
+                                Space::new().width(Length::Fill),
                                 control("拒绝", Action::Decide(approval.token, false)),
                                 control("仅允许这一次", Action::Decide(approval.token, true))
                                     .style(button::primary)
@@ -600,17 +825,19 @@ impl Frost {
                     .style(container::rounded_box),
                 );
             } else {
+                let can_send = state.ready && !p.input.text().trim().is_empty();
                 let action = if state.running {
                     control("停止", Action::Stop).style(button::danger)
                 } else {
                     button(text("发送").size(14))
                         .padding([8, 16])
-                        .on_press_maybe(state.ready.then_some(Message::Codex(Action::Send)))
+                        .style(button::primary)
+                        .on_press_maybe(can_send.then_some(Message::Codex(Action::Send)))
                 };
                 main = main.push(
                     row![
                         text_editor(&p.input)
-                            .placeholder("询问代码或描述要完成的修改…")
+                            .placeholder("询问代码或描述要完成的修改…（Ctrl+Enter 发送）")
                             .size(15)
                             .height(Length::Fixed(84.))
                             .on_action(|a| Message::Codex(Action::Edit(a))),
@@ -632,6 +859,7 @@ impl Frost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn codex_reader_requires_interactive_codex_identity() {
         use crate::immersive_command::{codex_argv, codex_command};
@@ -653,6 +881,7 @@ mod tests {
         }
         assert!(codex_argv(&["codex".into(), "resume".into(), "id".into()]));
     }
+
     #[test]
     fn fold_never_rewrites_a_row_and_approval_exposes_the_terminal() {
         let mut t = TerminalState::new(92, 30);
@@ -674,6 +903,7 @@ mod tests {
         r.capture(&t);
         assert_eq!(r.scope, None);
     }
+
     #[test]
     fn only_offered_references_are_shortened() {
         let raw = "查看 [代码](src/main.rs) 和 ![图](a.png) [site](https://host)";
@@ -687,6 +917,7 @@ mod tests {
     fn independent_panel_is_disconnected_until_confirmed() {
         let p = Panel::new("/project".to_owned());
         assert!(!p.connected());
+        assert!(!p.can_submit_shortcut());
         assert!(p.state.entries.is_empty());
     }
 }
