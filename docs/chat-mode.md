@@ -272,3 +272,16 @@ intermediate pixmap and damage near an edge still replay the whole shape.
 The renderer tests compare output bytes on both paths. Run the optional
 `opaque_quad_narrow_damage_cpu_diagnostic` test with `--ignored --nocapture`
 to inspect background fill cost separately from total frame time.
+
+### Precision input while output continues
+
+A full-screen line feed can arrive between a touchpad event and its delivery
+to the transcript. The reader keeps the queued displacement if the increases
+in retained rows, history pushes, history revision, full-screen scrolls and
+physical row revision agree. The check uses fixed-size counters, independent
+of the amount of retained history.
+
+A partial region scroll, a trim combined with an append or an ownership
+change still invalidates the old request. Session, pane, command, mouse mode
+and projection checks remain in force. Clicks, selections and PTY input never
+use this exception for relative motion.

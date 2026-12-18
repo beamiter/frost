@@ -6543,9 +6543,10 @@ impl Session {
     }
 
     fn observe_transcript_scroll_domain(&mut self) {
-        self.scroll_admission.observe(
+        self.scroll_admission.observe_history(
             self.transcript_scroll_domain(),
             self.terminal.projection_scroll_identity(),
+            self.terminal.scroll_history(),
         );
     }
 
@@ -42320,6 +42321,60 @@ mod tests {
             &exact
         ));
         assert!(session.permits_transcript_scroll(token.as_ref(), 4));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_scroll_keeps_fractional_input_queued_before_history_appends() {
+        let mut session = relative_scroll_fixture();
+        let token = session
+            .scroll_admission
+            .capture(&session.scroll_identity, 4);
+        let exact = super::ProjectionCallbackIdentity::capture(&session.projection);
+        let original = session.transcript_canvas.position_rows();
+        let initial_len = session.terminal.scrollback_len();
+        for i in 0..16 {
+            session.terminal.process_batch(b"output\r\n");
+            session.refresh();
+            assert!(!super::projection_callback_is_current(
+                &session.terminal,
+                &session.projection,
+                &exact
+            ));
+            assert!(
+                session.permits_transcript_scroll(token.as_ref(), 4),
+                "step {i}: {:?}",
+                session.scroll_admission
+            );
+            let delta = if i < 8 { 0.03125 } else { -0.03125 };
+            session.scroll_transcript(delta, true, std::time::Instant::now());
+            let growth = session.terminal.scrollback_len() - initial_len;
+            let steps = (i + 1).min(15 - i);
+            assert!(
+                (session.transcript_canvas.position_rows()
+                    - original
+                    - growth as f64
+                    - steps as f64 / 32.0)
+                    .abs()
+                    < 1e-6
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_scroll_rejects_a_partial_region_even_when_it_adds_history() {
+        let mut session = relative_scroll_fixture();
+        let token = session
+            .scroll_admission
+            .capture(&session.scroll_identity, 4);
+        let before = session.terminal.scrollback_len();
+        session
+            .terminal
+            .process_batch(b"\x1b[1;5r\x1b[5;1H\n\x1b[r");
+        session.refresh();
+        assert_eq!(session.terminal.scrollback_len(), before + 1);
+        assert!(!session.permits_transcript_scroll(token.as_ref(), 4));
     }
 
     #[cfg(target_os = "linux")]

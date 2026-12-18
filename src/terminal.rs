@@ -7732,6 +7732,15 @@ impl TerminalState {
         self.scrollback.len()
     }
 
+    pub(crate) fn scroll_history(&self) -> crate::relative_scroll_admission::History {
+        crate::relative_scroll_admission::History {
+            len: self.scrollback.len(),
+            pushes: self.scrollback_pushes,
+            revision: self.history_revision,
+            full_scrolls: self.full_screen_scroll_revision,
+        }
+    }
+
     /// Iterate over the complete searchable buffer in absolute row order.
     /// Plain history rows are borrowed as text (no cell materialization),
     /// encoded history rows are decompressed lazily, and live-grid rows stay

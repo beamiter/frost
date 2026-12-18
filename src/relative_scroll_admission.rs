@@ -33,9 +33,8 @@ impl ScrollGuard {
     }
 }
 
-/// Scope intentionally excludes content grid/history revisions and scroll
-/// offset. A new row identity remains a conservative revocation, even when a
-/// specific append/trim might have been safe to rebind.
+/// Relative motion is independent of the presented offset. A changed row
+/// identity revokes a token unless a pure history append can be verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Domain {
     pub rows: usize,
@@ -62,11 +61,58 @@ pub struct Token {
 #[derive(Debug, Default)]
 pub struct Admission {
     state: Option<(Domain, Identity, Identity)>,
+    history: Option<History>,
 }
+
+/// Independent counters distinguish retained full-screen appends from
+/// partial region moves, trims and grid changes. No projected row count
+/// is used here: the projection may contain synthetic or overscan rows.
+#[derive(Debug, Copy, Clone, Default)]
+pub struct History {
+    pub len: usize,
+    pub pushes: u64,
+    pub revision: u64,
+    pub full_scrolls: u64,
+}
+
+impl History {
+    fn appended_since(self, previous: Self, old: &Domain, next: &Domain) -> bool {
+        let Some(growth) = self.len.checked_sub(previous.len).filter(|n| *n > 0) else {
+            return false;
+        };
+        let delta = Some(growth as u64);
+        !next.alternate_screen
+            && self.full_scrolls.checked_sub(previous.full_scrolls) == delta
+            && self.pushes.checked_sub(previous.pushes) == delta
+            && self.revision.checked_sub(previous.revision) == delta
+            && next.row_identity.checked_sub(old.row_identity) == delta
+    }
+}
+
 impl Admission {
+    pub fn observe_history(
+        &mut self,
+        domain: Option<Domain>,
+        boundary: Identity,
+        history: History,
+    ) {
+        if let (Some((old, _, _)), Some(next), Some(prev)) =
+            (&mut self.state, &domain, self.history)
+        {
+            if old.row_identity != next.row_identity && history.appended_since(prev, old, next) {
+                // Rebase only the row counter. All ownership fields and the
+                // terminal's revocation identity must still match below.
+                old.row_identity = next.row_identity;
+            }
+        }
+        self.observe(domain, boundary);
+        self.history = self.state.as_ref().map(|_| history);
+    }
+
     /// Only pass Some when current projection_interaction_allowed, canvas
     /// enabled and canvas head all hold. None retires the previous lease.
     pub fn observe(&mut self, domain: Option<Domain>, boundary: Identity) {
+        self.history = None;
         match domain {
             None => self.state = None,
             Some(domain) => {
@@ -137,6 +183,58 @@ mod tests {
         let token = admission.capture(&session, 4).unwrap();
         (admission, guard, session, token)
     }
+    #[test]
+    fn matching_row_count_alone_cannot_authorize_a_queued_scroll() {
+        let valid = History {
+            len: 2,
+            pushes: 2,
+            revision: 2,
+            full_scrolls: 2,
+        };
+        for observed in [
+            History { len: 1, ..valid },    // A row was evicted.
+            History { pushes: 3, ..valid }, // Extra archive operation.
+            History {
+                revision: 3,
+                ..valid
+            }, // History was rewritten.
+            History {
+                full_scrolls: 1,
+                ..valid
+            }, // A partial region moved.
+        ] {
+            let (mut a, g, s, t) = setup();
+            a.observe_history(Some(domain()), g.snapshot(), History::default());
+            let mut next = domain();
+            next.row_identity += 2;
+            a.observe_history(Some(next.clone()), g.snapshot(), observed);
+            assert!(!a.permits(&t, &s, 4, Some(&next), &g.snapshot()));
+        }
+    }
+
+    #[test]
+    fn verified_growth_cannot_override_mouse_ownership_or_a_revoked_boundary() {
+        for revoke in [false, true] {
+            let (mut a, mut g, s, t) = setup();
+            a.observe_history(Some(domain()), g.snapshot(), History::default());
+            let mut next = domain();
+            next.row_identity += 1;
+            if revoke {
+                g.revoke();
+            } else {
+                next.app_mouse_enabled = true;
+            }
+            let growth = History {
+                len: 1,
+                pushes: 1,
+                revision: 1,
+                full_scrolls: 1,
+            };
+            a.observe_history(Some(next.clone()), g.snapshot(), growth);
+            assert!(!a.permits(&t, &s, 4, Some(&next), &g.snapshot()));
+        }
+    }
+
     #[test]
     fn content_repaints_and_relative_scroll_refresh_keep_lease() {
         let (mut a, g, s, t) = setup();
