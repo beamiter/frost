@@ -6466,7 +6466,7 @@ impl TerminalState {
     /// trimmed, and the total capped at `max_bytes`. The second return is
     /// `true` when the cap dropped remaining rows (rows are never cut
     /// mid-segment, so text is only ever lost whole rows at a time).
-    fn rows_text(&self, start: usize, end: usize, max_bytes: usize) -> (String, bool) {
+    pub(crate) fn rows_text(&self, start: usize, end: usize, max_bytes: usize) -> (String, bool) {
         self.rows_text_from_column(start, end, 0, max_bytes)
     }
 

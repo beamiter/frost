@@ -968,6 +968,14 @@ impl Frost {
         )
     }
 
+    pub(crate) fn preview_codex_path(&mut self, root: &Path, path: &str) -> Task<Message> {
+        let Some(session) = self.sessions.get(self.active) else {
+            return Task::none();
+        };
+        let target = ReadTarget::reference(path, root, None);
+        self.present_file_preview(session.id, target, true)
+    }
+
     pub(crate) fn preview_file_tree_path(&mut self, path: &Path) -> Task<Message> {
         let Some(session) = self.sessions.get(self.active) else {
             return Task::none();

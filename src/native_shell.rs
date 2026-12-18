@@ -646,7 +646,7 @@ impl Frost {
     pub(crate) fn reference_topbar(&self) -> Element<'_, Message> {
         let mode_width = shell::MODE_CONTROL_MIN_WIDTH * (self.chrome_font_size() / 14.0).max(1.0);
         let compact =
-            self.win_size.width < 420.0 + 4.0 * mode_width || self.chrome_font_size() > 24.0;
+            self.win_size.width < 510.0 + 4.0 * mode_width || self.chrome_font_size() > 24.0;
         let window_control = |glyph: &'static str, action: Message, close_btn: bool| {
             let btn = button(container(label(glyph, 16.0, false, false)).center(28))
                 .on_press(action)
@@ -788,6 +788,7 @@ impl Frost {
         } else {
             mode_width * 4.0 + 18.0
         }) + 32.0
+            + 88.0
             + if self.eva.is_some() { 48.0 } else { 0.0 }
             + if self.win_size.width >= 500.0 {
                 28.0 + 4.0 * shell::METADATA_GAP
@@ -820,6 +821,21 @@ impl Frost {
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .width(Length::Fill);
+        right = right.push(
+            button(self.chrome_label(
+                if self.win_size.width < 640.0 {
+                    "IDE"
+                } else {
+                    "Codex IDE"
+                },
+                12.0,
+                false,
+                false,
+            ))
+            .on_press(Message::Codex(crate::codex_workspace::Action::Open))
+            .style(mode_control(self.codex_ide.is_some()))
+            .padding([4, 8]),
+        );
         if !compact {
             for choice in config::TerminalMode::PRESENTATIONS {
                 right = right.push(mode_button(choice.label(), choice, mode == choice));
@@ -2886,6 +2902,7 @@ impl Frost {
             session.terminal.is_alt_buffer_active() || self.agent_sessions.owns_terminal(session.id)
         });
         let show_tools = self.config.is_card_mode()
+            && self.codex_ide.is_none()
             && !self.ai_chats.is_open
             && self.agent_sessions.workspace_task.is_none()
             && !cli_owns_input;

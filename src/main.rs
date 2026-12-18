@@ -28,6 +28,7 @@ mod block_review;
 mod block_search_layout;
 mod chat_mode;
 mod close_diagnostics;
+mod codex_workspace;
 mod color;
 mod command_correction;
 mod command_palette;
@@ -4901,6 +4902,7 @@ enum Message {
     ReferenceInspectorToggle,
     FilePreviewLoaded(usize, u64, Result<file_preview::Preview, String>),
     FilePreviewAction(u64, file_preview::Action),
+    Codex(codex_workspace::Action),
     #[cfg(target_os = "linux")]
     NotebookLoaded(notebook::PageId, Result<notebook::Snapshot, String>),
     #[cfg(target_os = "linux")]
@@ -5728,6 +5730,7 @@ struct Session {
     entry: terminal_entry::Phase,
     /// Exact user/task launch argv identifies a direct agent without shell OSC.
     inline_agent_launch: bool,
+    codex_reader: codex_workspace::Reader,
     shell_identity: companion_host::shell_identity::ShellIdentity,
     master_fd: RawFd,
     pty_wake: Arc<tokio::sync::Notify>,
@@ -6308,6 +6311,17 @@ impl Session {
             command_owned: command_argv.is_some(),
             entry: terminal_entry::Phase::Dismissed,
             inline_agent_launch,
+            codex_reader: codex_workspace::Reader::new(
+                command_argv
+                    .map(crate::immersive_command::codex_argv)
+                    .unwrap_or_else(|| {
+                        config
+                            .shell
+                            .as_deref()
+                            .or(shell_program.as_deref())
+                            .is_some_and(crate::immersive_command::codex_command)
+                    }),
+            ),
             shell_identity,
             master_fd,
             pty_wake,
@@ -6663,6 +6677,7 @@ impl Session {
         if self.presentation_held() {
             return;
         }
+        self.codex_reader.capture(&self.terminal);
         self.transcript_canvas
             .set_text_selection_active(self.terminal.has_text_selection());
         if !self.block_selection.is_empty() {
@@ -8113,6 +8128,7 @@ struct Frost {
     welcome_aura_phase: f32,
     config_save_retry: config_retry::ConfigSaveRetry,
     file_preview: file_preview::Panel,
+    codex_ide: Option<codex_workspace::Panel>,
     link_detector: link::LinkDetector,
     links: Vec<link::Link>,
     /// Stable session plus the complete immutable projection identity used by
@@ -8516,6 +8532,7 @@ impl Frost {
             welcome_aura_phase: 0.85,
             config_save_retry: config_retry::ConfigSaveRetry::default(),
             file_preview: Default::default(),
+            codex_ide: None,
             link_detector: link::LinkDetector::new(link::LinkDetectionConfig::default()),
             links: Vec::new(),
             links_cache_key: None,
@@ -9392,7 +9409,8 @@ impl Frost {
     /// Find and sidebar resizing are handled by their respective callers.
     #[inline]
     fn terminal_overlays_clear(&self) -> bool {
-        !self.search_replace.is_open
+        self.codex_ide.is_none()
+            && !self.search_replace.is_open
             && !self.agent_sessions.open
             && !self.agent_sessions.remote.open
             && !self.agent_sessions.menu_open
@@ -19868,6 +19886,7 @@ impl Frost {
                 self.native_enter_ownership.lock().claim_held();
                 self.reference_navigation_drawer = false;
             }
+            Message::Codex(action) => return self.codex_action(action),
             Message::FilePreviewAction(token, action) => {
                 return self.update_file_preview(token, action);
             }
@@ -22141,6 +22160,16 @@ impl Frost {
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
                 }
+                if self.codex_ide.is_some()
+                    && !self.config_panel_open
+                    && !self.palette.is_open
+                    && !self.help_open
+                {
+                    if let keyboard::Event::KeyReleased { physical_key, .. } = event {
+                        self.keyboard_reports.discard(physical_key);
+                    }
+                    return Task::none();
+                }
                 if self.eva_closing() {
                     self.native_enter_ownership.lock().claim_held();
                 }
@@ -22205,6 +22234,16 @@ impl Frost {
                 self.terminal_ime.observe_keyboard_text(&event);
                 if let Some(task) = self.route_file_preview_escape(&event) {
                     return task;
+                }
+                if self.codex_ide.is_some()
+                    && !self.config_panel_open
+                    && !self.palette.is_open
+                    && !self.help_open
+                {
+                    if let keyboard::Event::KeyReleased { physical_key, .. } = event {
+                        self.keyboard_reports.discard(physical_key);
+                    }
+                    return Task::none();
                 }
                 if self.remote_desktop.is_some() {
                     self.native_enter_ownership.lock().claim_held();
@@ -31198,7 +31237,17 @@ impl Frost {
                 Box::new(Message::SummaryActivate(session_id, activation)),
             )
         });
-        self.font_zoom_region(font_zoom::Group::Content, terminal)
+        let surface = self.font_zoom_region(font_zoom::Group::Content, terminal);
+        if is_active
+            && projection_available
+            && !self.search.is_open
+            && sess.projection.scroll_offset() == 0
+            && sess.allows_plain_file_preview()
+        {
+            self.codex_reader_view(sess, surface)
+        } else {
+            surface
+        }
     }
 
     /// Invisible resize grips hugging the window border, stacked over the rest
@@ -32522,7 +32571,9 @@ impl Frost {
         // The persistent chats panel stacks beside the Agent panel, and the
         // AI command-suggestion card shares the correction card's layer and
         // review-first idiom (above the panels, like the correction card).
-        let body: Element<'_, Message> = if self.ai_chats.is_open {
+        let body: Element<'_, Message> = if let Some(ide) = &self.codex_ide {
+            self.codex_ide_view(ide)
+        } else if self.ai_chats.is_open {
             container(self.ai_chats_panel())
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -39871,6 +39922,17 @@ impl Frost {
                 })
                 .map(|message| Message::NativeWindowEvent(id, Box::new(message)))
             }));
+        }
+        if self.codex_ide.as_ref().is_some_and(|s| s.connected())
+            || self
+                .sessions
+                .get(self.active)
+                .is_some_and(|s| s.codex_reader.dirty)
+        {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(110))
+                    .map(|_| Message::Codex(codex_workspace::Action::Tick)),
+            );
         }
         // Transfer progress poll: four updates a second while one runs, which
         // is also the sink's own throttle quantum.

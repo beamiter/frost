@@ -2,11 +2,11 @@
 //! Keep in sync between Ember and Frost. No subprocesses or shell evaluation.
 
 pub(crate) fn immersive_block_command(command: &str) -> bool {
-    classify(command, false)
+    classify(command, false, false)
 }
 
 pub(crate) fn reading_agent_command(command: &str) -> bool {
-    classify(command, true)
+    classify(command, true, false)
 }
 
 /// Preserve exact argument boundaries when a task launches a CLI directly.
@@ -20,7 +20,20 @@ pub(crate) fn reading_agent_argv(argv: &[String]) -> bool {
     reading_agent_command(&command)
 }
 
-fn classify(command: &str, reading_agent_only: bool) -> bool {
+pub(crate) fn codex_command(command: &str) -> bool {
+    classify(command, true, true)
+}
+
+pub(crate) fn codex_argv(argv: &[String]) -> bool {
+    let command = argv
+        .iter()
+        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    codex_command(&command)
+}
+
+fn classify(command: &str, reading_agent_only: bool, codex_only: bool) -> bool {
     let Some(words) = shell_words(command) else {
         return false;
     };
@@ -173,7 +186,7 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
         }
     }
     if reading_agent_only {
-        return matches!(name, "codex" | "claude");
+        return name == "codex" || (!codex_only && name == "claude");
     }
     matches!(
         name,

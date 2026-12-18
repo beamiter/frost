@@ -10,6 +10,7 @@ use iced::{Alignment, Border, Color, Element, Font, Length, Point, Rectangle, Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Welcome,
+    #[cfg(test)]
     Compact,
     Dismissed,
 }
