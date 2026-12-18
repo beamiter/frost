@@ -68,7 +68,8 @@ pub(crate) fn measure<T>(update: impl FnOnce() -> T) -> (T, Intent, bool) {
     )
 }
 
-// A sustained burst shares one view update across approximately two 60 Hz vblanks.
+// Keep a fixed burst detection horizon. The slowest surfaces and verified
+// Xwayland FIFO path share an update across approximately two 60 Hz vblanks.
 const OUTPUT_INTERVAL: Duration = Duration::from_micros(33_333);
 const BURST_THRESHOLD: u8 = 3;
 const ECHO_WAIT: Duration = Duration::from_millis(4);
@@ -134,6 +135,20 @@ impl OutputMonitor {
             // begin_draw already consumed this window's pending deadline.
             *output = None;
         }
+
+        // Two slow frames can leave a recovering renderer in batching mode
+        // for a long time when it settles just above 4 ms. For output-only
+        // bursts, budget twice the slower of the last two render costs.
+        // Back off immediately on a spike, speed up only after confirmation.
+        // This never imposes spacing on input or changes FIFO ordering.
+        if !self.xwayland {
+            if let Some(active) = output.as_mut() {
+                active.burst_interval = previous
+                    .max(cost)
+                    .saturating_mul(2)
+                    .clamp(Duration::from_micros(8_334), OUTPUT_INTERVAL);
+            }
+        }
     }
 
     pub(crate) fn window_event(&mut self, event: &WindowEvent) {
@@ -194,6 +209,7 @@ pub(crate) struct TerminalOutput {
     last_output: Option<Instant>,
     last_present: Option<Instant>,
     present_spacing: Duration,
+    burst_interval: Duration,
     waiting_for_echo: bool,
     terminal_pending: bool,
     consecutive: u8,
@@ -207,6 +223,7 @@ impl TerminalOutput {
             last_output: None,
             last_present: None,
             present_spacing,
+            burst_interval: OUTPUT_INTERVAL,
             waiting_for_echo: false,
             terminal_pending: false,
             consecutive: 0,
@@ -233,7 +250,7 @@ impl TerminalOutput {
         };
         let burst_deadline = self
             .last_draw
-            .map(|draw| draw + OUTPUT_INTERVAL)
+            .map(|draw| draw + self.burst_interval)
             .filter(|due| self.consecutive >= BURST_THRESHOLD && now < *due);
         let spacing_deadline = self
             .last_present
@@ -409,6 +426,37 @@ mod tests {
     }
 
     #[test]
+    fn burst_budget_recovers_without_waiting_for_two_sub_four_ms_frames() {
+        let mut monitor = OutputMonitor::new(false);
+        let mut output = None;
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        monitor.presented(now - ms(20), now, &mut output);
+        for (cost, expected) in [
+            (20, OUTPUT_INTERVAL),
+            (6, OUTPUT_INTERVAL),
+            (5, ms(12)),
+            (5, ms(10)),
+            (9, ms(18)),
+            (35, OUTPUT_INTERVAL),
+        ] {
+            monitor.presented(now - ms(cost), now, &mut output);
+            let active = output.as_mut().unwrap();
+            active.begin_draw(now);
+            for _ in 0..BURST_THRESHOLD {
+                let _ = active.request(now);
+            }
+            assert_eq!(active.deadline, Some(now + expected));
+            assert!(!active.take_due(now + expected - Duration::from_micros(1)));
+            assert!(active.take_due(now + expected));
+        }
+        for cost in [3, 3] {
+            monitor.presented(now - ms(cost), now, &mut output);
+        }
+        assert!(output.is_none());
+    }
+
+    #[test]
     fn measured_cost_never_overrides_xwayland_fifo_or_crosses_configuration() {
         let mut monitor = OutputMonitor::new(true);
         let mut output = None;
@@ -422,6 +470,7 @@ mod tests {
         for cost in [slow, slow, Duration::ZERO, Duration::ZERO] {
             monitor.presented(now - cost, now, &mut output);
             assert!(output.as_ref().unwrap().present_spacing > Duration::ZERO);
+            assert_eq!(output.as_ref().unwrap().burst_interval, OUTPUT_INTERVAL);
         }
         monitor.configured(true, || None, &mut output);
         for _ in 0..2 {
