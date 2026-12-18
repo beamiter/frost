@@ -948,6 +948,191 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CPU-only diagnostic comparing equivalent canvas APIs; no GUI or renderer"]
+    fn canvas_materialization_cpu_diagnostic() {
+        use std::time::{Duration, Instant};
+        let mut terminal = TerminalState::new(86, 36);
+        terminal.set_max_scrollback(100_000);
+        let output = (0..100_000)
+            .map(|i| format!("ROW_{i:06} 中 e\u{301}\r\n"))
+            .collect::<String>();
+        prompt(&mut terminal);
+        terminal.process_input(b"long\r\n\x1b]133;C\x07");
+        for chunk in output.as_bytes().chunks(4096) { terminal.process_input(chunk); }
+        terminal.process_input(b"\r\n\x1b]133;D;0\x07");
+        prompt(&mut terminal);
+        let retained = terminal.scrollback_len();
+        assert!(retained >= 4096, "retained rows={retained}");
+        eprintln!("canvas_cpu_input injected_rows=100000 retained_rows={retained} native_cols=86 native_rows=36 history_budget=unchanged");
+        let mut policy = policy();
+        policy.set_command_bubbles(true);
+        policy.set_native_chrome(true, 0);
+        let mut run = |direct: bool, hits: bool, count: usize| {
+            let mut state = ProjectionViewState::new();
+            let mut view = if direct {
+                terminal.get_canvas_viewport_with_state(true, &policy, &mut state)
+            } else {
+                terminal.get_projected_viewport_with_state(true, &policy, &mut state)
+            };
+            state.set_offset(17, &view);
+            view = if direct {
+                terminal.get_canvas_viewport_with_state(true, &policy, &mut state)
+            } else {
+                terminal.get_projected_viewport_with_state(true, &policy, &mut state)
+            };
+            let start = Instant::now();
+            for index in 0..count {
+                if !hits {
+                    state.set_offset(18 + index % 31, &view);
+                }
+                view = if direct {
+                    terminal.get_canvas_viewport_with_state(true, &policy, &mut state)
+                } else {
+                    terminal.get_projected_viewport_with_state(true, &policy, &mut state)
+                };
+                let canvas = terminal.canvas_viewport(&view, &policy);
+                std::hint::black_box(canvas);
+            }
+            start.elapsed()
+        };
+        for hits in [false, true] {
+            let mut iterations = 16;
+            while run(true, hits, iterations) < Duration::from_millis(50) {
+                iterations *= 2;
+            }
+            let mut legacy = Vec::new();
+            let mut direct = Vec::new();
+            for round in 0..6 {
+                let (old, new) = if round % 2 == 0 {
+                    let old = run(false, hits, iterations);
+                    let new = run(true, hits, iterations);
+                    (old, new)
+                } else {
+                    let new = run(true, hits, iterations);
+                    let old = run(false, hits, iterations);
+                    (old, new)
+                };
+                legacy.push(old.as_secs_f64() * 1e6 / iterations as f64);
+                direct.push(new.as_secs_f64() * 1e6 / iterations as f64);
+                eprintln!("canvas_cpu hits={hits} round={round} iterations={iterations} legacy_ms={:.3} direct_ms={:.3}", old.as_secs_f64()*1000.0, new.as_secs_f64()*1000.0);
+            }
+            legacy.sort_by(f64::total_cmp);
+            direct.sort_by(f64::total_cmp);
+            let old_p50 = (legacy[2] + legacy[3]) / 2.0;
+            let new_p50 = (direct[2] + direct[3]) / 2.0;
+            eprintln!("canvas_cpu_p50 hits={hits} iterations={iterations} legacy_us={old_p50:.3} direct_us={new_p50:.3} ratio={:.3}", old_p50/new_p50);
+        }
+    }
+
+    #[test]
+    fn single_pass_canvas_matches_legacy_cells_origins_and_reuses_its_snapshot() {
+        for bubbles in [false, true] {
+            let mut terminal = TerminalState::new(86, 36);
+            let output = (0..1024)
+                .map(|i| format!("ROW_{i:04} 中 e\u{301}\r\n"))
+                .collect::<String>();
+            command(&mut terminal, "long", &output);
+            prompt(&mut terminal);
+            let mut policy = policy();
+            policy.set_command_bubbles(bubbles);
+            policy.set_native_chrome(true, 0);
+            for offset in [0, 1, 17, 800] {
+                let mut old_state = ProjectionViewState::new();
+                let base =
+                    terminal.get_projected_viewport_with_state(true, &policy, &mut old_state);
+                old_state.set_offset(offset, &base);
+                let base =
+                    terminal.get_projected_viewport_with_state(true, &policy, &mut old_state);
+                let expected = terminal.canvas_viewport(&base, &policy);
+                let mut new_state = ProjectionViewState::new();
+                let initial =
+                    terminal.get_canvas_viewport_with_state(true, &policy, &mut new_state);
+                new_state.set_offset(offset, &initial);
+                let actual = terminal.get_canvas_viewport_with_state(true, &policy, &mut new_state);
+                assert!(actual.has_canvas_head());
+                assert_eq!(actual.cells(), expected.cells());
+                assert_eq!(actual.row_kinds(), expected.row_kinds());
+                assert_eq!(actual.chat_rows(), expected.chat_rows());
+                assert_eq!(actual.wrap_margins(), expected.wrap_margins());
+                assert_eq!(actual.max_scroll_offset(), expected.max_scroll_offset());
+                for row in 0..actual.cells().len() {
+                    assert_eq!(
+                        actual.view_row_absolute(row),
+                        expected.view_row_absolute(row)
+                    );
+                    for col in [0, 8, 14, 22] {
+                        assert_eq!(
+                            actual.view_to_raw(ViewportCell { row, col }),
+                            expected.view_to_raw(ViewportCell { row, col })
+                        );
+                    }
+                }
+                let finished = terminal.canvas_viewport(&actual, &policy);
+                assert!(
+                    std::sync::Arc::ptr_eq(&actual, &finished),
+                    "native canvas must not materialize twice"
+                );
+                let cached = terminal.get_canvas_viewport_with_state(true, &policy, &mut new_state);
+                assert!(std::sync::Arc::ptr_eq(&actual, &cached));
+                assert_eq!(terminal.get_dimensions(), (86, 36));
+            }
+        }
+    }
+
+    #[test]
+    fn block_history_display_budget_keeps_last_output_inside_native_clip_without_resizing() {
+        let mut terminal = TerminalState::new(86, 36);
+        let output = (1..=100)
+            .map(|i| format!("CONTEXT_{i:03}\r\n"))
+            .collect::<String>();
+        command(&mut terminal, "long", &output);
+        prompt(&mut terminal);
+        let mut policy = policy();
+        policy.set_command_bubbles(false);
+        policy.set_native_chrome(true, 0);
+        let mut state = ProjectionViewState::new();
+        let view = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        let original_source = view.key().source;
+        let canvas = terminal.canvas_viewport(&view, &policy);
+        let dock = canvas
+            .chat_rows()
+            .iter()
+            .position(|row| row.role == ChatRole::Composer)
+            .unwrap();
+        let dock_rows = canvas.chat_rows().len() - dock;
+        let history_rows = 31;
+        let find_last = |view: &ProjectedViewport| {
+            view.cells()
+                .iter()
+                .position(|row| {
+                    row.iter()
+                        .map(|cell| cell.character)
+                        .collect::<String>()
+                        .contains("CONTEXT_100")
+                })
+                .unwrap()
+                - usize::from(view.has_canvas_head())
+        };
+        assert!(
+            find_last(&canvas) >= history_rows,
+            "baseline reproduces clipping"
+        );
+        assert!(terminal.set_projection_display_rows(Some(history_rows + dock_rows)));
+        let view = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        let canvas = terminal.canvas_viewport(&view, &policy);
+        assert!(find_last(&canvas) < history_rows);
+        assert_eq!(view.key().source, original_source);
+        assert_eq!(terminal.get_dimensions(), (86, 36));
+        state.set_offset(12, &view);
+        let reading = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        let anchor = TerminalState::projected_top_anchor(&reading);
+        terminal.set_projection_display_rows(None);
+        let restored = terminal.get_projected_viewport_with_state(true, &policy, &mut state);
+        assert_eq!(TerminalState::projected_top_anchor(&restored), anchor);
+        assert_eq!(terminal.get_dimensions(), (86, 36));
+    }
+
+    #[test]
     fn block_and_chat_canvas_preserve_exact_live_wrap_margins() {
         let detector = crate::link::LinkDetector::new(crate::link::LinkDetectionConfig::default());
         for bubbles in [false, true] {

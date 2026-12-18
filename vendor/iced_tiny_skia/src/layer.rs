@@ -12,6 +12,37 @@ use std::sync::Arc;
 
 pub type Stack = layer::Stack<Layer>;
 
+// Cached text is placed relative to its alignment anchor (see draw_cached).
+// The layout box may be wider than the shaped run. Cover every possible
+// origin between the anchor and the maximally shifted layout, including
+// glyph overhang. A stale half-line is particularly visible after paging.
+fn text_damage(text: &Text) -> Option<Rectangle> {
+    use crate::core::alignment::Vertical;
+    use crate::core::text::Alignment;
+
+    let Text::Cached {
+        bounds, clip_bounds, align_x, align_y, size, line_height, ..
+    } = text else {
+        return text.visible_bounds();
+    };
+    if !bounds.width.is_finite() || !bounds.height.is_finite() {
+        return Some(*clip_bounds);
+    }
+    let height = bounds.height.max(line_height.0);
+    let mut ink = Rectangle { height, ..*bounds };
+    ink.x -= match align_x {
+        Alignment::Center => bounds.width / 2.0,
+        Alignment::Right => bounds.width,
+        _ => 0.0,
+    };
+    ink.y -= match align_y {
+        Vertical::Top => 0.0,
+        Vertical::Center => height / 2.0,
+        Vertical::Bottom => height,
+    };
+    ink.expand(size.0 / 2.0 + 1.0).intersection(clip_bounds)
+}
+
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub bounds: Rectangle,
@@ -228,22 +259,28 @@ impl Layer {
             },
         );
 
+        let text_bounds = |item: &Item<Text>| {
+            item.as_slice()
+                .iter()
+                .filter_map(text_damage)
+                .map(|bounds| bounds * item.transformation())
+                .collect::<Vec<_>>()
+        };
         let text = damage::diff(
             &previous.text,
             &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
-                    .collect()
-            },
+            text_bounds,
             |text_a, text_b| {
+                if text_a.transformation() != text_b.transformation() {
+                    let mut moved = text_bounds(text_a);
+                    moved.extend(text_bounds(text_b));
+                    return moved;
+                }
                 damage::list(
                     text_a.as_slice(),
                     text_b.as_slice(),
                     |text| {
-                        text.visible_bounds()
+                        text_damage(text)
                             .into_iter()
                             .map(|bounds| bounds * text_a.transformation())
                             .collect()

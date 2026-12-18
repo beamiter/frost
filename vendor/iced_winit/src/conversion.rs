@@ -300,6 +300,9 @@ pub fn window_event(
                 }))
             }
             winit::event::MouseScrollDelta::PixelDelta(position) => {
+                // Winit reports physical pixels, including Wayland's buffer scale.
+                // Iced pointer geometry and ScrollDelta::Pixels use logical units.
+                let position = position.to_logical::<f64>(f64::from(scale_factor));
                 Some(Event::Mouse(mouse::Event::WheelScrolled {
                     delta: mouse::ScrollDelta::Pixels {
                         x: position.x as f32,
@@ -1344,4 +1347,45 @@ pub fn ime_purpose(
 // See: https://en.wikipedia.org/wiki/Private_Use_Areas
 fn is_private_use(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+#[cfg(test)]
+mod wheel_scale_tests {
+    use super::*;
+    use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+
+    fn convert(delta: MouseScrollDelta, scale: f32) -> mouse::ScrollDelta {
+        match window_event(WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved,
+        }, scale, winit::keyboard::ModifiersState::empty()) {
+            Some(Event::Mouse(mouse::Event::WheelScrolled { delta })) => delta,
+            other => panic!("expected wheel event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn physical_pixel_wheel_uses_the_windows_actual_logical_scale() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 2.5] {
+            for (x, y) in [(3.0, -10.0), (-0.375, 0.5)] {
+                let physical = winit::dpi::PhysicalPosition::new(x * f64::from(scale), y * f64::from(scale));
+                match convert(MouseScrollDelta::PixelDelta(physical), scale) {
+                    mouse::ScrollDelta::Pixels { x: actual_x, y: actual_y } => {
+                        assert_eq!(actual_x, x as f32);
+                        assert_eq!(actual_y, y as f32);
+                    }
+                    other => panic!("precision input changed units: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discrete_wheel_lines_are_independent_of_physical_scale() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            match convert(MouseScrollDelta::LineDelta(1.25, -3.0), scale) {
+                mouse::ScrollDelta::Lines { x, y } => assert_eq!((x, y), (1.25, -3.0)),
+                other => panic!("line input changed units: {other:?}"),
+            }
+        }
+    }
 }

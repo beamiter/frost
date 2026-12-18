@@ -1433,7 +1433,8 @@ impl Frost {
             .config
             .supports_command_navigation()
             .then(|| self.block_reading_header())
-            .flatten();
+            .flatten()
+            .or_else(|| self.chat_reading_context_header());
         let reading_width = if reading.is_none() {
             0.0
         } else if self.block_reading_bar_compact() {

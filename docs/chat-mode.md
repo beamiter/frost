@@ -190,3 +190,76 @@ compact inspector behavior, input ownership, and the current acceptance limits.
 The initial compact Chat composer has two real editable rows; occupied multiline
 input grows from the actual cells and cursor extent. The same kernel PTY keeps
 its terminal dimensions and enhanced-keyboard/IME ownership throughout.
+
+## Selection beyond the visible history
+
+In the continuous canvas, a captured text selection scrolls while its pointer is
+above or below the visible history. Keeping the pointer stationary continues
+the scroll on display frames. Distance controls speed, with a bounded maximum
+and a 50 ms elapsed-time cap after a stalled frame. Releasing the pointer stops
+this motion. Chat uses the history boundary above its fixed composer. This
+uses the existing projected scrolling path and preserves terminal row origins.
+
+Focused synthetic-input tests cover stationary-pointer continuation and release.
+Physical desktop input and long-history performance remain separate checks.
+
+While reading completed output, the existing workspace-header pill displays
+an abbreviated command for the card covering the first visible history rows.
+Its tooltip retains the bounded command text. Clicking the pill reveals that
+command's start without reserving a terminal row or changing the selection.
+The callback is bound to its session and projection revision, so a delayed
+click after source switching or output invalidation cannot jump elsewhere.
+Go live remains available beside the command pill, or in the narrow header's Actions menu. Live and full-screen
+application behavior retain their existing controls.
+
+Chat reading exposes the current retained command and a Go live control in
+the existing workspace header. The controls appear only for a safely mapped
+command while reading history. They do not enable the Block action toolbar
+or allocate another transcript/composer row. Command navigation rechecks the
+owning session and retained command before changing the reading position.
+
+Block history uses the actual retained history clip's row capacity plus the
+projection's already reserved composer rows. A smaller display budget changes
+projected materialization, scroll bounds and reading-anchor reconciliation
+without resizing the PTY or changing raw cells. Chat, Unified, Shell and native
+application views keep their existing budgets. A 100-line regression checks
+that the final output line fits and that changing the display budget preserves
+both native dimensions and a paused reader's source anchor.
+
+### First wheel frame
+
+An idle discrete wheel gesture presents the first 8.333 ms of the scroll
+trajectory during the input update. Its next frame accounts for that time
+already spent. The extra step applies once at gesture start. It leaves direct
+touchpad events, scrollbar seeks and reduced motion unchanged.
+
+The native session requests a canvas snapshot with its predecessor margin in
+one materialization pass. The legacy projection API still returns its original
+unmargined view. Canvas cache keys distinguish those representations, and a
+warm canvas request reuses the published snapshot. Equivalence coverage checks
+cells, raw-source mapping, row roles, wrap margins and scrolling bounds in both
+Block and Chat across multiple history offsets. This removes the former second
+viewport decode, provenance-index build and native-cluster freeze per changed
+frame without changing rendering quality or motion settings.
+
+Precision wheel deltas are converted from Winit physical pixels to Iced logical
+pixels using the window's current viewport scale. Discrete wheel lines and
+application-level logical scrolling retain their original units. This prevents
+precision gestures from multiplying their travel on scaled displays.
+
+### Partial redraws on scaled displays
+
+Each vector icon keeps its own geometry while its paths, color and size are
+unchanged. Moving an icon still invalidates both positions. This lets a
+scrolling transcript leave stationary controls out of the damage region.
+
+In the TinySkia fallback a draw call borrows one clip mask. Only paint
+crossing a clip edge requires a mask. The next clipped operation checks
+the physical rectangle and restores its own clip after nested groups.
+The renderer drops this state before returning the borrowed surface.
+
+For cached text, the damage calculation accounts for horizontal and
+vertical alignment around the provided anchor. The renderer also checks
+the final glyph bitmap against both the text clip and the current layer,
+including the fixed composer. Pixel tests compare partial updates and
+deletions with full redraws at 1×, 1.5× and 2×.

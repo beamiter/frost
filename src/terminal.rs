@@ -1929,6 +1929,7 @@ impl ProjectedViewport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProjectedViewportCacheKey {
+    canvas_head: bool,
     cursor: jterm_engine::frame::Cursor,
     grid_version: u64,
     history_revision: u64,
@@ -2005,6 +2006,7 @@ pub struct ProjectionViewState {
     follow_bottom: bool,
     top_anchor: Option<ProjectedTopAnchor>,
     last_plan_key: Option<ProjectionPlanCacheKey>,
+    last_viewport_rows: Option<usize>,
 }
 
 impl Default for ProjectionViewState {
@@ -2016,6 +2018,7 @@ impl Default for ProjectionViewState {
             follow_bottom: true,
             top_anchor: None,
             last_plan_key: None,
+            last_viewport_rows: None,
         }
     }
 }
@@ -3349,6 +3352,7 @@ pub struct TerminalState {
     /// Identity projection cache. Its key includes every viewport and raw-row
     /// structural input; cell contents continue to use `grid_version`.
     projected_viewport_cache: Option<ProjectedViewportCache>,
+    projection_display_rows: Option<usize>,
     projection_plan_cache: Option<ProjectionPlanCache>,
     projection_failure: Option<ProjectionUnavailable>,
     projection_scroll_guard: crate::relative_scroll_admission::ScrollGuard,
@@ -3622,6 +3626,7 @@ impl TerminalState {
             original_visible_cells_cache: None,
             history_revision: 1,
             projected_viewport_cache: None,
+            projection_display_rows: None,
             projection_plan_cache: None,
             projection_failure: None,
             projection_scroll_guard: crate::relative_scroll_admission::ScrollGuard::default(),
@@ -9354,6 +9359,7 @@ impl TerminalState {
             ProjectionMode::Bypass
         };
         let key = ProjectedViewportCacheKey {
+            canvas_head: false,
             cursor: self.frame_cursor(),
             grid_version: self.grid_version,
             history_revision: self.history_revision,
@@ -9776,14 +9782,32 @@ impl TerminalState {
     /// P0 cell Arc; active collapses decode only raw rows referenced by the
     /// requested projected viewport slice.
     #[allow(dead_code)] // Session/UI wiring lands in the next slice.
+    pub(crate) fn set_projection_display_rows(&mut self, rows: Option<usize>) -> bool {
+        let rows = rows.map(|rows| rows.clamp(1, self.vt.screen.grid.rows()));
+        if self.projection_display_rows == rows {
+            return false;
+        }
+        self.projection_display_rows = rows;
+        self.projected_viewport_cache = None;
+        self.projection_material_failure = None;
+        true
+    }
+
+    fn projection_display_rows(&self) -> usize {
+        self.projection_display_rows
+            .unwrap_or(self.vt.screen.grid.rows())
+            .clamp(1, self.vt.screen.grid.rows())
+    }
+
     fn projection_viewport_key(
         &self,
         policy: &ProjectionPolicy,
         view_scroll_offset: usize,
     ) -> ProjectedViewportCacheKey {
-        let rows = self.vt.screen.grid.rows();
+        let rows = self.projection_display_rows();
         let cols = self.vt.screen.grid.cols().max(1);
         ProjectedViewportCacheKey {
+            canvas_head: false,
             cursor: self.frame_cursor(),
             grid_version: self.grid_version,
             history_revision: self.history_revision,
@@ -9816,11 +9840,22 @@ impl TerminalState {
             && (!policy.chat || self.chat_plan_key(policy).is_some())
     }
 
+    #[allow(dead_code)] // Legacy unmargined API retained for host compatibility and parity tests.
     pub fn get_projected_viewport_with_policy(
         &mut self,
         block_mode: bool,
         policy: &ProjectionPolicy,
         view_scroll_offset: usize,
+    ) -> std::sync::Arc<ProjectedViewport> {
+        self.projected_viewport_with_policy_margin(block_mode, policy, view_scroll_offset, false)
+    }
+
+    fn projected_viewport_with_policy_margin(
+        &mut self,
+        block_mode: bool,
+        policy: &ProjectionPolicy,
+        view_scroll_offset: usize,
+        canvas_head: bool,
     ) -> std::sync::Arc<ProjectedViewport> {
         let scoped_policy = self.inline_cli_projection_policy();
         let policy = scoped_policy.as_ref().unwrap_or(policy);
@@ -9837,9 +9872,10 @@ impl TerminalState {
             return self.get_projected_viewport(block_mode);
         }
 
-        let rows = self.vt.screen.grid.rows();
+        let rows = self.projection_display_rows();
         let cols = self.vt.screen.grid.row_len().max(1);
-        let cache_key = self.projection_viewport_key(policy, view_scroll_offset);
+        let mut cache_key = self.projection_viewport_key(policy, view_scroll_offset);
+        cache_key.canvas_head = canvas_head;
         if let Some((failed_key, reason)) = &self.projection_material_failure {
             if failed_key == &cache_key {
                 return self.unavailable_viewport(*reason);
@@ -9871,7 +9907,7 @@ impl TerminalState {
             view_scroll_offset,
             rows,
             cols,
-            false,
+            canvas_head,
         ) {
             Ok(materialized) => materialized,
             Err(reason) => {
@@ -9890,7 +9926,7 @@ impl TerminalState {
                 RowView::Materialized(&materialized.cells),
             ),
             unavailable: None,
-            canvas_head: false,
+            canvas_head,
             cells: std::sync::Arc::new(
                 VisibleRows::materialized_with_wrap_margins(
                     materialized.cells,
@@ -10053,7 +10089,7 @@ impl TerminalState {
         let materialized = match self.checked_materialize_projection(
             &plan,
             viewport.scroll_offset,
-            self.vt.screen.grid.rows(),
+            self.projection_display_rows(),
             cols,
             true,
         ) {
@@ -10189,6 +10225,27 @@ impl TerminalState {
         policy: &ProjectionPolicy,
         state: &mut ProjectionViewState,
     ) -> std::sync::Arc<ProjectedViewport> {
+        self.projected_viewport_with_state_margin(block_mode, policy, state, false)
+    }
+
+    /// Materialize the native canvas and its genuine predecessor in one pass.
+    /// Callers retain the raw-grid fallback for alternate and passthrough views.
+    pub(crate) fn get_canvas_viewport_with_state(
+        &mut self,
+        block_mode: bool,
+        policy: &ProjectionPolicy,
+        state: &mut ProjectionViewState,
+    ) -> std::sync::Arc<ProjectedViewport> {
+        self.projected_viewport_with_state_margin(block_mode, policy, state, true)
+    }
+
+    fn projected_viewport_with_state_margin(
+        &mut self,
+        block_mode: bool,
+        policy: &ProjectionPolicy,
+        state: &mut ProjectionViewState,
+        canvas_head: bool,
+    ) -> std::sync::Arc<ProjectedViewport> {
         let requested_offset = state.offset_from_bottom;
         let scoped_policy = self.inline_cli_projection_policy();
         let policy = scoped_policy.as_ref().unwrap_or(policy);
@@ -10207,7 +10264,8 @@ impl TerminalState {
             }
         }
         if transformed {
-            let request_key = self.projection_viewport_key(policy, state.offset_from_bottom);
+            let mut request_key = self.projection_viewport_key(policy, state.offset_from_bottom);
+            request_key.canvas_head = canvas_head;
             if let Some((failed, reason)) = &self.projection_material_failure {
                 if failed == &request_key {
                     let reason = *reason;
@@ -10307,9 +10365,12 @@ impl TerminalState {
             return self.get_projected_viewport(true);
         };
 
-        if state.last_plan_key.as_ref() != Some(&plan_key) {
+        let display_rows = self.projection_display_rows();
+        if state.last_plan_key.as_ref() != Some(&plan_key)
+            || state.last_viewport_rows != Some(display_rows)
+        {
             self.reanchor_projected_selection(&plan);
-            let max_start = plan.rows.len().saturating_sub(self.vt.screen.grid.rows());
+            let max_start = plan.rows.len().saturating_sub(display_rows);
             if state.follow_bottom {
                 state.offset_from_bottom = 0;
             } else if let Some(target) = state
@@ -10322,8 +10383,12 @@ impl TerminalState {
             }
         }
 
-        let viewport =
-            self.get_projected_viewport_with_policy(true, policy, state.offset_from_bottom);
+        let viewport = self.projected_viewport_with_policy_margin(
+            true,
+            policy,
+            state.offset_from_bottom,
+            canvas_head,
+        );
         if viewport.unavailable().is_some() {
             // Admission may have clamped a candidate offset. A failed frame
             // must not commit that navigation change or retry at the bottom.
@@ -10340,6 +10405,7 @@ impl TerminalState {
             .then(|| Self::projected_top_anchor(&viewport))
             .flatten();
         state.last_plan_key = Some(plan_key);
+        state.last_viewport_rows = Some(display_rows);
         viewport
     }
 
@@ -10460,7 +10526,10 @@ impl TerminalState {
         else {
             return false;
         };
-        let max_start = plan.rows.len().saturating_sub(self.vt.screen.grid.rows());
+        let max_start = plan
+            .rows
+            .len()
+            .saturating_sub(self.projection_display_rows());
         state.offset_from_bottom = max_start.saturating_sub(target.min(max_start));
         state.follow_bottom = false;
         state.top_anchor = Some(ProjectedTopAnchor::RawCell(origin));
@@ -10508,7 +10577,10 @@ impl TerminalState {
             return false;
         }
 
-        let max_start = plan.rows.len().saturating_sub(self.vt.screen.grid.rows());
+        let max_start = plan
+            .rows
+            .len()
+            .saturating_sub(self.projection_display_rows());
         state.offset_from_bottom = max_start.saturating_sub(summary_row.min(max_start));
         state.follow_bottom = false;
         state.top_anchor = Some(ProjectedTopAnchor::Summary {

@@ -64,6 +64,10 @@ where
         let (surface, fifo_proof) = observe_surface(xwayland, || {
             compositor.create_surface(window.clone(), surface_size.width, surface_size.height)
         });
+        if log::log_enabled!(target: "iced_winit::redraw_control", log::Level::Debug) {
+            let selected = compositor.information();
+            log::debug!(target: "iced_winit::redraw_control", "selected renderer: backend={}, adapter={}", selected.backend, selected.adapter);
+        }
         let renderer = compositor.create_renderer();
         let mut output_monitor = crate::redraw_control::OutputMonitor::new(xwayland);
         let mut terminal_output = None;

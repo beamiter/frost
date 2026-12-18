@@ -898,6 +898,7 @@ struct State {
     dragging: bool,
     scrollbar_dragging: bool,
     scrollbar_grab_offset: f32,
+    selection_scroll_frame: Option<Instant>,
     /// Ordinary presses published to the app layer, independently per button.
     /// Right/middle do not arm
     /// text dragging, but their release must still follow the press across a
@@ -960,6 +961,7 @@ impl Default for State {
             dragging: false,
             scrollbar_dragging: false,
             scrollbar_grab_offset: 0.0,
+            selection_scroll_frame: None,
             published_presses: [false; 3],
             consumed_presses: [false; 3],
             last_click: None,
@@ -6318,6 +6320,52 @@ where
             |input, col, row, pos| publish_mouse(input, self.cell_offset(pos, bounds, col, row));
         let state = tree.state.downcast_mut::<State>();
 
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            let previous = state.selection_scroll_frame.replace(*now);
+            if state.dragging && !state.scrollbar_dragging && (!self.canvas_app_mouse || self.shift)
+            {
+                if let (Some(pos), Some(scroll)) = (cursor.position(), &self.on_canvas_scroll) {
+                    let content = self.canvas_content_bounds(bounds);
+                    let top = content.y;
+                    let bottom = content.y + content.height;
+                    let distance = if pos.y < top {
+                        top - pos.y
+                    } else if pos.y > bottom {
+                        bottom - pos.y
+                    } else {
+                        0.0
+                    };
+                    let position = self.canvas_position.unwrap_or(self.scroll_offset as f64);
+                    let can_scroll = (distance > 0.0 && position < self.scrollback_len as f64)
+                        || (distance < 0.0 && position > 0.0);
+                    if distance != 0.0 && can_scroll {
+                        let dt = previous
+                            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64())
+                            .min(0.05);
+                        let speed = (f64::from(distance.abs() / self.metrics.cell_h.max(1.0)))
+                            .clamp(1.0, 12.0)
+                            * 12.0;
+                        shell.publish(scroll(speed * dt * f64::from(distance.signum()), true));
+                        let (col, row) = self.cell_at(pos, bounds);
+                        shell.publish(on_pointer(
+                            MouseInput::Drag {
+                                col,
+                                row,
+                                count: state.click_count,
+                            },
+                            col,
+                            row,
+                            pos,
+                        ));
+                        shell.request_redraw();
+                    }
+                }
+            }
+        }
+        if state.dragging && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
+            shell.request_redraw();
+        }
+
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(btn)) => {
                 let Some(pos) = cursor.position_over(bounds) else {
@@ -7055,6 +7103,7 @@ mod focus_state_tests {
             dragging: true,
             scrollbar_dragging: true,
             scrollbar_grab_offset: 0.0,
+            selection_scroll_frame: None,
             published_presses: [true; 3],
             consumed_presses: [true; 3],
             last_click: Some((Instant::now(), 3, 2)),
@@ -7493,6 +7542,79 @@ mod mode_gesture_tests {
         assert!(presented.contains(caret) && input.contains(caret));
         assert_eq!(widget.cell_at(caret, presented).1, 5);
         assert_eq!(widget.row_y(native, 5), widget.row_y(presented, 5));
+    }
+
+    #[test]
+    fn captured_selection_scrolls_without_more_pointer_motion() {
+        let mut terminal = crate::terminal::TerminalState::new(80, 8);
+        let projection = terminal.get_projected_viewport(false);
+        let theme = Theme::default();
+        let mut motion = crate::transcript_canvas::TranscriptCanvas::default();
+        motion.reconcile(4, 100, 8, 80);
+        let mut widget = fixture(&projection, &theme, TerminalMode::Block, 0).transcript_canvas(
+            &motion,
+            true,
+            false,
+            Output::CanvasScroll,
+            || Output::CanvasPause,
+        );
+        widget.scrollback_len = 100;
+        let mut retained = tree(&widget);
+        retained.state.downcast_mut::<State>().dragging = true;
+        let now = Instant::now();
+        let point = Point::new(60.0, -30.0);
+        send(
+            &mut widget,
+            &mut retained,
+            Event::Window(iced::window::Event::RedrawRequested(now)),
+            point,
+        );
+        let messages = send(
+            &mut widget,
+            &mut retained,
+            Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_millis(16),
+            )),
+            point,
+        );
+        assert!(messages.iter().any(|message| matches!(message, Output::CanvasScroll(rows, true) if *rows > 0.0 && *rows < 3.0)));
+        assert!(messages
+            .iter()
+            .any(|message| matches!(message, Output::Mouse(MouseInput::Drag { .. }))));
+        let messages = send(
+            &mut widget,
+            &mut retained,
+            Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_secs(20),
+            )),
+            Point::new(60.0, -10000.0),
+        );
+        assert!(messages.iter().any(|message| matches!(message, Output::CanvasScroll(rows, true) if *rows > 0.0 && *rows <= 7.2)));
+        widget.canvas_position = Some(100.0);
+        let (messages, redraw) = send_with_redraw(
+            &mut widget,
+            &mut retained,
+            Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_secs(21),
+            )),
+            point,
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| matches!(message, Output::CanvasScroll(..))));
+        assert_eq!(redraw, iced::window::RedrawRequest::Wait);
+        retained.state.downcast_mut::<State>().dragging = false;
+        let messages = send(
+            &mut widget,
+            &mut retained,
+            Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_millis(32),
+            )),
+            point,
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| matches!(message, Output::CanvasScroll(..))));
     }
 
     #[test]

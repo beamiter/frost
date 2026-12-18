@@ -217,10 +217,203 @@ fn shadow_damage_single_paint_keeps_original_alpha_and_color() {
             HEIGHT as u32,
         )
         .unwrap(),
-        &mut mask,
+        &mut super::ClipMask::new(&mut mask),
         bounds(),
     );
     let at = (30 * WIDTH as usize + 18) * 4;
     // BGRA bytes: shadow0.16 times interior falloff0.5 => alpha20/255.
     assert_eq!(&pixels[at..at + 4], &[20, 9, 6, 20]);
+}
+
+#[test]
+fn text_mask_reuse_matches_fresh_masks_through_nested_and_unmasked_runs() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let width = (WIDTH * scale) as u32;
+        let height = (HEIGHT * scale) as u32;
+        let outer = Rectangle::new(Point::new(3.25, 2.5), Size::new(54.5, 39.75))
+            * scale;
+        let local = Rectangle::new(Point::new(12.125, 7.375), Size::new(17.5, 19.25))
+            * scale;
+        let other = Rectangle::new(Point::new(33.75, 15.125), Size::new(9.5, 13.75))
+            * scale;
+        let crossing = Rectangle::new(Point::new(-8.0, -8.0), Size::new(90.0, 75.0))
+            * scale;
+        let inside = |clip: Rectangle| Rectangle::new(
+            Point::new(clip.x + 0.5, clip.y + 0.5),
+            Size::new(clip.width * 0.25, clip.height * 0.25),
+        );
+        let mut actual = tiny_skia::Mask::new(width, height).unwrap();
+        let mut cached = super::ClipMask::new(&mut actual);
+        // Unmasked runs with a different clip must not falsely mark that clip
+        // as the current mask. The later clipped run still needs a rebuild.
+        let steps = [
+            (outer, crossing),
+            (outer, crossing),
+            (outer, inside(outer)),
+            (local, inside(local)),
+            (local, crossing),
+            (local, crossing),
+            (other, inside(other)),
+            (other, crossing),
+            (outer, crossing),
+            (outer, crossing),
+            (local, crossing),
+            (outer, inside(outer)),
+            (outer, crossing),
+        ];
+        for (index, (clip, physical)) in steps.into_iter().enumerate() {
+            let previous_bytes = cached.pixels.data().to_vec();
+            let previous_bounds = cached.bounds;
+            let returned = cached.for_bounds(clip, physical);
+            if physical.is_within(&clip) {
+                assert!(returned.is_none(), "DPR{scale} step{index} is unmasked");
+                assert_eq!(cached.pixels.data(), previous_bytes, "unmasked run changed mask bytes");
+                assert_eq!(cached.bounds, previous_bounds, "unmasked run changed mask ownership");
+            } else {
+                let returned = returned.expect("crossing text requires a mask");
+                let mut fresh = tiny_skia::Mask::new(width, height).unwrap();
+                adjust_clip_mask(&mut fresh, clip);
+                assert_eq!(returned.data(), fresh.data(), "DPR{scale} step{index}");
+                assert_eq!(cached.bounds, Some(clip));
+            }
+        }
+    }
+}
+
+#[test]
+fn text_mask_reuse_preserves_fractional_edges_and_restores_after_empty_masks() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let width = (WIDTH * scale) as u32;
+        let height = (HEIGHT * scale) as u32;
+        let outer = bounds() * scale;
+        let crossing = Rectangle::new(Point::new(-30.0, -30.0), Size::new(130.0, 110.0))
+            * scale;
+        let clips = [
+            Rectangle::new(Point::new(-2.625, -3.125), Size::new(18.75, 14.5)),
+            Rectangle::new(Point::new(58.125, 42.75), Size::new(10.5, 8.25)),
+            Rectangle::new(Point::new(-20.125, -19.75), Size::new(5.5, 4.25)),
+            Rectangle::new(Point::new(10.125, 8.375), Size::new(0.5, 0.75)),
+            Rectangle::new(Point::new(0.125, 0.375), Size::new(63.5, 47.25)),
+        ];
+        let mut actual = tiny_skia::Mask::new(width, height).unwrap();
+        let mut cached = super::ClipMask::new(&mut actual);
+        for clip in clips.into_iter().map(|clip| clip * scale) {
+            // Reuse each local mask repeatedly, then force the full outer mask
+            // back in. An off-surface clip must not leave stale alpha behind.
+            for current in [clip, clip, outer, outer, clip, outer] {
+                let mut fresh = tiny_skia::Mask::new(width, height).unwrap();
+                adjust_clip_mask(&mut fresh, current);
+                let reused = cached.for_bounds(current, crossing)
+                    .expect("crossing text requires the complete clip mask");
+                assert_eq!(reused.data(), fresh.data(), "DPR{scale} clip={current:?}");
+                assert_eq!(cached.bounds, Some(current));
+            }
+        }
+    }
+}
+
+#[test]
+fn contained_work_never_rasterizes_a_clip_and_first_crossing_ignores_stale_pixels() {
+    let mut pixels = tiny_skia::Mask::new(64, 48).unwrap();
+    pixels.data_mut().fill(17);
+    let mut mask = super::ClipMask::new(&mut pixels);
+    let clip = Rectangle::new(Point::new(8.0, 6.0), Size::new(35.25, 30.0));
+    let small = Rectangle::new(Point::new(9.0, 7.0), Size::new(4.0, 3.0));
+    for region in [clip, bounds(), clip] {
+        assert!(mask.for_bounds(region, small).is_none());
+        assert_eq!(mask.bounds, None);
+        assert!(mask.pixels.data().iter().all(|v| *v == 17));
+    }
+    let mut expected = tiny_skia::Mask::new(64, 48).unwrap();
+    adjust_clip_mask(&mut expected, clip);
+    assert_eq!(mask.for_bounds(clip, bounds()).unwrap().data(), expected.data());
+}
+
+fn cached_text_scene(
+    content: Option<&str>,
+    anchor: Point,
+    horizontal: crate::core::text::Alignment,
+    vertical: crate::core::alignment::Vertical,
+    clip: Rectangle,
+) -> Renderer {
+    use crate::core::text::Renderer as _;
+    let mut renderer = Renderer::new(Font::MONOSPACE, Pixels(16.0));
+    renderer.reset(bounds());
+    renderer.with_layer(clip, |renderer| {
+        // Keep the layer alive after removing its text. Otherwise whole-layer
+        // removal could hide an incorrect individual text damage rectangle.
+        renderer.fill_quad(
+            Quad { bounds: clip, ..Quad::default() },
+            Background::Color(Color::TRANSPARENT),
+        );
+        if let Some(content) = content {
+            renderer.fill_text(
+                crate::core::Text {
+                    content: content.to_owned(),
+                    bounds: Size::new(24.0, 18.0),
+                    size: Pixels(16.0),
+                    line_height: crate::core::text::LineHeight::Absolute(Pixels(18.0)),
+                    font: Font::MONOSPACE,
+                    align_x: horizontal,
+                    align_y: vertical,
+                    shaping: crate::core::text::Shaping::Advanced,
+                    wrapping: crate::core::text::Wrapping::None,
+                },
+                anchor,
+                Color::from_rgba(0.95, 0.7, 0.25, 0.85),
+                clip,
+            );
+        }
+    });
+    renderer
+}
+
+#[test]
+fn centered_cached_text_change_and_removal_repaint_every_old_glyph_pixel() {
+    use crate::core::alignment::Vertical;
+    use crate::core::text::Alignment;
+    let placements = [
+        (Alignment::Center, Vertical::Top, Point::new(24.5, 13.25), bounds()),
+        (Alignment::Left, Vertical::Center, Point::new(24.25, 19.5), bounds()),
+        (Alignment::Center, Vertical::Center, Point::new(24.5, 19.5), bounds()),
+        (
+            Alignment::Center,
+            Vertical::Center,
+            Point::new(8.5, 9.25),
+            Rectangle::new(Point::new(5.25, 4.75), Size::new(34.5, 28.5)),
+        ),
+        (
+            Alignment::Center,
+            Vertical::Center,
+            Point::new(45.5, 34.5),
+            Rectangle::new(Point::new(24.5, 20.25), Size::new(24.5, 20.5)),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for scale in [1.0, 1.5, 2.0] {
+        for (horizontal, vertical, anchor, clip) in placements {
+            for (original, replacement) in [("▀", "A"), ("█", "i"), ("W", ".")] {
+                for next_content in [Some(replacement), None] {
+                    let mut previous = cached_text_scene(Some(original), anchor, horizontal, vertical, clip);
+                    let mut actual = full(&mut previous, scale);
+                    let blank = full(&mut cached_text_scene(None, anchor, horizontal, vertical, clip), scale);
+                    assert_ne!(actual, blank, "fixture glyph {original:?} must paint real pixels at DPR{scale}");
+                    let previous_layer = previous.layers().last().expect("persistent text layer").clone();
+                    let mut next = cached_text_scene(next_content, anchor, horizontal, vertical, clip);
+                    let next_layer = next.layers().last().expect("persistent layer survives text removal").clone();
+                    let damage = Layer::damage(&previous_layer, &next_layer);
+                    assert!(!damage.is_empty(), "text mutation must invalidate pixels");
+                    draw(&mut next, &mut actual, scale, &damage);
+                    let expected = full(&mut next, scale);
+                    if let Some(first) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                        let mismatches = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                        let pixel = first / 4;
+                        let width = (WIDTH * scale) as usize;
+                        failures.push(format!("DPR{scale} {horizontal:?}/{vertical:?} anchor={anchor:?} clip={clip:?} old={original:?} next={next_content:?}: {mismatches} differing bytes, first pixel=({}, {})", pixel % width, pixel / width));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "partial text repaint differs from full repaint:\n{}", failures.join("\n"));
 }

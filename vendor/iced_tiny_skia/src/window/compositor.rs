@@ -133,6 +133,12 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    static DIAGNOSTIC_SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let diagnostic = log::log_enabled!(log::Level::Debug) && DIAGNOSTIC_SAMPLES.fetch_update(
+        std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+        |count| (count < 16).then_some(count + 1),
+    ).is_ok();
+    let started = diagnostic.then(std::time::Instant::now);
     let physical_size = viewport.physical_size();
 
     let mut buffer = surface
@@ -140,8 +146,9 @@ pub fn present(
         .buffer_mut()
         .map_err(|_| compositor::SurfaceError::Lost)?;
 
+    let buffer_ready = diagnostic.then(std::time::Instant::now);
+    let age = buffer.age();
     let last_layers = {
-        let age = buffer.age();
 
         surface.max_age = surface.max_age.max(age);
         surface.layer_stack.truncate(surface.max_age as usize);
@@ -166,6 +173,10 @@ pub fn present(
         })
         .unwrap_or_else(|| vec![Rectangle::with_size(viewport.logical_size())]);
 
+    let damage_ready = diagnostic.then(std::time::Instant::now);
+    let raw_regions = damage.len();
+    let mut raster_regions = 0;
+    let mut raster_area = 0.0_f32;
     if damage.is_empty() {
         if let Some(last_layers) = last_layers {
             surface.layer_stack.push_front(last_layers.clone());
@@ -179,6 +190,10 @@ pub fn present(
             Rectangle::with_size(viewport.logical_size()),
         ));
 
+        if diagnostic {
+            raster_regions = damage.len();
+            raster_area = damage.iter().map(|rect| rect.width * rect.height).sum();
+        }
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
             bytemuck::cast_slice_mut(&mut buffer),
             physical_size.width,
@@ -195,8 +210,13 @@ pub fn present(
         );
     }
 
+    let raster_finished = diagnostic.then(std::time::Instant::now);
     on_pre_present();
-    buffer.present().map_err(|_| compositor::SurfaceError::Lost)
+    let result = buffer.present().map_err(|_| compositor::SurfaceError::Lost);
+    if let (Some(start), Some(buffer), Some(diff), Some(raster)) = (started, buffer_ready, damage_ready, raster_finished) {
+        log::debug!("software present sample: buffer_age={age}, raw_regions={raw_regions}, raster_regions={raster_regions}, raster_area={raster_area}, logical_size={:?}, buffer_wait={:?}, scene_diff={:?}, raster={:?}, publish={:?}", viewport.logical_size(), buffer.duration_since(start), diff.duration_since(buffer), raster.duration_since(diff), raster.elapsed());
+    }
+    result
 }
 
 /// Every damage rectangle replays the intersecting layer stack. Fractional

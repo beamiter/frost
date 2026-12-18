@@ -161,6 +161,15 @@ impl TranscriptCanvas {
         before != self.row()
     }
 
+    /// Iced starts listening for redraws after the input update. Give that
+    /// update a small initial displacement instead of submitting an unchanged
+    /// frame and waiting a full render cycle before moving. The integration
+    /// clock includes this interval, so later frames never apply it twice.
+    /// Invoke once per idle-to-moving discrete gesture, never for raw pixels.
+    pub fn present_wheel_start(&mut self, now: Instant) -> bool {
+        self.advance(now + std::time::Duration::from_micros(8_333))
+    }
+
     pub fn advance(&mut self, now: Instant) -> bool {
         if !self.animating() {
             self.frame = None;
@@ -482,6 +491,36 @@ mod tests {
         assert_eq!(canvas.position_rows(), 0.0);
         assert!(!canvas.animating());
         assert!(canvas.following());
+    }
+
+    #[test]
+    fn wheel_input_frame_moves_immediately_without_double_integration() {
+        let now = Instant::now();
+        let mut first = TranscriptCanvas::default();
+        let mut regular = TranscriptCanvas::default();
+        for canvas in [&mut first, &mut regular] {
+            canvas.reconcile(12, 100, 25, 80);
+            canvas.applied(12);
+            canvas.scroll(3.0, false, now);
+        }
+        assert!(!first.present_wheel_start(now));
+        let presented = first.position_rows();
+        assert!(presented > 12.0 && presented < 12.2);
+        first.advance(now + Duration::from_millis(5));
+        assert_eq!(first.position_rows(), presented);
+        for ms in [16, 32, 150, 380, 600] {
+            let frame = now + Duration::from_millis(ms);
+            first.advance(frame);
+            regular.advance(frame);
+            assert!((first.position_rows() - regular.position_rows()).abs() < 1e-9);
+        }
+        assert_eq!(first.position_rows(), 15.0);
+        assert!(!first.animating());
+        first.set_reduced_motion(true);
+        first.scroll(-3.0, false, now);
+        first.present_wheel_start(now);
+        assert_eq!(first.position_rows(), 12.0);
+        assert!(!first.animating());
     }
 
     #[test]

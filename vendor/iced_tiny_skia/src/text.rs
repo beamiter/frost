@@ -1,3 +1,4 @@
+use crate::engine::ClipMask;
 use crate::core::alignment;
 use crate::core::text::{Alignment, Shaping};
 use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
@@ -42,7 +43,8 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_mask: &mut ClipMask<'_>,
+        clip: Rectangle,
         transformation: Transformation,
     ) {
         let Some(paragraph) = paragraph.upgrade() else {
@@ -59,6 +61,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            clip,
             transformation,
         );
     }
@@ -69,7 +72,8 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_mask: &mut ClipMask<'_>,
+        clip: Rectangle,
         transformation: Transformation,
     ) {
         let Some(editor) = editor.upgrade() else {
@@ -86,6 +90,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            clip,
             transformation,
         );
     }
@@ -102,7 +107,8 @@ impl Pipeline {
         align_y: alignment::Vertical,
         shaping: Shaping,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_mask: &mut ClipMask<'_>,
+        clip: Rectangle,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
@@ -147,6 +153,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            clip,
             transformation,
         );
     }
@@ -157,7 +164,8 @@ impl Pipeline {
         position: Point,
         color: Color,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_mask: &mut ClipMask<'_>,
+        clip: Rectangle,
         transformation: Transformation,
     ) {
         let mut font_system = font_system().write().expect("Write font system");
@@ -170,6 +178,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            clip,
             transformation,
         );
     }
@@ -187,7 +196,8 @@ fn draw(
     position: Point,
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
-    clip_mask: Option<&tiny_skia::Mask>,
+    clip_mask: &mut ClipMask<'_>,
+    clip: Rectangle,
     transformation: Transformation,
 ) {
     let position = position * transformation;
@@ -220,18 +230,32 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
+                // A text layout's anchor and its clip do not describe the
+                // actual glyph ink. Test the final raster rectangle so that
+                // clipped edge rows cannot paint into a neighbouring layer.
+                let x = physical_glyph.x + placement.left;
+                let y = physical_glyph.y - placement.top
+                    + (run.line_y * transformation.scale_factor()).round() as i32;
+                let ink = Rectangle {
+                    x: x as f32,
+                    y: y as f32,
+                    width: placement.width as f32,
+                    height: placement.height as f32,
+                };
+                if !clip.intersects(&ink) {
+                    continue;
+                }
+
                 pixels.draw_pixmap(
-                    physical_glyph.x + placement.left,
-                    physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
+                    x,
+                    y,
                     pixmap,
                     &tiny_skia::PixmapPaint {
                         opacity,
                         ..tiny_skia::PixmapPaint::default()
                     },
                     tiny_skia::Transform::identity(),
-                    clip_mask,
+                    clip_mask.for_bounds(clip, ink),
                 );
             }
         }

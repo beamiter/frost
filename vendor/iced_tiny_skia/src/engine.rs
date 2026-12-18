@@ -33,7 +33,7 @@ impl Engine {
         background: &Background,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         let physical_bounds = quad.bounds * transformation;
@@ -43,8 +43,7 @@ impl Engine {
             return;
         }
 
-        let clip_mask = (!physical_paint_bounds.is_within(&clip_bounds))
-            .then_some(clip_mask as &_);
+        let clip_mask = clip_mask.for_bounds(clip_bounds, physical_paint_bounds);
 
         let transform = into_transform(transformation);
 
@@ -335,7 +334,7 @@ impl Engine {
         text: &Text,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         match text {
@@ -361,20 +360,13 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
-
                 self.text_pipeline.draw_paragraph(
                     paragraph,
                     *position,
                     *color,
                     pixels,
                     clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -399,20 +391,13 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
-
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
                     clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -428,18 +413,10 @@ impl Engine {
                 shaping,
                 clip_bounds: local_clip_bounds,
             } => {
-                let physical_bounds = *local_clip_bounds * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
+                let Some(clip_bounds) =
+                    clip_bounds.intersection(&(*local_clip_bounds * transformation))
+                else {
                     return;
-                }
-
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
                 };
 
                 self.text_pipeline.draw_cached(
@@ -454,6 +431,7 @@ impl Engine {
                     *shaping,
                     pixels,
                     clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -480,15 +458,13 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
-
                 self.text_pipeline.draw_raw(
                     &buffer,
                     raw.position,
                     raw.color,
                     pixels,
                     clip_mask,
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -500,7 +476,7 @@ impl Engine {
         primitive: &Primitive,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         match primitive {
@@ -520,8 +496,7 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = clip_mask.for_bounds(clip_bounds, physical_bounds);
 
                 pixels.fill_path(
                     path,
@@ -551,8 +526,7 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = clip_mask.for_bounds(clip_bounds, physical_bounds);
 
                 pixels.stroke_path(
                     path,
@@ -570,7 +544,7 @@ impl Engine {
         image: &Image,
         _transformation: Transformation,
         _pixels: &mut tiny_skia::PixmapMut<'_>,
-        _clip_mask: &mut tiny_skia::Mask,
+        _clip_mask: &mut ClipMask<'_>,
         _clip_bounds: Rectangle,
     ) {
         match image {
@@ -582,8 +556,7 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = _clip_mask.for_bounds(_clip_bounds, physical_bounds);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(image.rotation);
@@ -612,8 +585,7 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = _clip_mask.for_bounds(_clip_bounds, physical_bounds);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
@@ -861,6 +833,36 @@ fn rounded_box_sdf(
     let y = (to_center.y.abs() - size.height() + radius).max(0.0);
 
     (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
+}
+
+/// One borrowed mask for a draw call. The physical rectangle is the entire
+/// key. A new pass may receive a different buffer, even at the same scale.
+pub(crate) struct ClipMask<'a> {
+    pixels: &'a mut tiny_skia::Mask,
+    bounds: Option<Rectangle>,
+}
+
+impl<'a> ClipMask<'a> {
+    pub(crate) fn new(pixels: &'a mut tiny_skia::Mask) -> Self {
+        Self { pixels, bounds: None }
+    }
+
+    pub(crate) fn for_bounds(
+        &mut self,
+        clip: Rectangle,
+        paint: Rectangle,
+    ) -> Option<&tiny_skia::Mask> {
+        // Fully contained primitives leave the previous mask untouched.
+        // A clipped run restores its own bounds after any nested group.
+        if paint.is_within(&clip) {
+            return None;
+        }
+        if self.bounds != Some(clip) {
+            adjust_clip_mask(self.pixels, clip);
+            self.bounds = Some(clip);
+        }
+        Some(self.pixels)
+    }
 }
 
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {

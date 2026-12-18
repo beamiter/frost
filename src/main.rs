@@ -5525,6 +5525,7 @@ enum Message {
     BlockComparisonFinished(block_compare::ComparisonResult),
     BlockComparisonCopy,
     BlockReadingNavigate(bool),
+    ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
     BlockGoLive,
     BlockReadingMenuOpened(usize),
     ProjectedReadingMenu(usize, ProjectionCallbackIdentity, Option<&'static str>),
@@ -6692,7 +6693,7 @@ impl Session {
                 self.projection_policy.expand(id);
             }
         }
-        self.projection = self.terminal.get_projected_viewport_with_state(
+        self.projection = self.terminal.get_canvas_viewport_with_state(
             self.projection_block_mode,
             &self.projection_policy,
             &mut self.projection_view_state,
@@ -6735,7 +6736,14 @@ impl Session {
             self.transcript_canvas.reconcile(
                 self.projection.scroll_offset(),
                 self.projection.max_scroll_offset(),
-                self.terminal.vt.screen.grid.rows(),
+                if self.projection.mode() == terminal::ProjectionMode::Transformed {
+                    self.projection
+                        .row_view()
+                        .len()
+                        .saturating_sub(usize::from(self.projection.has_canvas_head()))
+                } else {
+                    self.terminal.vt.screen.grid.rows()
+                },
                 self.terminal.vt.screen.grid.cols(),
             );
             let row = self.transcript_canvas.row();
@@ -6745,7 +6753,7 @@ impl Session {
                 } else {
                     self.terminal.set_scroll_offset(row);
                 }
-                self.projection = self.terminal.get_projected_viewport_with_state(
+                self.projection = self.terminal.get_canvas_viewport_with_state(
                     self.projection_block_mode,
                     &self.projection_policy,
                     &mut self.projection_view_state,
@@ -10883,6 +10891,34 @@ impl Frost {
             return true;
         }
         false
+    }
+
+    fn sync_block_canvas_display_budget(&mut self) {
+        let target = self.sessions.get(self.active).and_then(|session| {
+            if !self.config.is_block_mode()
+                || self.is_split()
+                || session.terminal.is_alt_buffer_active()
+                || self.reference_input_metrics().is_none()
+                || !session.transcript_canvas.enabled()
+            {
+                return None;
+            }
+            let dock = session
+                .projection
+                .chat_rows()
+                .iter()
+                .position(|row| row.role == chat_mode::ChatRole::Composer)?;
+            let dock_rows = session.projection.chat_rows().len().saturating_sub(dock);
+            let raw = self.reference_native_budget().raw;
+            let (_, history_rows) = self.metrics.grid_size(raw.width, raw.height);
+            let rows = history_rows.saturating_add(dock_rows);
+            (rows < session.terminal.vt.screen.grid.rows()).then_some(rows)
+        });
+        if let Some(session) = self.sessions.get_mut(self.active) {
+            if session.terminal.set_projection_display_rows(target) {
+                session.refresh();
+            }
+        }
     }
 
     fn sync_block_reading_bar_geometry(&mut self) -> bool {
@@ -19390,6 +19426,7 @@ impl Frost {
         {
             self.close_block_reading_menu();
         }
+        self.sync_block_canvas_display_budget();
         let motion_changed = self.sync_organism_motion(false);
         self.organism.observe_agent(
             self.agent
@@ -23170,9 +23207,12 @@ impl Frost {
                 let reduced = self.organism_motion_control.system_reduced();
                 let session = &mut self.sessions[index];
                 let snapped = session.transcript_canvas.set_reduced_motion(reduced);
-                let moved_row =
-                    session.scroll_transcript(rows * speed, precise, std::time::Instant::now());
-                if moved_row || snapped {
+                let now = std::time::Instant::now();
+                let starting_wheel = !precise && !session.transcript_canvas.animating();
+                let moved_row = session.scroll_transcript(rows * speed, precise, now);
+                let first_frame =
+                    starting_wheel && session.transcript_canvas.present_wheel_start(now);
+                if moved_row || first_frame || snapped {
                     session.refresh();
                 } else if !session.transcript_canvas.following() {
                     session.hold_transcript_reading_position();
@@ -25452,6 +25492,33 @@ impl Frost {
                         sess.refresh();
                     } else {
                         sess.scroll_to_bottom();
+                    }
+                }
+            }
+            Message::ProjectedReadingContext(owner, identity, zone_id) => {
+                let current = self.sessions.get(self.active).is_some_and(|session| {
+                    session.id == owner
+                        && projection_callback_is_current(
+                            &session.terminal,
+                            &session.projection,
+                            &identity,
+                        )
+                });
+                if current {
+                    if self.config.is_chat_mode() {
+                        if let Some(session) = self.sessions.get_mut(self.active) {
+                            let target = session
+                                .terminal
+                                .command_zones
+                                .iter()
+                                .find(|zone| zone.id == zone_id && !zone.rows_evicted)
+                                .map(|zone| zone.prompt_start);
+                            if let Some(target) = target {
+                                session.reveal_absolute_cell(target, 0);
+                            }
+                        }
+                    } else {
+                        return self.block_reveal_edge(zone_id, false);
                     }
                 }
             }
@@ -28495,6 +28562,71 @@ impl Frost {
     /// The pill reports Live/Reading; when reading it returns to the live
     /// prompt, otherwise it browses blocks. Back/forward and details appear
     /// only while reading; narrow panes keep every action in one menu.
+    fn chat_reading_context_header(&self) -> Option<Element<'_, Message>> {
+        if !self.config.is_chat_mode() {
+            return None;
+        }
+        let session = self.sessions.get(self.active)?;
+        if !session.transcript_canvas.enabled()
+            || session.transcript_canvas.following()
+            || session.terminal.is_alt_buffer_active()
+            || session.terminal.application_owns_pointer()
+            || !session
+                .terminal
+                .projection_interaction_allowed(&session.projection)
+        {
+            return None;
+        }
+        let start = usize::from(session.projection.has_canvas_head());
+        let zone_id =
+            (start..session.projection.row_kinds().len().min(start + 3)).find_map(|row| {
+                chat_completed_zone_at_row(&session.terminal, &session.projection, row)
+            })?;
+        let zone = session
+            .terminal
+            .command_zones
+            .iter()
+            .find(|zone| zone.id == zone_id)?;
+        let command = crate::review_text::bound_toast_text(zone.command.as_ref()?.clone());
+        let limit = if self.block_reading_bar_compact() {
+            8
+        } else {
+            16
+        };
+        let label: String = command.chars().take(limit).collect();
+        let label = if command.chars().count() > limit {
+            format!("{label}…")
+        } else {
+            label
+        };
+        let size = ui_typography::reference_role_size(10.5, self.chrome_font_size());
+        let jump = button(text(label).size(size).wrapping(text::Wrapping::None))
+            .on_press(Message::ProjectedReadingContext(
+                session.id,
+                ProjectionCallbackIdentity::capture(&session.projection),
+                zone_id,
+            ))
+            .padding([4, 10])
+            .style(native_shell::header_pill_style(true));
+        let jump = tooltip(
+            jump,
+            text(format!("Jump to command start · {command}")).size(size),
+            tooltip::Position::Bottom,
+        )
+        .delay(std::time::Duration::from_millis(500));
+        let live = button(text("↓").size(size))
+            .padding([3, 8])
+            .on_press(Message::BlockGoLive)
+            .style(native_shell::header_outlined_style());
+        let owner = session.id;
+        let identity = ProjectionCallbackIdentity::capture(&session.projection);
+        Some(
+            Element::from(row![jump, live].spacing(4).align_y(iced::Alignment::Center)).map(
+                move |message| Message::ProjectedAction(owner, identity.clone(), Box::new(message)),
+            ),
+        )
+    }
+
     fn block_reading_header(&self) -> Option<Element<'_, Message>> {
         if !self.block_reading_bar_visible() {
             return None;
@@ -28533,6 +28665,32 @@ impl Frost {
         } else {
             status.clone()
         };
+        let context = reading
+            .then(|| {
+                (usize::from(sess.projection.has_canvas_head())
+                    ..sess.projection.row_kinds().len().min(3))
+                    .find_map(|row| {
+                        finalized_block_at_viewport_row(true, &sess.terminal, &sess.projection, row)
+                    })
+            })
+            .flatten()
+            .and_then(|id| {
+                sess.terminal
+                    .command_zones
+                    .iter()
+                    .find(|zone| zone.id == id)
+                    .and_then(|zone| zone.command.as_deref())
+                    .map(|command| (id, command))
+            });
+        let status_label = context.map_or(status_label, |(_, command)| {
+            let limit = if compact { 8 } else { 16 };
+            let clean = crate::review_text::bound_toast_text(command.to_owned());
+            let mut label: String = clean.chars().take(limit).collect();
+            if clean.chars().count() > limit {
+                label.push('…');
+            }
+            label
+        });
         let popup = theme::popup_style(&self.theme);
         let help =
             move |content: Element<'static, Message>, help: String| -> Element<'static, Message> {
@@ -28570,7 +28728,13 @@ impl Frost {
             .spacing(6)
             .align_y(iced::Alignment::Center),
         )
-        .on_press(if reading {
+        .on_press(if let Some((zone_id, _)) = context {
+            Message::ProjectedReadingContext(
+                session_id,
+                ProjectionCallbackIdentity::capture(&sess.projection),
+                zone_id,
+            )
+        } else if reading {
             Message::BlockGoLive
         } else {
             Message::BlockBrowse
@@ -28579,7 +28743,12 @@ impl Frost {
         .style(native_shell::header_pill_style(reading));
         let mut controls = row![help(
             pill.into(),
-            if reading {
+            if let Some((_, command)) = context {
+                format!(
+                    "{status} · {} · jump to command start",
+                    crate::review_text::bound_toast_text(command.to_owned())
+                )
+            } else if reading {
                 format!("{status} · return to the live prompt")
             } else {
                 format!("{status} · browse and search blocks")
@@ -28646,6 +28815,9 @@ impl Frost {
                     tip.into(),
                 )
             };
+            if context.is_some() {
+                controls = controls.push(control("↓", "Go live", Message::BlockGoLive));
+            }
             if back {
                 controls = controls.push(control("‹", "Back", Message::BlockReadingNavigate(true)));
             }
