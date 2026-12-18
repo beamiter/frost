@@ -6568,6 +6568,25 @@ impl Session {
         self.resize_repaint.is_some() || self.terminal.vt.sync_output.active
     }
 
+    fn paints_retained_projection(&self) -> bool {
+        (self.presentation_held() || self.terminal.inline_text_dragging())
+            && self.projection.unavailable().is_none()
+    }
+
+    fn matches_link_cache(&self, cached: Option<&(usize, ProjectionKey)>) -> bool {
+        cached.is_some_and(|(id, key)| {
+            *id == self.id && self.projection.view_revision() != 0 && *key == self.projection.key()
+        })
+    }
+
+    // A held frame can outlive its interactive projection. Its links are
+    // paint-only until the live grid and the published rows agree again.
+    fn retains_link_decorations(&self, cached: Option<&(usize, ProjectionKey)>) -> bool {
+        self.view_attachment.attached()
+            && self.paints_retained_projection()
+            && self.matches_link_cache(cached)
+    }
+
     fn presentation_deadline(&self) -> Option<std::time::Instant> {
         let sync = &self.terminal.vt.sync_output;
         // Match the engine's FrostLegacy timeout from the first begin marker.
@@ -11081,7 +11100,13 @@ impl Frost {
 
     /// Refresh index-dependent caches without treating reindexing as a new owner.
     fn refresh_active_context_caches(&mut self) {
-        self.links_cache_key = None;
+        if !self
+            .sessions
+            .get(self.active)
+            .is_some_and(|sess| sess.retains_link_decorations(self.links_cache_key.as_ref()))
+        {
+            self.links_cache_key = None;
+        }
         if self.search.is_open {
             let reflow_pending = self
                 .sessions
@@ -16356,7 +16381,11 @@ impl Frost {
                 .session_index_by_id(source_session_id)
                 .and_then(|source| self.sessions.get(source))
                 .filter(|session| {
-                    link_projection_matches(link_revision, session.projection.view_revision())
+                    session.matches_link_cache(self.links_cache_key.as_ref())
+                        && link_projection_matches(
+                            link_revision,
+                            session.projection.view_revision(),
+                        )
                 })
                 .and_then(|_| {
                     let ctrl_link = !alt
@@ -16538,7 +16567,7 @@ impl Frost {
                     MouseButton::Left => match count {
                         2 => {
                             if let Some(link) = self.links.iter().find(|link| {
-                                self.links_cache_key == Some((sess.id, sess.projection.key()))
+                                sess.matches_link_cache(self.links_cache_key.as_ref())
                                     && link.line == row
                                     && (link.col_start..link.col_end).contains(&col)
                                     // A detected plain file path can include adjacent
@@ -16688,7 +16717,7 @@ impl Frost {
                         sess.refresh();
                     }
                     if clicked_cell.is_none()
-                        && self.links_cache_key == Some((sess.id, sess.projection.key()))
+                        && sess.matches_link_cache(self.links_cache_key.as_ref())
                     {
                         sess.terminal
                             .normalize_link_selection(&sess.projection, &self.links);
@@ -19373,6 +19402,9 @@ impl Frost {
         // Also cover early-return reducers. This runs before the next queued
         // message, not after an Iced message batch or a widget tree redraw.
         self.sync_terminal_pane_owners();
+        // Scroll, mouse and resize handlers can return early from update_message.
+        // Resolve links against the final published rows before the next draw.
+        self.recompute_links();
         self.sync_file_preview_keyboard_owner();
         self.sync_terminal_ime_owner();
         self.sync_terminal_focus_owner();
@@ -23458,7 +23490,6 @@ impl Frost {
                             self.effective_font_size(),
                         ))
                 {
-                    self.recompute_links();
                     self.refresh_kitty_handles();
                     return Task::batch([
                         self.block_search_snap_task(),
@@ -24535,7 +24566,6 @@ impl Frost {
                     // Reflow is maintenance, not a new navigation request.
                     // Preserve any newer manual scroll or Go live intent.
                 }
-                self.links_cache_key = None;
             }
             Message::SetTheme(name) => {
                 if let Some(name) =
@@ -25629,7 +25659,6 @@ impl Frost {
                 return self.confirm_pending_close();
             }
         }
-        self.recompute_links();
         self.refresh_kitty_handles();
         if !self.image_presentation_blocked.is_empty() && !self.image_budget_waiting {
             self.image_budget_waiting = true;
@@ -25911,21 +25940,23 @@ impl Frost {
     /// Re-detect links in the active session's visible grid. Version-gated so it
     /// is a no-op when neither the grid, the scroll position, nor the tab changed.
     fn recompute_links(&mut self) {
+        let session = self.sessions.get(self.active);
         if !self.active_projection_interaction_allowed() {
-            self.links.clear();
-            self.links_cache_key = None;
+            // Never resolve the previous frame against an in-progress OSC 8 table.
+            if !session.is_some_and(|sess| {
+                !self.image_presentation_blocked.contains(&sess.id)
+                    && sess.retains_link_decorations(self.links_cache_key.as_ref())
+            }) {
+                self.links.clear();
+                self.links_cache_key = None;
+            }
             return;
         }
-        let Some(sess) = self.sessions.get(self.active) else {
-            self.links.clear();
-            return;
-        };
-        let key = (sess.id, sess.projection.key());
-        let cacheable = sess.projection.view_revision() != 0;
-        if cacheable && self.links_cache_key == Some(key.clone()) {
+        let Some(sess) = session else { return };
+        if sess.matches_link_cache(self.links_cache_key.as_ref()) {
             return;
         }
-        self.links_cache_key = cacheable.then_some(key);
+        self.links_cache_key = Some((sess.id, sess.projection.key()));
         let mut links = self
             .link_detector
             .detect_links_in_visible_cells_with_wrap_margins(
@@ -30727,9 +30758,7 @@ impl Frost {
             && sess
                 .terminal
                 .projection_interaction_allowed(&sess.projection);
-        let paint_retained_projection = (sess.presentation_held()
-            || sess.terminal.inline_text_dragging())
-            && sess.projection.unavailable().is_none();
+        let paint_retained_projection = sess.paints_retained_projection();
         let retained_inline_text =
             !projection_available && paint_retained_projection && sess.inline_text_surface();
         if !projection_available && !paint_retained_projection {
@@ -30806,7 +30835,12 @@ impl Frost {
         } else {
             (Vec::new(), None)
         };
-        let links: &[link::Link] = if is_active { &self.links } else { &[] };
+        let links: &[link::Link] =
+            if is_active && sess.matches_link_cache(self.links_cache_key.as_ref()) {
+                &self.links
+            } else {
+                &[]
+            };
         let images = if projection_available || paint_retained_projection {
             self.kitty_images(sess)
         } else {
@@ -41958,6 +41992,39 @@ mod tests {
         assert!(session
             .terminal
             .projection_interaction_allowed(&session.projection));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn synchronized_output_retains_only_the_published_frames_link_decorations() {
+        let mut session = relative_scroll_fixture();
+        session.scroll_to_bottom();
+        session
+            .terminal
+            .process_batch(b"\x1b[H\x1b[2J/dev/loop10  /snap/sample/10");
+        session.refresh();
+        let cached = (session.id, session.projection.key());
+        let other_pane = (session.id + 1, cached.1.clone());
+        let mut other_scroll = cached.clone();
+        other_scroll.1.scroll_offset += 1;
+
+        for chunk in [b"\x1b[?2026h\x1b[H\x1b[2J".as_slice(), b"replacement"] {
+            session.terminal.process_batch(chunk);
+            session.refresh();
+            assert!(!session
+                .terminal
+                .projection_interaction_allowed(&session.projection));
+            assert!(session.retains_link_decorations(Some(&cached)));
+            assert!(!session.retains_link_decorations(Some(&other_pane)));
+            assert!(!session.retains_link_decorations(Some(&other_scroll)));
+            assert!(!session.retains_link_decorations(None));
+        }
+        session.terminal.process_batch(b"\x1b[?2026l");
+        session.refresh();
+        assert!(session
+            .terminal
+            .projection_interaction_allowed(&session.projection));
+        assert!(!session.matches_link_cache(Some(&cached)));
     }
 
     #[cfg(target_os = "linux")]

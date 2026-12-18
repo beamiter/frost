@@ -1223,9 +1223,10 @@ the profile be selected again for a retry.
 In **Files**, right-click a single local file and choose **Preview file**.
 Ctrl+Click a supported path in local terminal output to review the exact path
 and any source-location fallback before choosing **Read local file** (matching
-web links, which also open on Ctrl+Click). Holding Ctrl over a detected path
-shows a pointer cursor and link highlight; plain single-clicks remain ordinary
-terminal focus and selection gestures. Terminal references stay within the
+web links, which also open on Ctrl+Click). Hold Ctrl over a path or link to
+underline and highlight just that target. Release Ctrl or move away to hide
+the hint. Underlines printed by terminal programs stay visible. Plain clicks
+still focus the terminal or start a selection. Terminal references stay within the
 originating local terminal's working directory.
 
 **Go to line** reveals and highlights a one-based source line. A terminal

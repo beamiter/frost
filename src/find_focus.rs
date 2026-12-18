@@ -784,7 +784,18 @@ mod tests {
             .0;
         assert!(update.contains("let mut post_update_task = Task::none();"));
         let compact: String = update.split_whitespace().collect();
-        assert!(compact.contains("self.recompute_links();self.refresh_kitty_handles();"));
+        assert!(compact.contains("self.refresh_kitty_handles();"));
+        // Links follow the final pane geometry, including early returns from
+        // update_message. Both Find toggles must still reach that refresh.
+        let owner = source
+            .split_once("    fn update_owner(")
+            .unwrap()
+            .1
+            .split_once("    fn legacy_organism_may_paint(")
+            .unwrap()
+            .0;
+        let (_, after_dispatch) = owner.split_once("self.update_message(message)").unwrap();
+        assert!(after_dispatch.contains("self.recompute_links();"));
         // Both the ordinary return and the image-budget wakeup batch retain
         // the exact focus task produced by the control handlers above.
         assert!(compact.ends_with("post_update_task}"));

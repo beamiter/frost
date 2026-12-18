@@ -4618,20 +4618,17 @@ impl<Message> TermWidget<'_, Message> {
             );
         }
 
-        // Bucket links by visible row so the per-cell hit test scans only the
-        // links on that row instead of the whole list. Skipped entirely (no
-        // allocation) in the common case where no links are present.
-        let links_by_row: Vec<Vec<&crate::link::Link>> = if self.links.is_empty() {
-            Vec::new()
-        } else {
-            let mut buckets: Vec<Vec<&crate::link::Link>> = vec![Vec::new(); self.grid.len()];
-            for l in self.links {
-                if l.line < buckets.len() {
-                    buckets[l.line].push(l);
+        // Only the Ctrl-hover target contributes ink. Resolve wrapped pieces
+        // once per frame, keeping normal redraws independent of the link count.
+        let mut hint_rows = Vec::new();
+        if let Some(target) = hovered {
+            hint_rows.resize(self.grid.len(), None);
+            for link in self.links.iter().filter(|link| target.same_reference(link)) {
+                if let Some(span) = hint_rows.get_mut(link.line) {
+                    *span = Some(link.col_start..link.col_end);
                 }
             }
-            buckets
-        };
+        }
 
         let mut remaining_matches = self.search_matches.as_slice();
         for (row_idx, row) in self.grid.iter().enumerate() {
@@ -4738,8 +4735,31 @@ impl<Message> TermWidget<'_, Message> {
             // Cells covered by the active selection draw their glyphs in the
             // selection foreground color so text stays legible over the overlay.
             let sel_range = self.selection.get(row_idx).copied().flatten();
-            let row_links: &[&crate::link::Link] =
-                links_by_row.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
+            let hint = hint_rows.get(row_idx).and_then(Option::as_ref);
+            // Snap a continuous link underline once per color run. Compare
+            // cell boundaries so gaps (including concealed cells) break it.
+            let mut link_run = None;
+            let emit_underline = |renderer: &mut Renderer, x, dy: f32, width, color| {
+                renderer.fill_quad(
+                    solid_quad(Rectangle {
+                        x,
+                        y: y + ch - 2.0 + dy,
+                        width,
+                        height: 1.0,
+                    }),
+                    Background::Color(color),
+                );
+            };
+            let emit_link =
+                |renderer: &mut Renderer, (left, right, color): (usize, usize, Color)| {
+                    emit_underline(
+                        renderer,
+                        ox + left as f32 * cw,
+                        0.0,
+                        (right - left) as f32 * cw,
+                        color,
+                    );
+                };
             let mut run_text = String::new();
             let mut run_len: usize = 0;
             let mut run_fg = Color::TRANSPARENT;
@@ -4794,16 +4814,13 @@ impl<Message> TermWidget<'_, Message> {
                     && glyph != '\0'
                     && (self.blink_on || !cell.flags.blink())
                     && !concealed;
-                let link = row_links
-                    .iter()
-                    .find(|link| (link.col_start..link.col_end).contains(&col_idx));
-                let is_link = link.is_some();
+                let hinted = hint.is_some_and(|span| span.contains(&col_idx));
 
                 // Backgrounds and selection are already painted. Blank cells
                 // still terminate a shaped run, and may carry decorations.
                 if concealed
                     || (!printable
-                        && !is_link
+                        && !hinted
                         && cell.flags.underline() == UnderlineStyle::None
                         && !cell.flags.strikethrough()
                         && !cell.flags.overline())
@@ -4862,8 +4879,7 @@ impl<Message> TermWidget<'_, Message> {
                     self.nerd_symbol,
                     cell.flags.italic(),
                 );
-                if link.is_some_and(|link| hovered.is_some_and(|hover| hover.same_reference(link)))
-                {
+                if hinted {
                     fg = hovered_link_color();
                 }
 
@@ -4988,20 +5004,22 @@ impl<Message> TermWidget<'_, Message> {
                     }
                 }
 
-                let underline = match cell.flags.underline() {
-                    UnderlineStyle::None if is_link => UnderlineStyle::Single,
-                    style => style,
-                };
+                let underline = cell.flags.underline();
+                if hinted && underline == UnderlineStyle::None {
+                    let end = col_idx + if is_wide { 2 } else { 1 };
+                    match &mut link_run {
+                        Some((_, right, color)) if *right == col_idx && *color == fg => {
+                            *right = end;
+                        }
+                        run => {
+                            if let Some(previous) = run.replace((col_idx, end, fg)) {
+                                emit_link(renderer, previous);
+                            }
+                        }
+                    }
+                }
                 crate::underline::segments(underline, cw * span, is_wide, |offset, dy, width| {
-                    renderer.fill_quad(
-                        solid_quad(Rectangle {
-                            x: x + offset,
-                            y: y + ch - 2.0 + dy,
-                            width,
-                            height: 1.0,
-                        }),
-                        Background::Color(fg),
-                    );
+                    emit_underline(renderer, x + offset, dy, width, fg);
                 });
                 if cell.flags.strikethrough() {
                     renderer.fill_quad(
@@ -5025,6 +5043,9 @@ impl<Message> TermWidget<'_, Message> {
                         Background::Color(fg),
                     );
                 }
+            }
+            if let Some(run) = link_run {
+                emit_link(renderer, run);
             }
             // Flush any run that reached the end of the row.
             emit_run(
@@ -6513,9 +6534,7 @@ where
                 let link_candidate = block.is_none()
                     && !alt
                     && ctrl_link_eligible(button, count, ctrl, shift, link_eligible);
-                let target = link_candidate
-                    .then(|| self.link_at(col, row))
-                    .flatten();
+                let target = link_candidate.then(|| self.link_at(col, row)).flatten();
                 let link = link_candidate && target.is_some();
                 let consumed = block.is_some() || link;
                 if consumed {
@@ -7807,6 +7826,93 @@ mod mode_gesture_tests {
                 !drag,
             );
         }
+    }
+
+    #[test]
+    fn link_hint_requires_ctrl_hover_and_preserves_terminal_underlines() {
+        let mut terminal = crate::terminal::TerminalState::new(40, 4);
+        // Wide glyph, colored pair, concealed gap, plain pair, SGR double, plain pair.
+        terminal.process_input("/a中\x1b[31mbc\x1b[0;8mx\x1b[0mde\x1b[4:2mf\x1b[0mgh".as_bytes());
+        let projection = terminal.get_projected_viewport(false);
+        let theme = Theme::default();
+        let links = [crate::link::Link {
+            group: None,
+            location: None,
+            line: 0,
+            col_start: 0,
+            col_end: 12,
+            link_type: crate::link::LinkType::FilePath,
+            text: "/a中bcxdefgh".into(),
+        }];
+        let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
+        let draw = |ctrl, column: Option<usize>, held: bool| {
+            let mut widget = fixture(&projection, &theme, TerminalMode::Block, 0)
+                .links(&links, projection.view_revision())
+                .modifiers(false, false, ctrl)
+                .projection_available(!held)
+                .paint_retained_projection(held);
+            widget.metrics.cell_w = 8.5;
+            let metrics = widget.metrics;
+            let x = metrics.padding + metrics.block_gutter_width();
+            let y = metrics.padding + metrics.cell_h - 2.0;
+            let mut renderer = software_renderer();
+            widget.paint_canvas_surface(
+                &tree(&widget),
+                &mut renderer,
+                bounds,
+                column.map_or(mouse::Cursor::Unavailable, |col| {
+                    mouse::Cursor::Available(Point::new(
+                        x + col as f32 * metrics.cell_w + 1.,
+                        y - 3.,
+                    ))
+                }),
+                &bounds,
+                bounds,
+            );
+            let mut lines = renderer
+                .layers()
+                .iter()
+                .flat_map(|layer| &layer.quads)
+                .filter(|(q, _)| q.bounds.height == 1.0 && q.bounds.y <= y)
+                .map(|(q, color)| {
+                    assert!(q.snap);
+                    (
+                        (q.bounds.x - x) / metrics.cell_w,
+                        q.bounds.width / metrics.cell_w,
+                        q.bounds.y - y,
+                        *color,
+                    )
+                })
+                .collect::<Vec<_>>();
+            lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.total_cmp(&b.2)));
+            lines
+        };
+        let plain = draw(false, Some(2), false);
+        let geometry = |lines: &[(f32, f32, f32, Background)]| {
+            lines
+                .iter()
+                .map(|&(col, width, dy, _)| (col, width, dy))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(geometry(&plain), [(9., 1., -2.), (9., 1., 0.)]);
+        assert_eq!(plain, draw(true, None, false));
+        assert_eq!(plain, draw(true, Some(12), false));
+        assert_eq!(plain, draw(true, Some(2), true));
+        let hint = draw(true, Some(2), false);
+        assert_eq!(
+            geometry(&hint),
+            [
+                (0., 6., 0.),
+                (7., 2., 0.),
+                (9., 1., -2.),
+                (9., 1., 0.),
+                (10., 2., 0.)
+            ]
+        );
+        assert!(hint
+            .iter()
+            .all(|line| line.3 == Background::Color(hovered_link_color())));
+        assert_eq!(plain, draw(false, Some(2), false));
     }
 
     #[test]
