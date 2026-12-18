@@ -191,7 +191,9 @@ mod glyph_cache_tests {
         )
         .pop()
         .expect("one icon geometry");
-        let Geometry::<iced::Renderer>::Secondary(iced_tiny_skia::Geometry::Cache(cache)) = geometry else {
+        let Geometry::<iced::Renderer>::Secondary(iced_tiny_skia::Geometry::Cache(cache)) =
+            geometry
+        else {
             panic!("software icons must use cached geometry");
         };
         cache

@@ -417,3 +417,290 @@ fn centered_cached_text_change_and_removal_repaint_every_old_glyph_pixel() {
     }
     assert!(failures.is_empty(), "partial text repaint differs from full repaint:\n{}", failures.join("\n"));
 }
+
+fn paint_opaque_probe(
+    quad: &Quad,
+    color: Color,
+    scale: f32,
+    clip: Rectangle,
+    optimized: bool,
+) -> Vec<u8> {
+    paint_background_probe(quad, &Background::Color(color), scale, clip, optimized)
+}
+
+fn paint_background_probe(
+    quad: &Quad,
+    background: &Background,
+    scale: f32,
+    clip: Rectangle,
+    optimized: bool,
+) -> Vec<u8> {
+    let width = (WIDTH * scale) as u32;
+    let height = (HEIGHT * scale) as u32;
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[29, 53, 91, 255]);
+    }
+    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+    let mut tracked = ClipMask::new(&mut mask);
+    let mut engine = Engine::new();
+    let mut target = tiny_skia::PixmapMut::from_bytes(&mut pixels, width, height).unwrap();
+    if optimized {
+        engine.draw_quad(
+            quad,
+            background,
+            Transformation::scale(scale),
+            &mut target,
+            &mut tracked,
+            clip * scale,
+        );
+    } else {
+        engine.draw_quad_full(
+            quad,
+            background,
+            Transformation::scale(scale),
+            &mut target,
+            &mut tracked,
+            clip * scale,
+        );
+    }
+    pixels
+}
+
+#[test]
+fn opaque_quad_interior_clip_matches_complete_shadow_border_and_corner_replay() {
+    let mut quad = quad();
+    quad.bounds = Rectangle::new(Point::new(4.25, 3.75), Size::new(54.5, 39.0));
+    quad.border.width = 2.25;
+    quad.border.color = Color::from_rgba(0.7, 0.1, 0.8, 0.75);
+    quad.border.radius = 6.0.into();
+    let clips = [
+        Rectangle::new(Point::new(16.0, 16.0), Size::new(24.0, 8.0)),
+        Rectangle::new(Point::new(16.125, 14.375), Size::new(24.25, 6.5)),
+        Rectangle::new(Point::new(10.25, 9.75), Size::new(11.0, 4.0)),
+        Rectangle::new(Point::new(4.0, 2.0), Size::new(8.5, 8.25)),
+        Rectangle::new(Point::new(50.0, 36.0), Size::new(14.0, 12.0)),
+        Rectangle::new(Point::new(23.125, 17.375), Size::new(0.5, 0.75)),
+    ];
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for clip in clips {
+            for alpha in [1.0, 0.6] {
+                let color = Color::from_rgba(0.13, 0.31, 0.47, alpha);
+                let expected = paint_opaque_probe(&quad, color, scale, clip, false);
+                let actual = paint_opaque_probe(&quad, color, scale, clip, true);
+                let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                assert!(
+                    mismatch.is_none(),
+                    "DPR{scale} alpha={alpha} clip={clip:?} first differing byte={mismatch:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "CPU-only diagnostic for a narrow 2x damage clip"]
+fn opaque_quad_narrow_damage_cpu_diagnostic() {
+    use std::time::Instant;
+    let width = 2200;
+    let height = 1520;
+    let mut bytes = vec![0; width as usize * height as usize * 4];
+    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+    let mut engine = Engine::new();
+    let mut quad = quad();
+    quad.bounds = Rectangle::with_size(Size::new(1100.0, 760.0));
+    quad.border.radius = 8.0.into();
+    quad.border.width = 1.0;
+    let background = Background::Color(Color::from_rgb(0.1, 0.2, 0.3));
+    let clip = Rectangle::new(Point::new(200.5, 100.5), Size::new(400.5, 12.5)) * 2.0;
+    let shadow = quad.shadow;
+    for with_shadow in [false, true] {
+        quad.shadow = if with_shadow {
+            shadow
+        } else {
+            Shadow::default()
+        };
+        for fractional in [false, true] {
+            let clip = if fractional {
+                Rectangle::new(Point::new(200.25, 100.5), Size::new(400.5, 12.25)) * 2.0
+            } else {
+                clip
+            };
+            let mut full = Vec::new();
+            let mut fast = Vec::new();
+            for round in 0..6 {
+                for optimized in if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let started = Instant::now();
+                    for _ in 0..16 {
+                        let mut tracked = ClipMask::new(&mut mask);
+                        let mut pixels =
+                            tiny_skia::PixmapMut::from_bytes(&mut bytes, width, height).unwrap();
+                        if optimized {
+                            engine.draw_quad(
+                                &quad,
+                                &background,
+                                Transformation::scale(2.0),
+                                &mut pixels,
+                                &mut tracked,
+                                clip,
+                            );
+                        } else {
+                            engine.draw_quad_full(
+                                &quad,
+                                &background,
+                                Transformation::scale(2.0),
+                                &mut pixels,
+                                &mut tracked,
+                                clip,
+                            );
+                        }
+                        let _ = std::hint::black_box(&bytes);
+                    }
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    if optimized {
+                        fast.push(elapsed);
+                    } else {
+                        full.push(elapsed);
+                    }
+                    eprintln!("opaque_clip with_shadow={with_shadow} fractional={fractional} round={round} optimized={optimized} iterations=16 ms={elapsed:.3}");
+                }
+            }
+            full.sort_by(f64::total_cmp);
+            fast.sort_by(f64::total_cmp);
+            eprintln!("opaque_clip_p50 with_shadow={with_shadow} fractional={fractional} full_ms={:.3} optimized_ms={:.3}", (full[2]+full[3])*0.5, (fast[2]+fast[3])*0.5);
+        }
+    }
+}
+
+#[test]
+fn opaque_interior_shortcut_preserves_mask_ownership_for_following_translucent_quads() {
+    for scale in [1.0, 1.5, 2.0] {
+        let render = |optimized: bool| {
+            let width = (WIDTH * scale) as u32;
+            let height = (HEIGHT * scale) as u32;
+            let mut bytes = vec![0; width as usize * height as usize * 4];
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            let mut tracked = ClipMask::new(&mut mask);
+            let mut engine = Engine::new();
+            let mut quad = quad();
+            quad.bounds = bounds();
+            quad.border.radius = 3.0.into();
+            for (clip, alpha) in [
+                (
+                    Rectangle::new(Point::new(10.0, 10.0), Size::new(24.0, 12.0)),
+                    0.4,
+                ),
+                (
+                    Rectangle::new(Point::new(12.0, 12.0), Size::new(28.0, 8.0)),
+                    1.0,
+                ),
+                (
+                    Rectangle::new(Point::new(10.0, 10.0), Size::new(24.0, 12.0)),
+                    0.7,
+                ),
+                (
+                    Rectangle::new(Point::new(12.0, 12.0), Size::new(28.0, 8.0)),
+                    0.3,
+                ),
+                (
+                    Rectangle::new(Point::new(10.125, 10.375), Size::new(24.25, 12.5)),
+                    1.0,
+                ),
+                (
+                    Rectangle::new(Point::new(12.625, 11.125), Size::new(22.5, 9.25)),
+                    1.0,
+                ),
+                (
+                    Rectangle::new(Point::new(10.125, 10.375), Size::new(24.25, 12.5)),
+                    0.3,
+                ),
+            ] {
+                let background = Background::Color(Color::from_rgba(0.2, 0.4, 0.8, alpha));
+                let mut pixels =
+                    tiny_skia::PixmapMut::from_bytes(&mut bytes, width, height).unwrap();
+                if optimized {
+                    engine.draw_quad(
+                        &quad,
+                        &background,
+                        Transformation::scale(scale),
+                        &mut pixels,
+                        &mut tracked,
+                        clip * scale,
+                    );
+                } else {
+                    engine.draw_quad_full(
+                        &quad,
+                        &background,
+                        Transformation::scale(scale),
+                        &mut pixels,
+                        &mut tracked,
+                        clip * scale,
+                    );
+                }
+            }
+            bytes
+        };
+        assert_eq!(
+            render(true),
+            render(false),
+            "cached mask ownership changed at DPR{scale}"
+        );
+    }
+}
+
+#[test]
+fn gradient_backgrounds_keep_the_complete_quad_path() {
+    let mut quad = quad();
+    quad.bounds = bounds();
+    quad.border.radius = 5.0.into();
+    let gradient = crate::core::gradient::Linear::new(crate::core::Radians(0.75))
+        .add_stop(0.0, Color::from_rgba(0.2, 0.7, 0.4, 0.5))
+        .add_stop(1.0, Color::from_rgb(0.7, 0.2, 0.4));
+    let background = Background::Gradient(crate::core::Gradient::Linear(gradient));
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for clip in [
+            Rectangle::new(Point::new(14.25, 13.125), Size::new(25.5, 7.75)),
+            Rectangle::new(Point::new(0.5, 0.5), Size::new(9.5, 11.25)),
+        ] {
+            assert_eq!(
+                paint_background_probe(&quad, &background, scale, clip, true),
+                paint_background_probe(&quad, &background, scale, clip, false)
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_interior_antialias_guard_matches_replay_at_fractional_inset_boundaries() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for index in 0..32 {
+            let mut quad = quad();
+            quad.bounds = Rectangle::new(
+                Point::new(1.125 + (index % 5) as f32 * 0.375, 0.875 + (index % 3) as f32 * 0.25),
+                Size::new(55.5, 43.25),
+            );
+            let radius = (index % 7) as f32 + 0.375;
+            quad.border.radius = radius.into();
+            quad.border.width = (index % 4) as f32 * 0.75;
+            quad.border.color = Color::from_rgba(0.7, 0.2, 0.8, 0.65);
+            for guard in [1.0, 2.0] {
+            let inset = radius.max(quad.border.width) + guard / scale;
+            for edge in [-0.25, 0.0, 0.125, 0.75] {
+                let clip = Rectangle::new(
+                    Point::new(quad.bounds.x + inset + edge / scale, quad.bounds.y + inset + edge / scale),
+                    Size::new(9.375, 3.625),
+                );
+                let color = Color::from_rgb(0.17, 0.36, 0.59);
+                let actual = paint_opaque_probe(&quad, color, scale, clip, true);
+                let expected = paint_opaque_probe(&quad, color, scale, clip, false);
+                let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                assert!(mismatch.is_none(), "DPR{scale} case{index} edge={edge} mismatch={mismatch:?}");
+            }
+        }
+        }
+    }
+}

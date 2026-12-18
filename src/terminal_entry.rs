@@ -57,30 +57,35 @@ impl canvas::Program<Message> for GeminiAuraCanvas {
         let p = self.phase;
         let breath = 0.5 + 0.5 * (p * 0.85).sin();
 
-        let draw_orb = |frame: &mut Frame, ox: f32, oy: f32, radius: f32, rgb: (u8, u8, u8), peak: f32| {
-            // Layered concentric discs emulate a smooth Gaussian radial glow.
-            let layers = 9usize;
-            for i in (0..layers).rev() {
-                let frac = (i as f32 + 1.0) / layers as f32;
-                let r = radius * frac;
-                let weight = (1.0 - frac).powf(1.65) + 0.14 * (1.0 - frac);
-                let alpha = (peak * weight / (layers as f32 * 0.34)).clamp(0.0, 0.38);
-                if alpha <= 0.002 {
-                    continue;
+        let draw_orb =
+            |frame: &mut Frame, ox: f32, oy: f32, radius: f32, rgb: (u8, u8, u8), peak: f32| {
+                // Layered concentric discs emulate a smooth Gaussian radial glow.
+                let layers = 9usize;
+                for i in (0..layers).rev() {
+                    let frac = (i as f32 + 1.0) / layers as f32;
+                    let r = radius * frac;
+                    let weight = (1.0 - frac).powf(1.65) + 0.14 * (1.0 - frac);
+                    let alpha = (peak * weight / (layers as f32 * 0.34)).clamp(0.0, 0.38);
+                    if alpha <= 0.002 {
+                        continue;
+                    }
+                    let circle = Path::circle(Point::new(ox, oy), r);
+                    frame.fill(&circle, Color::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
                 }
-                let circle = Path::circle(Point::new(ox, oy), r);
-                frame.fill(
-                    &circle,
-                    Color::from_rgba8(rgb.0, rgb.1, rgb.2, alpha),
-                );
-            }
-        };
+            };
 
         // 1. Gemini Sapphire Blue orb
         let orb1_x = cx + (-106.0 * (p * 0.62).cos() - 26.0) * span;
         let orb1_y = cy + (-54.0 * (p * 0.48).sin() - 18.0) * span;
         let orb1_r = (212.0 + 36.0 * (p * 0.72).sin()) * span;
-        draw_orb(&mut frame, orb1_x, orb1_y, orb1_r, (66, 133, 244), 0.24 + 0.10 * breath);
+        draw_orb(
+            &mut frame,
+            orb1_x,
+            orb1_y,
+            orb1_r,
+            (66, 133, 244),
+            0.24 + 0.10 * breath,
+        );
 
         // 2. Nebula Violet / Amethyst orb
         let orb2_x = cx + (112.0 * (p * 0.53 + 1.8).cos() + 22.0) * span;
@@ -99,7 +104,14 @@ impl canvas::Program<Message> for GeminiAuraCanvas {
         let orb3_x = cx + (72.0 * (p * 0.46 + 3.4).sin()) * span;
         let orb3_y = cy + (66.0 + 24.0 * (p * 0.74 + 2.2).cos()) * span;
         let orb3_r = (174.0 + 28.0 * (p * 0.81 + 2.6).sin()) * span;
-        draw_orb(&mut frame, orb3_x, orb3_y, orb3_r, (217, 101, 112), 0.16 + 0.07 * breath);
+        draw_orb(
+            &mut frame,
+            orb3_x,
+            orb3_y,
+            orb3_r,
+            (217, 101, 112),
+            0.16 + 0.07 * breath,
+        );
 
         // 4. Luminous Cyan central core bloom
         let core_r = (158.0 + 30.0 * breath) * span;
@@ -149,7 +161,13 @@ impl canvas::Program<Message> for GeminiAuraCanvas {
 
         // 6. Delicate twinkling 4-point Gemini starlight sparkles
         let sparkles = [
-            (-242.0_f32, -124.0_f32, 6.0_f32, 0.0_f32, (168u8, 199u8, 250u8)),
+            (
+                -242.0_f32,
+                -124.0_f32,
+                6.0_f32,
+                0.0_f32,
+                (168u8, 199u8, 250u8),
+            ),
             (246.0, -108.0, 6.8, 1.7, (196, 181, 253)),
             (-258.0, 88.0, 4.8, 3.1, (125, 211, 252)),
             (252.0, 96.0, 5.4, 4.5, (245, 184, 194)),
@@ -399,7 +417,13 @@ pub(crate) fn view(
                     .font(Font::MONOSPACE),
             )
             .padding([1, 6])
-            .style(|_| surface(Color::from_rgba8(16, 26, 44, 0.85), Color::from_rgba8(138, 180, 248, 0.26), 5.0));
+            .style(|_| {
+                surface(
+                    Color::from_rgba8(16, 26, 44, 0.85),
+                    Color::from_rgba8(138, 180, 248, 0.26),
+                    5.0,
+                )
+            });
             hints = hints.push(
                 row![key, caption(name, 12.0 * scale, MUTED, false)]
                     .align_y(Alignment::Center)
@@ -410,8 +434,7 @@ pub(crate) fn view(
             .width(480.0 * scale)
             .height(1.0)
             .style(|_| {
-                container::Style::default()
-                    .background(Color::from_rgba8(138, 180, 248, 0.20))
+                container::Style::default().background(Color::from_rgba8(138, 180, 248, 0.20))
             });
         content = content
             .push(gap(18.0))

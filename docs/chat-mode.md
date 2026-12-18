@@ -263,3 +263,12 @@ vertical alignment around the provided anchor. The renderer also checks
 the final glyph bitmap against both the text clip and the current layer,
 including the fixed composer. Pixel tests compare partial updates and
 deletions with full redraws at 1×, 1.5× and 2×.
+
+For a solid opaque background, a damaged rectangle strictly inside its
+interior can be filled directly. The renderer keeps a margin for borders,
+rounded corners and antialiasing. Subpixel edges use the existing clip
+mask. Gradients, translucent fills, small-radius borders that require an
+intermediate pixmap and damage near an edge still replay the whole shape.
+The renderer tests compare output bytes on both paths. Run the optional
+`opaque_quad_narrow_damage_cpu_diagnostic` test with `--ignored --nocapture`
+to inspect background fill cost separately from total frame time.

@@ -36,6 +36,43 @@ impl Engine {
         clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
+        if let Some((color, fill, aligned)) =
+            opaque_interior(quad, background, transformation, clip_bounds)
+        {
+            // Integer clips need no mask. Retain TinySkia's exact hard-mask
+            // rounding for subpixel edges of a partial repaint.
+            let mask = if aligned {
+                None
+            } else {
+                clip_mask.for_bounds(clip_bounds, quad.bounds * transformation)
+            };
+            pixels.fill_rect(
+                fill,
+                &tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(into_color(color)),
+                    anti_alias: false,
+                    ..tiny_skia::Paint::default()
+                },
+                tiny_skia::Transform::identity(),
+                mask,
+            );
+            return;
+        }
+
+        self.draw_quad_full(
+            quad, background, transformation, pixels, clip_mask, clip_bounds,
+        );
+    }
+
+    fn draw_quad_full(
+        &mut self,
+        quad: &Quad,
+        background: &Background,
+        transformation: Transformation,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        clip_mask: &mut ClipMask<'_>,
+        clip_bounds: Rectangle,
+    ) {
         let physical_bounds = quad.bounds * transformation;
         let physical_paint_bounds = quad_paint_bounds(quad) * transformation;
 
@@ -652,6 +689,57 @@ pub(crate) fn quad_paint_bounds(quad: &Quad) -> Rectangle {
 pub fn into_color(color: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba(color.b, color.g, color.r, color.a)
         .expect("Convert color from iced to tiny_skia")
+}
+
+/// A narrow clip inside a solid background sees exactly the fill color.
+/// Exclude the border, the largest corner radius and the antialiasing fringe.
+/// The opaque fill completely covers any shadow beneath these pixels.
+fn opaque_interior(
+    quad: &Quad,
+    background: &Background,
+    transform: Transformation,
+    clip: Rectangle,
+) -> Option<(Color, tiny_skia::Rect, bool)> {
+    let Background::Color(color) = background else {
+        return None;
+    };
+    let scale = transform.scale_factor();
+    if color.a != 1.0 || transform != Transformation::scale(scale) {
+        return None;
+    }
+    let bounds = quad.bounds * transform;
+    if clip.width >= bounds.width || clip.height >= bounds.height {
+        return None;
+    }
+    let radii = <[f32; 4]>::from(quad.border.radius);
+    let border = quad.border.width;
+    // Very small non-zero corner radii use a separate temporary
+    // pixmap with different edge rounding in the full border path.
+    if border > 0.0 && radii.iter().any(|&r| r != 0.0 && r <= border / 2.0) {
+        return None;
+    }
+    let radius = radii.into_iter().fold(0.0_f32, f32::max);
+    let fringe = if border > 0.0 { 2.0 } else { 1.0 };
+    let inset = radius.max(border) * scale + fringe;
+    let interior = Rectangle {
+        x: bounds.x + inset,
+        y: bounds.y + inset,
+        width: bounds.width - 2.0 * inset,
+        height: bounds.height - 2.0 * inset,
+    };
+    if interior.width <= 0.0 || interior.height <= 0.0 || !clip.is_within(&interior) {
+        return None;
+    }
+    let aligned = [clip.x, clip.y, clip.width, clip.height]
+        .into_iter()
+        .all(|value| value.fract() == 0.0);
+    let fill = tiny_skia::Rect::from_ltrb(
+        clip.x.floor(),
+        clip.y.floor(),
+        (clip.x + clip.width).ceil(),
+        (clip.y + clip.height).ceil(),
+    )?;
+    Some((*color, fill, aligned))
 }
 
 fn into_transform(transformation: Transformation) -> tiny_skia::Transform {

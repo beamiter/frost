@@ -958,7 +958,9 @@ mod tests {
             .collect::<String>();
         prompt(&mut terminal);
         terminal.process_input(b"long\r\n\x1b]133;C\x07");
-        for chunk in output.as_bytes().chunks(4096) { terminal.process_input(chunk); }
+        for chunk in output.as_bytes().chunks(4096) {
+            terminal.process_input(chunk);
+        }
         terminal.process_input(b"\r\n\x1b]133;D;0\x07");
         prompt(&mut terminal);
         let retained = terminal.scrollback_len();
