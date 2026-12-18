@@ -5,6 +5,7 @@ pub mod dialogue_save;
 pub mod expressions;
 pub mod handoff;
 pub mod history;
+pub mod mouse_follow;
 pub mod notice;
 pub mod owner_diagnostics;
 pub mod plan_draft;

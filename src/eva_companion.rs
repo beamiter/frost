@@ -146,6 +146,8 @@ pub(crate) enum Event {
     ForceClose(u64),
     KeepOpen(u64),
     Geometry(Rectangle),
+    FollowMouse(bool),
+    Pointer(Option<Point>),
     PreviewPose(String),
     PreviewMood(String),
     Bind(iced::window::Id),
@@ -358,6 +360,8 @@ pub(crate) struct Eva {
     body: shared::expressions::LiveBody,
     cache: canvas::Cache,
     placement: Placement,
+    mouse_follow: shared::mouse_follow::MouseFollow,
+    walking: Option<Rect>,
     geometry: Option<Rect>,
     slot_size: Option<(f32, f32)>,
     metadata: Option<(bool, bool, bool, bool, Rect)>,
@@ -518,6 +522,8 @@ impl Eva {
             body: Default::default(),
             cache: canvas::Cache::new(),
             placement: Placement::Hidden,
+            mouse_follow: Default::default(),
+            walking: None,
             geometry: None,
             slot_size: None,
             metadata: None,
@@ -3025,6 +3031,11 @@ impl Frost {
                 if let Some(eva) = self.eva.as_mut() {
                     match event {
                         Event::Bind(id) => eva.bind(id),
+                        Event::FollowMouse(enabled) => eva.mouse_follow.set_enabled(enabled),
+                        Event::Pointer(position) => {
+                            eva.mouse_follow
+                                .observe(position.map(|p| (p.x as f64, p.y as f64)));
+                        }
                         Event::Geometry(r) => {
                             eva.geometry = Some(Rect {
                                 x: r.x as f64,
@@ -3242,6 +3253,24 @@ impl Frost {
         }
         let handoff = self.sync_eva_handoffs();
         let navigation = self.reference_layout().navigation;
+        let play_area = self
+            .eva
+            .as_ref()
+            .and_then(|eva| eva.mouse_follow.pointer())
+            .and_then(|_| {
+                let raw = self.reference_native_budget().raw;
+                let pane = self
+                    .pane_rects()
+                    .into_iter()
+                    .find(|pane| pane.session == self.active)?
+                    .rect;
+                Some(Rect {
+                    x: (raw.x + pane.x) as f64,
+                    y: (raw.y + pane.y) as f64,
+                    width: (pane.width - crate::terminal_view::SCROLLBAR_WIDTH) as f64,
+                    height: pane.height as f64,
+                })
+            });
         let session = self.sessions.get(self.active);
         let selecting = session.is_some_and(|s| s.terminal.has_text_selection());
         let unsafe_input = session.is_none_or(|s| {
@@ -3292,6 +3321,8 @@ impl Frost {
             eva.body.clear();
             eva.deadline = None;
             eva.slot_size = None;
+            eva.walking = None;
+            eva.mouse_follow.observe(None);
             return true;
         }
         self.config.eva_companion_skin = eva.host.gate.skin().to_string();
@@ -3346,7 +3377,27 @@ impl Frost {
             eva.send(observation);
         }
         let input = eva.input_until.is_some_and(|until| Instant::now() < until) || unsafe_input;
-        let safe = eligible && !input && slot_size.is_some();
+        if !self.focused {
+            eva.mouse_follow.observe(None);
+        }
+        let now = Instant::now();
+        let walk = play_area
+            .filter(|area| {
+                eligible && !input && eva.expression.is_none() && viewport.contains(*area)
+            })
+            .and_then(|area| {
+                let motion = if reduced {
+                    atlas::Motion::Static
+                } else {
+                    motion
+                };
+                let actor = eva.mouse_follow.step(now, area, (116., 78.), motion)?;
+                Some((area, actor))
+            });
+        if walk.is_none() {
+            eva.mouse_follow.park();
+        }
+        let safe = eligible && !input && (walk.is_some() || slot_size.is_some());
         // Reserve layout while an inspector field owns input. Painting and
         // offered geometry remain gated by `safe`; typing must not remove the
         // canvas and replace the focused field's retained widget state.
@@ -3365,6 +3416,8 @@ impl Frost {
                 .contains(*r)
             })
         });
+        // Advertise the fixed pane, keeping pointer coordinates local.
+        let slot = walk.map(|(area, _)| area).or(slot);
         let candidates = if safe {
             slot.into_iter().collect::<Vec<_>>()
         } else {
@@ -3396,8 +3449,14 @@ impl Frost {
         }
         // Use the actual offered slot for the small candidate. Do not let
         // a stale small measurement admit a larger frame during a resize.
-        let grid = navigation_grid(slot_size);
-        let small = if grid == BodyGrid::Mini {
+        let grid = if walk.is_some() {
+            BodyGrid::Compact
+        } else {
+            navigation_grid(slot_size)
+        };
+        let small = if let Some((_, actor)) = walk {
+            (actor.width, actor.height)
+        } else if grid == BodyGrid::Mini {
             (f64::from(MINI_SLOT.0), f64::from(MINI_SLOT.1))
         } else {
             (120., 121.)
@@ -3436,6 +3495,14 @@ impl Frost {
         let next = eva.body.frame().and_then(|f| f.next_frame_in_ms).map(|ms| {
             eva.action_started + Duration::from_millis(request.elapsed_ms.saturating_add(ms))
         });
+        let previous = eva.walking;
+        eva.walking = walk
+            .filter(|_| eva.body.frame().is_some())
+            .map(|(_, actor)| actor);
+        let next = next
+            .into_iter()
+            .chain(eva.walking.and_then(|_| eva.mouse_follow.deadline()))
+            .min();
         if eva.deadline.map(|(_, at)| at) != next {
             eva.animation_generation = eva.animation_generation.wrapping_add(1);
             eva.deadline = next.map(|at| (eva.animation_generation, at));
@@ -3444,9 +3511,47 @@ impl Frost {
             || advanced
             || plan_changed
             || slot_changed
+            || previous != eva.walking
             || frame_changed
             || eva.needs_native_draw()
     }
+    fn eva_glyphs<'a>(
+        &'a self,
+        eva: &'a Eva,
+        width: f32,
+        height: f32,
+        walking: bool,
+    ) -> Element<'a, Message> {
+        canvas::Canvas::new(Glyphs {
+            frame: eva
+                .body
+                .frame()
+                .filter(|_| walking == eva.walking.is_some()),
+            walking,
+            submission: Some(&eva.submission),
+            serial: eva.generation,
+            cache: &eva.cache,
+            skin: atlas::Skin::from_key(&self.config.eva_companion_skin)
+                .unwrap_or(atlas::Skin::Cat),
+            contrast: self.config.eva_companion_high_contrast,
+            dim: eva.host.gate.quiet() || eva.host.gate.night(),
+            trace_body: eva.submission.trace.enabled().then(|| {
+                let motion = if eva.host.gate.motion() == "static"
+                    || self.organism_motion_control.system_reduced()
+                {
+                    Motion::Static
+                } else {
+                    Motion::Animated
+                };
+                let pose = atlas::Pose::from_key(eva.host.gate.pose()).unwrap_or(atlas::Pose::Idle);
+                (motion, pose.key())
+            }),
+        })
+        .width(width)
+        .height(height)
+        .into()
+    }
+
     pub(crate) fn eva_navigation_avatar(&self) -> Element<'_, Message> {
         let Some(eva) = self.eva.as_ref() else {
             return iced::widget::Space::new().height(0).into();
@@ -3455,32 +3560,7 @@ impl Frost {
         if let Some((width, height)) = eva.slot_size {
             // The unpainted slot can establish geometry before residence is granted.
             // Only the authorized cached frame paints; it is never an offline fallback.
-            avatar = avatar.push(
-                canvas::Canvas::new(Glyphs {
-                    frame: eva.body.frame(),
-                    submission: Some(&eva.submission),
-                    serial: eva.generation,
-                    cache: &eva.cache,
-                    skin: atlas::Skin::from_key(&self.config.eva_companion_skin)
-                        .unwrap_or(atlas::Skin::Cat),
-                    contrast: self.config.eva_companion_high_contrast,
-                    dim: eva.host.gate.quiet() || eva.host.gate.night(),
-                    trace_body: eva.submission.trace.enabled().then(|| {
-                        let motion = if eva.host.gate.motion() == "static"
-                            || self.organism_motion_control.system_reduced()
-                        {
-                            Motion::Static
-                        } else {
-                            Motion::Animated
-                        };
-                        let pose = atlas::Pose::from_key(eva.host.gate.pose())
-                            .unwrap_or(atlas::Pose::Idle);
-                        (motion, pose.key())
-                    }),
-                })
-                .width(width)
-                .height(height),
-            );
+            avatar = avatar.push(self.eva_glyphs(eva, width, height, false));
             avatar = avatar.push(
                 text(
                     eva.body
@@ -4375,7 +4455,14 @@ impl Frost {
             companion_button(text("Follow")).on_press(Message::Eva(Event::Intent(Intent::Follow))),
             companion_button(text("Stay")).on_press(Message::Eva(Event::Intent(Intent::Stay))),
             companion_button(text("Hide")).on_press(Message::Eva(Event::Intent(Intent::Hide))),
-            companion_button(text("Recall")).on_press(Message::Eva(Event::Intent(Intent::Recall)))
+            companion_button(text("Recall")).on_press(Message::Eva(Event::Intent(Intent::Recall))),
+            checkbox(
+                self.eva
+                    .as_ref()
+                    .is_some_and(|eva| eva.mouse_follow.enabled())
+            )
+            .label("Follow mouse")
+            .on_toggle(|enabled| Message::Eva(Event::FollowMouse(enabled)))
         ];
         if let Some(eva) = self
             .eva
@@ -4870,10 +4957,18 @@ impl Frost {
                 let panel = crate::widget_identity_scope::scope_key(eva.close_ui_revision, panel);
                 Some(container(panel).center_x(Length::Fill).padding(48).into())
             } else {
-                self.eva_expression_stage()
+                self.eva_expression_stage().or_else(|| {
+                    let r = eva.walking?;
+                    let body = self.eva_glyphs(eva, r.width as f32, r.height as f32, true);
+                    Some(iced::widget::pin(body).x(r.x as f32).y(r.y as f32).into())
+                })
             };
             let root = crate::widget_identity_scope::transient_overlay(root, overlay);
             let witness = Witness {
+                observe_pointer: self.focused
+                    && eva.mouse_follow.enabled()
+                    && !eva.closing
+                    && eva.expression.is_none(),
                 serial: eva.generation,
                 clear: eva.host.gate.token().is_none(),
                 submission: eva.submission.clone(),
@@ -4928,6 +5023,7 @@ impl canvas::Program<Message> for ExpressionInput {
 }
 
 struct Witness {
+    observe_pointer: bool,
     serial: u64,
     clear: bool,
     submission: Arc<Submission>,
@@ -4964,6 +5060,27 @@ fn agent_validation(
 
 impl canvas::Program<Message> for Witness {
     type State = ();
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        _: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Option<iced::widget::Action<Message>> {
+        if !self.observe_pointer {
+            return None;
+        }
+        let position = match event {
+            canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(*position),
+            canvas::Event::Mouse(iced::mouse::Event::CursorLeft) => None,
+            _ => return None,
+        };
+        // Publish without capture so selection, scrolling and links stay live.
+        Some(iced::widget::Action::publish(Message::Eva(Event::Pointer(
+            position,
+        ))))
+    }
+
     fn draw(
         &self,
         _: &(),
@@ -4981,6 +5098,7 @@ impl canvas::Program<Message> for Witness {
     }
 }
 struct Glyphs<'a> {
+    walking: bool,
     frame: Option<&'a atlas::Frame>,
     submission: Option<&'a Submission>,
     serial: u64,
@@ -4999,7 +5117,8 @@ impl canvas::Program<Message> for Glyphs<'_> {
         bounds: Rectangle,
         _: iced::mouse::Cursor,
     ) -> Option<iced::widget::Action<Message>> {
-        if *state != Some(bounds) {
+        // Moving the overlay must never overwrite the measured home slot.
+        if !self.walking && *state != Some(bounds) {
             *state = Some(bounds);
             Some(iced::widget::Action::publish(Message::Eva(
                 Event::Geometry(bounds),
@@ -5229,6 +5348,40 @@ mod tests {
     }
 
     #[test]
+    fn follow_motion_is_opt_in_and_never_captures_the_terminal_pointer() {
+        use iced::widget::canvas::Program;
+        let mut witness = Witness {
+            observe_pointer: false,
+            serial: 1,
+            clear: false,
+            submission: Arc::new(Submission::default()),
+        };
+        let position = Point::new(250., 90.);
+        let moved = canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position });
+        let dispatch = |w: &Witness, e: &canvas::Event| {
+            w.update(
+                &mut (),
+                e,
+                Rectangle::default(),
+                iced::mouse::Cursor::Available(position),
+            )
+        };
+        assert!(dispatch(&witness, &moved).is_none());
+        witness.observe_pointer = true;
+        let (message, _, status) = dispatch(&witness, &moved).unwrap().into_inner();
+        assert!(matches!(message, Some(Message::Eva(Event::Pointer(Some(p)))) if p == position));
+        assert_eq!(status, iced::event::Status::Ignored);
+        let click =
+            canvas::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+        assert!(dispatch(&witness, &click).is_none());
+        let left = canvas::Event::Mouse(iced::mouse::Event::CursorLeft);
+        assert!(matches!(
+            dispatch(&witness, &left).unwrap().into_inner().0,
+            Some(Message::Eva(Event::Pointer(None)))
+        ));
+    }
+
+    #[test]
     fn default_navigation_hosts_body_without_opening_inspector() {
         assert_eq!(navigation_slot(280., 700.), Some((240., 242.)));
         assert_eq!(navigation_slot(240., 500.), Some((120., 121.)));
@@ -5391,6 +5544,7 @@ mod tests {
                 let pixel_height = bounds.height as u32;
                 let cache = canvas::Cache::new();
                 let glyphs = Glyphs {
+                    walking: false,
                     frame: Some(frame),
                     submission: None,
                     serial: 0,
