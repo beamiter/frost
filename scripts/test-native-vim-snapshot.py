@@ -273,15 +273,70 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(namespace["geometry_observation"](lambda value: True))
 
 
-class TypingDeadlineTests(unittest.TestCase):
+class BufferSmokeTests(unittest.TestCase):
     def extracted(self, name, namespace):
         source = Path(__file__).with_name("native-vim9-buffer-smoke.py").read_text()
         main = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        function = next(node for node in main.body
+        function = next(node for node in ast.walk(main)
                         if isinstance(node, ast.FunctionDef) and node.name == name)
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(__file__), "exec"), namespace)
         return namespace[name]
+
+    def test_form_input_waits_for_focused_borders_and_unavailable_reason(self):
+        image = Mock(width=1400, height=100)
+        edges = {10}
+        image.getpixel.side_effect = lambda point: ((107, 117, 255) if point[1] in edges
+                                                   else (43, 45, 49))
+        probe = self.extracted("focused_form", {"capture": Mock(return_value=image)})
+        self.assertFalse(probe("search"))
+        edges.add(45)
+        self.assertTrue(probe("search"))
+        label = image.crop.return_value
+        label.getdata.return_value = [(43, 45, 49)]
+        self.assertFalse(probe("format", unavailable=True))
+        label.getdata.return_value = [(221, 126, 112)]
+        self.assertTrue(probe("format", unavailable=True))
+        edges.clear()
+        self.assertFalse(probe("format", unavailable=True))
+
+    def test_wheel_view_requires_one_matching_vim_and_render_sample(self):
+        frame = dict(mode="i", topline=50, supported=True, native_scroll=True, native_pointer=False)
+        sample = dict(mode="i", topline=50, render=frame)
+        for stale in ({"mode": "n"}, {"topline": 53}, {"native_scroll": False},
+                      {"native_pointer": True}, {"supported": False}):
+            with self.subTest(stale=stale):
+                state = Mock(side_effect=[dict(sample, render={**frame, **stale}), sample])
+                probe = self.extracted("wheel_view", {"state": state})
+                self.assertIsNone(probe("i", 50))
+                state.assert_called_once_with()
+                self.assertIs(probe("i", 50), sample)
+
+    def test_wheel_view_rejects_pty_scroll_even_when_topline_advanced(self):
+        frame = dict(mode="i", topline=53, supported=True, native_scroll=True, native_pointer=False)
+        state = Mock(side_effect=[dict(mode="i", topline=53, render=dict(frame, scroll_ack=ack))
+                                  for ack in (6, 9)])
+        probe = self.extracted("wheel_view", {"state": state})
+        with self.assertRaisesRegex(AssertionError, "native wheel was not acknowledged"):
+            probe("i", 53, 6)
+        state.assert_called_once_with()
+        self.assertEqual(probe("i", 53, 6)["render"]["scroll_ack"], 9)
+
+    def test_insert_notch_requires_painted_insert_caret_and_expected_source_line(self):
+        sample = dict(mode="i", topline=50)
+        image = Mock()
+        wheel_y = Mock(return_value=362)
+        probe = self.extracted("painted_wheel_source", {
+            "wheel_view": Mock(return_value=sample), "wheel_y": wheel_y,
+            "wheel_images": [("wheel-insert-before", image)]})
+        image.getpixel.return_value = (0xe1, 0xa2, 0x73)  # Normal caret at restored line
+        self.assertIsNone(probe("wheel-insert", "i", 362))
+        image.getpixel.return_value = (0x73, 0xa2, 0xe1)
+        for y in (None, 290):  # PTY or stale scrolled frame
+            wheel_y.return_value = y
+            self.assertIsNone(probe("wheel-insert", "i", 362))
+        wheel_y.return_value = 362
+        self.assertEqual(probe("wheel-insert", "i", 362), (sample, 362))
 
     def test_buffer_pixel_probe_waits_for_presentation_not_fixture_ack(self):
         empty = {"pixels": 0, "x_regions": [], "y_regions": []}

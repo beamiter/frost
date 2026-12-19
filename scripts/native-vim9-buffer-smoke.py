@@ -83,7 +83,8 @@ def main():
         "let encoded = get(get(info[0], 'variables', {}), 'previousRender', '')\n"
         "if empty(encoded) | return {} | endif\n"
         "let frame = json_decode(encoded)\n"
-        "return {'cursor': get(frame, 'cursor', {}), 'completion': get(frame, 'completion', {}), 'views': map(copy(get(frame, 'windows', [])), {_, w -> w.view}), 'supported': frame.supported, 'reason': frame.fallback_reason, 'rows': frame.rows, 'columns': frame.columns, 'leftcol': get(frame, 'leftcol', 0), 'native_pointer': get(get(get(frame, 'windows', []), 0, {}), 'native_pointer', 0), 'native_scroll': get(get(get(frame, 'windows', []), 0, {}), 'native_scroll', 0), 'scroll_ack': get(get(get(frame, 'windows', []), 0, {}), 'scroll_ack', 0)}\n"
+        "let first = get(get(frame, 'windows', []), 0, {})\n"
+        "return {'mode': get(frame, 'mode', ''), 'topline': get(first, 'topline', 0), 'cursor': get(frame, 'cursor', {}), 'completion': get(frame, 'completion', {}), 'views': map(copy(get(frame, 'windows', [])), {_, w -> w.view}), 'supported': frame.supported, 'reason': frame.fallback_reason, 'rows': frame.rows, 'columns': frame.columns, 'leftcol': get(frame, 'leftcol', 0), 'native_pointer': get(first, 'native_pointer', 0), 'native_scroll': get(first, 'native_scroll', 0), 'scroll_ack': get(first, 'scroll_ack', 0)}\n"
         "endfunction\n"
         "function! NativeFixtureComplete() abort\n"
         "call complete(1, [{'word': 'alpha_native', 'menu': 'GUI completion'}, {'word': 'beta_native', 'menu': 'GUI completion'}, {'word': 'gamma_native', 'abbr': nr2char(20013).nr2char(25991), 'menu': 'GUI completion'}])\n"
@@ -175,6 +176,30 @@ def main():
                            and len(regions["y_regions"]) == vertical_regions
                            and len(regions["panes"]) == expected_panes
                            and all(count > 30 for count in regions["panes"].values())) else None
+
+    def focused_form(name, unavailable=False):
+        image = capture(name)
+        # Iced applies the dark theme's primary-strong border only after
+        # focusing the input. Both centered forms span at least 540 px.
+        center = image.width // 2
+        edges = [y for y in range(image.height)
+                 if all(image.getpixel((center + dx, y)) == (107, 117, 255)
+                        for dx in (-220, 0, 220))]
+        if len(edges) < 2 or edges[-1] - edges[0] < 20:
+            return False
+        if unavailable:
+            # The unavailable command adds a red reason below the field.
+            # Its antialiased text and the field must share the same frame.
+            bottom = edges[-1]
+            reason = image.crop((center - 320, bottom, center + 320, bottom + 40))
+            return any(r > max(g, b) + 70 for r, g, b in reason.getdata())
+        return True
+
+    def open_form(shortcut, name):
+        xdo("key", shortcut)
+        if args.app == "frost":
+            wait_for(lambda: focused_form(name), "focused " + name, app)
+
     def command(value):
         xdo("key", "Escape")
         # xdotool deliberately delays each injected character. Long diagnostic
@@ -218,11 +243,15 @@ def main():
         # The fixture has no language service: Enter on >format must retain
         # the modal. Replacing its query and immediately confirming a real
         # split proves both unavailable ownership and latest-query dispatch.
-        xdo("key", "ctrl+shift+p")
+        open_form("ctrl+shift+p", "palette-format-ready")
         xdo("type", "--clearmodifiers", "--delay", "0", ">format")
         xdo("key", "Return")
-        time.sleep(0.15)
-        capture("palette-unavailable-format")
+        if args.app == "frost":
+            wait_for(lambda: focused_form("palette-unavailable-format", unavailable=True),
+                     "unavailable format keeps the command field focused", app)
+        else:
+            time.sleep(0.15)
+            capture("palette-unavailable-format")
         xdo("key", "ctrl+a")
         xdo("type", "--clearmodifiers", "--delay", "0", ">vertical split")
         xdo("key", "Return")
@@ -234,7 +263,7 @@ def main():
                  "native split focus after palette command", app)
         command("only")
         wait_for(lambda: state().get("windows") == 1, "return from command palette split", app)
-        xdo("key", "ctrl+shift+p")
+        open_form("ctrl+shift+p", "palette-save-ready")
         xdo("type", "--clearmodifiers", "--delay", "0", ">save")
         xdo("key", "Escape")
         xdo("key", "g", "g", "0", "i")
@@ -260,7 +289,7 @@ def main():
                     and color_count("diagnostics-severity", rgb), "colored " + severity + " label", app)
             report["diagnostic_severity_pixels"] = severity_pixels
             no_query = "__native_fixture_no_matching_source_7491__"
-            xdo("key", "ctrl+shift+f")
+            open_form("ctrl+shift+f", "empty-search-ready")
             xdo("type", "--clearmodifiers", "--delay", "0", no_query)
             xdo("key", "Return")
             wait_for(lambda: state().get("quickfix_title") == "Search: " + no_query
@@ -290,11 +319,11 @@ def main():
         # Trace a real wheel notch through window pixels in a disposable Vim
         # buffer. A distinctive source line supplies the visual position oracle.
         command("enew | call setline(1, map(range(1,200), {_, n -> printf('WHEEL_%03d native scroll', n)})) | setlocal nowrap scrolloff=0")
-        command("syntax match NativePlugin /^WHEEL_065.*/ | nnoremap <LeftMouse> <Nop> | normal! 50Gzt")
-        wait_for(lambda: state().get("topline") == 50 and state().get("render", {}).get("supported")
-                 and state().get("render", {}).get("native_scroll")
-                 and not state().get("render", {}).get("native_pointer"),
-                 "wheel source viewport", app)
+        # A restored Normal frame and an Insert frame have the same source
+        # highlight. Only the mode-specific GUI caret proves which is painted.
+        command("let g:saved_wheel_cursor = &guicursor | highlight WheelNormal guibg=#e1a273 gui=NONE | highlight WheelInsert guibg=#73a2e1 gui=NONE")
+        command("set guicursor=n-v:block-WheelNormal,i:hor15-WheelInsert,a:blinkon0")
+        command("syntax match NativePlugin /^WHEEL_065.*/ | nnoremap <LeftMouse> <Nop>| normal! 50Gzt")
         geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", window).stdout.splitlines() if "=" in line)
         box = (int(geometry["X"]), int(geometry["Y"]),
                int(geometry["X"]) + int(geometry["WIDTH"]), int(geometry["Y"]) + int(geometry["HEIGHT"]))
@@ -305,6 +334,9 @@ def main():
             # line's 64-pixel column, with the full original vertical extent.
             image = (wheel_capture.capture() if wheel_capture is not None else
                      ImageGrab.grab(bbox=box, xdisplay=env["DISPLAY"]).convert("RGB"))
+            # While waiting for the source keep only its most recent image.
+            if wheel_images and wheel_images[-1][0] == name:
+                wheel_images.pop()
             wheel_images.append((name, image))
             mask = None
             for channel, value in zip(image.split(), (0x30, 0x40, 0x50)):
@@ -312,10 +344,42 @@ def main():
                 mask = part if mask is None else ImageChops.multiply(mask, part)
             bounds = mask.getbbox()
             return bounds[1] if bounds is not None else None
-        def trace_notch(prefix, mode):
+
+        def wheel_view(mode, topline, before_ack=None):
+            sample = state()
+            render = sample.get("render", {})
+            if (sample.get("mode") == render.get("mode") == mode
+                    and sample.get("topline") == render.get("topline") == topline
+                    and render.get("supported") and render.get("native_scroll")
+                    and not render.get("native_pointer")):
+                if before_ack is not None:
+                    # A PTY scroll can reach the same topline without any
+                    # native animation. Never accept that as a wheel reply.
+                    ack = render["scroll_ack"]
+                    assert ack > before_ack, ("native wheel was not acknowledged", mode, before_ack, ack)
+                return sample
+            return None
+
+        def painted_wheel_source(prefix, mode, expected_y):
+            sample = wheel_view(mode, 50)
+            if not sample:
+                return None
+            y = wheel_y(prefix + "-before")
+            if y is None or (expected_y is not None and y != expected_y):
+                return None
+            # The first cell and the highlighted source line must belong to
+            # one captured image. A PTY frame cannot supply the GUI colors.
+            image = wheel_images[-1][1]
+            caret = {"n": (0xe1, 0xa2, 0x73), "i": (0x73, 0xa2, 0xe1)}[mode]
+            if any(image.getpixel((x, row)) == caret for row in range(32) for x in range(32)):
+                return sample, y
+            return None
+
+        def trace_notch(prefix, mode, expected_y=None):
             nonlocal wheel_capture
             xdo("mousemove", "--window", window, "200", "200")
-            start_y = wait_for(lambda: wheel_y(prefix + "-before"), "painted wheel source highlight", app)
+            before, start_y = wait_for(lambda: painted_wheel_source(prefix, mode, expected_y),
+                                       "painted native wheel source and caret in " + mode + " mode", app)
             if wheel_capture is None:
                 full = wheel_images[-1][1]
                 matches = [x for x in range(full.width)
@@ -331,7 +395,7 @@ def main():
                 report["wheel_capture"] = {"root_box": strip, "window_box": box,
                     "source_rgb": [0x30, 0x40, 0x50], "baseline_y": start_y,
                     "method": "retained X11 root-window XGetImage"}
-            before_ack = state().get("render", {}).get("scroll_ack", 0)
+            before_ack = before["render"]["scroll_ack"]
             started = time.monotonic()
             xdo("click", "--delay", "0", "5")
             trace = []
@@ -343,11 +407,12 @@ def main():
                               wheel_y(prefix + "-step-" + str(len(trace)))])
                 time.sleep(0.008)
             report["wheel_attempt_" + mode] = {"start_y": start_y, "trace": trace,
-                                               "before_ack": before_ack, "after_state": state()}
+                                               "before_ack": before_ack, "before_state": before, "after_state": state()}
             for name, image in wheel_images:
                 image.save(out / (name + ".png"))
-            wait_for(lambda: state().get("topline") == 53 and state().get("mode") == mode,
-                     "one wheel notch moves exactly three Vim rows in " + mode + " mode", app)
+            after = wait_for(lambda: wheel_view(mode, 53, before_ack),
+                             "one wheel notch moves exactly three Vim rows in " + mode + " mode", app)
+            report["wheel_attempt_" + mode]["after_state"] = after
             end_y = wheel_y(prefix + "-after")
             assert end_y < start_y, (start_y, trace, end_y)
             row_height = (start_y - end_y) / 3.0
@@ -358,19 +423,15 @@ def main():
                     "end_y": end_y, "row_height": row_height,
                     "fractional_positions": fractional, "trace": trace,
                     "virtualedit": "block", "native_pointer": False, "mode": mode,
-                    "ack": [before_ack, state().get("render", {}).get("scroll_ack", 0)]}
+                    "ack": [before_ack, after["render"]["scroll_ack"]]}
         report["wheel_notch"] = trace_notch("wheel", "n")
         command("normal! 50Gzt")
         xdo("key", "i")
-        wait_for(lambda: state().get("topline") == 50 and state().get("mode") == "i"
-                 and state().get("render", {}).get("native_scroll"),
-                 "Insert wheel source viewport", app)
-        wait_for(lambda: wheel_y("wheel-insert-ready") == report["wheel_notch"]["start_y"],
-                 "Insert wheel source is actually painted at the restored viewport", app)
-        report["wheel_insert"] = trace_notch("wheel-insert", "i")
+        report["wheel_insert"] = trace_notch("wheel-insert", "i", report["wheel_notch"]["start_y"])
         for name, image in wheel_images:
             image.save(out / (name + ".png"))
-        command("nunmap <LeftMouse>")
+        # :nunmap treats a space before | as part of the mapping key.
+        command("let &guicursor = g:saved_wheel_cursor | nunmap <LeftMouse>")
         command("bwipeout!")
         wait_for(lambda: state().get("text") == original.splitlines()[0] and state().get("modified") == 0,
                  "return from disposable wheel buffer", app)
