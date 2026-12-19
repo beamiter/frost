@@ -19886,7 +19886,22 @@ impl Frost {
                 self.native_enter_ownership.lock().claim_held();
                 self.reference_navigation_drawer = false;
             }
-            Message::Codex(action) => return self.codex_action(action),
+            Message::Codex(action) => {
+                if matches!(action, codex_workspace::Action::SubmitShortcut(_)) {
+                    let mut native = self.native_enter_ownership.lock();
+                    native.claim_pressed();
+                    if !self.focused
+                        || native.ime_composing()
+                        || self.config_panel_open
+                        || self.palette.is_open
+                        || self.help_open
+                        || self.file_preview.owns_keyboard()
+                    {
+                        return Task::none();
+                    }
+                }
+                return self.codex_action(action);
+            }
             Message::FilePreviewAction(token, action) => {
                 return self.update_file_preview(token, action);
             }
@@ -22172,14 +22187,7 @@ impl Frost {
                                 ..
                             }
                         ) {
-                            let next_action = if panel.history_open() {
-                                crate::codex_workspace::Action::History
-                            } else if panel.is_running() {
-                                crate::codex_workspace::Action::Stop
-                            } else {
-                                crate::codex_workspace::Action::Close
-                            };
-                            return self.codex_action(next_action);
+                            return self.codex_action(panel.escape_action());
                         }
                         return Task::none();
                     }
@@ -22260,22 +22268,17 @@ impl Frost {
                                 repeat: false,
                                 ..
                             } => {
-                                let next_action = if panel.history_open() {
-                                    crate::codex_workspace::Action::History
-                                } else if panel.is_running() {
-                                    crate::codex_workspace::Action::Stop
-                                } else {
-                                    crate::codex_workspace::Action::Close
-                                };
-                                return self.codex_action(next_action);
+                                return self.codex_action(panel.escape_action());
                             }
                             keyboard::Event::KeyPressed {
-                                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                                key,
                                 modifiers,
                                 repeat: false,
                                 ..
-                            } if modifiers.command() && panel.can_submit_shortcut() => {
-                                return self.codex_action(crate::codex_workspace::Action::Send);
+                            } => {
+                                if let Some(action) = panel.search_key(key, *modifiers) {
+                                    return self.codex_action(action);
+                                }
                             }
                             _ => {}
                         }
@@ -53793,17 +53796,17 @@ expect(b'.')
             .split_once("    fn search_bar(")
             .unwrap()
             .0;
-        let selected_canvas = view
-            .find("let body: Element<'_, Message> = if self.ai_chats.is_open")
-            .unwrap();
+        let codex = view.find("self.codex_ide_view(ide)").unwrap();
+        let chat = view.find("self.ai_chats_panel()").unwrap();
+        let task = view.find("self.task_card(task)").unwrap();
         let settings = view
             .rfind("let body: Element<'_, Message> = if self.config_panel_open")
             .unwrap();
         let help = view
             .find("self.help_open.then(|| self.help_panel())")
             .unwrap();
-        assert!(selected_canvas < settings && settings < help);
-        assert!(view[..selected_canvas].contains("if self.config_panel_open || palette_open"));
+        assert!(codex < chat && chat < task && task < settings && settings < help);
+        assert!(view[..codex].contains("if self.config_panel_open || palette_open"));
         assert!(view[help..].contains("palette_open.then(|| self.command_palette())"));
     }
 

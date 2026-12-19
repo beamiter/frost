@@ -9,31 +9,48 @@ use iced::widget::{
     button, column, container, opaque, rich_text, row, scrollable, span, stack, text, text_editor,
     text_input, Space,
 };
-use iced::{Alignment, Color, Element, Length, Task};
+use iced::widget::{operation, Id};
+use iced::{keyboard, Alignment, Color, Element, Length, Task};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
-use jterm_core::codex_ide::{Approval, Client, Snapshot};
+use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 const NATIVE_ROWS: usize = 7;
+const SEARCH_INPUT: Id = Id::new("codex-conversation-search");
+const MATCH_VIEW: Id = Id::new("codex-conversation-match");
+const IMAGE_INPUT: Id = Id::new("codex-image-path");
+const MAX_IMAGES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
     Open,
     Close,
+    CancelClose,
+    DiscardAndClose(Id),
     History,
     HistoryFilter(String),
+    Find,
+    FindText(Id, String),
+    FindStep(bool),
+    FindClose,
     Tick,
     Root(String),
     Connect,
     Reconnect,
     Disconnect,
-    Edit(text_editor::Action),
-    Send,
+    Edit(Id, text_editor::Action),
+    ImagePicker(Id),
+    ImagePath(Id, String),
+    Attach(Id),
+    RemoveImage(Id, String),
+    Send(Id),
+    SubmitShortcut(Id),
+    Recover(Id),
     Stop,
     New,
     Refresh,
@@ -131,15 +148,167 @@ impl Reader {
     }
 }
 
+/// One hit per message, even if its title, details and filenames all match.
+/// Item ids, unlike row numbers, survive prepending earlier turns.
+#[derive(Default)]
+struct ConversationSearch {
+    query: String,
+    pattern: Option<regex::Regex>,
+    hits: Vec<u64>,
+    selected: usize,
+    collapsed: bool,
+}
+
+impl ConversationSearch {
+    fn set_query(&mut self, query: String, entries: &[Entry]) {
+        let needle = query.trim();
+        self.pattern = (!needle.is_empty())
+            .then(|| {
+                regex::RegexBuilder::new(&regex::escape(needle))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+        self.query = query;
+        self.hits.clear();
+        self.selected = 0;
+        self.collapsed = false;
+        self.refresh(entries);
+    }
+
+    fn current(&self) -> Option<u64> {
+        self.hits.get(self.selected).copied()
+    }
+
+    fn refresh(&mut self, entries: &[Entry]) {
+        let Some(pattern) = &self.pattern else { return };
+        let old = self.current();
+        self.hits.clear();
+        self.hits.extend(
+            entries
+                .iter()
+                .filter(|e| Self::fields(e).any(|field| pattern.is_match(field)))
+                .map(|e| e.id),
+        );
+        self.selected = self
+            .hits
+            .iter()
+            .position(|id| Some(*id) == old)
+            .unwrap_or_else(|| self.selected.min(self.hits.len().saturating_sub(1)));
+        if self.current() != old {
+            self.collapsed = false;
+        }
+    }
+
+    fn fields(entry: &Entry) -> impl Iterator<Item = &str> {
+        [entry.text.as_str(), entry.details.as_str()]
+            .into_iter()
+            .chain(entry.paths.iter().map(String::as_str))
+    }
+
+    fn step(&mut self, previous: bool) {
+        let count = self.hits.len();
+        if count > 0 {
+            self.selected = (self.selected + if previous { count - 1 } else { 1 }) % count;
+            self.collapsed = false;
+        }
+    }
+
+    /// The matching line can be far down a long tool output or code block.
+    fn excerpt<'a>(&self, entry: &Entry) -> Option<Element<'a, Message>> {
+        let pattern = self.pattern.as_ref()?;
+        let (body, found) =
+            Self::fields(entry).find_map(|field| pattern.find(field).map(|m| (field, m)))?;
+        let start = body[..found.start()]
+            .char_indices()
+            .rev()
+            .nth(39)
+            .map_or(0, |(i, _)| i);
+        // Keep adjacent log lines and Markdown fences out of the match.
+        let before = body[start..found.start()]
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let after: String = body[found.end()..]
+            .chars()
+            .take(64)
+            .take_while(|c| *c != '\n' && *c != '\r')
+            .collect();
+        let spans = [
+            span(before),
+            span(found.as_str().to_owned())
+                .background(Color::from_rgb8(253, 218, 104))
+                .color(Color::from_rgb8(30, 41, 59)),
+            span(after),
+        ];
+        Some(rich_text::<(), Message, _, _>(spans).size(14).into())
+    }
+}
+
+struct PendingSend {
+    previous_user: u64,
+    input: text_editor::Content,
+    images: Vec<crate::file_preview::WorkspaceImage>,
+}
+
+#[derive(Default)]
+struct Draft {
+    input: text_editor::Content,
+    images: Vec<crate::file_preview::WorkspaceImage>,
+    failed: Vec<PendingSend>,
+}
+
+impl Draft {
+    fn composer_empty(&self) -> bool {
+        self.images.is_empty() && self.input.text().is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.composer_empty()
+    }
+
+    fn recover(&mut self) -> bool {
+        if !self.composer_empty() {
+            return false;
+        }
+        let Some(pending) = self.failed.pop() else {
+            return false;
+        };
+        self.input = pending.input;
+        self.images = pending.images;
+        true
+    }
+
+    fn checked_paths(&self, root: &Path) -> Result<Vec<String>, String> {
+        let mut paths = Vec::new();
+        for image in &self.images {
+            if &crate::file_preview::WorkspaceImage::check(root, &image.path)? != image {
+                return Err("图片已变化，请移除后重新确认添加".into());
+            }
+            paths.push(image.path.clone());
+        }
+        Ok(paths)
+    }
+}
+
 pub(crate) struct Panel {
     root: String,
     client: Option<Client>,
     state: Arc<Snapshot>,
-    input: text_editor::Content,
+    draft: Draft,
+    drafts: HashMap<(String, Option<String>), Draft>,
+    owner: Id,
+    pending: Option<PendingSend>,
+    switching: bool,
+    image_path: Option<String>,
+    search: Option<ConversationSearch>,
     history_filter: String,
     expanded: HashSet<u64>,
     error: Option<String>,
     history: bool,
+    close_confirmation: Option<Id>,
 }
 
 impl Panel {
@@ -147,20 +316,92 @@ impl Panel {
         self.client.is_some()
     }
 
-    pub(crate) fn can_submit_shortcut(&self) -> bool {
+    fn can_send(&self) -> bool {
         self.connected()
+            && !self.switching
+            && self.pending.is_none()
+            && !self.history
+            && self.image_path.is_none()
             && self.state.ready
             && !self.state.running
             && self.state.approval.is_none()
-            && !self.input.text().trim().is_empty()
+            && !self.draft.input.text().trim().is_empty()
     }
 
-    pub(crate) fn is_running(&self) -> bool {
-        self.state.running
+    fn can_submit_shortcut(&self) -> bool {
+        self.draft.images.is_empty() && self.can_send()
     }
 
-    pub(crate) fn history_open(&self) -> bool {
-        self.history
+    pub(crate) fn escape_action(&self) -> Action {
+        if self.close_confirmation.is_some() {
+            Action::CancelClose
+        } else if self.history {
+            Action::History
+        } else if self.image_path.is_some() {
+            Action::ImagePicker(self.owner.clone())
+        } else if self.search.is_some() {
+            Action::FindClose
+        } else if self.state.running {
+            Action::Stop
+        } else {
+            Action::Close
+        }
+    }
+
+    fn request_close(&mut self) -> bool {
+        if self.close_confirmation.is_some() {
+            return false;
+        }
+        if self.draft.is_empty()
+            && self.drafts.is_empty()
+            && self.pending.is_none()
+            && self.image_path.as_deref().is_none_or(str::is_empty)
+        {
+            return true;
+        }
+        self.close_confirmation = Some(Id::unique());
+        false
+    }
+
+    pub(crate) fn search_key(
+        &self,
+        key: &keyboard::Key,
+        mods: keyboard::Modifiers,
+    ) -> Option<Action> {
+        if self.close_confirmation.is_some() || self.history || self.image_path.is_some() {
+            return None;
+        }
+        match key {
+            keyboard::Key::Character(k)
+                if mods == keyboard::Modifiers::CTRL && k.eq_ignore_ascii_case("f") =>
+            {
+                Some(Action::Find)
+            }
+            keyboard::Key::Named(keyboard::key::Named::F3)
+                if self.search.is_some()
+                    && (mods.is_empty() || mods == keyboard::Modifiers::SHIFT) =>
+            {
+                Some(Action::FindStep(mods.shift()))
+            }
+            _ => None,
+        }
+    }
+
+    fn composer_binding(
+        &self,
+        key: text_editor::KeyPress,
+    ) -> Option<text_editor::Binding<Message>> {
+        if crate::ai_chats::composer_submit_key(&key, false) {
+            return Some(text_editor::Binding::Custom(Message::Codex(
+                Action::SubmitShortcut(self.owner.clone()),
+            )));
+        }
+        if matches!(key.status, text_editor::Status::Focused { .. }) {
+            if let Some(action) = self.search_key(&key.key, key.modifiers) {
+                return Some(text_editor::Binding::Custom(Message::Codex(action)));
+            }
+        }
+        text_editor::Binding::from_key_press(key)
     }
 
     fn new(root: String) -> Self {
@@ -168,11 +409,18 @@ impl Panel {
             root,
             client: None,
             state: Arc::default(),
-            input: text_editor::Content::new(),
+            draft: Draft::default(),
+            drafts: HashMap::new(),
+            owner: Id::unique(),
+            pending: None,
+            switching: false,
+            image_path: None,
+            search: None,
             history_filter: String::new(),
             expanded: HashSet::new(),
             error: None,
             history: false,
+            close_confirmation: None,
         }
     }
 
@@ -184,17 +432,139 @@ impl Panel {
         if self.state.revision == next.revision && Arc::ptr_eq(&self.state, &next) {
             return false;
         }
-        if self.state.thread_id != next.thread_id {
-            self.expanded.clear()
+        self.apply_snapshot(next);
+        true
+    }
+
+    fn apply_snapshot(&mut self, next: Arc<Snapshot>) {
+        let project_changed = self.state.root != next.root;
+        let changed = project_changed || self.state.thread_id != next.thread_id;
+        // thread/start assigns an id after the first send. Follow-up text typed
+        // while that request was in flight already belongs to this new thread.
+        let assigned = self.pending.is_some()
+            && !project_changed
+            && self.state.thread_id.is_none()
+            && next.thread_id.is_some();
+        if changed && !assigned {
+            if let Some(pending) = self.pending.take() {
+                self.draft.failed.push(pending);
+            }
+            let draft = std::mem::take(&mut self.draft);
+            if !self.state.root.is_empty() && !draft.is_empty() {
+                self.drafts.insert(
+                    (self.state.root.clone(), self.state.thread_id.clone()),
+                    draft,
+                );
+            }
+            self.draft = self
+                .drafts
+                .remove(&(next.root.clone(), next.thread_id.clone()))
+                .unwrap_or_default();
+            self.owner = Id::unique();
+            self.search = None;
+            self.image_path = None;
+            self.expanded.clear();
+            self.error = None;
+        }
+        if project_changed {
+            self.history = false;
+            self.history_filter.clear();
+        }
+        if changed || next.ready && !next.running || next.error.is_some() {
+            self.switching = false;
+        }
+        // Queue admission alone does not confirm turn/start. The server's
+        // temporary local echo uses id 0. A new durable user item means the
+        // turn was accepted even if a later tool or model request fails.
+        if let Some(pending) = self.pending.take() {
+            let accepted = next
+                .entries
+                .iter()
+                .any(|e| e.kind == "user" && e.id > pending.previous_user);
+            if !accepted {
+                if next.running {
+                    self.pending = Some(pending);
+                } else if next.error.is_some() || !next.ready || next.thread_id.is_none() {
+                    // Stopping during thread/start returns directly to idle
+                    // without an error or an assigned thread.
+                    self.draft.failed.push(pending);
+                    if self.draft.recover() {
+                        self.owner = Id::unique();
+                    }
+                }
+            }
+        }
+        if let Some(search) = &mut self.search {
+            search.refresh(&next.entries);
         }
         self.expanded
             .retain(|id| next.entries.iter().any(|e| e.id == *id));
         self.state = next;
-        true
+    }
+
+    fn has_draft(&self, thread: &str) -> bool {
+        if self.state.thread_id.as_deref() == Some(thread) {
+            !self.draft.is_empty()
+        } else {
+            self.drafts
+                .contains_key(&(self.state.root.clone(), Some(thread.to_owned())))
+        }
+    }
+
+    fn attach(&mut self) -> Result<(), String> {
+        let Some(path) = &self.image_path else {
+            return Ok(());
+        };
+        if self.draft.images.len() >= MAX_IMAGES {
+            return Err("每条消息最多添加 8 张图片".into());
+        }
+        let image = crate::file_preview::WorkspaceImage::check(Path::new(&self.state.root), path)?;
+        if !self
+            .draft
+            .images
+            .iter()
+            .any(|other| other.path == image.path)
+        {
+            self.draft.images.push(image);
+            // A click queued before this attachment was shown cannot send it.
+            self.owner = Id::unique();
+        }
+        self.image_path = None;
+        Ok(())
+    }
+
+    fn send(&mut self, owner: Id, shortcut: bool) -> Result<(), String> {
+        // A resume can finish between the last UI tick and a queued click.
+        self.refresh();
+        if self.owner != owner || !self.can_send() || shortcut && !self.draft.images.is_empty() {
+            return Ok(());
+        }
+        let paths = self.draft.checked_paths(Path::new(&self.state.root))?;
+        let Some(client) = &self.client else {
+            return Ok(());
+        };
+        client.send_with_images(&self.draft.input.text(), paths)?;
+        self.mark_queued();
+        Ok(())
+    }
+
+    fn mark_queued(&mut self) {
+        self.pending = Some(PendingSend {
+            previous_user: self
+                .state
+                .entries
+                .iter()
+                .filter(|e| e.kind == "user")
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(0),
+            input: std::mem::take(&mut self.draft.input),
+            images: std::mem::take(&mut self.draft.images),
+        });
     }
 }
 
-fn control(label: impl Into<String>, a: Action) -> iced::widget::Button<'static, Message> {
+fn control<'a>(label: impl Into<String>, a: Action) -> iced::widget::Button<'a, Message> {
     button(text(label.into()).size(13))
         .padding([6, 10])
         .style(button::secondary)
@@ -595,9 +965,26 @@ impl Frost {
                     .unwrap_or_default();
                 self.codex_ide = Some(Panel::new(root));
             }
-            Action::Close => {
+            Action::Close | Action::DiscardAndClose(_) => {
+                let Some(panel) = self.codex_ide.as_mut() else {
+                    return Task::none();
+                };
+                let close = match action {
+                    Action::DiscardAndClose(token) => {
+                        panel.close_confirmation.as_ref() == Some(&token)
+                    }
+                    _ => panel.request_close(),
+                };
+                if !close {
+                    return Task::none();
+                }
                 self.codex_ide = None;
                 return Self::focus_terminal_input_widget();
+            }
+            Action::CancelClose => {
+                if let Some(panel) = self.codex_ide.as_mut() {
+                    panel.close_confirmation = None;
+                }
             }
             Action::Copy(content) => {
                 return iced::clipboard::write(content);
@@ -646,44 +1033,103 @@ impl Frost {
                 let Some(panel) = &mut self.codex_ide else {
                     return Task::none();
                 };
+                if panel.close_confirmation.is_some() {
+                    return Task::none();
+                }
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
                     Action::HistoryFilter(query) => panel.history_filter = query,
-                    Action::Connect if !panel.connected() => {
-                        panel.root = panel.root.trim().to_owned();
-                        match Client::launch(Path::new(&panel.root)) {
-                            Ok(c) => {
-                                panel.state = c.snapshot();
-                                panel.client = Some(c);
-                                panel.error = None;
-                            }
-                            Err(e) => panel.error = Some(e),
-                        }
-                    }
-                    Action::Reconnect => {
+                    Action::Connect | Action::Reconnect
+                        if !panel.connected() || matches!(other, Action::Reconnect) =>
+                    {
                         panel.client = None;
                         panel.root = panel.root.trim().to_owned();
                         match Client::launch(Path::new(&panel.root)) {
                             Ok(c) => {
-                                panel.state = c.snapshot();
+                                panel.apply_snapshot(c.snapshot());
                                 panel.client = Some(c);
                                 panel.error = None;
                                 panel.expanded.clear();
                                 panel.history = false;
                             }
-                            Err(e) => panel.error = Some(e),
+                            Err(e) => {
+                                panel.apply_snapshot(Arc::default());
+                                panel.error = Some(e);
+                            }
                         }
                     }
                     Action::Disconnect => {
                         panel.client = None;
-                        panel.state = Arc::default();
+                        panel.apply_snapshot(Arc::default());
                         panel.expanded.clear();
                         panel.error = None;
                         panel.history = false;
                     }
-                    Action::Edit(a) => panel.input.perform(a),
+                    Action::Find
+                        if panel.connected() && !panel.history && panel.image_path.is_none() =>
+                    {
+                        panel.search.get_or_insert_with(ConversationSearch::default);
+                        return operation::focus(SEARCH_INPUT);
+                    }
+                    Action::FindText(owner, query) if owner == panel.owner => {
+                        if let Some(search) = &mut panel.search {
+                            search.set_query(query, &panel.state.entries);
+                            return operation::snap_to(
+                                MATCH_VIEW,
+                                operation::RelativeOffset::START,
+                            );
+                        }
+                    }
+                    Action::FindStep(previous) => {
+                        if let Some(search) = &mut panel.search {
+                            search.step(previous);
+                            return operation::snap_to(
+                                MATCH_VIEW,
+                                operation::RelativeOffset::START,
+                            );
+                        }
+                    }
+                    Action::FindClose => {
+                        panel.search = None;
+                        return operation::focus(panel.owner.clone());
+                    }
+                    Action::Edit(owner, a) if owner == panel.owner => panel.draft.input.perform(a),
+                    Action::ImagePicker(owner) if owner == panel.owner => {
+                        if panel.image_path.take().is_none() {
+                            panel.image_path = Some(String::new());
+                            return operation::focus(IMAGE_INPUT);
+                        }
+                    }
+                    Action::ImagePath(owner, path)
+                        if owner == panel.owner && panel.image_path.is_some() =>
+                    {
+                        panel.image_path = Some(path);
+                    }
+                    Action::Attach(owner) if owner == panel.owner => {
+                        panel.error = panel.attach().err();
+                    }
+                    Action::RemoveImage(owner, path) if owner == panel.owner => {
+                        panel.draft.images.retain(|image| image.path != path);
+                        panel.owner = Id::unique();
+                        panel.error = None;
+                    }
+                    Action::Send(owner) => panel.error = panel.send(owner, false).err(),
+                    Action::Recover(owner) if owner == panel.owner => {
+                        if panel.draft.recover() {
+                            panel.owner = Id::unique();
+                        }
+                    }
+                    Action::SubmitShortcut(owner) => {
+                        if panel.can_submit_shortcut() {
+                            panel.error = panel.send(owner, true).err();
+                        }
+                    }
                     Action::Expand(id) => {
-                        if !panel.expanded.insert(id) {
+                        if let Some(search) =
+                            panel.search.as_mut().filter(|s| s.current() == Some(id))
+                        {
+                            search.collapsed = !search.collapsed;
+                        } else if !panel.expanded.insert(id) {
                             panel.expanded.remove(&id);
                         }
                     }
@@ -703,16 +1149,18 @@ impl Frost {
                         let Some(c) = &panel.client else {
                             return Task::none();
                         };
+                        if (panel.switching || panel.pending.is_some())
+                            && !matches!(cmd, Action::Stop | Action::Decide(..))
+                        {
+                            return Task::none();
+                        }
                         let result = match cmd {
-                            Action::Send => c
-                                .send(&panel.input.text())
-                                .map(|_| panel.input = text_editor::Content::new()),
                             Action::Stop => c.interrupt(),
                             Action::Decide(t, b) => c.decide(t, b),
                             Action::New => c.new_thread(),
                             Action::Refresh => c.refresh_threads(),
                             Action::Older => c.load_older_turns(),
-                            Action::Archive(ref id) => c.archive_thread(id),
+                            Action::Archive(ref id) if !panel.has_draft(id) => c.archive_thread(id),
                             Action::CycleModel => {
                                 let models = &panel.state.models;
                                 if models.is_empty() {
@@ -757,6 +1205,11 @@ impl Frost {
                             Action::Resume(ref id) => c.resume(id),
                             _ => return Task::none(),
                         };
+                        if result.is_ok()
+                            && matches!(cmd, Action::Resume(_) | Action::New | Action::Archive(_))
+                        {
+                            panel.switching = true;
+                        }
                         panel.error = result.err();
                         if !matches!(
                             cmd,
@@ -904,8 +1357,33 @@ impl Frost {
     }
 
     pub(crate) fn codex_ide_view<'a>(&'a self, p: &'a Panel) -> Element<'a, Message> {
+        if let Some(token) = &p.close_confirmation {
+            let prompt = column![
+                text("丢弃草稿并返回终端？").size(20),
+                text("关闭 Codex IDE 会清除本面板所有项目和对话的草稿、附件及待恢复消息。已经提交的消息可能已送达。")
+                    .size(14).wrapping(text::Wrapping::WordOrGlyph),
+                row![
+                    control("取消  Esc", Action::CancelClose),
+                    control("丢弃并返回终端", Action::DiscardAndClose(token.clone())).style(button::danger),
+                ].spacing(10)
+            ].spacing(16).max_width(470);
+            return container(
+                container(crate::widget_identity_scope::scope_key(
+                    token.clone(),
+                    prompt,
+                ))
+                .padding(24)
+                .style(container::rounded_box),
+            )
+            .center(Length::Fill)
+            .into();
+        }
         let state = &p.state;
-        let idle = state.ready && !state.running && state.approval.is_none();
+        let idle = state.ready
+            && !state.running
+            && state.approval.is_none()
+            && !p.switching
+            && p.pending.is_none();
         let disconnected = p.connected() && !state.ready && !state.running && state.error.is_some();
         let bg = self.c_panel();
         let light = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) > 0.55;
@@ -1002,6 +1480,9 @@ impl Frost {
             if let Some(summary) = &state.token_summary {
                 status_row = status_row.push(text(summary).size(12).color(self.c_text_dim()));
             }
+            if !p.history && p.search.is_none() && p.image_path.is_none() {
+                status_row = status_row.push(control("查找对话  Ctrl+F", Action::Find));
+            }
             main = main.push(status_row);
             if let Some(summary) = &state.reasoning_summary {
                 main = main.push(
@@ -1024,12 +1505,18 @@ impl Frost {
                     .style(container::rounded_box),
                 );
             }
+            // Keep inputs at stable widget positions when reasoning and plan
+            // rows appear or disappear during streaming.
+            main = column![main.height(Length::Shrink)]
+                .spacing(10)
+                .width(Length::Fill)
+                .height(Length::Fill);
             if p.history {
                 let query = p.history_filter.trim().to_ascii_lowercase();
                 let mut list = column![row![
                     text("最近的项目对话").size(14),
                     Space::new().width(Length::Fill),
-                    text_input("筛选对话…", &p.history_filter)
+                    text_input("筛选标题或 ID…", &p.history_filter)
                         .on_input(|s| Message::Codex(Action::HistoryFilter(s)))
                         .size(13)
                         .width(Length::Fixed(220.0))
@@ -1059,11 +1546,13 @@ impl Frost {
                 } else {
                     for t in visible {
                         let active = state.thread_id.as_deref() == Some(t.id.as_str());
-                        let label = if active {
-                            format!("●  {}", t.title)
-                        } else {
-                            t.title.clone()
-                        };
+                        let draft = p.has_draft(&t.id);
+                        let label = format!(
+                            "{}{}{}",
+                            if active { "●  " } else { "" },
+                            if draft { "[草稿] " } else { "" },
+                            t.title
+                        );
                         list = list.push(
                             row![
                                 button(text(label).size(13))
@@ -1080,7 +1569,8 @@ impl Frost {
                                         )))
                                     ),
                                 control("归档", Action::Archive(t.id.clone())).on_press_maybe(
-                                    idle.then_some(Message::Codex(Action::Archive(t.id.clone())))
+                                    (idle && !draft)
+                                        .then_some(Message::Codex(Action::Archive(t.id.clone())))
                                 ),
                             ]
                             .spacing(6)
@@ -1090,6 +1580,43 @@ impl Frost {
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
             } else {
+                if let Some(search) = &p.search {
+                    let total = search.hits.len();
+                    let count = if search.query.trim().is_empty() {
+                        format!("{} 条消息", state.entries.len())
+                    } else if search.pattern.is_none() {
+                        "关键词过长".into()
+                    } else {
+                        let ordinal = if total > 0 { search.selected + 1 } else { 0 };
+                        format!("{ordinal} / {total} 条匹配")
+                    };
+                    let step = |label, previous| {
+                        control(label, Action::FindStep(previous)).on_press_maybe(
+                            (total > 1).then_some(Message::Codex(Action::FindStep(previous))),
+                        )
+                    };
+                    main = main.push(
+                        row![
+                            text_input("查找当前已加载的消息、操作和路径…", &search.query)
+                                .id(SEARCH_INPUT)
+                                .size(14)
+                                .padding(7)
+                                .on_input(move |q| Message::Codex(Action::FindText(
+                                    p.owner.clone(),
+                                    q
+                                )))
+                                .on_submit(Message::Codex(Action::FindStep(false))),
+                            text(count).size(13),
+                            step("上一条", true),
+                            step("下一条", false),
+                            control("清空", Action::FindText(p.owner.clone(), String::new())),
+                            control("关闭", Action::FindClose),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                let filtering = p.search.as_ref().filter(|s| !s.query.trim().is_empty());
                 let mut transcript = column![].spacing(12).padding([6, 10]).width(Length::Fill);
                 if state.has_more_turns {
                     transcript = transcript.push(
@@ -1100,19 +1627,31 @@ impl Frost {
                         .center_x(Length::Fill),
                     );
                 }
-                if state.entries.is_empty() {
+                if filtering.is_some_and(|search| search.hits.is_empty()) {
+                    transcript = transcript.push(text("已加载的消息中没有匹配项。").size(14));
+                } else if state.entries.is_empty() {
                     transcript = transcript.push(
                         text("在这个项目中开始对话，或从历史记录继续（Ctrl+Enter 发送 · Esc 中断/返回）。")
                             .size(15),
                     );
                 }
                 for e in &state.entries {
+                    if let Some(search) = filtering {
+                        if search.current() != Some(e.id) {
+                            continue;
+                        }
+                        if let Some(excerpt) = search.excerpt(e) {
+                            transcript = transcript.push(excerpt);
+                        }
+                    }
+                    let expanded =
+                        filtering.map_or_else(|| p.expanded.contains(&e.id), |s| !s.collapsed);
                     let block: Element<'_, Message> = match e.kind.as_str() {
                         "user" => bubble(&e.text, self.c_accent()),
                         "activity" => activity(
                             &e.text,
                             || e.details.clone(),
-                            p.expanded.contains(&e.id),
+                            expanded,
                             Action::Expand(e.id),
                             true,
                         ),
@@ -1138,7 +1677,7 @@ impl Frost {
                         }
                     };
                     transcript = transcript.push(block);
-                    if !e.paths.is_empty() && (e.kind != "activity" || p.expanded.contains(&e.id)) {
+                    if !e.paths.is_empty() && (e.kind != "activity" || expanded) {
                         let mut chips = row![].spacing(6);
                         for path in &e.paths {
                             chips =
@@ -1147,7 +1686,13 @@ impl Frost {
                         transcript = transcript.push(chips.wrap());
                     }
                 }
-                main = main.push(scrollable(transcript).anchor_bottom().height(Length::Fill));
+                main = if filtering.is_some() {
+                    main.push(container(
+                        scrollable(transcript).id(MATCH_VIEW).height(Length::Fill),
+                    ))
+                } else {
+                    main.push(scrollable(transcript).anchor_bottom().height(Length::Fill))
+                };
             }
             if let Some(approval) = &state.approval {
                 let pending = state.approvals_pending.max(1);
@@ -1156,7 +1701,10 @@ impl Frost {
                 } else {
                     "Codex 请求批准".into()
                 };
-                main = main.push(
+                // A press on the previous approval must not be released on
+                // this one, even when the two cards have identical shapes.
+                main = main.push(crate::widget_identity_scope::scope_key(
+                    (p.owner.clone(), approval.token),
                     container(
                         column![
                             text(heading).size(16),
@@ -1175,29 +1723,105 @@ impl Frost {
                     )
                     .padding(12)
                     .style(container::rounded_box),
-                );
+                ));
             } else {
-                let can_send = state.ready && !p.input.text().trim().is_empty();
+                let image_count = p.draft.images.len();
+                if !p.draft.failed.is_empty() {
+                    main = main.push(
+                        row![
+                            text(format!(
+                                "{} 条消息未确认送达，输入框清空后可恢复",
+                                p.draft.failed.len()
+                            ))
+                            .size(12),
+                            control("恢复消息", Action::Recover(p.owner.clone())).on_press_maybe(
+                                p.draft
+                                    .composer_empty()
+                                    .then_some(Message::Codex(Action::Recover(p.owner.clone())))
+                            )
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(8),
+                    );
+                }
+                if image_count > 0 {
+                    let mut images = column![].spacing(3);
+                    for image in &p.draft.images {
+                        images = images.push(
+                            row![
+                                text(&image.path)
+                                    .size(12)
+                                    .width(Length::Fill)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                                control(
+                                    "移除",
+                                    Action::RemoveImage(p.owner.clone(), image.path.clone())
+                                )
+                            ]
+                            .align_y(Alignment::Center)
+                            .spacing(6),
+                        );
+                    }
+                    main = main.push(
+                        scrollable(images).height(Length::Fixed(40.0 * image_count.min(2) as f32)),
+                    );
+                }
+                if let Some(path) = &p.image_path {
+                    main = main.push(
+                        column![
+                            text("确认添加会检查本地图片（每张 ≤ 2 MiB）。点击发送后，Codex 将按路径读取图片。").size(12),
+                            row![
+                                text_input("当前项目内的 PNG、JPEG、WebP 或 GIF 路径", path)
+                                    .id(IMAGE_INPUT)
+                                    .padding(7)
+                                    .size(14)
+                                    .on_input(move |path| Message::Codex(Action::ImagePath(p.owner.clone(), path))),
+                                control("确认添加", Action::Attach(p.owner.clone())),
+                                control("取消", Action::ImagePicker(p.owner.clone())),
+                            ].spacing(6).align_y(Alignment::Center)
+                        ].spacing(4)
+                    );
+                }
                 let action = if state.running {
                     control("停止", Action::Stop).style(button::danger)
                 } else {
-                    button(text("发送").size(14))
+                    let label = if image_count == 0 {
+                        "发送".into()
+                    } else {
+                        format!("发送含 {image_count} 张图")
+                    };
+                    button(text(label).size(14))
                         .padding([8, 16])
                         .style(button::primary)
-                        .on_press_maybe(can_send.then_some(Message::Codex(Action::Send)))
+                        .on_press_maybe(
+                            p.can_send()
+                                .then_some(Message::Codex(Action::Send(p.owner.clone()))),
+                        )
                 };
-                main = main.push(
+                let mut actions = column![].spacing(6);
+                if image_count < MAX_IMAGES && !p.history && p.image_path.is_none() {
+                    actions = actions.push(control("+ 图片", Action::ImagePicker(p.owner.clone())));
+                }
+                actions = actions.push(action);
+                main = main.push(crate::widget_identity_scope::scope_key(
+                    p.owner.clone(),
                     row![
-                        text_editor(&p.input)
-                            .placeholder("询问代码或描述要完成的修改…（Ctrl+Enter 发送）")
+                        text_editor(&p.draft.input)
+                            .id(p.owner.clone())
+                            .placeholder(if image_count == 0 {
+                                "询问代码或描述要完成的修改…（Ctrl+Enter 发送）"
+                            } else {
+                                "输入消息后点击发送，图片将交给 Codex 读取"
+                            })
                             .size(15)
                             .height(Length::Fixed(84.))
-                            .on_action(|a| Message::Codex(Action::Edit(a))),
-                        action
+                            .on_action(move |a| Message::Codex(Action::Edit(p.owner.clone(), a)))
+                            .key_binding(move |key| p.composer_binding(key)),
+                        actions
                     ]
                     .spacing(10)
                     .align_y(Alignment::End),
-                );
+                ));
             }
         }
         container(main)
@@ -1271,5 +1895,283 @@ mod tests {
         assert!(!p.connected());
         assert!(!p.can_submit_shortcut());
         assert!(p.state.entries.is_empty());
+    }
+
+    fn entry(id: u64, kind: &str, text: &str) -> Entry {
+        Entry {
+            id,
+            kind: kind.into(),
+            text: text.into(),
+            details: String::new(),
+            paths: vec![],
+            item_type: String::new(),
+            status: String::new(),
+        }
+    }
+
+    fn snapshot(root: &str, thread: Option<&str>) -> Snapshot {
+        Snapshot {
+            root: root.into(),
+            thread_id: thread.map(str::to_owned),
+            ready: true,
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn shortcut_submission_requires_the_focused_composer_and_find_keys_never_submit() {
+        use keyboard::{key, Key, Modifiers};
+        use text_editor::{Binding, KeyPress, Status};
+        let mut p = Panel::new("/project".into());
+        let mut press = KeyPress {
+            key: Key::Named(key::Named::Enter),
+            modified_key: Key::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            modifiers: Modifiers::CTRL,
+            text: None,
+            status: Status::Active,
+        };
+        assert!(p.composer_binding(press.clone()).is_none());
+        press.status = Status::Focused { is_hovered: false };
+        assert!(
+            matches!(p.composer_binding(press.clone()), Some(Binding::Custom(Message::Codex(Action::SubmitShortcut(owner)))) if owner == p.owner)
+        );
+        press.key = Key::Character("f".into());
+        press.text = Some("f".into());
+        assert!(matches!(
+            p.composer_binding(press),
+            Some(Binding::Custom(Message::Codex(Action::Find)))
+        ));
+        let f3 = Key::Named(key::Named::F3);
+        assert!(p.search_key(&f3, Modifiers::NONE).is_none());
+        p.search = Some(ConversationSearch::default());
+        assert!(matches!(
+            p.search_key(&f3, Modifiers::SHIFT),
+            Some(Action::FindStep(true))
+        ));
+        assert!(matches!(
+            p.search_key(&f3, Modifiers::NONE),
+            Some(Action::FindStep(false))
+        ));
+        assert!(p.search_key(&f3, Modifiers::CTRL).is_none());
+        p.history = true;
+        assert!(p.search_key(&f3, Modifiers::NONE).is_none());
+    }
+
+    #[test]
+    fn conversation_search_counts_messages_and_tracks_ids_through_streaming_and_paging() {
+        let mut entries = vec![
+            entry(2, "user", "蓝图 [É]，[é]"),
+            entry(3, "assistant", "E doesn't match a literal bracket"),
+            entry(4, "activity", "2 项操作"),
+        ];
+        entries[2].details = "工具输出 [É]".into();
+        entries[2].paths.push("docs/[é].png".into());
+        let mut search = ConversationSearch::default();
+        search.set_query(" [é] ".into(), &entries);
+        assert_eq!(search.hits, [2, 4]);
+        search.step(true);
+        assert_eq!(search.current(), Some(4));
+        assert!(search.excerpt(&entries[2]).is_some());
+
+        entries.insert(0, entry(1, "assistant", "较早的 [É]"));
+        entries[2].text.push_str(" [é]");
+        entries.push(entry(5, "activity", "image"));
+        entries[4].paths.push("images/[É].jpg".into());
+        search.refresh(&entries);
+        assert_eq!(search.hits, [1, 2, 3, 4, 5]);
+        assert_eq!(search.current(), Some(4));
+        search.step(false);
+        search.step(false);
+        assert_eq!(search.current(), Some(1));
+        entries.remove(0);
+        search.refresh(&entries);
+        assert_eq!(search.current(), Some(2));
+        search.set_query("not found".into(), &entries);
+        search.step(true);
+        assert_eq!(search.current(), None);
+        search.set_query("  ".into(), &entries);
+        assert!(search.pattern.is_none() && search.hits.is_empty());
+    }
+
+    #[test]
+    fn clearing_search_leaves_approval_and_expansion_state_intact() {
+        let mut p = Panel::new("/project".into());
+        let mut next = snapshot("/project", Some("one"));
+        next.running = true;
+        next.entries.push(entry(4, "activity", "pending"));
+        next.approval = Some(Approval {
+            token: 27,
+            kind: "command".into(),
+            text: "approve?".into(),
+            summary: String::new(),
+            cwd: String::new(),
+            command: String::new(),
+            diff: String::new(),
+            paths: vec![],
+        });
+        p.apply_snapshot(Arc::new(next.clone()));
+        p.expanded.insert(4);
+        p.search = Some(ConversationSearch::default());
+        p.search
+            .as_mut()
+            .unwrap()
+            .set_query("missing".into(), &p.state.entries);
+        next.entries[0].details = "missing".into();
+        p.apply_snapshot(Arc::new(next));
+        assert_eq!(p.search.as_ref().unwrap().current(), Some(4));
+        assert!(matches!(p.escape_action(), Action::FindClose));
+        p.search = None;
+        assert!(p.expanded.contains(&4));
+        assert_eq!(p.state.approval.as_ref().unwrap().token, 27);
+        assert!(matches!(p.escape_action(), Action::Stop));
+    }
+
+    #[test]
+    fn drafts_follow_confirmed_project_and_thread_including_the_unsent_first_message() {
+        let mut p = Panel::new("/project".into());
+        p.apply_snapshot(Arc::new(snapshot("/project", None)));
+        p.draft.input = text_editor::Content::with_text("new thread");
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
+        assert!(p.draft.is_empty());
+        let owner = p.owner.clone();
+        p.draft.input = text_editor::Content::with_text("project one\n草稿");
+        p.search = Some(ConversationSearch::default());
+        p.image_path = Some("pending.png".into());
+        p.switching = true;
+        let mut waiting = snapshot("/project", Some("one"));
+        waiting.ready = false;
+        p.apply_snapshot(Arc::new(waiting));
+        assert!(p.switching);
+        assert_eq!(p.owner, owner);
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
+        assert!(p.has_draft("one"));
+        assert!(p.search.is_none() && p.image_path.is_none());
+        assert!(!p.switching && p.draft.is_empty());
+        assert_ne!(p.owner, owner);
+        p.draft.input = text_editor::Content::with_text("second");
+        p.apply_snapshot(Arc::default());
+        p.apply_snapshot(Arc::new(snapshot("/different", Some("one"))));
+        assert!(p.draft.is_empty());
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
+        assert_eq!(p.draft.input.text(), "project one\n草稿");
+        assert_ne!(p.owner, owner);
+        p.apply_snapshot(Arc::new(snapshot("/project", None)));
+        assert_eq!(p.draft.input.text(), "new thread");
+    }
+
+    #[test]
+    fn closing_protects_parked_pending_and_recoverable_drafts_until_explicit_discard() {
+        let mut p = Panel::new("/project".into());
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
+        assert!(p.request_close());
+        p.draft.input = text_editor::Content::with_text("keep me");
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
+        assert!(!p.request_close());
+        let first = p.close_confirmation.clone().unwrap();
+        assert!(!p.request_close());
+        assert!(matches!(p.escape_action(), Action::CancelClose));
+        p.close_confirmation = None;
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
+        assert_eq!(p.draft.input.text(), "keep me");
+        p.mark_queued();
+        assert!(!p.request_close());
+        assert_ne!(p.close_confirmation, Some(first));
+        p.close_confirmation = None;
+        p.draft.failed.push(p.pending.take().unwrap());
+        assert!(p.draft.composer_empty());
+        assert!(!p.request_close());
+        assert!(matches!(p.escape_action(), Action::CancelClose));
+    }
+
+    #[test]
+    fn interrupted_thread_start_restores_draft_on_plain_idle() {
+        let mut p = Panel::new("/project".into());
+        let idle = snapshot("/project", None);
+        p.apply_snapshot(Arc::new(idle.clone()));
+        p.draft.input = text_editor::Content::with_text("before start");
+        p.mark_queued();
+        let mut stopping = idle.clone();
+        stopping.running = true;
+        stopping.entries.push(entry(0, "user", "before start"));
+        p.apply_snapshot(Arc::new(stopping));
+        p.apply_snapshot(Arc::new(idle));
+        assert_eq!(p.draft.input.text(), "before start");
+        assert!(p.pending.is_none());
+    }
+
+    #[test]
+    fn failed_turn_restores_only_unconfirmed_messages_and_never_overwrites_follow_up() {
+        let mut p = Panel::new("/project".into());
+        p.apply_snapshot(Arc::new(snapshot("/project", None)));
+        p.draft.input = text_editor::Content::with_text("send me");
+        p.mark_queued();
+        p.draft.input = text_editor::Content::with_text("next draft");
+        let mut running = snapshot("/project", Some("one"));
+        running.running = true;
+        running.entries.push(entry(0, "user", "send me"));
+        p.apply_snapshot(Arc::new(running));
+        assert!(p.pending.is_some());
+        assert_eq!(p.draft.input.text(), "next draft");
+        let mut failure = snapshot("/project", Some("one"));
+        failure.error = Some("turn/start failed".into());
+        p.apply_snapshot(Arc::new(failure.clone()));
+        assert_eq!(p.draft.input.text(), "next draft");
+        assert!(!p.draft.recover());
+        p.draft.input = text_editor::Content::new();
+        assert!(p.draft.recover());
+        assert_eq!(p.draft.input.text(), "send me");
+
+        p.mark_queued();
+        failure.entries.push(entry(8, "user", "send me"));
+        p.apply_snapshot(Arc::new(failure.clone()));
+        assert!(
+            p.draft.is_empty(),
+            "a failed tool must not duplicate an accepted message"
+        );
+        p.draft.input = text_editor::Content::with_text("send me");
+        p.mark_queued();
+        p.apply_snapshot(Arc::new(failure));
+        assert_eq!(
+            p.draft.input.text(),
+            "send me",
+            "an earlier identical prompt is not an acknowledgement"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_images_are_rechecked_scoped_and_recoverable_after_turn_error() {
+        let root = std::env::temp_dir().join(format!("frost-codex-image-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("图.png");
+        image::RgbImage::new(2, 2).save(&file).unwrap();
+        let project = root.to_str().unwrap();
+        let mut p = Panel::new(project.into());
+        let mut state = snapshot(project, Some("one"));
+        p.apply_snapshot(Arc::new(state.clone()));
+        let old = p.owner.clone();
+        for path in ["图.png", "./图.png"] {
+            p.image_path = Some(path.to_owned());
+            p.attach().unwrap();
+        }
+        assert_ne!(old, p.owner);
+        assert_eq!(p.draft.images.len(), 1);
+        p.draft.input = text_editor::Content::with_text("look");
+        p.mark_queued();
+        state.error = Some("turn/start failed".into());
+        p.apply_snapshot(Arc::new(state.clone()));
+        assert_eq!(p.draft.input.text(), "look");
+        assert_eq!(
+            p.draft.checked_paths(&root).unwrap(),
+            [file.to_str().unwrap()]
+        );
+        p.apply_snapshot(Arc::new(snapshot(project, Some("two"))));
+        assert!(p.draft.images.is_empty());
+        p.apply_snapshot(Arc::new(state));
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(p.draft.checked_paths(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

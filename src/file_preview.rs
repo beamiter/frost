@@ -309,6 +309,78 @@ pub(crate) fn load(path: &str, cwd: &Path) -> Result<Preview, String> {
     ReadTarget::reference(path, cwd, None)?.load()
 }
 
+/// The IDE hands paths to the App Server. Pin and check the local file on
+/// explicit addition, then compare its identity again just before handoff.
+#[derive(PartialEq, Eq)]
+pub(crate) struct WorkspaceImage {
+    pub(crate) path: String,
+    identity: (u64, u64, u64, i64, i64),
+}
+
+impl WorkspaceImage {
+    pub(crate) fn check(root: &Path, raw: &str) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+
+        if root.parent().is_none()
+            || raw.trim() != raw
+            || raw.ends_with('/')
+            || raw.len() > 2048
+            || raw.starts_with('~')
+            || Path::new(raw)
+                .components()
+                .any(|part| part == Component::ParentDir || part.as_os_str() == ".git")
+        {
+            return Err("请选择当前项目内的图片".into());
+        }
+        let relative = relative_path(raw, root)?;
+        let full = root.join(relative);
+        let expected = match full
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => image::ImageFormat::Png,
+            Some("jpg" | "jpeg") => image::ImageFormat::Jpeg,
+            Some("gif") => image::ImageFormat::Gif,
+            Some("webp") => image::ImageFormat::WebP,
+            _ => return Err("仅支持 PNG、JPEG、GIF 和 WebP 图片".into()),
+        };
+        // Walk from / so even a replacement of the project root by a symlink
+        // cannot redirect the existing no-follow inspector.
+        let target = ReadTarget::tree_file(&full)?;
+        let file = open_regular(&target.base, &target.relative).map_err(|e| e.message)?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.len() > BYTE_LIMIT {
+            return Err("每张图片不能超过 2 MiB".into());
+        }
+        let reader = image::ImageReader::new(std::io::BufReader::new(file))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        if reader.format() != Some(expected) {
+            return Err("文件内容与图片格式不符".into());
+        }
+        let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+        if width == 0 || height == 0 {
+            return Err("图片尺寸无效".into());
+        }
+        Ok(Self {
+            path: full
+                .to_str()
+                .filter(|path| path.len() <= 2048)
+                .ok_or("图片路径太长")?
+                .into(),
+            identity: (
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ),
+        })
+    }
+}
+
 fn preview_format(path: &Path) -> (bool, u64, &'static str) {
     let extension = path
         .extension()
@@ -2808,6 +2880,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn codex_workspace_image_rejects_escapes_aliases_and_wrong_headers() {
+        let f = Fixture::new();
+        let other = Fixture::new();
+        let path = f.0.join("image.png");
+        image::RgbImage::new(1, 1).save(&path).unwrap();
+        let checked = WorkspaceImage::check(&f.0, "image.png").unwrap();
+        assert!(WorkspaceImage::check(&f.0, path.to_str().unwrap()).unwrap() == checked);
+        assert!(WorkspaceImage::check(&other.0, path.to_str().unwrap()).is_err());
+        symlink(&path, f.0.join("alias.png")).unwrap();
+        symlink(&f.0, f.0.join("alias")).unwrap();
+        std::fs::create_dir(f.0.join(".git")).unwrap();
+        std::fs::copy(&path, f.0.join(".git/image.png")).unwrap();
+        std::fs::copy(&path, f.0.join("fake.jpg")).unwrap();
+        std::fs::write(f.0.join("header.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        for name in [
+            "image.png ",
+            " image.png",
+            "image.png/",
+            "header.png",
+            "alias.png",
+            "alias/image.png",
+            "./.git/image.png",
+            "a/../image.png",
+            "../image.png",
+            "fake.jpg",
+            "https://example.org/image.png",
+        ] {
+            assert!(WorkspaceImage::check(&f.0, name).is_err(), "{name}");
+        }
+        image::RgbImage::new(4, 4).save(&path).unwrap();
+        assert!(WorkspaceImage::check(&f.0, "image.png").unwrap() != checked);
     }
 
     fn escape_events(
