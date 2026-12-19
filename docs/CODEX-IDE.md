@@ -6,13 +6,19 @@ The IDE uses the installed Codex CLI on PATH and its local login. It opens a pri
 
 Commands, changes, image views and tools are grouped in the conversation. Expand the disclosure for details. Click a file or image to show the existing Files inspector, then confirm the local read. A local reference must resolve under the project. The IDE does not download remote images from assistant output.
 
+## Navigate a long conversation
+
+Use **上一问** at the end of a conversation to jump to the most recent confirmed prompt. Use **上一问** and **下一问** to move through the loaded prompts in order. The buttons stop at either end. At the top, choose **加载更早的对话记录** when available to load another page.
+
+Scrolling up or jumping to a prompt pauses automatic scrolling while Codex continues to reply. Click **有新消息 · 回到最新** or **回到最新**, or scroll to the bottom, to follow the reply again. Opening search or the history list preserves your reading position. If the server drops your message from its bounded history, Frost shows the oldest message still available. Switching conversations starts at the latest message.
+
 ## Find in this conversation
 
 Use **查找对话** or **Ctrl+F** to search the loaded messages, activity details and file paths. The search is local, literal and case-insensitive. Each matching message counts once. **Enter** in the search field or **F3** advances, **Shift+F3** goes back. Results wrap. Loading earlier turns and streaming updates keep the selected message when it still matches. **清空** restores the full transcript. **Esc** closes search before it can interrupt a running turn. Approvals remain available. The history field filters only conversation titles and IDs.
 
 ## Drafts and project images
 
-Unsent text and confirmed attachments stay in memory by project and conversation, including a separate draft for a new conversation. Reopening a thread in this panel restores its draft. Clear or send a draft before archiving. If a send fails before a user message is confirmed, Frost restores it in an empty composer or offers **恢复消息** once later edits have been cleared or sent.
+Unsent text and confirmed attachments stay in memory by project and conversation, including a separate draft for a new conversation. Reopening a thread in this panel restores its draft. Clear or send a draft before archiving. If a send fails before a user message is confirmed, Frost restores it in an empty composer or offers **恢复消息** once later edits have been cleared or sent. If the turn finishes without a confirmed user message, use **恢复消息** to review the original input. Check the conversation before sending it again.
 
 Returning to the terminal asks before discarding drafts from any project, recoverable messages or unconfirmed sends. **Esc** cancels this prompt. Only **丢弃并返回终端** discards those drafts and closes the panel. Closing cannot retract messages already submitted.
 

@@ -5,12 +5,15 @@ use crate::preview_syntax::{
     MdBlock, MdInline,
 };
 use crate::{Frost, Message, Session, TerminalState};
+use iced::advanced::widget::{tree, Tree};
+use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
 use iced::widget::{
     button, column, container, opaque, rich_text, row, scrollable, span, stack, text, text_editor,
     text_input, Space,
 };
 use iced::widget::{operation, Id};
 use iced::{keyboard, Alignment, Color, Element, Length, Task};
+use iced::{Event, Rectangle, Size};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
 use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
 use std::{
@@ -38,6 +41,7 @@ pub(crate) enum Action {
     FindText(Id, String),
     FindStep(bool),
     FindClose,
+    Read(Id, Option<Anchor>),
     Tick,
     Root(String),
     Connect,
@@ -247,6 +251,283 @@ impl ConversationSearch {
     }
 }
 
+/// The native scrollable has no notion of a message. Keep its top edge
+/// relative to the actual laid-out message, including after reflow, history
+/// prepends and removal of old records from the bounded server snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Anchor {
+    id: u64,
+    inset: f32,
+}
+
+struct Navigation {
+    scope: Id,
+    anchor: Option<Anchor>,
+    unread: bool,
+}
+
+impl Navigation {
+    fn new() -> Self {
+        Self {
+            scope: Id::unique(),
+            anchor: None,
+            unread: false,
+        }
+    }
+
+    fn question(&self, entries: &[Entry], previous: bool) -> Option<u64> {
+        // Loading earlier turns can assign larger ids to older messages.
+        // An id of zero is a provisional echo, never a confirmed question.
+        let position = self.anchor.and_then(|anchor| {
+            entries
+                .iter()
+                .position(|e| e.id == anchor.id)
+                .map(|index| (index, anchor.inset))
+        });
+        let user = |e: &&Entry| e.kind == "user" && e.id != 0;
+        if previous {
+            // Inside a long prompt, go back to the start of that prompt.
+            let end = position.map_or(entries.len(), |(index, inset)| {
+                index + usize::from(inset > 0.5)
+            });
+            entries[..end].iter().rev().find(user)
+        } else {
+            // At the history loader the first question is still below us.
+            let (index, inset) = position?;
+            entries[index + usize::from(inset >= -0.5)..]
+                .iter()
+                .find(user)
+        }
+        .map(|e| e.id)
+    }
+
+    fn read(&mut self, anchor: Option<Anchor>) {
+        self.anchor = anchor;
+        if anchor.is_none() {
+            self.unread = false;
+        }
+    }
+
+    fn refresh(&mut self, old: &[Entry], new: &[Entry]) {
+        let Some(anchor) = self.anchor else { return };
+        let Some(first) = new.first() else {
+            self.read(None);
+            return;
+        };
+        if !new.iter().any(|e| e.id == anchor.id) {
+            if anchor.id == 0 {
+                // The provisional message was removed without a replacement.
+                self.read(None);
+                return;
+            }
+            self.anchor = Some(Anchor {
+                id: first.id,
+                inset: 0.0,
+            });
+        }
+        // Compare the durable tail, including streaming edits within a single
+        // entry. Status-only snapshots and older pages are not new messages.
+        fn last(entries: &[Entry]) -> Option<&Entry> {
+            entries.iter().rfind(|e| e.id != 0)
+        }
+        if let Some(tail) = last(new) {
+            self.unread |= last(old).is_none_or(|before| {
+                before.id != tail.id
+                    || before.text != tail.text
+                    || before.details != tail.details
+                    || before.paths != tail.paths
+            });
+        }
+    }
+}
+
+struct Transcript<'a, R: iced::advanced::Renderer> {
+    content: Element<'a, Message, iced::Theme, R>,
+    navigation: &'a Navigation,
+    state: &'a Snapshot,
+}
+
+#[derive(Default)]
+struct ScrollOffset {
+    y: f32,
+    restore: bool,
+}
+
+impl iced::advanced::widget::Operation for ScrollOffset {
+    // Only the outer scrollable belongs to the conversation. Code blocks and
+    // disclosures can have their own independent scroll state.
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        _: iced::Rectangle,
+        _: iced::Rectangle,
+        translation: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if self.restore {
+            state.scroll_to(operation::AbsoluteOffset {
+                x: None,
+                y: Some(self.y),
+            });
+        } else {
+            self.y = translation.y;
+        }
+    }
+}
+
+impl<R: iced::advanced::Renderer> Transcript<'_, R> {
+    fn offset(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &R) -> f32 {
+        let mut offset = ScrollOffset::default();
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, &mut offset);
+        offset.y
+    }
+
+    fn rows<'a>(&'a self, content: Layout<'a>) -> impl Iterator<Item = (u64, f32)> + 'a {
+        let top = content.bounds().y;
+        content
+            .children()
+            .skip(usize::from(self.state.has_more_turns))
+            .zip(&self.state.entries)
+            .map(move |(row, e)| (e.id, row.bounds().y - top))
+    }
+}
+
+impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript<'_, R> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(tree, renderer, limits);
+        let layout = Layout::new(&node);
+        let content = layout.children().next().unwrap();
+        let bottom = (content.bounds().height - layout.bounds().height).max(0.0);
+        let y = self
+            .navigation
+            .anchor
+            .and_then(|anchor| {
+                self.rows(content)
+                    .find(|(id, _)| *id == anchor.id)
+                    .map(|(_, top)| (top + anchor.inset).clamp(0.0, bottom))
+            })
+            .unwrap_or(bottom);
+        self.content.as_widget_mut().operate(
+            tree,
+            layout,
+            renderer,
+            &mut ScrollOffset { y, restore: true },
+        );
+        node
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        // Iced's on_scroll fires on re-layout too. Only a change during event
+        // handling is a deliberate wheel, drag, auto-scroll or touch action.
+        let before = self.offset(tree, layout, renderer);
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+        let y = self.offset(tree, layout, renderer);
+        if y == before {
+            return;
+        }
+        let content = layout.children().next().unwrap();
+        let anchor = if y + layout.bounds().height >= content.bounds().height - 1.0 {
+            None
+        } else {
+            let mut rows = self.rows(content);
+            let first = rows.next();
+            rows.take_while(|(_, top)| *top <= y)
+                .last()
+                .or(first)
+                .map(|(id, top)| Anchor { id, inset: y - top })
+        };
+        shell.publish(Message::Codex(Action::Read(
+            self.navigation.scope.clone(),
+            anchor,
+        )));
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &R,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut R,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &R,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<overlay::Element<'a, Message, iced::Theme, R>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
 struct PendingSend {
     previous_user: u64,
     input: text_editor::Content,
@@ -304,6 +585,7 @@ pub(crate) struct Panel {
     switching: bool,
     image_path: Option<String>,
     search: Option<ConversationSearch>,
+    navigation: Navigation,
     history_filter: String,
     expanded: HashSet<u64>,
     error: Option<String>,
@@ -346,6 +628,20 @@ impl Panel {
         } else {
             Action::Close
         }
+    }
+
+    fn read(&mut self, scope: &Id, anchor: Option<Anchor>) {
+        if scope != &self.navigation.scope
+            || self.history
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|s| !s.query.trim().is_empty())
+            || anchor.is_some_and(|a| !self.state.entries.iter().any(|e| e.id == a.id))
+        {
+            return;
+        }
+        self.navigation.read(anchor);
     }
 
     fn request_close(&mut self) -> bool {
@@ -416,6 +712,7 @@ impl Panel {
             switching: false,
             image_path: None,
             search: None,
+            navigation: Navigation::new(),
             history_filter: String::new(),
             expanded: HashSet::new(),
             error: None,
@@ -462,6 +759,7 @@ impl Panel {
                 .unwrap_or_default();
             self.owner = Id::unique();
             self.search = None;
+            self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();
             self.error = None;
@@ -480,20 +778,26 @@ impl Panel {
             let accepted = next
                 .entries
                 .iter()
-                .any(|e| e.kind == "user" && e.id > pending.previous_user);
-            if !accepted {
-                if next.running {
-                    self.pending = Some(pending);
-                } else if next.error.is_some() || !next.ready || next.thread_id.is_none() {
-                    // Stopping during thread/start returns directly to idle
-                    // without an error or an assigned thread.
-                    self.draft.failed.push(pending);
-                    if self.draft.recover() {
-                        self.owner = Id::unique();
-                    }
+                .rfind(|e| e.kind == "user")
+                .filter(|e| e.id > pending.previous_user);
+            if let Some(question) = accepted {
+                if let Some(anchor) = self.navigation.anchor.as_mut().filter(|a| a.id == 0) {
+                    anchor.id = question.id;
+                }
+            } else if next.running {
+                self.pending = Some(pending);
+            } else {
+                // A plain idle snapshot may mean that the user item was
+                // already evicted. Offer manual recovery in that case.
+                self.draft.failed.push(pending);
+                if (next.error.is_some() || !next.ready || next.thread_id.is_none())
+                    && self.draft.recover()
+                {
+                    self.owner = Id::unique();
                 }
             }
         }
+        self.navigation.refresh(&self.state.entries, &next.entries);
         if let Some(search) = &mut self.search {
             search.refresh(&next.entries);
         }
@@ -571,13 +875,17 @@ fn control<'a>(label: impl Into<String>, a: Action) -> iced::widget::Button<'a, 
         .on_press(Message::Codex(a))
 }
 
-fn bubble<'a>(value: &str, accent: Color) -> Element<'a, Message> {
+fn bubble<'a>(value: &str, accent: Color, selected: bool) -> Element<'a, Message> {
     container(
         container(text(value.to_owned()).size(15))
             .padding([10, 14])
             .style(move |_| container::Style {
                 background: Some(Color { a: 0.20, ..accent }.into()),
-                border: iced::border::rounded(14),
+                border: iced::border::rounded(14).color(accent).width(if selected {
+                    1.5
+                } else {
+                    0.0
+                }),
                 ..Default::default()
             }),
     )
@@ -1038,6 +1346,7 @@ impl Frost {
                 }
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
+                    Action::Read(scope, anchor) => panel.read(&scope, anchor),
                     Action::HistoryFilter(query) => panel.history_filter = query,
                     Action::Connect | Action::Reconnect
                         if !panel.connected() || matches!(other, Action::Reconnect) =>
@@ -1262,7 +1571,7 @@ impl Frost {
                 let mut paths = Vec::new();
                 match item {
                     Item::User(q) => {
-                        transcript = transcript.push(bubble(q, self.c_accent()));
+                        transcript = transcript.push(bubble(q, self.c_accent(), false));
                     }
                     Item::Assistant(body) => {
                         paths = conversation::links(body);
@@ -1469,21 +1778,66 @@ impl Frost {
                 .center(Length::Fill),
             );
         } else {
-            let mut status_row = row![
-                text(format!("{}  ·  {}", state.status, state.root))
-                    .size(13)
-                    .color(self.c_text_dim()),
-                Space::new().width(Length::Fill),
-            ]
+            let mut status_row = row![text(format!("{}  ·  {}", state.status, state.root))
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .size(13)
+                .color(self.c_text_dim()),]
             .align_y(Alignment::Center)
             .spacing(8);
             if let Some(summary) = &state.token_summary {
                 status_row = status_row.push(text(summary).size(12).color(self.c_text_dim()));
             }
             if !p.history && p.search.is_none() && p.image_path.is_none() {
-                status_row = status_row.push(control("查找对话  Ctrl+F", Action::Find));
+                let navigation = &p.navigation;
+                let latest = Action::Read(navigation.scope.clone(), None);
+                let question = |label, previous| {
+                    let target = navigation.question(&state.entries, previous);
+                    button(text(label).size(13))
+                        .padding([6, 9])
+                        .style(button::secondary)
+                        .on_press_maybe(target.map(|id| {
+                            Message::Codex(Action::Read(
+                                navigation.scope.clone(),
+                                Some(Anchor { id, inset: 0.0 }),
+                            ))
+                        }))
+                };
+                let controls = row![
+                    question("上一问", true),
+                    question("下一问", false),
+                    control(
+                        if navigation.unread {
+                            "有新消息 · 回到最新"
+                        } else {
+                            "回到最新"
+                        },
+                        latest.clone()
+                    )
+                    .style(if navigation.unread {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe(
+                        navigation
+                            .anchor
+                            .is_some()
+                            .then_some(Message::Codex(latest))
+                    ),
+                    control("查找对话  Ctrl+F", Action::Find),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap();
+                main = if self.win_size.width < 820.0 {
+                    main.push(status_row).push(controls)
+                } else {
+                    main.push(status_row.push(controls))
+                };
+            } else {
+                main = main.push(status_row);
             }
-            main = main.push(status_row);
             if let Some(summary) = &state.reasoning_summary {
                 main = main.push(
                     text(format!("思考中 · {summary}"))
@@ -1647,7 +2001,14 @@ impl Frost {
                     let expanded =
                         filtering.map_or_else(|| p.expanded.contains(&e.id), |s| !s.collapsed);
                     let block: Element<'_, Message> = match e.kind.as_str() {
-                        "user" => bubble(&e.text, self.c_accent()),
+                        "user" => bubble(
+                            &e.text,
+                            self.c_accent(),
+                            filtering.is_none()
+                                && p.navigation
+                                    .anchor
+                                    .is_some_and(|a| a.id == e.id && a.inset.abs() <= 0.5),
+                        ),
                         "activity" => activity(
                             &e.text,
                             || e.details.clone(),
@@ -1676,22 +2037,31 @@ impl Frost {
                             .into()
                         }
                     };
-                    transcript = transcript.push(block);
+                    // One column child per entry, including any wrapped file links.
+                    let mut message = column![block].spacing(12).width(Length::Fill);
                     if !e.paths.is_empty() && (e.kind != "activity" || expanded) {
                         let mut chips = row![].spacing(6);
                         for path in &e.paths {
                             chips =
                                 chips.push(file_button(path, Action::Preview(e.id, path.clone())));
                         }
-                        transcript = transcript.push(chips.wrap());
+                        message = message.push(chips.wrap());
                     }
+                    transcript = transcript.push(message);
                 }
                 main = if filtering.is_some() {
                     main.push(container(
                         scrollable(transcript).id(MATCH_VIEW).height(Length::Fill),
                     ))
                 } else {
-                    main.push(scrollable(transcript).anchor_bottom().height(Length::Fill))
+                    main.push(crate::widget_identity_scope::scope_key(
+                        p.navigation.scope.clone(),
+                        Element::new(Transcript {
+                            content: scrollable(transcript).height(Length::Fill).into(),
+                            navigation: &p.navigation,
+                            state,
+                        }),
+                    ))
                 };
             }
             if let Some(approval) = &state.approval {
@@ -1916,6 +2286,201 @@ mod tests {
             ready: true,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn native_scroll_keeps_the_reading_line_through_streaming_paging_and_rebuilds() {
+        use crate::test_renderer::{software_renderer, HeadlessRenderer};
+
+        // A fresh tree per frame also exercises restoring from the independent
+        // search result or the list of project conversations.
+        fn frame(p: &Panel, tail_height: f32, wheel: f32) -> f32 {
+            let renderer = software_renderer();
+            let mut column = iced::widget::column![].width(Length::Fill);
+            if p.state.has_more_turns {
+                column = column.push(Space::new().height(30));
+            }
+            for e in &p.state.entries {
+                column =
+                    column.push(Space::new().height(if e.id == 3 { tail_height } else { 100.0 }));
+            }
+            let mut view = Transcript::<HeadlessRenderer> {
+                content: scrollable(column).height(Length::Fill).into(),
+                navigation: &p.navigation,
+                state: &p.state,
+            };
+            let mut tree = Tree::new(view.content.as_widget());
+            let bounds = Rectangle::with_size(Size::new(360.0, 150.0));
+            let node = view.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let layout = Layout::new(&node);
+            let mut messages = Vec::new();
+            view.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: wheel },
+                }),
+                layout,
+                mouse::Cursor::Available(iced::Point::new(35.0, 45.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            let offset = view.offset(&mut tree, layout, &renderer);
+            if wheel == 0.0 {
+                assert!(messages.is_empty(), "rebuilding must not toggle follow");
+            } else {
+                assert_eq!(messages.len(), 1);
+                assert!(matches!(
+                    &messages[0],
+                    Message::Codex(Action::Read(scope, anchor))
+                        if *scope == p.navigation.scope
+                            && *anchor == (wheel > 0.0).then_some(Anchor {id: 2, inset: 23.0})
+                ));
+            }
+            offset
+        }
+
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.has_more_turns = true;
+        s.entries = vec![
+            entry(1, "user", "a"),
+            entry(2, "activity", "b"),
+            entry(3, "assistant", "c"),
+        ];
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert_eq!(frame(&p, 100.0, 0.0), 180.0);
+        assert_eq!(frame(&p, 100.0, 27.0), 153.0);
+        let scope = p.navigation.scope.clone();
+        p.read(&scope, Some(Anchor { id: 2, inset: 23.0 }));
+        assert_eq!(frame(&p, 320.0, 0.0), 153.0);
+        s.has_more_turns = false;
+        s.entries.insert(0, entry(9, "user", "older"));
+        p.apply_snapshot(Arc::new(s));
+        assert_eq!(frame(&p, 320.0, 0.0), 223.0);
+        assert_eq!(frame(&p, 320.0, -900.0), 470.0);
+        p.read(&scope, None);
+        assert_eq!(frame(&p, 400.0, 0.0), 550.0);
+    }
+
+    #[test]
+    fn question_order_ignores_pending_echo_and_find_does_not_consume_updates() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.entries = vec![
+            entry(1, "user", "a"),
+            entry(2, "assistant", "b"),
+            entry(3, "user", "c"),
+            entry(4, "assistant", "d"),
+        ];
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.input = text_editor::Content::with_text("follow up");
+        let owner = p.owner.clone();
+        let scope = p.navigation.scope.clone();
+        let first = Some(Anchor { id: 1, inset: 0.0 });
+        assert_eq!(p.navigation.question(&s.entries, true), Some(3));
+        assert_eq!(p.navigation.question(&s.entries, false), None);
+        p.read(
+            &scope,
+            Some(Anchor {
+                id: 1,
+                inset: -36.0,
+            }),
+        );
+        assert_eq!(p.navigation.question(&s.entries, false), Some(1));
+        p.read(
+            &scope,
+            Some(Anchor {
+                id: 1,
+                inset: 120.0,
+            }),
+        );
+        assert_eq!(p.navigation.question(&s.entries, true), Some(1));
+        p.read(&scope, first);
+        assert_eq!(p.navigation.question(&s.entries, true), None);
+        assert_eq!(p.navigation.question(&s.entries, false), Some(3));
+
+        s.entries.insert(0, entry(8, "user", "earlier"));
+        s.entries.last_mut().unwrap().status = "done".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert_eq!(p.navigation.question(&s.entries, true), Some(8));
+        assert!(!p.navigation.unread);
+        let mut search = ConversationSearch::default();
+        search.set_query("b".into(), &s.entries);
+        p.search = Some(search);
+        p.read(&scope, None);
+        s.entries[4].text.push('!');
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.navigation.unread);
+        assert_eq!(p.search.take().unwrap().current(), Some(2));
+        assert_eq!(p.navigation.anchor, first);
+        assert_eq!(p.owner, owner);
+        assert_eq!(p.draft.input.text(), "follow up");
+        p.read(&scope, None);
+        s.entries.push(entry(0, "user", "pending"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert_eq!(p.navigation.question(&s.entries, true), Some(3));
+        assert!(!p.navigation.unread);
+    }
+
+    #[test]
+    fn rolling_history_limit_and_thread_switch_never_retarget_a_queued_scroll() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.entries = (1..=256).map(|id| entry(id, "user", "prompt")).collect();
+        p.apply_snapshot(Arc::new(s.clone()));
+        let old = p.navigation.scope.clone();
+        let top = Some(Anchor { id: 1, inset: 30.0 });
+        p.read(&old, top);
+        s.entries.remove(0);
+        s.entries.push(entry(257, "assistant", "result"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.read(&old, top);
+        assert_eq!(p.navigation.anchor, Some(Anchor { id: 2, inset: 0.0 }));
+        assert!(p.navigation.unread);
+        s.thread_id = Some("other".into());
+        s.entries = vec![entry(1, "user", "another conversation")];
+        p.apply_snapshot(Arc::new(s));
+        p.read(&old, top);
+        assert_eq!(p.navigation.anchor, None);
+        assert!(!p.navigation.unread);
+    }
+
+    #[test]
+    fn provisional_prompt_keeps_its_position_only_on_durable_confirmation() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.entries.push(entry(5, "user", "old"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.input = text_editor::Content::with_text("a long prompt");
+        p.mark_queued();
+        s.running = true;
+        s.entries.insert(0, entry(6, "user", "older"));
+        s.entries.push(entry(0, "user", "a long prompt"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.pending.is_some());
+        let scope = p.navigation.scope.clone();
+        p.read(&scope, Some(Anchor { id: 0, inset: 80.0 }));
+        s.entries.last_mut().unwrap().id = 7;
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.pending.is_none());
+        assert_eq!(p.navigation.anchor, Some(Anchor { id: 7, inset: 80.0 }));
+        s.running = false;
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.draft.is_empty());
+
+        p.draft.input = text_editor::Content::with_text("unconfirmed");
+        p.mark_queued();
+        s.revision += 1;
+        p.apply_snapshot(Arc::new(s));
+        assert!(p.draft.composer_empty());
+        assert!(p.draft.recover());
+        assert_eq!(p.draft.input.text(), "unconfirmed");
     }
 
     #[test]

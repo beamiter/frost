@@ -1,4 +1,6 @@
-use super::super::replay_frame_debug::profile::{model_pending_compression, COMPRESSION_BYTES};
+use super::super::replay_frame_debug::profile::{
+    model_pending_compression, model_viewport_cache_key, CANVAS_HEAD_BYTES, COMPRESSION_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -17,6 +19,7 @@ pub const RECORDS: usize = 53_992;
 pub const MAX_RECORD: u64 = 92_682;
 pub const ACTUAL_COMPRESSED_LIMIT: u64 = 64 * 1024 * 1024;
 const PENDING_RECORDS: usize = 53_296;
+const VIEWPORT_CACHE_RECORDS: usize = 53_832;
 include!("lanes.rs");
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -158,11 +161,13 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     a.window_log_max(23)?;
     let mut e = Records::new(BufReader::new(e));
     let mut a = Records::new(BufReader::new(a));
-    a.max_record += COMPRESSION_BYTES;
-    a.max_bytes += COMPRESSION_BYTES * PENDING_RECORDS as u64;
+    a.max_record += COMPRESSION_BYTES + CANVAS_HEAD_BYTES;
+    a.max_bytes += COMPRESSION_BYTES * PENDING_RECORDS as u64
+        + CANVAS_HEAD_BYTES * VIEWPORT_CACHE_RECORDS as u64;
     let mut seen = BTreeSet::new();
     let mut rectangular_probes = 0;
     let mut pending = 0;
+    let mut viewport_caches = 0;
     let mut sync_resets = 0;
     let mut screen_transfers = 0;
     let mut actual_bytes = 0u64;
@@ -197,15 +202,20 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
                 screen_transfers += profile.screen_transfer;
                 let compression = model_pending_compression(&mut record)?;
                 pending += usize::from(compression);
-                let predicted =
-                    if compression || profile.sync_reset > 0 || profile.screen_transfer > 0 {
-                        let mut bytes =
-                            serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
-                        bytes.push(b'\n');
-                        bytes
-                    } else {
-                        want
-                    };
+                let viewport_cache = model_viewport_cache_key(&mut record)?;
+                viewport_caches += usize::from(viewport_cache);
+                let predicted = if compression
+                    || viewport_cache
+                    || profile.sync_reset > 0
+                    || profile.screen_transfer > 0
+                {
+                    let mut bytes =
+                        serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
+                    bytes.push(b'\n');
+                    bytes
+                } else {
+                    want
+                };
                 if predicted != got {
                     return Err(invalid(format!(
                         "record {} exact full-state mismatch",
@@ -221,7 +231,11 @@ pub fn compare(fixture: &Path, actual: &Path) -> io::Result<()> {
     if rectangular_probes != 86 {
         return Err(invalid("unexpected number of rectangular probe records"));
     }
-    if pending != PENDING_RECORDS || sync_resets != 80 || screen_transfers != 536 {
+    if pending != PENDING_RECORDS
+        || viewport_caches != VIEWPORT_CACHE_RECORDS
+        || sync_resets != 80
+        || screen_transfers != 536
+    {
         return Err(invalid("unexpected number of current-profile records"));
     }
     let e = e.checked_finish()?.into_inner();

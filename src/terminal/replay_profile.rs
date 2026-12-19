@@ -45,6 +45,31 @@ pub(crate) fn model_pending_compression(record: &mut Value) -> io::Result<bool> 
     }
 }
 
+// Both sealed observers project a regular viewport, never a fractional
+// canvas. Its value already records canvas_head: false. Frost fa03985 added
+// that same bit to the *key* so these two cache entries cannot alias.
+const CANVAS_HEAD_FIELD: &str = "canvas_head: false, ";
+pub(crate) const CANVAS_HEAD_BYTES: u64 = CANVAS_HEAD_FIELD.len() as u64;
+
+pub(crate) fn model_viewport_cache_key(record: &mut Value) -> io::Result<bool> {
+    const PREFIX: &str = "Some((ProjectedViewportCacheKey { ";
+    let Some(Value::String(cache)) = record.pointer_mut("/1/projected_viewport_cache") else {
+        return Err(invalid("missing sealed viewport cache"));
+    };
+    if cache == "None" {
+        return Ok(false);
+    }
+    if !cache
+        .strip_prefix(PREFIX)
+        .is_some_and(|key| key.starts_with("cursor: Cursor { "))
+        || !cache.ends_with(", canvas_head: false }))")
+    {
+        return Err(invalid("unexpected sealed viewport cache"));
+    }
+    cache.insert_str(PREFIX.len(), CANVAS_HEAD_FIELD);
+    Ok(true)
+}
+
 // The corpus cases below contain ordinary OSC replies, CSI screen controls and
 // RIS/DECSTR. The seeded m=1 APC has already ended with ST. Thus this policy is
 // screen ownership retirement (Frost 3d93e346), never parser AbandonApc.
@@ -216,6 +241,23 @@ mod tests {
 
     fn whole_input(length: usize, _: usize, _: bool) -> Vec<usize> {
         vec![length]
+    }
+
+    #[test]
+    fn viewport_key_prediction_requires_a_legacy_key_and_a_regular_viewport() {
+        let original = "Some((ProjectedViewportCacheKey { cursor: Cursor { row: 4 } }, ProjectedViewport { document_rows: 13, canvas_head: false }))";
+        let mut record = json!(["seed_0", {"projected_viewport_cache": original}]);
+        assert!(super::model_viewport_cache_key(&mut record).unwrap());
+        assert_eq!(
+            record[1]["projected_viewport_cache"],
+            "Some((ProjectedViewportCacheKey { canvas_head: false, cursor: Cursor { row: 4 } }, ProjectedViewport { document_rows: 13, canvas_head: false }))"
+        );
+        assert!(super::model_viewport_cache_key(&mut record).is_err());
+        record[1]["projected_viewport_cache"] = original.replace("false", "true").into();
+        assert!(super::model_viewport_cache_key(&mut record).is_err());
+        record[1]["projected_viewport_cache"] = "None".into();
+        assert!(!super::model_viewport_cache_key(&mut record).unwrap());
+        assert_eq!(record[1]["projected_viewport_cache"], "None");
     }
 
     #[test]
