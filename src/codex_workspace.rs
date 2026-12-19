@@ -1,8 +1,13 @@
 //! Two distinct sources share one disclosure layout. A CLI projection only
 //! observes the owning terminal. A project IDE opens a private App Server.
+use crate::preview_syntax::{
+    parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
+    MdBlock, MdInline,
+};
 use crate::{Frost, Message, Session, TerminalState};
 use iced::widget::{
-    button, column, container, opaque, row, scrollable, stack, text, text_editor, text_input, Space,
+    button, column, container, opaque, rich_text, row, scrollable, span, stack, text, text_editor,
+    text_input, Space,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
@@ -21,6 +26,7 @@ pub(crate) enum Action {
     Open,
     Close,
     History,
+    HistoryFilter(String),
     Tick,
     Root(String),
     Connect,
@@ -32,6 +38,9 @@ pub(crate) enum Action {
     New,
     Refresh,
     Older,
+    Archive(String),
+    CycleModel,
+    CycleEffort,
     Resume(String),
     Decide(u64, bool),
     Copy(String),
@@ -127,6 +136,7 @@ pub(crate) struct Panel {
     client: Option<Client>,
     state: Arc<Snapshot>,
     input: text_editor::Content,
+    history_filter: String,
     expanded: HashSet<u64>,
     error: Option<String>,
     history: bool,
@@ -159,6 +169,7 @@ impl Panel {
             client: None,
             state: Arc::default(),
             input: text_editor::Content::new(),
+            history_filter: String::new(),
             expanded: HashSet::new(),
             error: None,
             history: false,
@@ -202,6 +213,230 @@ fn bubble<'a>(value: &str, accent: Color) -> Element<'a, Message> {
     )
     .align_right(Length::Fill)
     .into()
+}
+
+fn inline_rich_text<'a>(
+    source: &str,
+    size: f32,
+    base_fg: Color,
+    light: bool,
+) -> Element<'a, Message> {
+    let bold_fg = if light {
+        Color::from_rgb8(15, 23, 42)
+    } else {
+        Color::from_rgb8(244, 248, 255)
+    };
+    let code_fg = if light {
+        Color::from_rgb8(15, 118, 110)
+    } else {
+        Color::from_rgb8(125, 207, 255)
+    };
+    let code_bg = if light {
+        Color::from_rgb8(226, 232, 240)
+    } else {
+        Color::from_rgb8(22, 34, 54)
+    };
+    let muted_fg = if light {
+        Color::from_rgb8(100, 116, 139)
+    } else {
+        Color::from_rgb8(142, 160, 188)
+    };
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    for item in parse_markdown_inlines(source) {
+        match item {
+            MdInline::Plain(s) => spans.push(span(s).color(base_fg)),
+            MdInline::Bold(s) => spans.push(span(s).color(bold_fg).font(iced::Font {
+                weight: iced::font::Weight::Bold,
+                ..iced::Font::DEFAULT
+            })),
+            MdInline::Italic(s) => spans.push(span(s).color(base_fg).font(iced::Font {
+                style: iced::font::Style::Italic,
+                ..iced::Font::DEFAULT
+            })),
+            MdInline::Code(s) => spans.push(
+                span(format!(" {s} "))
+                    .color(code_fg)
+                    .background(code_bg)
+                    .font(iced::Font::MONOSPACE),
+            ),
+            MdInline::Strike(s) => spans.push(span(s).color(muted_fg).strikethrough(true)),
+        }
+    }
+    rich_text::<(), Message, _, _>(spans).size(size).into()
+}
+
+fn highlighted_code_view<'a>(code: &str, lang_tag: &str, light: bool) -> Element<'a, Message> {
+    let default_fg = if light {
+        Color::from_rgb8(30, 41, 59)
+    } else {
+        Color::from_rgb8(204, 222, 248)
+    };
+    let lang = Language::from_fence_tag(lang_tag).unwrap_or(Language::Plain);
+    if lang == Language::Plain || code.len() > 64 * 1024 {
+        return text(code.to_owned())
+            .size(13)
+            .font(iced::Font::MONOSPACE)
+            .color(default_fg)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into();
+    }
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    let mut state = LineLexState::default();
+    for (idx, line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            spans.push(span("\n").color(default_fg));
+        }
+        let tokens = tokenize_line_stateful(line, lang, &mut state);
+        let mut cursor = 0usize;
+        for tok in tokens {
+            if tok.range.start > cursor {
+                spans.push(span(line[cursor..tok.range.start].to_owned()).color(default_fg));
+            }
+            let [r, g, b] = tok.kind.rgb_for_theme(light);
+            spans.push(span(line[tok.range.clone()].to_owned()).color(Color::from_rgb8(r, g, b)));
+            cursor = tok.range.end;
+        }
+        if cursor < line.len() {
+            spans.push(span(line[cursor..].to_owned()).color(default_fg));
+        }
+    }
+    rich_text::<(), Message, _, _>(spans)
+        .size(13)
+        .font(iced::Font::MONOSPACE)
+        .into()
+}
+
+fn markdown_view<'a>(
+    source: &str,
+    base_fg: Color,
+    dim_fg: Color,
+    light: bool,
+) -> Element<'a, Message> {
+    let blocks = parse_markdown_blocks(source);
+    if blocks.is_empty() {
+        return text(source.to_owned())
+            .size(15)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into();
+    }
+    let mut col = column![].spacing(6).width(Length::Fill);
+    for block in blocks {
+        match block {
+            MdBlock::Heading {
+                level,
+                text: heading,
+            } => {
+                let size = match level {
+                    1 => 19.0,
+                    2 => 17.0,
+                    _ => 15.5,
+                };
+                col = col.push(inline_rich_text(&heading, size, base_fg, light));
+            }
+            MdBlock::Paragraph(body) => {
+                col = col.push(inline_rich_text(&body, 15.0, base_fg, light));
+            }
+            MdBlock::Bullet(body) => {
+                col = col.push(
+                    container(inline_rich_text(&format!("• {body}"), 15.0, base_fg, light))
+                        .padding(iced::Padding {
+                            left: 8.0,
+                            ..Default::default()
+                        }),
+                );
+            }
+            MdBlock::Task {
+                checked,
+                text: body,
+            } => {
+                let mark = if checked { "☑" } else { "☐" };
+                col = col.push(
+                    container(inline_rich_text(
+                        &format!("{mark} {body}"),
+                        15.0,
+                        base_fg,
+                        light,
+                    ))
+                    .padding(iced::Padding {
+                        left: 8.0,
+                        ..Default::default()
+                    }),
+                );
+            }
+            MdBlock::Ordered { marker, text: body } => {
+                col = col.push(
+                    container(inline_rich_text(
+                        &format!("{marker} {body}"),
+                        15.0,
+                        base_fg,
+                        light,
+                    ))
+                    .padding(iced::Padding {
+                        left: 8.0,
+                        ..Default::default()
+                    }),
+                );
+            }
+            MdBlock::Quote(body) => {
+                col = col.push(
+                    container(inline_rich_text(&body, 14.5, dim_fg, light))
+                        .padding([6, 10])
+                        .style(container::rounded_box),
+                );
+            }
+            MdBlock::Code { lang, code } => {
+                let label = if lang.is_empty() {
+                    "code".to_owned()
+                } else {
+                    lang.clone()
+                };
+                let head = row![
+                    text(label).size(12).color(dim_fg),
+                    Space::new().width(Length::Fill),
+                    control("复制代码", Action::Copy(code.clone())).style(button::text),
+                ]
+                .align_y(Alignment::Center);
+                col = col.push(
+                    container(column![head, highlighted_code_view(&code, &lang, light)].spacing(6))
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(container::rounded_box),
+                );
+            }
+            MdBlock::Table { headers, rows } => {
+                let mut lines = Vec::with_capacity(rows.len() + 2);
+                lines.push(headers.join(" | "));
+                lines.push(
+                    headers
+                        .iter()
+                        .map(|_| "---")
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                for r in rows {
+                    lines.push(r.join(" | "));
+                }
+                col = col.push(
+                    container(
+                        text(lines.join("\n"))
+                            .size(13)
+                            .font(iced::Font::MONOSPACE)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .padding([6, 10])
+                    .style(container::rounded_box),
+                );
+            }
+            MdBlock::Rule => {
+                col = col.push(
+                    text("────────────────────────────────")
+                        .size(12)
+                        .color(dim_fg),
+                );
+            }
+        }
+    }
+    col.into()
 }
 
 fn diff_or_mono_block<'a>(content: String) -> Element<'a, Message> {
@@ -413,6 +648,7 @@ impl Frost {
                 };
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
+                    Action::HistoryFilter(query) => panel.history_filter = query,
                     Action::Connect if !panel.connected() => {
                         panel.root = panel.root.trim().to_owned();
                         match Client::launch(Path::new(&panel.root)) {
@@ -476,11 +712,59 @@ impl Frost {
                             Action::New => c.new_thread(),
                             Action::Refresh => c.refresh_threads(),
                             Action::Older => c.load_older_turns(),
+                            Action::Archive(ref id) => c.archive_thread(id),
+                            Action::CycleModel => {
+                                let models = &panel.state.models;
+                                if models.is_empty() {
+                                    Ok(())
+                                } else {
+                                    let idx = panel
+                                        .state
+                                        .selected_model
+                                        .as_deref()
+                                        .and_then(|id| models.iter().position(|m| m.id == id))
+                                        .unwrap_or(0);
+                                    let next = &models[(idx + 1) % models.len()];
+                                    c.set_model(
+                                        Some(next.id.clone()),
+                                        next.default_effort
+                                            .clone()
+                                            .or_else(|| panel.state.selected_effort.clone()),
+                                    )
+                                }
+                            }
+                            Action::CycleEffort => {
+                                let models = &panel.state.models;
+                                let active = panel
+                                    .state
+                                    .selected_model
+                                    .as_deref()
+                                    .and_then(|id| models.iter().find(|m| m.id == id))
+                                    .or_else(|| models.first());
+                                if let Some(model) = active.filter(|m| !m.efforts.is_empty()) {
+                                    let idx = panel
+                                        .state
+                                        .selected_effort
+                                        .as_deref()
+                                        .and_then(|e| model.efforts.iter().position(|c| c == e))
+                                        .unwrap_or(0);
+                                    let next = &model.efforts[(idx + 1) % model.efforts.len()];
+                                    c.set_model(Some(model.id.clone()), Some(next.clone()))
+                                } else {
+                                    Ok(())
+                                }
+                            }
                             Action::Resume(ref id) => c.resume(id),
                             _ => return Task::none(),
                         };
                         panel.error = result.err();
-                        if !matches!(cmd, Action::Refresh) {
+                        if !matches!(
+                            cmd,
+                            Action::Refresh
+                                | Action::Archive(_)
+                                | Action::CycleModel
+                                | Action::CycleEffort
+                        ) {
                             panel.history = false;
                         }
                         panel.refresh();
@@ -623,10 +907,40 @@ impl Frost {
         let state = &p.state;
         let idle = state.ready && !state.running && state.approval.is_none();
         let disconnected = p.connected() && !state.ready && !state.running && state.error.is_some();
+        let bg = self.c_panel();
+        let light = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) > 0.55;
+        let base_fg = if light {
+            Color::from_rgb8(30, 41, 59)
+        } else {
+            Color::from_rgb8(226, 232, 240)
+        };
         let mut header = row![text("Codex IDE").size(19), Space::new().width(Length::Fill)]
             .align_y(Alignment::Center)
             .spacing(6);
         if p.connected() {
+            if !state.models.is_empty() {
+                let active_model = state
+                    .selected_model
+                    .as_deref()
+                    .and_then(|id| state.models.iter().find(|m| m.id == id))
+                    .unwrap_or(&state.models[0]);
+                header = header.push(
+                    control(format!("模型: {}", active_model.label), Action::CycleModel)
+                        .on_press_maybe(idle.then_some(Message::Codex(Action::CycleModel))),
+                );
+                if !active_model.efforts.is_empty() {
+                    let active_effort = state
+                        .selected_effort
+                        .as_deref()
+                        .filter(|e| active_model.efforts.iter().any(|c| c == e))
+                        .or(active_model.default_effort.as_deref())
+                        .unwrap_or(&active_model.efforts[0]);
+                    header = header.push(
+                        control(format!("推理: {active_effort}"), Action::CycleEffort)
+                            .on_press_maybe(idle.then_some(Message::Codex(Action::CycleEffort))),
+                    );
+                }
+            }
             let history_btn = control("历史", Action::History).style(if p.history {
                 button::primary
             } else {
@@ -689,6 +1003,13 @@ impl Frost {
                 status_row = status_row.push(text(summary).size(12).color(self.c_text_dim()));
             }
             main = main.push(status_row);
+            if let Some(summary) = &state.reasoning_summary {
+                main = main.push(
+                    text(format!("思考中 · {summary}"))
+                        .size(12)
+                        .color(self.c_text_dim()),
+                );
+            }
             if let Some(plan) = &state.active_plan {
                 main = main.push(
                     container(
@@ -704,15 +1025,39 @@ impl Frost {
                 );
             }
             if p.history {
-                let mut list = column![text("最近的项目对话").size(14)].spacing(6);
-                if state.threads.is_empty() {
+                let query = p.history_filter.trim().to_ascii_lowercase();
+                let mut list = column![row![
+                    text("最近的项目对话").size(14),
+                    Space::new().width(Length::Fill),
+                    text_input("筛选对话…", &p.history_filter)
+                        .on_input(|s| Message::Codex(Action::HistoryFilter(s)))
+                        .size(13)
+                        .width(Length::Fixed(220.0))
+                        .padding(6),
+                ]
+                .align_y(Alignment::Center)]
+                .spacing(6);
+                let visible: Vec<_> = state
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        query.is_empty()
+                            || t.title.to_ascii_lowercase().contains(&query)
+                            || t.id.to_ascii_lowercase().contains(&query)
+                    })
+                    .collect();
+                if visible.is_empty() {
                     list = list.push(
-                        text("当前项目暂无历史对话。")
-                            .size(13)
-                            .color(self.c_text_dim()),
+                        text(if state.threads.is_empty() {
+                            "当前项目暂无历史对话。"
+                        } else {
+                            "没有匹配的历史对话。"
+                        })
+                        .size(13)
+                        .color(self.c_text_dim()),
                     );
                 } else {
-                    for t in &state.threads {
+                    for t in visible {
                         let active = state.thread_id.as_deref() == Some(t.id.as_str());
                         let label = if active {
                             format!("●  {}", t.title)
@@ -720,17 +1065,26 @@ impl Frost {
                             t.title.clone()
                         };
                         list = list.push(
-                            button(text(label).size(13))
-                                .padding([8, 12])
-                                .width(Length::Fill)
-                                .style(if active {
-                                    button::primary
-                                } else {
-                                    button::secondary
-                                })
-                                .on_press_maybe(
-                                    idle.then_some(Message::Codex(Action::Resume(t.id.clone()))),
+                            row![
+                                button(text(label).size(13))
+                                    .padding([8, 12])
+                                    .width(Length::Fill)
+                                    .style(if active {
+                                        button::primary
+                                    } else {
+                                        button::secondary
+                                    })
+                                    .on_press_maybe(
+                                        idle.then_some(Message::Codex(Action::Resume(
+                                            t.id.clone()
+                                        )))
+                                    ),
+                                control("归档", Action::Archive(t.id.clone())).on_press_maybe(
+                                    idle.then_some(Message::Codex(Action::Archive(t.id.clone())))
                                 ),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
                         );
                     }
                 }
@@ -777,9 +1131,7 @@ impl Frost {
                                         .style(button::text),
                                 ]
                                 .align_y(Alignment::Center),
-                                text(display_text)
-                                    .size(15)
-                                    .wrapping(text::Wrapping::WordOrGlyph),
+                                markdown_view(&display_text, base_fg, self.c_text_dim(), light),
                             ]
                             .spacing(4)
                             .into()
