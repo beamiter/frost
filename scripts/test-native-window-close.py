@@ -66,6 +66,23 @@ class EvidenceGuardTests(unittest.TestCase):
             with self.subTest(sample=sample), self.assertRaises(AssertionError):
                 fixture.assert_dialog_absent(sample)
 
+    def test_literal_ocr_quote_cannot_hide_later_close_controls(self):
+        # Reduced Eva-off capture: a stray quote in the terminal precedes
+        # the buttons. The OCR coordinates are twice the X11 dimensions.
+        tsv = (
+            'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+            '5\t1\t20\t1\t1\t2\t1552\t316\t34\t16\t18.003548\t"LM\n'
+            '5\t1\t40\t1\t1\t1\t906\t980\t90\t22\t96.568665\tCancel\n'
+            '5\t1\t41\t1\t1\t1\t1466\t980\t74\t22\t96.271790\tClose\n'
+            '5\t1\t41\t1\t1\t2\t1550\t980\t106\t22\t96.334297\twindow\n'
+        )
+        sample = fixture.ocr_words(tsv)
+        self.assertEqual([row['text'] for row in sample], ['"LM', 'Cancel', 'Close', 'window'])
+        self.assertEqual(fixture.button(sample, 'Cancel'), (475, 495))
+        self.assertEqual(fixture.button(sample, 'Close window'), (780, 495))
+        with self.assertRaises(AssertionError):
+            fixture.assert_dialog_absent(sample)
+
     def test_button_words_must_share_line(self):
         sample = words('Close window')
         sample[1]['line_num'] = '2'

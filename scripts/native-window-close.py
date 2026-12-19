@@ -58,6 +58,13 @@ def assert_jobs_live(jobs):
             'Original foreground job exited or its PID was reused'
 
 
+def ocr_words(tsv):
+    # Tesseract emits literal quotes in its tab-separated text field.
+    # Treating a leading quote as CSV syntax can swallow later button rows.
+    rows = csv.DictReader(io.StringIO(tsv), delimiter='\t', quoting=csv.QUOTE_NONE)
+    return [row for row in rows if row['text'].strip()]
+
+
 def assert_dialog_absent(words):
     assert words and any(row.get('text', '').strip() for row in words), 'No OCR text to establish dialog dismissal'
     for phrase in ('Close window', 'Keep window open', 'Close anyway', 'Cancel'):
@@ -122,7 +129,7 @@ def main():
         text = subprocess.check_output(['tesseract', str(out / (name + '-ocr.png')), 'stdout', '--psm', '11', 'tsv'],
                                        env=env, text=True, stderr=subprocess.DEVNULL, timeout=30)
         (out / (name + '.tsv')).write_text(text)
-        return [r for r in csv.DictReader(io.StringIO(text), delimiter='\t') if r['text'].strip()]
+        return ocr_words(text)
 
     def observe_button(label, phrase):
         return wait(lambda: button(rows(label), phrase), label)
