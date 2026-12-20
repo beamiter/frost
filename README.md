@@ -1577,6 +1577,12 @@ transcripts.
 输入框高度变化触发 Codex 重绘历史；实际窗口尺寸变化在该标签重新显示时应用。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
+在 Codex CLI 0.172.0-alpha.2 的全屏模式下，单击回复里的图片链接即可预览。
+也可按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
+打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。
+按 `Ctrl+X` 再按 `c` 回到主输入框。
+打开多张图片后，用 `←` 和 `→` 切换，按 `Esc` 关闭当前预览。
+
 用 `JTERM_AGENT_SCROLLBACK=1` 启动终端可为 Codex 添加 `--no-alt-screen`，
 将输出保留在主屏历史中。用户也可以直接传入此参数。
 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式。

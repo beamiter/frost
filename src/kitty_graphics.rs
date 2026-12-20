@@ -1409,6 +1409,62 @@ mod tests {
     }
 
     #[test]
+    fn codex_sidebar_reuses_an_id_across_uploads_moves_and_close() {
+        let mut graphics = KittyGraphicsState::new();
+        let id = 49408;
+        graphics
+            .parse_graphics_payload(b"Ga=T,f=32,s=1,v=1,i=49408,q=2;AQIDBA==")
+            .unwrap();
+        let rows: Vec<_> = (1..=42).map(RawRowId::new).collect();
+        let send = |state: &mut KittyGraphicsState, col: u32, payload: &str| {
+            state
+                .parse_graphics_payload_at_position(
+                    payload.as_bytes(),
+                    PlacementPosition {
+                        col,
+                        row: 14,
+                        buffer_row: 14,
+                        alternate_rows: Some(&rows[14..]),
+                    },
+                )
+                .unwrap();
+        };
+        // Codex uses one alternate-screen id even for different preview tabs.
+        let png = encode(&png_bytes(300, 200));
+        let (head, tail) = png.split_at(64);
+        send(
+            &mut graphics,
+            79,
+            &format!("Ga=T,t=d,f=100,c=37,r=13,q=2,i=49408,m=1,C=1;{head}"),
+        );
+        assert!(graphics.placements_on(true).next().is_none());
+        send(&mut graphics, 80, &format!("Gm=0;{tail}"));
+        let initial = graphics.get_image_on(id, true).unwrap().generation;
+        assert_eq!(graphics.placements_on(true).next().unwrap().col, 79);
+        // A position-only update preserves the uploaded pixels.
+        send(&mut graphics, 40, "Ga=d,d=i,i=49408,q=2;");
+        assert!(graphics.placements_on(true).next().is_none());
+        send(&mut graphics, 40, "Ga=p,i=49408,c=38,r=13,C=1,q=2;");
+        assert_eq!(graphics.get_image_on(id, true).unwrap().generation, initial);
+        assert_eq!(graphics.placements_on(true).next().unwrap().cols, 38);
+        send(&mut graphics, 40, "Ga=d,d=I,i=49408,q=2;");
+        assert!(graphics.get_image_on(id, true).is_none());
+        send(
+            &mut graphics,
+            40,
+            &format!("Ga=T,t=d,f=100,c=38,r=13,q=2,i=49408,m=0,C=1;{png}"),
+        );
+        assert_ne!(graphics.get_image_on(id, true).unwrap().generation, initial);
+        assert_eq!(graphics.placements_on(true).count(), 1);
+        assert!(graphics.take_responses().is_empty());
+        graphics.clear_alternate();
+        assert!(graphics.get_image_on(id, true).is_none());
+        assert!(graphics.placements_on(true).next().is_none());
+        assert_eq!(graphics.get_image(id).unwrap().data, [1, 2, 3, 4]);
+        assert_eq!(graphics.placements_on(false).count(), 1);
+    }
+
+    #[test]
     fn crop_texture_budget_bounds_fanout_without_mutating_protocol_state() {
         let mut state = KittyGraphicsState::new();
         let data = vec![255; 64 * 64 * 4];

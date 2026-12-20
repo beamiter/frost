@@ -323,6 +323,24 @@ pub struct KittyRender {
     pub px_h: u32,
 }
 
+impl KittyRender {
+    fn raster(&self, left: f32, top: f32, cell: Size) -> (iced::advanced::image::Image, Rectangle) {
+        // Let the renderer snap both edges after applying the display scale.
+        // Rounding logical cells first would drift at fractional zoom. The
+        // client still owns the placement span, including non-square pixels.
+        let bounds = Rectangle {
+            x: left + self.col as f32 * cell.width,
+            y: top,
+            width: self.cols as f32 * cell.width,
+            height: self.rows as f32 * cell.height,
+        };
+        (
+            iced::advanced::image::Image::new(self.handle.clone()).snap(true),
+            bounds,
+        )
+    }
+}
+
 /// Width of the scrollbar gutter on the right edge, in pixels.
 pub const SCROLLBAR_WIDTH: f32 = 10.0;
 /// Minimum thumb height so it stays grabbable with deep scrollback.
@@ -5162,21 +5180,8 @@ impl<Message> TermWidget<'_, Message> {
             if !belongs(im.row) {
                 continue;
             }
-            let x = ox + im.col as f32 * cw;
-            let y = self.row_y(bounds, im.row);
-            let w = im.cols as f32 * cw;
-            let h = im.rows as f32 * ch;
-            let rect = Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            };
-            renderer.draw_image(
-                iced::advanced::image::Image::new(im.handle.clone()),
-                rect,
-                clip,
-            );
+            let (image, rect) = im.raster(ox, self.row_y(bounds, im.row), Size::new(cw, ch));
+            renderer.draw_image(image, rect, clip);
         }
 
         // Borders and outcome stripes remain above images so the command-card
@@ -7088,6 +7093,36 @@ where
 {
     fn from(w: TermWidget<'a, Message>) -> Self {
         Element::new(w)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kitty_sidebar_keeps_its_cell_span_and_snaps_after_display_scaling() {
+    use iced::advanced::image::{FilterMethod, Handle};
+
+    let placement = KittyRender {
+        handle: Handle::from_rgba(300, 200, vec![0; 300 * 200 * 4]),
+        col: 79,
+        row: 14,
+        cols: 37,
+        rows: 13,
+        id: 49408,
+        px_w: 300,
+        px_h: 200,
+    };
+    for zoom in [0.85, 1.0, 1.25] {
+        let cell = Size::new(8.4 * zoom, 16.8 * zoom);
+        let (image, rect) = placement.raster(348.5, 338.25, cell);
+        assert!(image.snap);
+        assert_eq!(image.filter_method, FilterMethod::Linear);
+        assert_eq!(image.handle.id(), placement.handle.id());
+        assert_eq!(rect.x, 348.5 + 79.0 * cell.width);
+        assert_eq!(rect.y, 338.25);
+        assert_eq!(
+            rect.size(),
+            Size::new(37.0 * cell.width, 13.0 * cell.height)
+        );
     }
 }
 
