@@ -492,6 +492,9 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("ctrl+shift+v".to_string(), "edit:paste".to_string());
+        bindings
+            .bindings
+            .insert("shift+insert".to_string(), "edit:paste".to_string());
 
         // 分屏操作
         bindings.bindings.insert(
@@ -1133,6 +1136,10 @@ mod tests {
     #[test]
     fn common_default_chord_matrix() {
         let bindings = KeyBindings::default_bindings();
+        assert_eq!(
+            bindings.get_command("shift+insert"),
+            Some(Command::EditPaste)
+        );
         for (action, chord) in DEFAULT_CHORDS {
             match common_action_command(*action) {
                 Some(expected) => assert_eq!(

@@ -5230,7 +5230,7 @@ enum Message {
     /// Stable release of a host-owned collapsed-output summary row.
     SummaryActivate(usize, SummaryActivation),
     /// Clipboard result scoped to one request on one native attachment.
-    Pasted(TerminalAttachment, Arc<()>, Option<String>),
+    Pasted(TerminalAttachment, Arc<()>, Option<paste_order::Payload>),
     /// One decoded local path delivered by the window system's file-drop event.
     ImageDropped(std::path::PathBuf),
     /// Text appended by search-replace or a sidebar path pick. Both sources
@@ -13194,7 +13194,7 @@ impl Frost {
             C::EditPaste => self
                 .sessions
                 .get_mut(self.active)?
-                .request_paste(iced::clipboard::read(), &self.keyboard_reports),
+                .request_clipboard_paste(&self.keyboard_reports),
             C::SearchOpen => {
                 self.search.toggle();
                 self.recompute_search();
@@ -16668,7 +16668,8 @@ impl Frost {
                     },
                     MouseButton::Middle => {
                         return sess.request_paste(
-                            iced::clipboard::read_primary(),
+                            iced::clipboard::read_primary()
+                                .map(|text| text.map(paste_order::Payload::Text)),
                             &self.keyboard_reports,
                         );
                     }
@@ -17524,7 +17525,7 @@ impl Frost {
                 .sessions
                 .get_mut(self.active)
                 .map_or_else(Task::none, |session| {
-                    session.request_paste(iced::clipboard::read(), &self.keyboard_reports)
+                    session.request_clipboard_paste(&self.keyboard_reports)
                 }),
             PaletteAction::OpenSearch => {
                 self.search.toggle();

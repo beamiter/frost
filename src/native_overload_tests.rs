@@ -189,7 +189,9 @@ with open("captured", "wb", buffering=0) as output:
         Message::Pasted(
             host.sessions[0].view_attachment.ticket(),
             Arc::new(()),
-            Some("printf SHOULD_NOT_RUN\n".into()),
+            Some(crate::paste_order::Payload::Text(
+                "printf SHOULD_NOT_RUN\n".into(),
+            )),
         ),
         Message::AgentSubmit,
         Message::AiChatsSubmit,

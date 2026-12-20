@@ -14,11 +14,77 @@ use std::{collections::VecDeque, sync::Arc};
 
 const MAX_READS: usize = 8;
 
+#[derive(Debug, Clone)]
+pub(super) enum Payload {
+    Text(String),
+    CodexImage { keyboard: (u16, u64) },
+}
+
+impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::CodexImage { .. } => 0,
+        }
+    }
+}
+
+fn image_only(types: &str) -> bool {
+    let mut image = false;
+    for mime in types.lines().map(str::trim) {
+        match mime {
+            "image/png" | "image/jpeg" | "image/webp" | "image/bmp" | "image/gif" => image = true,
+            "TARGETS" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" | "" => {}
+            // GTK advertises these icon and WebP aliases alongside PNG.
+            "application/ico" | "text/ico" | "audio/x-riff" => {}
+            _ if mime.starts_with("image/") => {}
+            _ => return false,
+        }
+    }
+    image
+}
+
+// Iced only asks for plain text. On an empty text read in fullscreen Codex,
+// inspect the MIME offer, never request the clipboard's binary payload.
+fn clipboard_image_only() -> bool {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    const LIMIT: u64 = 32 * 1024;
+    let mut command = Command::new("timeout");
+    command.args(["-k", "0.2s", "1s"]);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+        command.args(["wl-paste", "--list-types"]);
+    } else {
+        command.args(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"]);
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut types = String::new();
+    let result = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(LIMIT + 1)
+        .read_to_string(&mut types);
+    child.wait().is_ok_and(|s| s.success())
+        && result.is_ok()
+        && types.len() <= LIMIT as usize
+        && image_only(&types)
+}
+
 struct Read {
     token: Arc<()>,
     _task: iced::task::Handle,
     // Outer None means still pending. Some(None) is a failed native read.
-    result: Option<Option<String>>,
+    result: Option<Option<Payload>>,
     following: Vec<u8>,
     chat_submit: bool,
     before: Reports,
@@ -46,7 +112,7 @@ impl Queue {
     fn start(
         &mut self,
         view: TerminalAttachment,
-        read: Task<Option<String>>,
+        read: Task<Option<Payload>>,
         before: &Reports,
     ) -> Task<Message> {
         if self.reads.len() == MAX_READS || self.overflow {
@@ -107,7 +173,7 @@ impl Queue {
         }
     }
 
-    fn complete(&mut self, token: &Arc<()>, text: Option<String>) -> bool {
+    fn complete(&mut self, token: &Arc<()>, text: Option<Payload>) -> bool {
         let Some(read) = self.reads.iter_mut().find(|r| Arc::ptr_eq(&r.token, token)) else {
             return false;
         };
@@ -115,7 +181,7 @@ impl Queue {
             return false;
         }
         let text = text.filter(|s| s.len() <= MAX_PTY_WRITE_QUEUE_BYTES - self.bytes);
-        self.bytes += text.as_ref().map_or(0, String::len);
+        self.bytes += text.as_ref().map_or(0, Payload::len);
         read.result = Some(text);
         true
     }
@@ -123,15 +189,36 @@ impl Queue {
     fn pop_ready(&mut self) -> Option<Read> {
         self.reads.front()?.result.as_ref()?;
         let read = self.reads.pop_front()?;
-        self.bytes -= read.following.len() + read.result.as_ref()?.as_ref().map_or(0, String::len);
+        self.bytes -= read.following.len() + read.result.as_ref()?.as_ref().map_or(0, Payload::len);
         Some(read)
     }
 }
 
 impl Session {
+    pub(super) fn request_clipboard_paste(&mut self, reports: &Reports) -> Task<Message> {
+        let keyboard = self
+            .terminal
+            .codex_state
+            .map(|_| self.terminal.keyboard_report_state());
+        let read = iced::clipboard::read().then(move |text| {
+            if let Some(keyboard) = keyboard.filter(|_| text.as_deref().is_none_or(str::is_empty)) {
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(clipboard_image_only)
+                            .await
+                            .unwrap_or(false)
+                    },
+                    move |image| image.then_some(Payload::CodexImage { keyboard }),
+                );
+            }
+            Task::done(text.map(Payload::Text))
+        });
+        self.request_paste(read, reports)
+    }
+
     pub(super) fn request_paste(
         &mut self,
-        read: Task<Option<String>>,
+        read: Task<Option<Payload>>,
         reports: &Reports,
     ) -> Task<Message> {
         let Some(view) = self.view_attachment.input_ticket() else {
@@ -146,7 +233,7 @@ impl Frost {
         &mut self,
         view: &TerminalAttachment,
         request: &Arc<()>,
-        text: Option<String>,
+        text: Option<Payload>,
     ) {
         if !self.focused || !self.terminal_input_active() {
             return;
@@ -186,36 +273,29 @@ impl Frost {
     }
 
     fn deliver_paste(&mut self, id: usize, read: &mut Read) -> bool {
-        let Some(text) = read.result.take().flatten().filter(|s| !s.is_empty()) else {
-            self.push_toast(
-                "Paste cancelled: clipboard text unavailable",
-                ToastKind::Warning,
-            );
-            return false;
-        };
-        let text =
-            match crate::review_text::sanitize_prompt_payload(&text, MAX_PTY_WRITE_QUEUE_BYTES) {
-                Ok(text) => text,
-                Err(error) => {
-                    self.push_toast(
-                        format!(
-                        "Paste rejected: this build has no safe Unicode-risk confirmation ({error})"
-                    ),
-                        ToastKind::Warning,
-                    );
+        match read.result.take().flatten() {
+            Some(Payload::CodexImage { keyboard }) => {
+                let session = &mut self.sessions[self.active];
+                if session.terminal.codex_state.is_none()
+                    || keyboard != session.terminal.keyboard_report_state()
+                    || !session.write_pty(&jterm_engine::input::codex_image_paste(keyboard.0))
+                {
+                    self.push_toast("Image paste cancelled", ToastKind::Warning);
                     return false;
                 }
-            };
-        if !self
-            .write_paste_to_session(
-                id,
-                &text,
-                PastePolicy::clipboard(UnbracketedMultiline::SendVerbatim),
-                false,
-            )
-            .written()
-        {
-            return false;
+            }
+            Some(Payload::Text(text)) if !text.is_empty() => {
+                if !self.deliver_text(id, &text) {
+                    return false;
+                }
+            }
+            _ => {
+                self.push_toast(
+                    "Paste cancelled: clipboard text unavailable",
+                    ToastKind::Warning,
+                );
+                return false;
+            }
         }
         let session = &mut self.sessions[self.active];
         if !read.following.is_empty() && !session.write_pty(&read.following) {
@@ -227,6 +307,29 @@ impl Frost {
         }
         true
     }
+
+    fn deliver_text(&mut self, id: usize, text: &str) -> bool {
+        let text = match crate::review_text::sanitize_prompt_payload(
+            text,
+            MAX_PTY_WRITE_QUEUE_BYTES,
+        ) {
+            Ok(text) => text,
+            Err(error) => {
+                self.push_toast(
+                    format!("Paste rejected: this build has no safe Unicode-risk confirmation ({error})"),
+                    ToastKind::Warning,
+                );
+                return false;
+            }
+        };
+        self.write_paste_to_session(
+            id,
+            &text,
+            PastePolicy::clipboard(UnbracketedMultiline::SendVerbatim),
+            false,
+        )
+        .written()
+    }
 }
 
 #[cfg(test)]
@@ -235,6 +338,27 @@ mod tests {
     use crate::terminal_attachment::TerminalViewAttachment;
     use iced::futures::{executor::block_on, StreamExt};
     use iced_winit::runtime::{task, Action};
+
+    #[test]
+    fn only_a_pure_image_offer_can_trigger_a_codex_key() {
+        assert!(image_only("TARGETS\nimage/png\n"));
+        assert!(image_only("image/jpeg\nimage/png"));
+        assert!(image_only(
+            "image/png\napplication/ico\ntext/ico\naudio/x-riff"
+        ));
+        for offer in [
+            "",
+            "text/ico\naudio/x-riff",
+            "image/png\ntext/ico\ntext/plain",
+            "TARGETS",
+            "text/plain",
+            "image/png\nUTF8_STRING",
+            "image/png\ntext/uri-list",
+            "image/gif\ntext/plain",
+        ] {
+            assert!(!image_only(offer));
+        }
+    }
 
     #[test]
     fn failed_paste_preserves_only_prior_kitty_releases_in_the_same_generation() {
@@ -299,7 +423,7 @@ mod tests {
         let mut queue = Queue::default();
         let old = queue.start(
             view.clone(),
-            Task::done(Some("old".into())),
+            Task::done(Some(Payload::Text("old".into()))),
             &Reports::default(),
         );
         let stale = queue.reads[0].token.clone();
@@ -314,10 +438,10 @@ mod tests {
         else {
             panic!("dropped backend must resolve as an unavailable clipboard");
         };
-        assert!(!queue.complete(&stale, Some("late".into())));
+        assert!(!queue.complete(&stale, Some(Payload::Text("late".into()))));
         assert!(queue.pop_ready().is_none());
         assert!(queue.complete(&request, None));
-        assert!(!queue.complete(&request, Some("duplicate".into())));
+        assert!(!queue.complete(&request, Some(Payload::Text("duplicate".into()))));
         assert!(queue.pop_ready().unwrap().following.is_empty());
         assert!(queue.is_empty());
     }
@@ -340,7 +464,7 @@ mod tests {
         assert!(queue.defer(b"x"));
         queue.defer_chat_submit();
         let token = queue.reads[0].token.clone();
-        assert!(queue.complete(&token, Some("中".into())));
+        assert!(queue.complete(&token, Some(Payload::Text("中".into()))));
         assert_eq!(queue.bytes, "中x".len());
         assert!(queue.pop_ready().unwrap().chat_submit);
         assert_eq!(queue.bytes, 0);

@@ -562,8 +562,10 @@ fn check_paste_order(app: &mut Frost, root: &Path, original: &(usize, String)) {
     let reply = |app: &mut Frost, text: Option<&str>| {
         use iced::futures::{executor::block_on, StreamExt};
         use iced_winit::runtime::{task, Action};
-        let task = app.sessions[app.active]
-            .request_paste(Task::done(text.map(str::to_owned)), &app.keyboard_reports);
+        let task = app.sessions[app.active].request_paste(
+            Task::done(text.map(|s| crate::paste_order::Payload::Text(s.to_owned()))),
+            &app.keyboard_reports,
+        );
         let mut actions = task::into_stream(task).unwrap();
         let Some(Action::Output(message)) = block_on(actions.next()) else {
             panic!("missing paste completion");

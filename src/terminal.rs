@@ -3460,6 +3460,8 @@ pub struct TerminalState {
     /// BEL-terminated reply (they sent BEL) time out on an ST one.
     osc_reply_terminator: &'static [u8],
 
+    /// Only valid for the current alternate screen. Never authorizes a clipboard read.
+    pub(crate) codex_state: Option<jterm_engine::osc::CodexState>,
     // OSC 9/777 pending notifications
     pub pending_notifications: Vec<(String, String)>,
 
@@ -3675,6 +3677,7 @@ impl TerminalState {
             theme_default_colors: DefaultColors::FALLBACK,
             theme_ansi_colors: None,
             osc_reply_terminator: OSC_ST,
+            codex_state: None,
             pending_notifications: Vec::new(),
             pending_completed_commands: std::collections::VecDeque::new(),
             current_command_id: None,
@@ -4256,6 +4259,11 @@ impl TerminalState {
             NativeOsc::ShellMarker(value, position) => self.handle_osc_133(value, position),
             NativeOsc::Clipboard(value) => self.handle_osc_52(value),
             NativeOsc::ClipboardExtension(metadata, value) => self.handle_osc_5522(metadata, value),
+            NativeOsc::CodexState(state) => {
+                if self.is_alt_buffer_active() {
+                    self.codex_state = Some(state);
+                }
+            }
             NativeOsc::JshSession(_) => {}
         }
     }

@@ -18,6 +18,7 @@ impl jterm_engine::native_alternate::NativeAlternateHost for TerminalState {
                 self.provisional_alt_snapshot = None;
             }
             Hook::OwnershipChanged { entering } => {
+                self.codex_state = None;
                 self.kitty_graphics.reset_transfers();
                 self.watch_batch.interrupted = true;
                 self.watch_batch.boundary = true;

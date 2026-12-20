@@ -324,20 +324,39 @@ pub struct KittyRender {
 }
 
 impl KittyRender {
-    fn raster(&self, left: f32, top: f32, cell: Size) -> (iced::advanced::image::Image, Rectangle) {
+    fn bounds(&self, left: f32, top: f32, cell: Size) -> Rectangle {
         // Let the renderer snap both edges after applying the display scale.
         // Rounding logical cells first would drift at fractional zoom. The
         // client still owns the placement span, including non-square pixels.
-        let bounds = Rectangle {
+        Rectangle {
             x: left + self.col as f32 * cell.width,
             y: top,
             width: self.cols as f32 * cell.width,
             height: self.rows as f32 * cell.height,
-        };
+        }
+    }
+
+    fn raster(&self, left: f32, top: f32, cell: Size) -> (iced::advanced::image::Image, Rectangle) {
         (
             iced::advanced::image::Image::new(self.handle.clone()).snap(true),
-            bounds,
+            self.bounds(left, top, cell),
         )
+    }
+
+    fn activate(&self, copy: bool) {
+        if let iced::advanced::image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = &self.handle
+        {
+            use jterm_core::image_viewer::{copy_rgba, open_rgba};
+            let action = if copy { copy_rgba } else { open_rgba };
+            if let Err(error) = action(*width, *height, pixels.clone(), |data| data.as_ref()) {
+                log::warn!("Terminal image action failed: {error}");
+            }
+        }
     }
 }
 
@@ -936,6 +955,7 @@ struct State {
     summary_press: Option<SummaryPress>,
     header_drag_press: Option<(MouseInput, ProjectionKey)>,
     link_press: Option<(MouseInput, Option<crate::link::Link>)>,
+    image_press: Option<(Point, iced::advanced::image::Id, bool)>,
     organism_pointer: organism_block::Pointer<OrganismBodyGeometry>,
     body_geometry: Option<OrganismBodyGeometry>,
     body_frame: u64,
@@ -991,6 +1011,7 @@ impl Default for State {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
+            image_press: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -1420,6 +1441,40 @@ impl<'a, Message> TermWidget<'a, Message> {
     pub fn images(mut self, images: Vec<KittyRender>) -> Self {
         self.images = images;
         self
+    }
+
+    // Resolve against published textures, including a scrolled or clipped
+    // placement. A Kitty protocol ID can be reused for different pixels.
+    fn image_at(
+        &self,
+        point: Point,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> Option<&KittyRender> {
+        if self.images.is_empty()
+            || (self.ctrl && self.link_at_position(point, bounds).is_some())
+            || self.shift
+            || self.alt
+            || !viewport.contains(point)
+            || !self.canvas_content_bounds(bounds).contains(point)
+            || self
+                .scrollbar_geometry(bounds)
+                .is_some_and(|(_, _, x, _, _)| point.x >= x)
+        {
+            return None;
+        }
+        let left = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
+        let cell = Size::new(self.metrics.cell_w, self.metrics.cell_h);
+        self.images.iter().rev().find(|image| {
+            let in_layer = !self.canvas.head
+                || self.canvas.dock_start.is_none_or(|dock| {
+                    (image.row >= dock) == (point.y >= self.row_y(bounds, dock))
+                });
+            in_layer
+                && image
+                    .bounds(left, self.row_y(bounds, image.row), cell)
+                    .contains(point)
+        })
     }
 
     /// Find the link covering a given (col, row) cell, if any.
@@ -6386,6 +6441,7 @@ where
                 if button == MouseButton::Left {
                     state.header_drag_press = None;
                     state.link_press = None;
+                    state.image_press = None;
                 }
                 if button == MouseButton::Left {
                     // A second press always supersedes an unfinished summary
@@ -6645,6 +6701,13 @@ where
                 if link || (link_candidate && !app_eligible) {
                     state.link_press = Some((press, target.cloned()));
                 }
+                // Observe a normal click without splitting an application's
+                // press/release pair or taking ownership of a text drag.
+                if button == MouseButton::Left && count == 1 && !consumed {
+                    state.image_press = self
+                        .image_at(pos, bounds, viewport)
+                        .map(|image| (pos, image.handle.id(), ctrl));
+                }
                 if !link {
                     shell.publish(on_pointer(press, col, row, pos));
                 }
@@ -6652,6 +6715,12 @@ where
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let pos = cursor.position().unwrap_or(Point::new(bounds.x, bounds.y));
+                if state
+                    .image_press
+                    .is_some_and(|(start, _, _)| start.distance(pos) > 4.0)
+                {
+                    state.image_press = None;
+                }
                 if state
                     .link_press
                     .as_ref()
@@ -6778,6 +6847,16 @@ where
                     }
                 }
                 if button == MouseButton::Left {
+                    if let Some((start, id, copy)) = state.image_press.take() {
+                        if let Some(image) = cursor
+                            .position_over(bounds)
+                            .filter(|pos| copy == self.ctrl && start.distance(*pos) <= 4.0)
+                            .and_then(|pos| self.image_at(pos, bounds, viewport))
+                            .filter(|image| image.handle.id() == id)
+                        {
+                            image.activate(copy);
+                        }
+                    }
                     if let Some((mut press, target)) = state.link_press.take() {
                         let activated = cursor
                             .position_over(bounds)
@@ -6863,7 +6942,11 @@ where
                     .and_then(|at| self.cell_offset(at, bounds, col, row));
                 shell.publish(publish_mouse(release, offset));
             }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                state.image_press = None;
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                state.image_press = None;
                 let (shift, ctrl, alt) = tree
                     .state
                     .downcast_ref::<State>()
@@ -7075,7 +7158,9 @@ where
             {
                 return mouse::Interaction::Pointer;
             }
-            if self.ctrl_hover_active() && self.link_at_position(p, layout.bounds()).is_some() {
+            if self.image_at(p, layout.bounds(), viewport).is_some()
+                || (self.ctrl_hover_active() && self.link_at_position(p, layout.bounds()).is_some())
+            {
                 return mouse::Interaction::Pointer;
             }
         }
@@ -7150,6 +7235,7 @@ mod focus_state_tests {
             summary_press: None,
             header_drag_press: None,
             link_press: None,
+            image_press: None,
             organism_pointer: organism_block::Pointer::default(),
             body_geometry: None,
             body_frame: 0,
@@ -7882,6 +7968,68 @@ mod mode_gesture_tests {
     fn moved(point: Point) -> Event {
         Event::Mouse(mouse::Event::CursorMoved { position: point })
     }
+    #[test]
+    fn image_click_tracks_the_top_painted_handle_and_cancels_on_drag_or_replacement() {
+        let mut terminal = crate::terminal::TerminalState::new(80, 8);
+        let projection = terminal.get_projected_viewport(false);
+        let theme = Theme::default();
+        let image = || KittyRender {
+            handle: iced::advanced::image::Handle::from_rgba(1, 1, vec![255; 4]),
+            col: 2,
+            row: 1,
+            cols: 12,
+            rows: 4,
+            id: 49408,
+            px_w: 1,
+            px_h: 1,
+        };
+        let mut widget =
+            fixture(&projection, &theme, TerminalMode::Normal, 0).images(vec![image(), image()]);
+        let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
+        let point = Point::new(35.0, 28.0);
+        let mut retained = tree(&widget);
+        let top = widget.images[1].handle.id();
+        assert_eq!(
+            widget.image_at(point, bounds, &bounds).unwrap().handle.id(),
+            top
+        );
+        assert!(widget
+            .image_at(Point::new(5., 28.), bounds, &bounds)
+            .is_none());
+        let clip = Rectangle {
+            width: 30.,
+            ..bounds
+        };
+        assert!(widget.image_at(point, bounds, &clip).is_none());
+        send(&mut widget, &mut retained, press(), point);
+        assert_eq!(
+            retained.state.downcast_ref::<State>().image_press,
+            Some((point, top, false))
+        );
+        let away = Point::new(46.0, 28.0);
+        send(&mut widget, &mut retained, moved(away), away);
+        assert!(retained.state.downcast_ref::<State>().image_press.is_none());
+        widget.images[1] = image();
+        assert_ne!(
+            widget.image_at(point, bounds, &bounds).unwrap().handle.id(),
+            top
+        );
+        widget.ctrl = true;
+        let mut fresh = tree(&widget);
+        send(&mut widget, &mut fresh, press(), point);
+        assert!(matches!(
+            fresh.state.downcast_ref::<State>().image_press,
+            Some((_, _, true))
+        ));
+        let scroll = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        });
+        send(&mut widget, &mut fresh, scroll, point);
+        assert!(fresh.state.downcast_ref::<State>().image_press.is_none());
+        widget.shift = true;
+        assert!(widget.image_at(point, bounds, &bounds).is_none());
+    }
+
     #[test]
     fn wrapped_link_click_waits_for_release_and_cancels_after_dragging() {
         let mut terminal = crate::terminal::TerminalState::new(80, 8);
