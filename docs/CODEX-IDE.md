@@ -28,7 +28,9 @@ Click **定位原文** or press **Alt+Enter** in the search field to read the se
 
 Open **会话文件** to filter the 128 most recent distinct project paths present in loaded messages. The list uses references supplied by Codex and skips pending prompts and unsafe paths. Opening it does no directory scan or file read. **变更记录** means that Codex reported a file change for that path. The file may have changed again or the operation may have failed. Grouped activities without per-file provenance appear as **提及**.
 
-**预览** opens the Files inspector and asks before reading. It uses the most recently cited line and column when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments. **定位** jumps to the latest mention and opens its activity if needed. **Esc** returns to the previous reading position, even during a reply.
+When several loaded messages mention a file, use **上一处** and **下一处** to choose a message. Each message counts once, from oldest to newest. The list starts at the latest mention. Filtering and streaming preserve your selection while that message remains available. **定位** jumps to the selected message and opens its activity if needed. **Esc** returns to the previous reading position, even during a reply.
+
+**预览** opens the Files inspector and asks before reading. It uses the last explicit line and column in the selected message when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments.
 
 ## Drafts and project images
 

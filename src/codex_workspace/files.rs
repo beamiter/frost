@@ -1,7 +1,7 @@
 //! Project references already supplied by the current Codex conversation.
 //! No path probing, directory enumeration or file reads when building this list.
 use super::{control, Action, Message, Panel};
-use iced::widget::{column, container, operation, row, scrollable, text, text_input, Id};
+use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
 use std::{collections::HashMap, path::Path};
@@ -14,22 +14,55 @@ const LIMIT: usize = 128;
 pub(crate) enum Command {
     Preview,
     Locate,
+    Select(usize),
     Insert(Id),
 }
 
 pub(super) enum Outcome {
     Ignore,
     Located,
+    Selected,
     Preview(String, String),
     FocusDraft,
 }
 
-struct Reference {
-    token: Id,
+struct Mention {
     entry: u64,
     raw: String,
+}
+
+struct Reference {
+    token: Id,
     path: String,
     change: bool,
+    // Newest first, in transcript order. Older pages can have larger ids.
+    mentions: Vec<Mention>,
+    selected: Option<usize>,
+}
+
+impl Reference {
+    fn current(&self) -> &Mention {
+        &self.mentions[self.selected.unwrap_or(0)]
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.path.to_lowercase().contains(query)
+    }
+
+    fn add(&mut self, entry: u64, raw: &str) {
+        // A message may cite the same file in several forms. Prefer its
+        // last explicit location, never coordinates from another message.
+        if let Some(existing) = self.mentions.iter_mut().find(|m| m.entry == entry) {
+            if !existing.raw.contains(':') && raw.contains(':') {
+                raw.clone_into(&mut existing.raw);
+            }
+        } else {
+            self.mentions.push(Mention {
+                entry,
+                raw: raw.into(),
+            });
+        }
+    }
 }
 
 pub(super) struct Index {
@@ -71,7 +104,11 @@ impl Index {
 
     fn rebuild(&mut self, snapshot: &Snapshot) {
         let root = Path::new(&snapshot.root);
-        self.items.clear();
+        let selected: HashMap<_, _> = self
+            .items
+            .drain(..)
+            .filter_map(|item| Some((item.path, item.mentions[item.selected?].entry)))
+            .collect();
         self.limited = false;
         let mut seen: HashMap<String, usize> = HashMap::new();
         for entry in sources(&snapshot.entries).rev() {
@@ -83,11 +120,7 @@ impl Index {
                 if let Some(&i) = seen.get(&path) {
                     let item = &mut self.items[i];
                     item.change |= change;
-                    // A plain later mention remains the jump destination.
-                    // Retain the newest actual coordinates for the inspector.
-                    if !item.raw.contains(':') && raw.contains(':') {
-                        item.raw.clone_from(raw);
-                    }
+                    item.add(entry.id, raw);
                 } else if self.items.len() == LIMIT {
                     // Older duplicate paths may still have a fileChange source.
                     self.limited = true;
@@ -95,21 +128,27 @@ impl Index {
                     seen.insert(path.clone(), self.items.len());
                     self.items.push(Reference {
                         token: Id::unique(),
-                        entry: entry.id,
-                        raw: raw.clone(),
+                        mentions: vec![Mention {
+                            entry: entry.id,
+                            raw: raw.clone(),
+                        }],
+                        selected: None,
                         path,
                         change,
                     });
                 }
             }
         }
+        for item in &mut self.items {
+            if let Some(id) = selected.get(&item.path) {
+                item.selected = item.mentions.iter().position(|m| m.entry == *id);
+            }
+        }
     }
 
     fn matches(&self) -> impl Iterator<Item = &Reference> {
         let query = self.query.trim().to_lowercase();
-        self.items
-            .iter()
-            .filter(move |item| query.is_empty() || item.path.to_lowercase().contains(&query))
+        self.items.iter().filter(move |item| item.matches(&query))
     }
 
     pub(super) fn view<'a>(&'a self, panel: &Panel, narrow: bool) -> Element<'a, Message> {
@@ -123,20 +162,40 @@ impl Index {
                 .size(14)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill);
-            let controls = row![
-                text(if item.change {
-                    "变更记录"
-                } else {
-                    "提及"
-                })
-                .size(12),
-                control("预览", action(Command::Preview)),
-                control("插入路径", insert.clone())
-                    .on_press_maybe(panel.can_append().then_some(Message::Codex(insert))),
-                control("定位", action(Command::Locate)),
-            ]
+            let mut controls = row![text(if item.change {
+                "变更记录"
+            } else {
+                "提及"
+            })
+            .size(12)]
             .spacing(5)
             .align_y(Alignment::Center);
+            let total = item.mentions.len();
+            if total > 1 {
+                let pos = item.selected.unwrap_or(0);
+                let step = |label: &'static str, target: Option<usize>| {
+                    button(text(label).size(12))
+                        .padding([4, 6])
+                        .style(button::secondary)
+                        .on_press_maybe(target.map(|i| Message::Codex(action(Command::Select(i)))))
+                };
+                controls = controls.push(
+                    row![
+                        step("上一处", (pos + 1 < total).then_some(pos + 1)),
+                        text(format!("{}/{total}", total - pos)).size(12),
+                        step("下一处", pos.checked_sub(1)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+            let controls = controls
+                .push(control("预览", action(Command::Preview)))
+                .push(
+                    control("插入路径", insert.clone())
+                        .on_press_maybe(panel.can_append().then_some(Message::Codex(insert))),
+                )
+                .push(control("定位", action(Command::Locate)));
             let content: Element<'_, Message> = if narrow {
                 column![label, controls.wrap()].spacing(4).into()
             } else {
@@ -218,26 +277,42 @@ impl Panel {
         if self.switching || self.close_confirmation.is_some() {
             return Outcome::Ignore;
         }
-        let Some(item) = self
-            .files
-            .as_ref()
-            .and_then(|files| files.matches().find(|r| &r.token == token))
+        let Some(files) = self.files.as_mut() else {
+            return Outcome::Ignore;
+        };
+        let query = files.query.trim().to_lowercase();
+        let Some(item) = files
+            .items
+            .iter_mut()
+            .find(|r| &r.token == token && r.matches(&query))
         else {
             return Outcome::Ignore;
         };
         match command {
-            Command::Preview => return Outcome::Preview(self.state.root.clone(), item.raw.clone()),
+            Command::Select(pos) => {
+                if pos >= item.mentions.len() || pos.abs_diff(item.selected.unwrap_or(0)) != 1 {
+                    return Outcome::Ignore;
+                }
+                item.selected = Some(pos);
+                // A delayed preview or jump must not act on a different mention.
+                item.token = Id::unique();
+                return Outcome::Selected;
+            }
+            Command::Preview => {
+                return Outcome::Preview(self.state.root.clone(), item.current().raw.clone())
+            }
             Command::Insert(owner) => {
+                let path = item.path.clone();
                 if owner != self.owner || !self.can_append() {
                     return Outcome::Ignore;
                 }
-                let path = item.path.clone();
                 if !self.append_to_draft(&path, false) {
                     return Outcome::Ignore;
                 }
             }
             Command::Locate => {
-                self.reveal_entry(item.entry);
+                let entry = item.current().entry;
+                self.reveal_entry(entry);
                 self.files = None;
                 return Outcome::Located;
             }
@@ -333,7 +408,7 @@ mod tests {
         assert_eq!(
             index
                 .matches()
-                .map(|r| (r.path.as_str(), r.entry, r.change))
+                .map(|r| (r.path.as_str(), r.current().entry, r.change))
                 .collect::<Vec<_>>(),
             [
                 ("src/main.rs", 3, true),
@@ -344,7 +419,7 @@ mod tests {
         index.query = " MAIN ".into();
         assert_eq!(index.matches().count(), 1);
         assert_eq!(
-            index.matches().next().unwrap().raw,
+            index.matches().next().unwrap().current().raw,
             "/project/src/main.rs:22:3"
         );
         let mut plain = entry(10, "assistant", "a newer mention without a line");
@@ -352,8 +427,9 @@ mod tests {
         state.entries.push(plain);
         index.rebuild(&state);
         let file = index.matches().next().unwrap();
-        assert_eq!(file.entry, 10);
-        assert_eq!(file.raw, "/project/src/main.rs:22:3");
+        assert_eq!(file.current().entry, 10);
+        assert_eq!(file.current().raw, "src/main.rs");
+        assert_eq!(file.mentions[1].raw, "/project/src/main.rs:22:3");
         state.entries[1].item_type = "activityGroup".into();
         index.rebuild(&state);
         assert!(!index.matches().next().unwrap().change);
@@ -375,6 +451,104 @@ mod tests {
         assert_eq!(index.items.len(), LIMIT);
         assert_eq!(index.items[0].path, "src/lib.rs");
         assert!(index.items[0].change);
+    }
+
+    #[test]
+    fn selected_mention_survives_filtering_streaming_and_older_history() {
+        let mut p = Panel::new("/project".into());
+        let mut s = fixture();
+        s.entries[1].paths.extend([
+            "/project/src/main.rs:5:3".into(),
+            "src/main.rs:17:8".into(),
+            "src/main.rs".into(),
+        ]);
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.active.input = text_editor::Content::with_text("keep");
+        let scope = p.navigation.scope.clone();
+        let _ = p.open_files(&scope);
+        let token = p.files.as_ref().unwrap().items[0].token.clone();
+        assert_eq!(p.files.as_ref().unwrap().items[0].mentions.len(), 2);
+        assert!(matches!(
+            p.file_action(&token, Command::Select(2)),
+            Outcome::Ignore
+        ));
+        assert!(matches!(
+            p.file_action(&token, Command::Select(1)),
+            Outcome::Selected
+        ));
+        // A delayed click from the previous selection must not jump or read.
+        for command in [Command::Preview, Command::Locate, Command::Select(0)] {
+            assert!(matches!(p.file_action(&token, command), Outcome::Ignore));
+        }
+        let token = p.files.as_ref().unwrap().items[0].token.clone();
+        p.files.as_mut().unwrap().query = "lib".into();
+        assert!(matches!(
+            p.file_action(&token, Command::Select(0)),
+            Outcome::Ignore
+        ));
+
+        let mut older = entry(90, "user", "older");
+        older.paths = vec!["src/main.rs:4".into()];
+        s.entries.insert(0, older);
+        let mut newer = entry(8, "assistant", "newer");
+        newer.paths = vec!["src/main.rs:55:9".into(), "README.md".into()];
+        s.entries.push(newer);
+        p.apply_snapshot(Arc::new(s));
+        let files = p.files.as_mut().unwrap();
+        files.query = "MAIN".into();
+        let file = files.matches().next().unwrap();
+        assert_eq!(file.mentions.len(), 4);
+        assert_eq!(file.selected, Some(2));
+        let token = file.token.clone();
+        assert!(matches!(
+            p.file_action(&token, Command::Preview),
+            Outcome::Preview(_, raw) if raw == "src/main.rs:17:8"
+        ));
+        assert!(matches!(
+            p.file_action(&token, Command::Locate),
+            Outcome::Located
+        ));
+        assert!(p.files.is_none() && p.navigation.selected(9) && p.expanded.contains(&9));
+        assert_eq!(p.draft.active.input.text(), "keep");
+        assert!(p.pending.is_none());
+    }
+
+    #[test]
+    fn stepping_forward_uses_that_messages_own_location_and_inserts_only_the_path() {
+        let mut p = Panel::new("/project".into());
+        let mut s = fixture();
+        p.apply_snapshot(Arc::new(s.clone()));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        let token = |p: &Panel| p.files.as_ref().unwrap().items[0].token.clone();
+        assert!(matches!(
+            p.file_action(&token(&p), Command::Select(1)),
+            Outcome::Selected
+        ));
+        assert!(matches!(p.file_action(&token(&p), Command::Preview),
+            Outcome::Preview(_, raw) if raw == "./src/main.rs"));
+        assert!(matches!(
+            p.file_action(&token(&p), Command::Select(0)),
+            Outcome::Selected
+        ));
+        let mut newer = entry(6, "assistant", "new");
+        newer.paths = vec!["src/main.rs:77".into()];
+        s.entries.push(newer);
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(matches!(p.file_action(&token(&p), Command::Preview),
+            Outcome::Preview(_, raw) if raw == "/project/src/main.rs:22:3"));
+
+        // The selected message leaves the bounded transcript.
+        s.entries.retain(|item| item.id != 3);
+        p.apply_snapshot(Arc::new(s));
+        assert!(matches!(p.file_action(&token(&p), Command::Preview),
+            Outcome::Preview(_, raw) if raw == "src/main.rs:77"));
+        let owner = p.owner.clone();
+        assert!(matches!(
+            p.file_action(&token(&p), Command::Insert(owner)),
+            Outcome::FocusDraft
+        ));
+        assert_eq!(p.draft.active.input.text(), "src/main.rs");
+        assert!(p.pending.is_none());
     }
 
     #[test]

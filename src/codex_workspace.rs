@@ -2173,7 +2173,9 @@ impl Frost {
                         }
                     }
                     Action::FileEntry(token, command) => match panel.file_action(&token, command) {
-                        files::Outcome::Ignore | files::Outcome::Located => {}
+                        files::Outcome::Ignore
+                        | files::Outcome::Selected
+                        | files::Outcome::Located => {}
                         files::Outcome::FocusDraft => return operation::focus(panel.owner.clone()),
                         files::Outcome::Preview(root, path) => {
                             return self.preview_codex_path(Path::new(&root), &path);
