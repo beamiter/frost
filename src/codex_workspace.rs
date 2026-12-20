@@ -1,5 +1,7 @@
 //! Two distinct sources share one disclosure layout. A CLI projection only
 //! observes the owning terminal. A project IDE opens a private App Server.
+mod files;
+
 use crate::preview_syntax::{
     parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
     MdBlock, MdInline,
@@ -8,8 +10,8 @@ use crate::{Frost, Message, Session, TerminalState};
 use iced::advanced::widget::{tree, Tree};
 use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
 use iced::widget::{
-    button, column, container, opaque, rich_text, row, scrollable, span, stack, text, text_editor,
-    text_input, Space,
+    button, column, container, opaque, pick_list, rich_text, row, scrollable, span, stack, text,
+    text_editor, text_input, Space,
 };
 use iced::widget::{operation, Id};
 use iced::{keyboard, Alignment, Color, Element, Length, Task};
@@ -17,8 +19,10 @@ use iced::{Event, Rectangle, Size};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
 use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
 use std::{
-    collections::{HashMap, HashSet},
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,8 +30,11 @@ use std::{
 const NATIVE_ROWS: usize = 7;
 const SEARCH_INPUT: Id = Id::new("codex-conversation-search");
 const MATCH_VIEW: Id = Id::new("codex-conversation-match");
+const QUESTION_VIEW: Id = Id::new("codex-conversation-questions");
 const IMAGE_INPUT: Id = Id::new("codex-image-path");
 const MAX_IMAGES: usize = 8;
+// Matches the byte limit enforced by Client::send_with_images.
+const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
@@ -39,8 +46,16 @@ pub(crate) enum Action {
     HistoryFilter(String),
     Find,
     FindText(Id, String),
+    FindScope(Id, FindScope),
+    FindReveal(Option<Id>),
     FindStep(bool),
     FindClose,
+    Questions(Id),
+    Files(Id),
+    FilesFilter(Id, String),
+    FilesClose(Id),
+    FileEntry(Id, files::Command),
+    Progress(Id),
     Read(Id, Option<Anchor>),
     Tick,
     Root(String),
@@ -48,14 +63,17 @@ pub(crate) enum Action {
     Reconnect,
     Disconnect,
     Edit(Id, text_editor::Action),
+    DraftSelection { owner: Id, turn: Id, cut: bool },
+    AddToDraft(Id, u64, String),
+    QuoteCode(Id, u64, usize, String),
     ImagePicker(Id),
     ImagePath(Id, String),
     Attach(Id),
     RemoveImage(Id, String),
-    Send(Id),
-    SubmitShortcut(Id),
+    Send(Id, Id),
+    SubmitShortcut(Option<(Id, Id)>),
     Recover(Id),
-    Stop,
+    Stop(Id),
     New,
     Refresh,
     Older,
@@ -66,7 +84,7 @@ pub(crate) enum Action {
     Decide(u64, bool),
     Copy(String),
     Expand(u64),
-    Preview(u64, String),
+    Preview(Id, u64, String),
     Raw(usize, Option<u64>),
     Fold(usize, Option<u64>, u64),
     File(usize, Option<u64>, String),
@@ -152,15 +170,50 @@ impl Reader {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindScope {
+    #[default]
+    All,
+    Questions,
+    Replies,
+    Activities,
+}
+
+impl FindScope {
+    const OPTIONS: [Self; 4] = [Self::All, Self::Questions, Self::Replies, Self::Activities];
+
+    fn includes(self, e: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Questions => e.kind == "user" && e.id != 0,
+            Self::Replies => e.kind == "assistant",
+            Self::Activities => e.kind == "activity",
+        }
+    }
+}
+
+impl std::fmt::Display for FindScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::All => "全部",
+            Self::Questions => "提问",
+            Self::Replies => "回复",
+            Self::Activities => "操作",
+        })
+    }
+}
+
 /// One hit per message, even if its title, details and filenames all match.
 /// Item ids, unlike row numbers, survive prepending earlier turns.
 #[derive(Default)]
 struct ConversationSearch {
+    scope: FindScope,
     query: String,
     pattern: Option<regex::Regex>,
     hits: Vec<u64>,
     selected: usize,
     collapsed: bool,
+    reveal: Option<Id>,
 }
 
 impl ConversationSearch {
@@ -178,7 +231,15 @@ impl ConversationSearch {
         self.hits.clear();
         self.selected = 0;
         self.collapsed = false;
+        self.reveal = None;
         self.refresh(entries);
+    }
+
+    fn set_scope(&mut self, scope: FindScope, entries: &[Entry]) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.refresh_with_fallback(entries, 0);
+        }
     }
 
     fn current(&self) -> Option<u64> {
@@ -186,12 +247,17 @@ impl ConversationSearch {
     }
 
     fn refresh(&mut self, entries: &[Entry]) {
+        self.refresh_with_fallback(entries, self.selected);
+    }
+
+    fn refresh_with_fallback(&mut self, entries: &[Entry], fallback: usize) {
         let Some(pattern) = &self.pattern else { return };
         let old = self.current();
         self.hits.clear();
         self.hits.extend(
             entries
                 .iter()
+                .filter(|e| self.scope.includes(e))
                 .filter(|e| Self::fields(e).any(|field| pattern.is_match(field)))
                 .map(|e| e.id),
         );
@@ -199,10 +265,17 @@ impl ConversationSearch {
             .hits
             .iter()
             .position(|id| Some(*id) == old)
-            .unwrap_or_else(|| self.selected.min(self.hits.len().saturating_sub(1)));
+            .unwrap_or_else(|| fallback.min(self.hits.len().saturating_sub(1)));
         if self.current() != old {
-            self.collapsed = false;
+            self.changed_selection();
         }
+    }
+
+    fn changed_selection(&mut self) {
+        // A pressed button or queued key must not follow a replacement hit.
+        // The provisional local echo has no durable reading position.
+        self.reveal = self.current().filter(|id| *id != 0).map(|_| Id::unique());
+        self.collapsed = false;
     }
 
     fn fields(entry: &Entry) -> impl Iterator<Item = &str> {
@@ -215,7 +288,104 @@ impl ConversationSearch {
         let count = self.hits.len();
         if count > 0 {
             self.selected = (self.selected + if previous { count - 1 } else { 1 }) % count;
-            self.collapsed = false;
+            self.changed_selection();
+        }
+    }
+
+    fn toolbar<'a>(
+        &'a self,
+        owner: &'a Id,
+        entries: &[Entry],
+        pane_width: f32,
+        shortcuts: bool,
+    ) -> Element<'a, Message> {
+        let total = self.hits.len();
+        let count = if self.query.trim().is_empty() {
+            let available = entries.iter().filter(|e| self.scope.includes(e)).count();
+            format!("{available} 条消息")
+        } else if self.pattern.is_none() {
+            "关键词过长".into()
+        } else {
+            let ordinal = if total > 0 { self.selected + 1 } else { 0 };
+            if pane_width < 560.0 {
+                format!("{ordinal}/{total}")
+            } else {
+                format!("{ordinal} / {total} 条匹配")
+            }
+        };
+        let scope = pick_list(FindScope::OPTIONS, Some(self.scope), move |scope| {
+            Message::Codex(Action::FindScope(owner.clone(), scope))
+        })
+        .text_size(13)
+        .padding([6, 8]);
+        let field = crate::find_focus::input(
+            SEARCH_INPUT,
+            &self.query,
+            text_input("查找已加载的消息、操作和路径…", &self.query)
+                .size(14)
+                .padding(7)
+                .on_input(move |q| Message::Codex(Action::FindText(owner.clone(), q)))
+                .on_submit(Message::Codex(Action::FindStep(false))),
+            Some(Box::new(move |event| match event {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                    modifiers,
+                    ..
+                } if *modifiers == keyboard::Modifiers::ALT => {
+                    Some(Message::Codex(Action::FindReveal(self.reveal.clone())))
+                }
+                _ => None,
+            })),
+            shortcuts,
+        );
+        let step = |label, previous| {
+            control(label, Action::FindStep(previous))
+                .padding([6, 6])
+                .on_press_maybe((total > 1).then_some(Message::Codex(Action::FindStep(previous))))
+        };
+        let compact = pane_width < 800.0;
+        let reveal = crate::widget_identity_scope::scope_key(
+            self.reveal.clone(),
+            button(
+                text(if compact {
+                    "定位原文"
+                } else {
+                    "定位原文  Alt+Enter"
+                })
+                .size(13),
+            )
+            .padding([6, 6])
+            .style(button::primary)
+            .on_press_maybe(
+                self.reveal
+                    .clone()
+                    .map(|token| Message::Codex(Action::FindReveal(Some(token)))),
+            ),
+        );
+        let actions = row![
+            text(count).size(13),
+            step("上一条", true),
+            step("下一条", false),
+            reveal,
+            control("清空", Action::FindText(owner.clone(), String::new())).padding([6, 6]),
+            control("关闭", Action::FindClose).padding([6, 6]),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .wrap();
+        let bar = row![
+            row![scope, field]
+                .spacing(6)
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+            actions,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if compact {
+            bar.wrap().into()
+        } else {
+            bar.into()
         }
     }
 
@@ -264,6 +434,36 @@ struct Navigation {
     scope: Id,
     anchor: Option<Anchor>,
     unread: bool,
+    directory: bool,
+}
+
+fn questions(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &Entry> {
+    // Server history can be prepended with higher ids. Keep document order
+    // and exclude the provisional echo until the question is confirmed.
+    entries.iter().filter(|e| FindScope::Questions.includes(e))
+}
+
+fn question_preview(body: &str) -> String {
+    let preview = single_line_preview(body);
+    if preview.is_empty() {
+        "（无文字提问）".into()
+    } else {
+        preview
+    }
+}
+
+fn single_line_preview(body: &str) -> String {
+    let mut chars = body
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain([' ']));
+    let mut preview: String = chars.by_ref().take(64).collect();
+    if preview.ends_with(' ') {
+        preview.pop();
+    }
+    if chars.any(|c| c != ' ') {
+        preview.push('…');
+    }
+    jterm_core::review_input::safe_inline_display(&preview, 256)
 }
 
 impl Navigation {
@@ -272,31 +472,83 @@ impl Navigation {
             scope: Id::unique(),
             anchor: None,
             unread: false,
+            directory: false,
         }
     }
 
+    fn selected(&self, id: u64) -> bool {
+        self.anchor
+            .is_some_and(|a| a.id == id && a.inset.abs() <= 0.5)
+    }
+
+    fn jump(&self, id: u64) -> Message {
+        Message::Codex(Action::Read(
+            self.scope.clone(),
+            Some(Anchor { id, inset: 0.0 }),
+        ))
+    }
+
+    fn directory_view<'a>(&self, state: &Snapshot, idle: bool) -> Element<'a, Message> {
+        let mut header = row![control(
+            "返回对话  Esc",
+            Action::Questions(self.scope.clone())
+        )]
+        .spacing(6);
+        if state.has_more_turns {
+            header = header.push(
+                control("加载更早的对话记录", Action::Older)
+                    .on_press_maybe(idle.then_some(Message::Codex(Action::Older))),
+            );
+        }
+        let mut list = column![].spacing(5).padding([0, 10]);
+        for (i, entry) in questions(&state.entries).enumerate() {
+            let selected = self.selected(entry.id);
+            let label = format!(
+                "{}{}.  {}",
+                if selected { "●  " } else { "" },
+                i + 1,
+                question_preview(&entry.text)
+            );
+            // A history prepend must not retarget a press to a new row.
+            list = list.push(crate::widget_identity_scope::scope_key(
+                (self.scope.clone(), entry.id),
+                button(text(label).size(14).wrapping(text::Wrapping::None))
+                    .clip(true)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(if selected {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(self.jump(entry.id)),
+            ));
+        }
+        column![
+            header,
+            scrollable(list).id(QUESTION_VIEW).height(Length::Fill)
+        ]
+        .spacing(8)
+        .into()
+    }
+
     fn question(&self, entries: &[Entry], previous: bool) -> Option<u64> {
-        // Loading earlier turns can assign larger ids to older messages.
-        // An id of zero is a provisional echo, never a confirmed question.
         let position = self.anchor.and_then(|anchor| {
             entries
                 .iter()
                 .position(|e| e.id == anchor.id)
                 .map(|index| (index, anchor.inset))
         });
-        let user = |e: &&Entry| e.kind == "user" && e.id != 0;
         if previous {
             // Inside a long prompt, go back to the start of that prompt.
             let end = position.map_or(entries.len(), |(index, inset)| {
                 index + usize::from(inset > 0.5)
             });
-            entries[..end].iter().rev().find(user)
+            questions(&entries[..end]).next_back()
         } else {
             // At the history loader the first question is still below us.
             let (index, inset) = position?;
-            entries[index + usize::from(inset >= -0.5)..]
-                .iter()
-                .find(user)
+            questions(&entries[index + usize::from(inset >= -0.5)..]).next()
         }
         .map(|e| e.id)
     }
@@ -309,6 +561,9 @@ impl Navigation {
     }
 
     fn refresh(&mut self, old: &[Entry], new: &[Entry]) {
+        if self.directory && questions(new).next().is_none() {
+            self.directory = false;
+        }
         let Some(anchor) = self.anchor else { return };
         let Some(first) = new.first() else {
             self.read(None);
@@ -528,43 +783,99 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
     }
 }
 
-struct PendingSend {
-    previous_user: u64,
+#[derive(Default)]
+struct Composer {
     input: text_editor::Content,
     images: Vec<crate::file_preview::WorkspaceImage>,
+    unconfirmed: bool,
+}
+
+struct PendingSend {
+    previous_user: u64,
+    message: Composer,
+}
+
+fn progress_caption(state: &Snapshot) -> Option<String> {
+    let thinking = state
+        .reasoning_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let Some(plan) = state
+        .active_plan
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return thinking.map(|summary| format!("思考中 · {}", single_line_preview(summary)));
+    };
+    let mut total = 0;
+    let mut done = 0;
+    let mut active = None;
+    for line in plan.lines() {
+        if line.starts_with("✓ ") {
+            done += 1;
+        } else if let Some(step) = line.strip_prefix("▸ ") {
+            active = Some(step);
+        } else if !line.starts_with("○ ") {
+            continue;
+        }
+        total += 1;
+    }
+    let counts = if total > 0 {
+        format!(" {done}/{total}")
+    } else {
+        String::new()
+    };
+    let status = if thinking.is_some() {
+        " · 思考中"
+    } else {
+        ""
+    };
+    let detail = single_line_preview(active.unwrap_or(plan));
+    Some(format!("计划{counts}{status} · {detail}"))
 }
 
 #[derive(Default)]
 struct Draft {
-    input: text_editor::Content,
-    images: Vec<crate::file_preview::WorkspaceImage>,
-    failed: Vec<PendingSend>,
+    active: Composer,
+    saved: VecDeque<Composer>,
 }
 
 impl Draft {
     fn composer_empty(&self) -> bool {
-        self.images.is_empty() && self.input.text().is_empty()
+        self.active.images.is_empty() && self.active.input.is_empty()
     }
 
     fn is_empty(&self) -> bool {
-        self.failed.is_empty() && self.composer_empty()
+        self.saved.is_empty() && self.composer_empty()
+    }
+
+    fn save_unconfirmed(&mut self, pending: PendingSend) {
+        self.saved.push_back(Composer {
+            unconfirmed: true,
+            ..pending.message
+        });
     }
 
     fn recover(&mut self) -> bool {
-        if !self.composer_empty() {
-            return false;
-        }
-        let Some(pending) = self.failed.pop() else {
+        self.composer_empty() && self.switch()
+    }
+
+    fn switch(&mut self) -> bool {
+        let Some(next) = self.saved.pop_back() else {
             return false;
         };
-        self.input = pending.input;
-        self.images = pending.images;
+        if !self.composer_empty() {
+            // Rotate the outgoing draft to the far end, keeping every
+            // message reachable even after several unconfirmed sends.
+            self.saved.push_front(std::mem::take(&mut self.active));
+        }
+        self.active = next;
         true
     }
 
     fn checked_paths(&self, root: &Path) -> Result<Vec<String>, String> {
         let mut paths = Vec::new();
-        for image in &self.images {
+        for image in &self.active.images {
             if &crate::file_preview::WorkspaceImage::check(root, &image.path)? != image {
                 return Err("图片已变化，请移除后重新确认添加".into());
             }
@@ -578,13 +889,17 @@ pub(crate) struct Panel {
     root: String,
     client: Option<Client>,
     state: Arc<Snapshot>,
+    replies: Vec<ReplyCache>,
     draft: Draft,
     drafts: HashMap<(String, Option<String>), Draft>,
     owner: Id,
+    turn: Id,
     pending: Option<PendingSend>,
     switching: bool,
     image_path: Option<String>,
     search: Option<ConversationSearch>,
+    files: Option<files::Index>,
+    progress_open: bool,
     navigation: Navigation,
     history_filter: String,
     expanded: HashSet<u64>,
@@ -598,20 +913,105 @@ impl Panel {
         self.client.is_some()
     }
 
+    pub(crate) fn preview_scope(&self, root: &Path) -> Option<&Id> {
+        (root == Path::new(&self.state.root)).then_some(&self.navigation.scope)
+    }
+
+    fn toggle_progress(&mut self, turn: &Id) -> Task<Message> {
+        if &self.turn != turn
+            || self.state.active_plan.is_none() && self.state.reasoning_summary.is_none()
+        {
+            return Task::none();
+        }
+        self.progress_open = !self.progress_open;
+        if self.history || self.state.approval.is_some() || self.navigation.directory {
+            return Task::none();
+        }
+        operation::focus(if self.files.is_some() {
+            files::FILTER
+        } else if self.image_path.is_some() {
+            IMAGE_INPUT
+        } else if self.search.is_some() {
+            SEARCH_INPUT
+        } else {
+            self.owner.clone()
+        })
+    }
+
+    fn progress_view<'a>(&'a self, caption: String, compact: bool) -> Element<'a, Message> {
+        let label = if self.progress_open {
+            "收起"
+        } else {
+            "展开"
+        };
+        let title = button(
+            row![
+                container(text(caption).size(12).wrapping(text::Wrapping::None))
+                    .clip(true)
+                    .width(Length::Fill),
+                text(label).size(12)
+            ]
+            .spacing(8),
+        )
+        .padding([5, 9])
+        .width(Length::Fill)
+        .style(button::secondary)
+        .on_press(Message::Codex(Action::Progress(self.turn.clone())));
+        let mut view = column![title].spacing(4);
+        if self.progress_open {
+            let mut details = column![].spacing(6).width(Length::Fill).padding([2, 10]);
+            for (heading, value) in [
+                ("当前计划", &self.state.active_plan),
+                ("思考摘要", &self.state.reasoning_summary),
+            ] {
+                if let Some(value) = value {
+                    details = details.push(text(heading).size(12)).push(
+                        text(jterm_core::review_input::safe_multiline_display(
+                            value,
+                            usize::MAX,
+                        ))
+                        .size(13)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+            }
+            view = view.push(scrollable(details).height(Length::Fixed(if compact {
+                74.
+            } else {
+                124.
+            })));
+        }
+        crate::widget_identity_scope::scope_key(self.turn.clone(), view)
+    }
+
     fn can_send(&self) -> bool {
         self.connected()
             && !self.switching
             && self.pending.is_none()
             && !self.history
+            && self.files.is_none()
+            && !self.navigation.directory
             && self.image_path.is_none()
             && self.state.ready
             && !self.state.running
             && self.state.approval.is_none()
-            && !self.draft.input.text().trim().is_empty()
+            && !self.draft.active.input.text().trim().is_empty()
+    }
+
+    fn can_switch_draft(&self) -> bool {
+        !self.switching
+            && self.pending.is_none()
+            && !self.state.running
+            && self.state.approval.is_none()
+            && !self.history
+            && self.files.is_none()
+            && !self.navigation.directory
+            && self.image_path.is_none()
+            && self.close_confirmation.is_none()
     }
 
     fn can_submit_shortcut(&self) -> bool {
-        self.draft.images.is_empty() && self.can_send()
+        self.draft.active.images.is_empty() && self.can_send()
     }
 
     pub(crate) fn escape_action(&self) -> Action {
@@ -619,12 +1019,16 @@ impl Panel {
             Action::CancelClose
         } else if self.history {
             Action::History
+        } else if let Some(files) = &self.files {
+            Action::FilesClose(files.session.clone())
+        } else if self.navigation.directory {
+            Action::Questions(self.navigation.scope.clone())
         } else if self.image_path.is_some() {
             Action::ImagePicker(self.owner.clone())
         } else if self.search.is_some() {
             Action::FindClose
         } else if self.state.running {
-            Action::Stop
+            Action::Stop(self.turn.clone())
         } else {
             Action::Close
         }
@@ -633,6 +1037,7 @@ impl Panel {
     fn read(&mut self, scope: &Id, anchor: Option<Anchor>) {
         if scope != &self.navigation.scope
             || self.history
+            || self.files.is_some()
             || self
                 .search
                 .as_ref()
@@ -641,7 +1046,181 @@ impl Panel {
         {
             return;
         }
+        self.navigation.directory = false;
         self.navigation.read(anchor);
+    }
+
+    fn reveal_hit(&mut self, token: &Id) {
+        self.refresh();
+        if self.switching
+            || self.history
+            || self.image_path.is_some()
+            || self.close_confirmation.is_some()
+        {
+            return;
+        }
+        let Some(search) = self
+            .search
+            .as_ref()
+            .filter(|s| s.reveal.as_ref() == Some(token))
+        else {
+            return;
+        };
+        if let Some(id) = search.current() {
+            self.reveal_entry(id);
+        }
+    }
+
+    fn reveal_entry(&mut self, id: u64) {
+        let Some(entry) = self.state.entries.iter().find(|e| e.id != 0 && e.id == id) else {
+            return;
+        };
+        if entry.kind == "activity" {
+            self.expanded.insert(entry.id);
+        }
+        self.search = None;
+        self.navigation.read(Some(Anchor {
+            id: entry.id,
+            inset: 0.0,
+        }));
+    }
+
+    fn toggle_questions(&mut self, scope: &Id) -> Task<Message> {
+        if scope == &self.navigation.scope
+            && !self.history
+            && self.files.is_none()
+            && self.search.is_none()
+            && self.image_path.is_none()
+            && questions(&self.state.entries).next().is_some()
+        {
+            self.navigation.directory = !self.navigation.directory;
+            if self.navigation.directory {
+                let entries = &self.state.entries;
+                if let Some(i) = questions(entries).position(|e| self.navigation.selected(e.id)) {
+                    let y = i as f32 / (questions(entries).count() - 1).max(1) as f32;
+                    return operation::snap_to(
+                        QUESTION_VIEW,
+                        operation::RelativeOffset { x: 0.0, y },
+                    );
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn can_append(&self) -> bool {
+        !self.switching
+            && self.state.ready
+            && self.state.approval.is_none()
+            && !self.history
+            && !self.navigation.directory
+            && self.image_path.is_none()
+            && self.close_confirmation.is_none()
+    }
+
+    fn draft_action(&self, entry: &Entry) -> Option<&'static str> {
+        if !self.can_append()
+            || self.files.is_some()
+            || entry.id == 0
+            || entry.text.trim().is_empty()
+        {
+            return None;
+        }
+        match entry.kind.as_str() {
+            "user" => Some("复用"),
+            "assistant" => Some("引用"),
+            _ => None,
+        }
+    }
+
+    fn draft_source(&mut self, owner: &Id, id: u64, shown: &str) -> Option<&Entry> {
+        // A resume, history eviction or approval can arrive before the click.
+        self.refresh();
+        if owner != &self.owner {
+            return None;
+        }
+        let entry = self.state.entries.iter().find(|e| e.id == id)?;
+        self.draft_action(entry)?;
+        if shown.trim().is_empty() {
+            return None;
+        }
+        // A streaming reply can grow between painting and handling the
+        // click. Quote only the displayed prefix, never later tokens.
+        if entry.text != shown && !(entry.kind == "assistant" && entry.text.starts_with(shown)) {
+            self.error = Some("消息已更新，请确认内容后重试。".into());
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn add_to_draft(&mut self, owner: &Id, id: u64, shown: &str) -> bool {
+        let Some(entry) = self.draft_source(owner, id, shown) else {
+            return false;
+        };
+        let quote = entry.kind == "assistant";
+        self.append_to_draft(shown, quote)
+    }
+
+    fn quote_code(&mut self, owner: &Id, id: u64, index: usize, shown: &str) -> bool {
+        if !self
+            .draft_source(owner, id, shown)
+            .is_some_and(|e| e.kind == "assistant")
+        {
+            return false;
+        }
+        // Reparse the exact rendered revision, including an unfinished fence.
+        let Some(MdBlock::Code { lang, code }) =
+            parse_markdown_blocks(shown).into_iter().nth(index)
+        else {
+            return false;
+        };
+        if code.trim().is_empty() {
+            return false;
+        }
+        let code = code.replace("\r\n", "\n").replace('\r', "\n");
+        let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat((longest + 1).max(3));
+        let lang = code_language(&lang);
+        self.append_to_draft(&format!("{fence}{lang}\n{code}\n{fence}\n\n"), false)
+    }
+
+    fn append_to_draft(&mut self, shown: &str, quote: bool) -> bool {
+        let mut body = self.draft.active.input.text();
+        if !body.is_empty() {
+            // Reuse the blank line left by a previous quote without
+            // stripping any whitespace the user already typed.
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            if !body.ends_with("\n\n") && !body.ends_with("\n\r\n") {
+                body.push('\n');
+            }
+        }
+        if quote {
+            let reply = shown.replace("\r\n", "\n").replace('\r', "\n");
+            for line in reply.split('\n') {
+                body.push_str("> ");
+                body.push_str(line);
+                body.push('\n');
+            }
+            body.push('\n');
+        } else {
+            body.push_str(shown);
+        }
+        if body.len() > MAX_PROMPT_BYTES {
+            self.error = Some("追加后将超过 128 KiB，草稿未更改。".into());
+            return false;
+        }
+        self.draft.active.input = text_editor::Content::with_text(&body);
+        self.draft
+            .active
+            .input
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        // Invalidate queued submits that predate this change. Do not copy
+        // historical attachments or alter the current draft's image list.
+        self.owner = Id::unique();
+        self.error = None;
+        true
     }
 
     fn request_close(&mut self) -> bool {
@@ -686,10 +1265,14 @@ impl Panel {
     fn composer_binding(
         &self,
         key: text_editor::KeyPress,
+        queued_edit: bool,
     ) -> Option<text_editor::Binding<Message>> {
         if crate::ai_chats::composer_submit_key(&key, false) {
             return Some(text_editor::Binding::Custom(Message::Codex(
-                Action::SubmitShortcut(self.owner.clone()),
+                Action::SubmitShortcut(
+                    self.can_submit_shortcut()
+                        .then(|| (self.owner.clone(), self.turn.clone())),
+                ),
             )));
         }
         if matches!(key.status, text_editor::Status::Focused { .. }) {
@@ -697,7 +1280,47 @@ impl Panel {
                 return Some(text_editor::Binding::Custom(Message::Codex(action)));
             }
         }
-        text_editor::Binding::from_key_press(key)
+        // iced reads the selection synchronously, but publishes edits and
+        // selection changes for later. When e.g. Select All and Copy share
+        // a frame, read the selection after those earlier actions instead.
+        use text_editor::Binding;
+        match Binding::from_key_press(key)? {
+            binding @ (Binding::Copy | Binding::Cut) if queued_edit => {
+                Some(Binding::Custom(Message::Codex(Action::DraftSelection {
+                    owner: self.owner.clone(),
+                    turn: self.turn.clone(),
+                    cut: matches!(binding, Binding::Cut),
+                })))
+            }
+            other => Some(other),
+        }
+    }
+
+    fn edit_draft(&mut self, action: text_editor::Action) {
+        self.draft.active.input.perform(action);
+        if self.draft.composer_empty() {
+            self.draft.active.unconfirmed = false;
+        }
+    }
+
+    fn draft_selection(&mut self, owner: &Id, turn: &Id, cut: bool) -> Option<String> {
+        if owner != &self.owner
+            || turn != &self.turn
+            || self.switching
+            || self.state.approval.is_some()
+        {
+            return None;
+        }
+        let selection = self
+            .draft
+            .active
+            .input
+            .selection()
+            .filter(|s| !s.is_empty())?;
+        if cut {
+            self.edit_draft(text_editor::Action::Edit(text_editor::Edit::Delete));
+        }
+        Some(selection)
     }
 
     fn new(root: String) -> Self {
@@ -705,13 +1328,17 @@ impl Panel {
             root,
             client: None,
             state: Arc::default(),
+            replies: Vec::new(),
             draft: Draft::default(),
             drafts: HashMap::new(),
             owner: Id::unique(),
+            turn: Id::unique(),
             pending: None,
             switching: false,
             image_path: None,
             search: None,
+            files: None,
+            progress_open: false,
             navigation: Navigation::new(),
             history_filter: String::new(),
             expanded: HashSet::new(),
@@ -744,7 +1371,7 @@ impl Panel {
             && next.thread_id.is_some();
         if changed && !assigned {
             if let Some(pending) = self.pending.take() {
-                self.draft.failed.push(pending);
+                self.draft.save_unconfirmed(pending);
             }
             let draft = std::mem::take(&mut self.draft);
             if !self.state.root.is_empty() && !draft.is_empty() {
@@ -758,7 +1385,9 @@ impl Panel {
                 .remove(&(next.root.clone(), next.thread_id.clone()))
                 .unwrap_or_default();
             self.owner = Id::unique();
+            self.turn = Id::unique();
             self.search = None;
+            self.files = None;
             self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();
@@ -789,7 +1418,7 @@ impl Panel {
             } else {
                 // A plain idle snapshot may mean that the user item was
                 // already evicted. Offer manual recovery in that case.
-                self.draft.failed.push(pending);
+                self.draft.save_unconfirmed(pending);
                 if (next.error.is_some() || !next.ready || next.thread_id.is_none())
                     && self.draft.recover()
                 {
@@ -797,9 +1426,38 @@ impl Panel {
                 }
             }
         }
+        // Cache slots mirror the current transcript, never another thread.
+        // Revisions can change text or file labels in place, including the
+        // live tail. A page shift invalidates any displaced slots as well.
+        if changed {
+            self.replies.clear();
+        }
+        self.replies
+            .resize_with(next.entries.len(), ReplyCache::default);
+        for ((slot, before), after) in self
+            .replies
+            .iter_mut()
+            .zip(&self.state.entries)
+            .zip(&next.entries)
+        {
+            if slot.get_mut().is_some()
+                && (before.id != after.id
+                    || before.kind != after.kind
+                    || before.text != after.text
+                    || before.paths != after.paths)
+            {
+                *slot.get_mut() = None;
+            }
+        }
         self.navigation.refresh(&self.state.entries, &next.entries);
         if let Some(search) = &mut self.search {
             search.refresh(&next.entries);
+        }
+        if let Some(files) = &mut self.files {
+            files.refresh(&self.state, &next);
+        }
+        if changed || next.active_plan.is_none() && next.reasoning_summary.is_none() {
+            self.progress_open = false;
         }
         self.expanded
             .retain(|id| next.entries.iter().any(|e| e.id == *id));
@@ -819,17 +1477,18 @@ impl Panel {
         let Some(path) = &self.image_path else {
             return Ok(());
         };
-        if self.draft.images.len() >= MAX_IMAGES {
+        if self.draft.active.images.len() >= MAX_IMAGES {
             return Err("每条消息最多添加 8 张图片".into());
         }
         let image = crate::file_preview::WorkspaceImage::check(Path::new(&self.state.root), path)?;
         if !self
             .draft
+            .active
             .images
             .iter()
             .any(|other| other.path == image.path)
         {
-            self.draft.images.push(image);
+            self.draft.active.images.push(image);
             // A click queued before this attachment was shown cannot send it.
             self.owner = Id::unique();
         }
@@ -837,22 +1496,30 @@ impl Panel {
         Ok(())
     }
 
-    fn send(&mut self, owner: Id, shortcut: bool) -> Result<(), String> {
+    fn send(&mut self, owner: Id, turn: Id, shortcut: bool) -> Result<(), String> {
         // A resume can finish between the last UI tick and a queued click.
         self.refresh();
-        if self.owner != owner || !self.can_send() || shortcut && !self.draft.images.is_empty() {
+        if self.owner != owner
+            || self.turn != turn
+            || !self.can_send()
+            || shortcut && !self.draft.active.images.is_empty()
+        {
             return Ok(());
         }
         let paths = self.draft.checked_paths(Path::new(&self.state.root))?;
         let Some(client) = &self.client else {
             return Ok(());
         };
-        client.send_with_images(&self.draft.input.text(), paths)?;
+        client.send_with_images(&self.draft.active.input.text(), paths)?;
         self.mark_queued();
         Ok(())
     }
 
     fn mark_queued(&mut self) {
+        // Keep the focused editor and its queued edits for the follow-up.
+        // Old submit and stop actions may not cross this turn boundary.
+        self.turn = Id::unique();
+        self.progress_open = false;
         self.pending = Some(PendingSend {
             previous_user: self
                 .state
@@ -862,8 +1529,7 @@ impl Panel {
                 .map(|e| e.id)
                 .max()
                 .unwrap_or(0),
-            input: std::mem::take(&mut self.draft.input),
-            images: std::mem::take(&mut self.draft.images),
+            message: std::mem::take(&mut self.draft.active),
         });
     }
 }
@@ -893,12 +1559,89 @@ fn bubble<'a>(value: &str, accent: Color, selected: bool) -> Element<'a, Message
     .into()
 }
 
-fn inline_rich_text<'a>(
-    source: &str,
+// Opening a search or directory replaces the transcript widget tree.
+// Keep the layout of inert rich text only, so returning does not reshape
+// every historical paragraph. Controls, approvals and draft callbacks
+// always come from the live view, never from this cache.
+type TextSpans = Vec<iced::widget::text::Span<'static>>;
+type ReplyCache = RefCell<Option<RenderedReply>>;
+struct RenderedReply {
+    palette: (Color, Color, bool),
+    blocks: Vec<(MdBlock, Option<Paragraph>)>,
+    retained_spans: usize,
+}
+
+struct RichLayout {
+    text: Element<'static, Message>,
+    tree: Tree,
+}
+
+#[derive(Clone)]
+struct Paragraph(Rc<RefCell<RichLayout>>);
+
+impl Widget<Message, iced::Theme, iced::Renderer> for Paragraph {
+    fn size(&self) -> Size<Length> {
+        self.0.borrow().text.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let RichLayout { text, tree } = &mut *self.0.borrow_mut();
+        text.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let RichLayout { text, tree } = &*self.0.borrow();
+        text.as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
+fn paragraph<'a>(
+    slot: &mut Option<Paragraph>,
+    retained: &mut usize,
     size: f32,
-    base_fg: Color,
-    light: bool,
+    code: bool,
+    build: impl FnOnce() -> TextSpans,
 ) -> Element<'a, Message> {
+    if let Some(cached) = slot {
+        return Element::new(cached.clone());
+    }
+    let spans = build();
+    let count = spans.len();
+    let rich = rich_text::<(), Message, _, _>(spans).size(size);
+    let rich: Element<'static, Message> = if code {
+        rich.font(iced::Font::MONOSPACE)
+    } else {
+        rich
+    }
+    .into();
+    // Bound the extra storage for token-dense code, independently of the
+    // renderer's own paragraph state and the core's history byte cap.
+    if *retained + count > 2048 {
+        return rich;
+    }
+    *retained += count;
+    let tree = Tree::new(rich.as_widget());
+    let cached = Paragraph(Rc::new(RefCell::new(RichLayout { text: rich, tree })));
+    *slot = Some(cached.clone());
+    Element::new(cached)
+}
+
+fn inline_spans(source: &str, base_fg: Color, light: bool) -> TextSpans {
     let bold_fg = if light {
         Color::from_rgb8(15, 23, 42)
     } else {
@@ -919,7 +1662,7 @@ fn inline_rich_text<'a>(
     } else {
         Color::from_rgb8(142, 160, 188)
     };
-    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    let mut spans = Vec::new();
     for item in parse_markdown_inlines(source) {
         match item {
             MdInline::Plain(s) => spans.push(span(s).color(base_fg)),
@@ -940,10 +1683,16 @@ fn inline_rich_text<'a>(
             MdInline::Strike(s) => spans.push(span(s).color(muted_fg).strikethrough(true)),
         }
     }
-    rich_text::<(), Message, _, _>(spans).size(size).into()
+    spans
 }
 
-fn highlighted_code_view<'a>(code: &str, lang_tag: &str, light: bool) -> Element<'a, Message> {
+fn highlighted_code_view<'a>(
+    code: &str,
+    lang_tag: &str,
+    light: bool,
+    cache: &mut Option<Paragraph>,
+    retained: &mut usize,
+) -> Element<'a, Message> {
     let default_fg = if light {
         Color::from_rgb8(30, 41, 59)
     } else {
@@ -958,48 +1707,88 @@ fn highlighted_code_view<'a>(code: &str, lang_tag: &str, light: bool) -> Element
             .wrapping(text::Wrapping::WordOrGlyph)
             .into();
     }
-    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
-    let mut state = LineLexState::default();
-    for (idx, line) in code.split('\n').enumerate() {
-        if idx > 0 {
-            spans.push(span("\n").color(default_fg));
-        }
-        let tokens = tokenize_line_stateful(line, lang, &mut state);
-        let mut cursor = 0usize;
-        for tok in tokens {
-            if tok.range.start > cursor {
-                spans.push(span(line[cursor..tok.range.start].to_owned()).color(default_fg));
+    paragraph(cache, retained, 13., true, || {
+        let mut spans = Vec::new();
+        let mut state = LineLexState::default();
+        for (idx, line) in code.split('\n').enumerate() {
+            if idx > 0 {
+                spans.push(span("\n").color(default_fg));
             }
-            let [r, g, b] = tok.kind.rgb_for_theme(light);
-            spans.push(span(line[tok.range.clone()].to_owned()).color(Color::from_rgb8(r, g, b)));
-            cursor = tok.range.end;
+            let tokens = tokenize_line_stateful(line, lang, &mut state);
+            let mut cursor = 0usize;
+            for tok in tokens {
+                if tok.range.start > cursor {
+                    spans.push(span(line[cursor..tok.range.start].to_owned()).color(default_fg));
+                }
+                let [r, g, b] = tok.kind.rgb_for_theme(light);
+                spans.push(
+                    span(line[tok.range.clone()].to_owned()).color(Color::from_rgb8(r, g, b)),
+                );
+                cursor = tok.range.end;
+            }
+            if cursor < line.len() {
+                spans.push(span(line[cursor..].to_owned()).color(default_fg));
+            }
         }
-        if cursor < line.len() {
-            spans.push(span(line[cursor..].to_owned()).color(default_fg));
-        }
+        spans
+    })
+}
+
+fn code_language(lang: &str) -> &str {
+    if lang.len() <= 24
+        && lang.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+.#-".contains(&b))
+    {
+        lang
+    } else {
+        ""
     }
-    rich_text::<(), Message, _, _>(spans)
-        .size(13)
-        .font(iced::Font::MONOSPACE)
-        .into()
 }
 
 fn markdown_view<'a>(
-    source: &str,
+    entry: &'a Entry,
+    cache: &ReplyCache,
+    draft: Option<&'a Id>,
     base_fg: Color,
     dim_fg: Color,
     light: bool,
 ) -> Element<'a, Message> {
-    let blocks = parse_markdown_blocks(source);
+    // Shorten file links only after recognizing code. A Markdown example
+    // inside a fence must survive rendering, copying and quoting intact.
+    let palette = (base_fg, dim_fg, light);
+    let mut cache = cache.borrow_mut();
+    if cache.as_ref().is_some_and(|row| row.palette != palette) {
+        *cache = None;
+    }
+    let RenderedReply {
+        blocks,
+        retained_spans,
+        ..
+    } = cache.get_or_insert_with(|| RenderedReply {
+        palette,
+        blocks: parse_markdown_blocks(&entry.text)
+            .into_iter()
+            .map(|block| (block, None))
+            .collect(),
+        retained_spans: 0,
+    });
+    let caption = |text: &str| prose(text, &entry.paths);
     if blocks.is_empty() {
-        return text(source.to_owned())
+        return text(caption(&entry.text))
             .size(15)
             .wrapping(text::Wrapping::WordOrGlyph)
             .into();
     }
     let mut col = column![].spacing(6).width(Length::Fill);
-    for block in blocks {
-        match block {
+    for (index, (block, cached)) in blocks.iter_mut().enumerate() {
+        let mut inline = |source: &str, size: f32, fg: Color| -> Element<'a, Message> {
+            paragraph(cached, retained_spans, size, false, || {
+                inline_spans(&caption(source), fg, light)
+            })
+        };
+        match &*block {
             MdBlock::Heading {
                 level,
                 text: heading,
@@ -1009,73 +1798,87 @@ fn markdown_view<'a>(
                     2 => 17.0,
                     _ => 15.5,
                 };
-                col = col.push(inline_rich_text(&heading, size, base_fg, light));
+                col = col.push(inline(heading, size, base_fg));
             }
             MdBlock::Paragraph(body) => {
-                col = col.push(inline_rich_text(&body, 15.0, base_fg, light));
+                col = col.push(inline(body, 15.0, base_fg));
             }
             MdBlock::Bullet(body) => {
                 col = col.push(
-                    container(inline_rich_text(&format!("• {body}"), 15.0, base_fg, light))
-                        .padding(iced::Padding {
-                            left: 8.0,
-                            ..Default::default()
-                        }),
+                    container(inline(&format!("• {body}"), 15.0, base_fg)).padding(iced::Padding {
+                        left: 8.0,
+                        ..Default::default()
+                    }),
                 );
             }
             MdBlock::Task {
                 checked,
                 text: body,
             } => {
-                let mark = if checked { "☑" } else { "☐" };
+                let mark = if *checked { "☑" } else { "☐" };
                 col = col.push(
-                    container(inline_rich_text(
-                        &format!("{mark} {body}"),
-                        15.0,
-                        base_fg,
-                        light,
-                    ))
-                    .padding(iced::Padding {
-                        left: 8.0,
-                        ..Default::default()
-                    }),
+                    container(inline(&format!("{mark} {body}"), 15.0, base_fg)).padding(
+                        iced::Padding {
+                            left: 8.0,
+                            ..Default::default()
+                        },
+                    ),
                 );
             }
             MdBlock::Ordered { marker, text: body } => {
                 col = col.push(
-                    container(inline_rich_text(
-                        &format!("{marker} {body}"),
-                        15.0,
-                        base_fg,
-                        light,
-                    ))
-                    .padding(iced::Padding {
-                        left: 8.0,
-                        ..Default::default()
-                    }),
+                    container(inline(&format!("{marker} {body}"), 15.0, base_fg)).padding(
+                        iced::Padding {
+                            left: 8.0,
+                            ..Default::default()
+                        },
+                    ),
                 );
             }
             MdBlock::Quote(body) => {
                 col = col.push(
-                    container(inline_rich_text(&body, 14.5, dim_fg, light))
+                    container(inline(body, 14.5, dim_fg))
                         .padding([6, 10])
                         .style(container::rounded_box),
                 );
             }
             MdBlock::Code { lang, code } => {
-                let label = if lang.is_empty() {
-                    "code".to_owned()
+                let language = code_language(lang);
+                let label = if language.is_empty() {
+                    "code"
                 } else {
-                    lang.clone()
+                    language
                 };
+                let quote = draft.filter(|_| !code.trim().is_empty()).map(|owner| {
+                    button(text("引用代码").size(13))
+                        .padding([6, 9])
+                        .style(button::text)
+                        .on_press_with(move || {
+                            Message::Codex(Action::QuoteCode(
+                                owner.clone(),
+                                entry.id,
+                                index,
+                                entry.text.clone(),
+                            ))
+                        })
+                });
                 let head = row![
-                    text(label).size(12).color(dim_fg),
-                    Space::new().width(Length::Fill),
+                    text(label.to_owned())
+                        .size(12)
+                        .color(dim_fg)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    quote,
                     control("复制代码", Action::Copy(code.clone())).style(button::text),
                 ]
                 .align_y(Alignment::Center);
+                let body = highlighted_code_view(code, language, light, cached, retained_spans);
+                let head = crate::widget_identity_scope::scope_key(
+                    (draft.cloned(), entry.id, index, lang.clone(), code.clone()),
+                    head,
+                );
                 col = col.push(
-                    container(column![head, highlighted_code_view(&code, &lang, light)].spacing(6))
+                    container(column![head, body].spacing(6))
                         .padding([8, 12])
                         .width(Length::Fill)
                         .style(container::rounded_box),
@@ -1096,7 +1899,7 @@ fn markdown_view<'a>(
                 }
                 col = col.push(
                     container(
-                        text(lines.join("\n"))
+                        text(caption(&lines.join("\n")))
                             .size(13)
                             .font(iced::Font::MONOSPACE)
                             .wrapping(text::Wrapping::WordOrGlyph),
@@ -1123,7 +1926,7 @@ fn diff_or_mono_block<'a>(content: String) -> Element<'a, Message> {
             || l.starts_with("@@")
             || (l.starts_with('+') && !l.starts_with("+++"))
     });
-    if !looks_diff {
+    if !looks_diff || content.lines().nth(400).is_some() {
         return text(content)
             .size(13)
             .font(iced::Font::MONOSPACE)
@@ -1131,7 +1934,7 @@ fn diff_or_mono_block<'a>(content: String) -> Element<'a, Message> {
             .into();
     }
     let mut col = column![].spacing(1);
-    for line in content.lines().take(400) {
+    for line in content.lines() {
         let mut t = text(line.to_owned())
             .size(13)
             .font(iced::Font::MONOSPACE)
@@ -1165,7 +1968,12 @@ fn format_approval(approval: &Approval) -> String {
     if parts.is_empty() {
         approval.text.clone()
     } else {
-        parts.join("\n\n")
+        // The readable command and diff are bounded summaries. The frozen
+        // evidence carries the full request, including long commands.
+        if !approval.text.is_empty() {
+            parts.push(format!("请求原文\n{}", approval.text));
+        }
+        jterm_core::review_input::safe_multiline_display(&parts.join("\n\n"), usize::MAX)
     }
 }
 
@@ -1346,6 +2154,31 @@ impl Frost {
                 }
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
+                    Action::Questions(scope) => return panel.toggle_questions(&scope),
+                    Action::Files(scope) => return panel.open_files(&scope),
+                    Action::Progress(turn) => return panel.toggle_progress(&turn),
+                    Action::FilesFilter(session, query) => {
+                        if let Some(files) = panel.files.as_mut().filter(|f| f.session == session) {
+                            files.query = query;
+                            return operation::snap_to(
+                                files::LIST,
+                                operation::RelativeOffset::START,
+                            );
+                        }
+                    }
+                    Action::FilesClose(session) => {
+                        if panel.files.as_ref().is_some_and(|f| f.session == session) {
+                            panel.files = None;
+                            return operation::focus(panel.owner.clone());
+                        }
+                    }
+                    Action::FileEntry(token, command) => match panel.file_action(&token, command) {
+                        files::Outcome::Ignore | files::Outcome::Located => {}
+                        files::Outcome::FocusDraft => return operation::focus(panel.owner.clone()),
+                        files::Outcome::Preview(root, path) => {
+                            return self.preview_codex_path(Path::new(&root), &path);
+                        }
+                    },
                     Action::Read(scope, anchor) => panel.read(&scope, anchor),
                     Action::HistoryFilter(query) => panel.history_filter = query,
                     Action::Connect | Action::Reconnect
@@ -1377,6 +2210,8 @@ impl Frost {
                     Action::Find
                         if panel.connected() && !panel.history && panel.image_path.is_none() =>
                     {
+                        panel.navigation.directory = false;
+                        panel.files = None;
                         panel.search.get_or_insert_with(ConversationSearch::default);
                         return operation::focus(SEARCH_INPUT);
                     }
@@ -1387,6 +2222,20 @@ impl Frost {
                                 MATCH_VIEW,
                                 operation::RelativeOffset::START,
                             );
+                        }
+                    }
+                    Action::FindScope(owner, scope) if owner == panel.owner && !panel.history => {
+                        if let Some(search) = &mut panel.search {
+                            search.set_scope(scope, &panel.state.entries);
+                            return Task::batch([
+                                crate::find_focus::refocus(SEARCH_INPUT),
+                                operation::snap_to(MATCH_VIEW, operation::RelativeOffset::START),
+                            ]);
+                        }
+                    }
+                    Action::FindReveal(token) => {
+                        if let Some(token) = token {
+                            panel.reveal_hit(&token);
                         }
                     }
                     Action::FindStep(previous) => {
@@ -1402,8 +2251,24 @@ impl Frost {
                         panel.search = None;
                         return operation::focus(panel.owner.clone());
                     }
-                    Action::Edit(owner, a) if owner == panel.owner => panel.draft.input.perform(a),
-                    Action::ImagePicker(owner) if owner == panel.owner => {
+                    Action::Edit(owner, a) if owner == panel.owner => panel.edit_draft(a),
+                    Action::DraftSelection { owner, turn, cut } => {
+                        if let Some(selection) = panel.draft_selection(&owner, &turn, cut) {
+                            return iced::clipboard::write(selection);
+                        }
+                    }
+                    Action::AddToDraft(owner, id, shown) => {
+                        if panel.add_to_draft(&owner, id, &shown) {
+                            return operation::focus(panel.owner.clone());
+                        }
+                    }
+                    Action::QuoteCode(owner, id, index, shown) => {
+                        if panel.quote_code(&owner, id, index, &shown) {
+                            return operation::focus(panel.owner.clone());
+                        }
+                    }
+                    Action::ImagePicker(owner) if owner == panel.owner && panel.files.is_none() => {
+                        panel.navigation.directory = false;
                         if panel.image_path.take().is_none() {
                             panel.image_path = Some(String::new());
                             return operation::focus(IMAGE_INPUT);
@@ -1418,19 +2283,23 @@ impl Frost {
                         panel.error = panel.attach().err();
                     }
                     Action::RemoveImage(owner, path) if owner == panel.owner => {
-                        panel.draft.images.retain(|image| image.path != path);
+                        panel.draft.active.images.retain(|image| image.path != path);
+                        if panel.draft.composer_empty() {
+                            panel.draft.active.unconfirmed = false;
+                        }
                         panel.owner = Id::unique();
                         panel.error = None;
                     }
-                    Action::Send(owner) => panel.error = panel.send(owner, false).err(),
-                    Action::Recover(owner) if owner == panel.owner => {
-                        if panel.draft.recover() {
+                    Action::Send(owner, turn) => panel.error = panel.send(owner, turn, false).err(),
+                    Action::Recover(owner) if owner == panel.owner && panel.can_switch_draft() => {
+                        if panel.draft.switch() {
                             panel.owner = Id::unique();
+                            return operation::focus(panel.owner.clone());
                         }
                     }
-                    Action::SubmitShortcut(owner) => {
-                        if panel.can_submit_shortcut() {
-                            panel.error = panel.send(owner, true).err();
+                    Action::SubmitShortcut(request) => {
+                        if let Some((owner, turn)) = request {
+                            panel.error = panel.send(owner, turn, true).err();
                         }
                     }
                     Action::Expand(id) => {
@@ -1442,29 +2311,41 @@ impl Frost {
                             panel.expanded.remove(&id);
                         }
                     }
-                    Action::Preview(id, path) => {
-                        if panel
-                            .state
-                            .entries
-                            .iter()
-                            .any(|e| e.id == id && e.paths.contains(&path))
+                    Action::Preview(scope, id, path) => {
+                        panel.refresh();
+                        if !panel.switching
+                            && scope == panel.navigation.scope
+                            && id != 0
+                            && panel
+                                .state
+                                .entries
+                                .iter()
+                                .any(|e| e.id == id && e.paths.contains(&path))
                         {
                             let root = panel.state.root.clone();
                             return self.preview_codex_path(Path::new(&root), &path);
                         }
                     }
-                    Action::History => panel.history = !panel.history,
+                    Action::History => {
+                        panel.navigation.directory = false;
+                        panel.files = None;
+                        panel.history = !panel.history;
+                    }
                     cmd => {
                         let Some(c) = &panel.client else {
                             return Task::none();
                         };
                         if (panel.switching || panel.pending.is_some())
-                            && !matches!(cmd, Action::Stop | Action::Decide(..))
+                            && !matches!(cmd, Action::Stop(_) | Action::Decide(..))
                         {
                             return Task::none();
                         }
                         let result = match cmd {
-                            Action::Stop => c.interrupt(),
+                            Action::Stop(ref turn)
+                                if *turn == panel.turn && panel.state.running =>
+                            {
+                                c.interrupt()
+                            }
                             Action::Decide(t, b) => c.decide(t, b),
                             Action::New => c.new_thread(),
                             Action::Refresh => c.refresh_threads(),
@@ -1701,9 +2582,13 @@ impl Frost {
         } else {
             Color::from_rgb8(226, 232, 240)
         };
-        let mut header = row![text("Codex IDE").size(19), Space::new().width(Length::Fill)]
-            .align_y(Alignment::Center)
-            .spacing(6);
+        // The sidebar and inspector can leave a narrow conversation pane
+        // inside a wide window. Wrap whole controls before their labels fold.
+        let pane = self.reference_layout().center;
+        let pane_width = pane.width;
+        let compact = pane_width < 620.0 || pane.height < 545.0;
+        let review_first = state.approval.is_some() && compact;
+        let mut header = row![].align_y(Alignment::Center).spacing(6);
         if p.connected() {
             if !state.models.is_empty() {
                 let active_model = state
@@ -1711,8 +2596,12 @@ impl Frost {
                     .as_deref()
                     .and_then(|id| state.models.iter().find(|m| m.id == id))
                     .unwrap_or(&state.models[0]);
+                let model = jterm_core::review_input::safe_inline_display(
+                    &active_model.label,
+                    if compact { 22 } else { 80 },
+                );
                 header = header.push(
-                    control(format!("模型: {}", active_model.label), Action::CycleModel)
+                    control(format!("模型: {model}"), Action::CycleModel)
                         .on_press_maybe(idle.then_some(Message::Codex(Action::CycleModel))),
                 );
                 if !active_model.efforts.is_empty() {
@@ -1722,6 +2611,8 @@ impl Frost {
                         .filter(|e| active_model.efforts.iter().any(|c| c == e))
                         .or(active_model.default_effort.as_deref())
                         .unwrap_or(&active_model.efforts[0]);
+                    let active_effort =
+                        jterm_core::review_input::safe_inline_display(active_effort, 20);
                     header = header.push(
                         control(format!("推理: {active_effort}"), Action::CycleEffort)
                             .on_press_maybe(idle.then_some(Message::Codex(Action::CycleEffort))),
@@ -1749,12 +2640,32 @@ impl Frost {
             header = header.push(control("断开", Action::Disconnect));
         }
         header = header.push(control("返回终端", Action::Close));
+        let header: Element<'_, Message> = if p.connected() && pane_width < 620.0 {
+            header.wrap().into()
+        } else {
+            row![
+                text("Codex IDE").size(19),
+                Space::new().width(Length::Fill),
+                header.wrap(),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(6)
+            .into()
+        };
         let mut main = column![header]
-            .spacing(12)
+            .spacing(if compact { 6 } else { 12 })
             .width(Length::Fill)
             .height(Length::Fill);
         if let Some(err) = p.error.as_ref().or(state.error.as_ref()) {
-            main = main.push(text(err).size(13).style(text::danger));
+            main = main.push(
+                container(scrollable(
+                    text(err)
+                        .size(13)
+                        .style(text::danger)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ))
+                .max_height(if compact { 34 } else { 64 }),
+            );
         }
         if !p.connected() {
             main = main.push(
@@ -1778,32 +2689,51 @@ impl Frost {
                 .center(Length::Fill),
             );
         } else {
-            let mut status_row = row![text(format!("{}  ·  {}", state.status, state.root))
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::WordOrGlyph)
+            let composing = state.approval.is_none() && (state.running || p.pending.is_some());
+            let hint = if composing && !compact {
+                "  ·  可写下一条，需手动发送"
+            } else {
+                ""
+            };
+            let status = text(format!("{}{hint}  ·  {}", state.status, state.root))
+                .wrapping(text::Wrapping::None)
                 .size(13)
-                .color(self.c_text_dim()),]
-            .align_y(Alignment::Center)
-            .spacing(8);
+                .color(self.c_text_dim());
+            let mut status_row = row![container(status).clip(true).width(Length::Fill)]
+                .align_y(Alignment::Center)
+                .spacing(8);
             if let Some(summary) = &state.token_summary {
                 status_row = status_row.push(text(summary).size(12).color(self.c_text_dim()));
             }
-            if !p.history && p.search.is_none() && p.image_path.is_none() {
+            if !review_first
+                && !p.history
+                && p.search.is_none()
+                && p.files.is_none()
+                && p.image_path.is_none()
+            {
                 let navigation = &p.navigation;
                 let latest = Action::Read(navigation.scope.clone(), None);
+                let count = questions(&state.entries).count();
+                let directory = button(text(format!("提问目录 · {count}")).size(13))
+                    .padding([6, 9])
+                    .style(if navigation.directory {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe(
+                        (count > 0)
+                            .then(|| Message::Codex(Action::Questions(navigation.scope.clone()))),
+                    );
                 let question = |label, previous| {
                     let target = navigation.question(&state.entries, previous);
                     button(text(label).size(13))
                         .padding([6, 9])
                         .style(button::secondary)
-                        .on_press_maybe(target.map(|id| {
-                            Message::Codex(Action::Read(
-                                navigation.scope.clone(),
-                                Some(Anchor { id, inset: 0.0 }),
-                            ))
-                        }))
+                        .on_press_maybe(target.map(|id| navigation.jump(id)))
                 };
                 let controls = row![
+                    directory,
                     question("上一问", true),
                     question("下一问", false),
                     control(
@@ -1825,12 +2755,14 @@ impl Frost {
                             .is_some()
                             .then_some(Message::Codex(latest))
                     ),
+                    control("会话文件", Action::Files(navigation.scope.clone())),
                     control("查找对话  Ctrl+F", Action::Find),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .wrap();
-                main = if self.win_size.width < 820.0 {
+                main = if pane_width < 860.0 || state.token_summary.is_some() && pane_width < 1060.0
+                {
                     main.push(status_row).push(controls)
                 } else {
                     main.push(status_row.push(controls))
@@ -1838,34 +2770,38 @@ impl Frost {
             } else {
                 main = main.push(status_row);
             }
-            if let Some(summary) = &state.reasoning_summary {
-                main = main.push(
-                    text(format!("思考中 · {summary}"))
-                        .size(12)
-                        .color(self.c_text_dim()),
-                );
+            if let Some(caption) = progress_caption(state) {
+                main = main.push(p.progress_view(caption, compact));
             }
-            if let Some(plan) = &state.active_plan {
-                main = main.push(
-                    container(
-                        column![
-                            text("当前计划").size(13).color(self.c_text_dim()),
-                            text(plan).size(13).wrapping(text::Wrapping::WordOrGlyph),
-                        ]
-                        .spacing(4),
+            // Keep the transcript and composer in stable widget positions
+            // as search, reasoning and plan controls appear and disappear.
+            let gap = if compact { 6 } else { 10 };
+            let mut top = main.height(Length::Shrink);
+            if let Some(search) = p.search.as_ref().filter(|_| {
+                !review_first && !p.history && p.files.is_none() && !p.navigation.directory
+            }) {
+                top = column![
+                    top,
+                    search.toolbar(
+                        &p.owner,
+                        &state.entries,
+                        pane_width,
+                        p.image_path.is_none()
+                            && !self.config_panel_open
+                            && !self.palette.is_open
+                            && !self.help_open,
                     )
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(container::rounded_box),
-                );
+                ]
+                .spacing(gap);
             }
-            // Keep inputs at stable widget positions when reasoning and plan
-            // rows appear or disappear during streaming.
-            main = column![main.height(Length::Shrink)]
-                .spacing(10)
+            main = column![top]
+                .spacing(gap)
                 .width(Length::Fill)
                 .height(Length::Fill);
-            if p.history {
+            if review_first {
+                // Preserve the reading anchor and all filters while the
+                // approval owns the available scrolling space.
+            } else if p.history {
                 let query = p.history_filter.trim().to_ascii_lowercase();
                 let mut list = column![row![
                     text("最近的项目对话").size(14),
@@ -1933,43 +2869,11 @@ impl Frost {
                     }
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
+            } else if let Some(files) = &p.files {
+                main = main.push(files.view(p, pane_width < 550.0));
+            } else if p.navigation.directory {
+                main = main.push(p.navigation.directory_view(state, idle));
             } else {
-                if let Some(search) = &p.search {
-                    let total = search.hits.len();
-                    let count = if search.query.trim().is_empty() {
-                        format!("{} 条消息", state.entries.len())
-                    } else if search.pattern.is_none() {
-                        "关键词过长".into()
-                    } else {
-                        let ordinal = if total > 0 { search.selected + 1 } else { 0 };
-                        format!("{ordinal} / {total} 条匹配")
-                    };
-                    let step = |label, previous| {
-                        control(label, Action::FindStep(previous)).on_press_maybe(
-                            (total > 1).then_some(Message::Codex(Action::FindStep(previous))),
-                        )
-                    };
-                    main = main.push(
-                        row![
-                            text_input("查找当前已加载的消息、操作和路径…", &search.query)
-                                .id(SEARCH_INPUT)
-                                .size(14)
-                                .padding(7)
-                                .on_input(move |q| Message::Codex(Action::FindText(
-                                    p.owner.clone(),
-                                    q
-                                )))
-                                .on_submit(Message::Codex(Action::FindStep(false))),
-                            text(count).size(13),
-                            step("上一条", true),
-                            step("下一条", false),
-                            control("清空", Action::FindText(p.owner.clone(), String::new())),
-                            control("关闭", Action::FindClose),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    );
-                }
                 let filtering = p.search.as_ref().filter(|s| !s.query.trim().is_empty());
                 let mut transcript = column![].spacing(12).padding([6, 10]).width(Length::Fill);
                 if state.has_more_turns {
@@ -1989,7 +2893,7 @@ impl Frost {
                             .size(15),
                     );
                 }
-                for e in &state.entries {
+                for (e, cache) in state.entries.iter().zip(&p.replies) {
                     if let Some(search) = filtering {
                         if search.current() != Some(e.id) {
                             continue;
@@ -2000,15 +2904,32 @@ impl Frost {
                     }
                     let expanded =
                         filtering.map_or_else(|| p.expanded.contains(&e.id), |s| !s.collapsed);
+                    let add_to_draft = p.draft_action(e).map(|label| {
+                        crate::widget_identity_scope::scope_key(
+                            (p.owner.clone(), e.id),
+                            button(text(label).size(13))
+                                .padding([6, 10])
+                                .style(button::text)
+                                .on_press_with(move || {
+                                    Message::Codex(Action::AddToDraft(
+                                        p.owner.clone(),
+                                        e.id,
+                                        e.text.clone(),
+                                    ))
+                                }),
+                        )
+                    });
                     let block: Element<'_, Message> = match e.kind.as_str() {
-                        "user" => bubble(
-                            &e.text,
-                            self.c_accent(),
-                            filtering.is_none()
-                                && p.navigation
-                                    .anchor
-                                    .is_some_and(|a| a.id == e.id && a.inset.abs() <= 0.5),
-                        ),
+                        "user" => row![
+                            bubble(
+                                &e.text,
+                                self.c_accent(),
+                                filtering.is_none() && p.navigation.selected(e.id),
+                            ),
+                            add_to_draft
+                        ]
+                        .align_y(Alignment::Center)
+                        .into(),
                         "activity" => activity(
                             &e.text,
                             || e.details.clone(),
@@ -2022,16 +2943,17 @@ impl Frost {
                             } else {
                                 "Codex"
                             };
-                            let display_text = prose(&e.text, &e.paths);
+                            let draft = add_to_draft.as_ref().map(|_| &p.owner);
                             column![
                                 row![
                                     text(label).size(12).color(self.c_text_dim()),
                                     Space::new().width(Length::Fill),
+                                    add_to_draft,
                                     control("复制", Action::Copy(e.text.clone()))
                                         .style(button::text),
                                 ]
                                 .align_y(Alignment::Center),
-                                markdown_view(&display_text, base_fg, self.c_text_dim(), light),
+                                markdown_view(e, cache, draft, base_fg, self.c_text_dim(), light),
                             ]
                             .spacing(4)
                             .into()
@@ -2039,13 +2961,28 @@ impl Frost {
                     };
                     // One column child per entry, including any wrapped file links.
                     let mut message = column![block].spacing(12).width(Length::Fill);
-                    if !e.paths.is_empty() && (e.kind != "activity" || expanded) {
+                    if e.id != 0 && !e.paths.is_empty() && (e.kind != "activity" || expanded) {
                         let mut chips = row![].spacing(6);
+                        let mut visible = false;
                         for path in &e.paths {
-                            chips =
-                                chips.push(file_button(path, Action::Preview(e.id, path.clone())));
+                            if crate::file_preview::codex_project_reference(
+                                Path::new(&state.root),
+                                path,
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
+                            let scope = p.navigation.scope.clone();
+                            chips = chips.push(crate::widget_identity_scope::scope_key(
+                                (scope.clone(), e.id, path.clone()),
+                                file_button(path, Action::Preview(scope, e.id, path.clone())),
+                            ));
+                            visible = true;
                         }
-                        message = message.push(chips.wrap());
+                        if visible {
+                            message = message.push(chips.wrap());
+                        }
                     }
                     transcript = transcript.push(message);
                 }
@@ -2071,6 +3008,19 @@ impl Frost {
                 } else {
                     "Codex 请求批准".into()
                 };
+                let decisions = row![
+                    control("停止回合", Action::Stop(p.turn.clone())).style(button::danger),
+                    Space::new().width(Length::Fill),
+                    control("拒绝", Action::Decide(approval.token, false)),
+                    control("仅允许这一次", Action::Decide(approval.token, true))
+                        .style(button::primary)
+                ]
+                .spacing(8);
+                let decisions: Element<'_, Message> = if pane_width < 325. {
+                    decisions.wrap().into()
+                } else {
+                    decisions.into()
+                };
                 // A press on the previous approval must not be released on
                 // this one, even when the two cards have identical shapes.
                 main = main.push(crate::widget_identity_scope::scope_key(
@@ -2078,16 +3028,14 @@ impl Frost {
                     container(
                         column![
                             text(heading).size(16),
-                            scrollable(diff_or_mono_block(format_approval(approval)))
-                                .height(Length::Fixed(130.0)),
-                            row![
-                                control("停止回合", Action::Stop).style(button::danger),
-                                Space::new().width(Length::Fill),
-                                control("拒绝", Action::Decide(approval.token, false)),
-                                control("仅允许这一次", Action::Decide(approval.token, true))
-                                    .style(button::primary)
-                            ]
-                            .spacing(8)
+                            scrollable(diff_or_mono_block(format_approval(approval))).height(
+                                if review_first {
+                                    Length::Fill
+                                } else {
+                                    Length::Fixed(130.0)
+                                }
+                            ),
+                            decisions
                         ]
                         .spacing(7),
                     )
@@ -2095,28 +3043,39 @@ impl Frost {
                     .style(container::rounded_box),
                 ));
             } else {
-                let image_count = p.draft.images.len();
-                if !p.draft.failed.is_empty() {
-                    main = main.push(
-                        row![
-                            text(format!(
-                                "{} 条消息未确认送达，输入框清空后可恢复",
-                                p.draft.failed.len()
-                            ))
-                            .size(12),
-                            control("恢复消息", Action::Recover(p.owner.clone())).on_press_maybe(
-                                p.draft
-                                    .composer_empty()
-                                    .then_some(Message::Codex(Action::Recover(p.owner.clone())))
-                            )
-                        ]
+                let image_count = p.draft.active.images.len();
+                // Keep the editor at the same child index while a recovery
+                // notice, image list or picker appears above a live draft.
+                let saved = p.draft.saved.len();
+                let mut extras = column![].spacing(6);
+                if saved > 0 || p.draft.active.unconfirmed {
+                    let notice = match (p.draft.active.unconfirmed, saved) {
+                        (true, 0) => "此消息未确认送达，重发前请核对记录。".to_owned(),
+                        (true, _) => format!("此消息未确认送达，请先核对 · 另有 {saved} 份暂存"),
+                        _ => format!("{saved} 份暂存草稿 · 发送前请核对记录"),
+                    };
+                    let mut bar = row![text(notice).size(12).width(Length::Fill)]
                         .align_y(Alignment::Center)
-                        .spacing(8),
-                    );
+                        .spacing(8);
+                    if saved > 0 {
+                        let label = if p.draft.composer_empty() {
+                            "恢复消息"
+                        } else {
+                            "切换暂存草稿"
+                        };
+                        bar = bar.push(crate::widget_identity_scope::scope_key(
+                            (p.owner.clone(), saved),
+                            control(label, Action::Recover(p.owner.clone())).on_press_maybe(
+                                p.can_switch_draft()
+                                    .then_some(Message::Codex(Action::Recover(p.owner.clone()))),
+                            ),
+                        ));
+                    }
+                    extras = extras.push(bar);
                 }
                 if image_count > 0 {
                     let mut images = column![].spacing(3);
-                    for image in &p.draft.images {
+                    for image in &p.draft.active.images {
                         images = images.push(
                             row![
                                 text(&image.path)
@@ -2132,12 +3091,12 @@ impl Frost {
                             .spacing(6),
                         );
                     }
-                    main = main.push(
+                    extras = extras.push(
                         scrollable(images).height(Length::Fixed(40.0 * image_count.min(2) as f32)),
                     );
                 }
                 if let Some(path) = &p.image_path {
-                    main = main.push(
+                    extras = extras.push(
                         column![
                             text("确认添加会检查本地图片（每张 ≤ 2 MiB）。点击发送后，Codex 将按路径读取图片。").size(12),
                             row![
@@ -2152,10 +3111,13 @@ impl Frost {
                         ].spacing(4)
                     );
                 }
+                main = main.push(extras);
                 let action = if state.running {
-                    control("停止", Action::Stop).style(button::danger)
+                    control("停止", Action::Stop(p.turn.clone())).style(button::danger)
                 } else {
-                    let label = if image_count == 0 {
+                    let label = if p.pending.is_some() {
+                        "确认中…".into()
+                    } else if image_count == 0 {
                         "发送".into()
                     } else {
                         format!("发送含 {image_count} 张图")
@@ -2163,30 +3125,45 @@ impl Frost {
                     button(text(label).size(14))
                         .padding([8, 16])
                         .style(button::primary)
-                        .on_press_maybe(
-                            p.can_send()
-                                .then_some(Message::Codex(Action::Send(p.owner.clone()))),
-                        )
+                        .on_press_maybe(p.can_send().then_some(Message::Codex(Action::Send(
+                            p.owner.clone(),
+                            p.turn.clone(),
+                        ))))
                 };
                 let mut actions = column![].spacing(6);
-                if image_count < MAX_IMAGES && !p.history && p.image_path.is_none() {
+                if image_count < MAX_IMAGES
+                    && !p.history
+                    && p.files.is_none()
+                    && p.image_path.is_none()
+                {
                     actions = actions.push(control("+ 图片", Action::ImagePicker(p.owner.clone())));
                 }
-                actions = actions.push(action);
+                actions = actions.push(crate::widget_identity_scope::scope_key(
+                    (p.turn.clone(), state.running),
+                    action,
+                ));
+                // This flag lives only as long as this editor view.
+                let queued_edit = Rc::new(Cell::new(false));
+                let edited = queued_edit.clone();
                 main = main.push(crate::widget_identity_scope::scope_key(
                     p.owner.clone(),
                     row![
-                        text_editor(&p.draft.input)
+                        text_editor(&p.draft.active.input)
                             .id(p.owner.clone())
-                            .placeholder(if image_count == 0 {
+                            .placeholder(if composing {
+                                "继续写下一条，当前回合结束后手动发送…"
+                            } else if image_count == 0 {
                                 "询问代码或描述要完成的修改…（Ctrl+Enter 发送）"
                             } else {
                                 "输入消息后点击发送，图片将交给 Codex 读取"
                             })
                             .size(15)
                             .height(Length::Fixed(84.))
-                            .on_action(move |a| Message::Codex(Action::Edit(p.owner.clone(), a)))
-                            .key_binding(move |key| p.composer_binding(key)),
+                            .on_action(move |a| {
+                                edited.set(true);
+                                Message::Codex(Action::Edit(p.owner.clone(), a))
+                            })
+                            .key_binding(move |key| p.composer_binding(key, queued_edit.get())),
                         actions
                     ]
                     .spacing(10)
@@ -2267,7 +3244,7 @@ mod tests {
         assert!(p.state.entries.is_empty());
     }
 
-    fn entry(id: u64, kind: &str, text: &str) -> Entry {
+    pub(super) fn entry(id: u64, kind: &str, text: &str) -> Entry {
         Entry {
             id,
             kind: kind.into(),
@@ -2279,7 +3256,7 @@ mod tests {
         }
     }
 
-    fn snapshot(root: &str, thread: Option<&str>) -> Snapshot {
+    pub(super) fn snapshot(root: &str, thread: Option<&str>) -> Snapshot {
         Snapshot {
             root: root.into(),
             thread_id: thread.map(str::to_owned),
@@ -2369,6 +3346,424 @@ mod tests {
     }
 
     #[test]
+    fn question_directory_uses_confirmed_order_and_native_clicks_at_compact_width() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.running = true;
+        s.entries = vec![
+            entry(9, "user", &"测试\n".repeat(90)),
+            entry(2, "activity", "tool"),
+            entry(3, "user", "  对话\r\n\t  2  "),
+            entry(4, "assistant", "streaming"),
+            entry(0, "user", "pending"),
+        ];
+        assert_eq!(
+            questions(&s.entries).map(|e| e.id).collect::<Vec<_>>(),
+            [9, 3]
+        );
+        assert_eq!(question_preview(&s.entries[2].text), "对话 2");
+        assert_eq!(
+            question_preview("A\u{202e}\u{200b}\u{1b}B"),
+            "A\u{fffd}\u{fffd}\u{fffd}B"
+        );
+        assert_eq!(question_preview(" \t\n "), "（无文字提问）");
+        assert_eq!(question_preview(&"问".repeat(200)), "问".repeat(64) + "…");
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.active.input = text_editor::Content::with_text("unsent");
+        let scope = p.navigation.scope.clone();
+        let _ = p.toggle_questions(&scope);
+        assert!(p.navigation.directory);
+        assert!(matches!(p.escape_action(), Action::Questions(_)));
+
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let mut view = p.navigation.directory_view(&s, false);
+        let mut tree = Tree::new(view.as_widget());
+        let bounds = Rectangle::with_size(Size::new(280.0, 170.0));
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let layout = Layout::new(&node);
+        let list = layout.children().nth(1).unwrap().children().next().unwrap();
+        let rows: Vec<_> = list.children().map(|row| row.bounds()).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].height, rows[1].height);
+        assert!(rows[0].height < 40.0);
+        let mut messages = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                layout,
+                mouse::Cursor::Available(rows[1].center()),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+        let [Message::Codex(Action::Read(target_scope, anchor))] = &messages[..] else {
+            panic!("expected a single navigation action");
+        };
+        p.read(target_scope, *anchor);
+        assert!(p.navigation.selected(3));
+        assert!(!p.navigation.directory);
+        assert_eq!(p.draft.active.input.text(), "unsent");
+        let _ = p.toggle_questions(&scope);
+        s.entries.insert(0, entry(10, "user", "older"));
+        s.entries[4].text.push('!');
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.navigation.directory && p.navigation.selected(3) && p.navigation.unread);
+        s.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(s));
+        let _ = p.toggle_questions(&scope);
+        p.read(target_scope, *anchor);
+        assert!(!p.navigation.directory && p.navigation.anchor.is_none());
+    }
+
+    #[test]
+    fn reuse_and_quote_preserve_selection_text_and_put_the_cursor_at_the_end() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.entries = vec![
+            entry(1, "user", "  原文\n  第二行 "),
+            entry(2, "assistant", "check\r\n\r代码\n"),
+        ];
+        s.entries[0].paths.push("old.png".into());
+        s.running = true;
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.active.input = text_editor::Content::with_text("草稿 \n");
+        p.draft.active.input.perform(text_editor::Action::SelectAll);
+        let before = p.owner.clone();
+        assert!(p.add_to_draft(&before, 1, &s.entries[0].text));
+        assert_eq!(p.draft.active.input.text(), "草稿 \n\n  原文\n  第二行 ");
+        assert!(p.draft.active.images.is_empty() && p.pending.is_none());
+        assert_ne!(before, p.owner);
+        assert!(!p.add_to_draft(&before, 2, &s.entries[1].text));
+        let mut search = ConversationSearch::default();
+        search.set_query("check".into(), &p.state.entries);
+        p.search = Some(search);
+        let visible = s.entries[1].text.clone();
+        s.entries[1].text.push_str("not yet displayed");
+        p.apply_snapshot(Arc::new(s));
+        assert!(!p.add_to_draft(&p.owner.clone(), 2, "replaced"));
+        assert!(p.add_to_draft(&p.owner.clone(), 2, &visible));
+        assert_eq!(p.search.as_ref().unwrap().current(), Some(2));
+        p.draft
+            .active
+            .input
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('追')));
+        assert_eq!(
+            p.draft.active.input.text(),
+            "草稿 \n\n  原文\n  第二行 \n\n> check\n> \n> 代码\n> \n\n追"
+        );
+        assert!(p.draft.active.images.is_empty() && p.pending.is_none());
+    }
+
+    #[test]
+    fn consecutive_draft_additions_share_a_blank_line_and_count_only_missing_bytes() {
+        let mut p = Panel::new("/project".into());
+        p.draft.active.input = text_editor::Content::with_text("keep \n\n\n");
+        assert!(p.append_to_draft("reply", true));
+        assert!(p.append_to_draft("```rust\nanswer()\n```\n\n", false));
+        assert!(p.append_to_draft("src/demo.rs", false));
+        assert_eq!(
+            p.draft.active.input.text(),
+            "keep \n\n\n> reply\n\n```rust\nanswer()\n```\n\nsrc/demo.rs"
+        );
+
+        let prefix = "x".repeat(MAX_PROMPT_BYTES - "\n\n问".len());
+        p.draft.active.input = text_editor::Content::with_text(&format!("{prefix}\n"));
+        assert!(p.append_to_draft("问", false));
+        assert_eq!(p.draft.active.input.text().len(), MAX_PROMPT_BYTES);
+        let over = format!("{prefix}x\n\n");
+        p.draft.active.input = text_editor::Content::with_text(&over);
+        assert!(!p.append_to_draft("问", false));
+        assert_eq!(p.draft.active.input.text(), over);
+    }
+
+    #[test]
+    fn streaming_keeps_only_unchanged_reply_rendering_in_this_thread() {
+        fn render(p: &Panel, index: usize, light: bool) -> Paragraph {
+            let slot = &p.replies[index];
+            let _view = markdown_view(
+                &p.state.entries[index],
+                slot,
+                Some(&p.owner),
+                Color::WHITE,
+                Color::WHITE,
+                light,
+            );
+            slot.borrow().as_ref().unwrap().blocks[1].1.clone().unwrap()
+        }
+
+        let mut p = Panel::new("/project".into());
+        let mut state = snapshot("/project", Some("one"));
+        state.running = true;
+        for i in 0..72 {
+            state.entries.push(entry(2 * i + 1, "user", "question"));
+            let mut answer = entry(
+                2 * i + 2,
+                "assistant",
+                "[source](foo.rs)\n\n~~~rust\nlet value = 42;\n~~~",
+            );
+            answer.paths.push("foo.rs".into());
+            state.entries.push(answer);
+        }
+        p.apply_snapshot(Arc::new(state.clone()));
+        let history: Vec<_> = (1..144).step_by(2).map(|i| render(&p, i, false)).collect();
+        p.draft.active.input = text_editor::Content::with_text("next");
+        assert!(Rc::ptr_eq(&history[0].0, &render(&p, 1, false).0));
+        state.entries[143].text.push_str("\n\nmore");
+        state.entries[141].paths.clear();
+        p.apply_snapshot(Arc::new(state.clone()));
+        assert!(p.replies[141].borrow().is_none());
+        assert!(p.replies[143].borrow().is_none());
+        for (i, old) in history.iter().take(70).enumerate() {
+            assert!(Rc::ptr_eq(&old.0, &render(&p, 2 * i + 1, false).0));
+        }
+        assert!(!Rc::ptr_eq(&history[0].0, &render(&p, 1, true).0));
+        state.entries.remove(0);
+        p.apply_snapshot(Arc::new(state.clone()));
+        assert_eq!(p.replies.len(), 143);
+        assert!(p.replies.iter().all(|slot| slot.borrow().is_none()));
+        let _ = render(&p, 0, false);
+        state.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(state));
+        assert!(p.replies[0].borrow().is_none());
+    }
+
+    #[test]
+    fn a_restored_paragraph_reflows_at_the_current_width() {
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let mut slot = None;
+        let mut count = 0;
+        let mut measure = |width| {
+            let mut view = paragraph(&mut slot, &mut count, 15., false, || {
+                vec![span(
+                    "This native paragraph must reflow when resized. ".repeat(5),
+                )]
+            });
+            // A filtered search drops the enclosing transcript widget tree.
+            let mut tree = Tree::new(view.as_widget());
+            view.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 1200.)),
+                )
+                .size()
+                .height
+        };
+        let wide = measure(720.);
+        assert!(measure(250.) > wide);
+        assert_eq!(measure(720.), wide);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn dense_code_still_renders_without_retaining_unbounded_spans() {
+        let mut retained = 0;
+        let mut slot = None;
+        let _full = paragraph(&mut slot, &mut retained, 13., true, || {
+            vec![span("a"); 2049]
+        });
+        assert!(slot.is_none());
+        assert_eq!(retained, 0);
+    }
+
+    #[test]
+    fn native_code_button_quotes_only_the_rendered_block_and_keeps_source_links() {
+        let mut p = Panel::new("/project".into());
+        let mut state = snapshot("/project", Some("one"));
+        state.running = true;
+        let shown = "~~~rust\nlet code = \"```\";\n// [docs](docs.md)\n~~~\n\nOther\n\n```python\nprint(7)\n```";
+        state.entries.push(entry(5, "assistant", shown));
+        state.entries[0].paths.push("docs.md".into());
+        p.apply_snapshot(Arc::new(state.clone()));
+        p.draft.active.input = text_editor::Content::with_text("existing");
+        let mut messages = vec![];
+        {
+            let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+            let mut view = markdown_view(
+                &p.state.entries[0],
+                &p.replies[0],
+                Some(&p.owner),
+                Color::WHITE,
+                Color::WHITE,
+                false,
+            );
+            let mut tree = Tree::new(view.as_widget());
+            let bounds = Rectangle::with_size(Size::new(310., 320.));
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let layout = Layout::new(&node);
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    layout,
+                    mouse::Cursor::Available(iced::Point::new(190., 22.)),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &bounds,
+                );
+            }
+        }
+        let [Message::Codex(Action::QuoteCode(owner, id, index, rendered))] = &messages[..] else {
+            panic!("quote button must produce a single draft action");
+        };
+        state.entries[0].text.push_str("\nmore tokens");
+        p.apply_snapshot(Arc::new(state));
+        assert!(p.quote_code(owner, *id, *index, rendered));
+        assert!(!p.quote_code(owner, *id, *index, rendered));
+        p.draft
+            .active
+            .input
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('X')));
+        assert_eq!(
+            p.draft.active.input.text(),
+            "existing\n\n````rust\nlet code = \"```\";\n// [docs](docs.md)\n````\n\nX"
+        );
+        assert!(p.pending.is_none());
+    }
+
+    #[test]
+    fn code_quotes_check_owner_entry_language_streaming_prefix_and_utf8_limit() {
+        let mut p = Panel::new("/project".into());
+        let mut state = snapshot("/project", Some("one"));
+        let partial = "~~~x`unsafe\npartial";
+        let big = format!("~~~rs\n{}\n~~~", "问".repeat(MAX_PROMPT_BYTES / 3));
+        state.entries = vec![
+            entry(1, "user", partial),
+            entry(2, "assistant", "~~~x`unsafe\npartial answer\n~~~"),
+            entry(3, "assistant", &big),
+            entry(4, "assistant", "~~~js\n  \n~~~"),
+        ];
+        p.apply_snapshot(Arc::new(state.clone()));
+        let owner = p.owner.clone();
+        assert!(!p.quote_code(&owner, 1, 0, partial));
+        assert!(!p.quote_code(&owner, 2, 1, partial));
+        assert!(!p.quote_code(&owner, 4, 0, &state.entries[3].text));
+        assert!(!p.quote_code(&owner, 2, 0, "~~~x`unsafe\nCHANGED"));
+        assert!(!p.quote_code(&owner, 3, 0, &big));
+        assert!(p.error.as_deref().unwrap().contains("128 KiB"));
+        assert!(p.draft.is_empty());
+        assert!(p.quote_code(&owner, 2, 0, partial));
+        assert_eq!(p.draft.active.input.text(), "```\npartial\n```\n\n");
+        assert_eq!(code_language("c++"), "c++");
+        assert_eq!(code_language("-bad"), "");
+        assert_eq!(code_language("sh|command"), "");
+        assert_eq!(code_language("js\u{202e}"), "");
+        state.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(state));
+        assert!(!p.quote_code(&owner, 2, 0, partial));
+        assert!(p.draft.is_empty());
+    }
+
+    #[test]
+    fn compact_progress_keeps_scroll_anchor_and_approval_evidence() {
+        let mut p = Panel::new("/project".into());
+        let mut state = snapshot("/project", Some("one"));
+        state
+            .entries
+            .push(entry(1, "assistant", "~~~js\nalert()\n~~~"));
+        state.active_plan = Some(format!("{}\n✓ Test\n▸ Build\n○ Check", "long ".repeat(200)));
+        state.reasoning_summary = Some("reasoning\n".repeat(160));
+        state.approval = Some(Approval {
+            token: 812,
+            kind: "command".into(),
+            text: format!("{}End of original request", "+ change\n".repeat(600)),
+            command: "bounded command".into(),
+            summary: "review command".into(),
+            cwd: "/project".into(),
+            diff: String::new(),
+            paths: vec![],
+        });
+        p.apply_snapshot(Arc::new(state.clone()));
+        let turn = p.turn.clone();
+        p.navigation.read(Some(Anchor { id: 1, inset: 12. }));
+        let caption = progress_caption(&state).unwrap();
+        assert_eq!(caption, "计划 1/3 · 思考中 · Build");
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let height = |p: &Panel| {
+            let mut view = p.progress_view(caption.clone(), true);
+            let mut tree = Tree::new(view.as_widget());
+            view.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(340., 400.)),
+                )
+                .size()
+                .height
+        };
+        assert!(height(&p) < 32.);
+        let _ = p.toggle_progress(&turn);
+        assert!(p.progress_open);
+        assert!((80.0..115.0).contains(&height(&p)));
+        assert_eq!(p.navigation.anchor.unwrap().inset, 12.);
+        let approval = p.state.approval.as_ref().unwrap();
+        assert_eq!(approval.token, 812);
+        assert!(format_approval(approval).ends_with("End of original request"));
+        assert!(!p.quote_code(&p.owner.clone(), 1, 0, &state.entries[0].text));
+        state.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(state));
+        let _ = p.toggle_progress(&turn);
+        assert!(!p.progress_open);
+    }
+
+    #[test]
+    fn draft_actions_reject_stale_empty_tools_and_oversize_utf8_quotes() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.entries = vec![
+            entry(0, "user", "pending"),
+            entry(1, "activity", "tool"),
+            entry(2, "user", " \n"),
+            entry(3, "assistant", &"汉".repeat(MAX_PROMPT_BYTES / 3)),
+            entry(4, "user", "ok"),
+        ];
+        p.apply_snapshot(Arc::new(s.clone()));
+        let owner = p.owner.clone();
+        for entry in &s.entries[..3] {
+            assert!(!p.add_to_draft(&owner, entry.id, &entry.text));
+        }
+        assert!(!p.add_to_draft(&owner, 99, "stale"));
+        assert!(p.error.is_none());
+        assert!(!p.add_to_draft(&owner, 3, &s.entries[3].text));
+        assert!(p.error.as_deref().unwrap().contains("128 KiB"));
+        assert!(p.draft.is_empty());
+        p.draft.active.input = text_editor::Content::with_text("keep this draft");
+        assert!(!p.add_to_draft(&owner, 3, &s.entries[3].text));
+        assert_eq!(p.draft.active.input.text(), "keep this draft");
+        assert_eq!(owner, p.owner);
+        p.switching = true;
+        assert!(!p.add_to_draft(&owner, 4, "ok"));
+        s.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(s));
+        assert!(!p.add_to_draft(&owner, 4, "ok"));
+        assert!(p.draft.is_empty());
+        assert!(p.add_to_draft(&p.owner.clone(), 4, "ok"));
+        assert_eq!(p.draft.active.input.text(), "ok");
+        p.mark_queued();
+        assert!(p.add_to_draft(&p.owner.clone(), 4, "ok"));
+        assert_eq!(p.draft.active.input.text(), "ok");
+        assert!(p.pending.is_some());
+    }
+
+    #[test]
     fn question_order_ignores_pending_echo_and_find_does_not_consume_updates() {
         let mut p = Panel::new("/project".into());
         let mut s = snapshot("/project", Some("one"));
@@ -2379,7 +3774,7 @@ mod tests {
             entry(4, "assistant", "d"),
         ];
         p.apply_snapshot(Arc::new(s.clone()));
-        p.draft.input = text_editor::Content::with_text("follow up");
+        p.draft.active.input = text_editor::Content::with_text("follow up");
         let owner = p.owner.clone();
         let scope = p.navigation.scope.clone();
         let first = Some(Anchor { id: 1, inset: 0.0 });
@@ -2420,7 +3815,7 @@ mod tests {
         assert_eq!(p.search.take().unwrap().current(), Some(2));
         assert_eq!(p.navigation.anchor, first);
         assert_eq!(p.owner, owner);
-        assert_eq!(p.draft.input.text(), "follow up");
+        assert_eq!(p.draft.active.input.text(), "follow up");
         p.read(&scope, None);
         s.entries.push(entry(0, "user", "pending"));
         p.apply_snapshot(Arc::new(s.clone()));
@@ -2457,7 +3852,7 @@ mod tests {
         let mut s = snapshot("/project", Some("one"));
         s.entries.push(entry(5, "user", "old"));
         p.apply_snapshot(Arc::new(s.clone()));
-        p.draft.input = text_editor::Content::with_text("a long prompt");
+        p.draft.active.input = text_editor::Content::with_text("a long prompt");
         p.mark_queued();
         s.running = true;
         s.entries.insert(0, entry(6, "user", "older"));
@@ -2474,13 +3869,64 @@ mod tests {
         p.apply_snapshot(Arc::new(s.clone()));
         assert!(p.draft.is_empty());
 
-        p.draft.input = text_editor::Content::with_text("unconfirmed");
+        p.draft.active.input = text_editor::Content::with_text("unconfirmed");
         p.mark_queued();
         s.revision += 1;
         p.apply_snapshot(Arc::new(s));
         assert!(p.draft.composer_empty());
         assert!(p.draft.recover());
-        assert_eq!(p.draft.input.text(), "unconfirmed");
+        assert_eq!(p.draft.active.input.text(), "unconfirmed");
+    }
+
+    #[test]
+    fn same_frame_copy_and_cut_follow_draft_edits_without_crossing_turns() {
+        use keyboard::{key, Key, Modifiers};
+        use text_editor::{Binding, KeyPress, Status};
+        let mut p = Panel::new("/project".into());
+        p.draft.active.input = text_editor::Content::with_text("下一条\nkeep this");
+        p.draft.active.unconfirmed = true;
+        let shortcut = |letter: &str, physical| KeyPress {
+            key: Key::Character(letter.into()),
+            modified_key: Key::Character(letter.into()),
+            physical_key: key::Physical::Code(physical),
+            modifiers: Modifiers::COMMAND,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+        };
+        let copy = shortcut("c", key::Code::KeyC);
+        assert!(matches!(
+            p.composer_binding(copy.clone(), false),
+            Some(Binding::Copy)
+        ));
+        assert!(matches!(
+            p.composer_binding(shortcut("v", key::Code::KeyV), true),
+            Some(Binding::Paste)
+        ));
+        let Some(Binding::Custom(Message::Codex(Action::DraftSelection { owner, turn, cut }))) =
+            p.composer_binding(copy, true)
+        else {
+            panic!("expected deferred copy")
+        };
+        assert!(!cut);
+        assert!(p.draft_selection(&owner, &turn, cut).is_none());
+        p.edit_draft(text_editor::Action::SelectAll);
+        assert_eq!(
+            p.draft_selection(&owner, &turn, cut).as_deref(),
+            Some("下一条\nkeep this")
+        );
+        let Some(Binding::Custom(Message::Codex(Action::DraftSelection { cut, .. }))) =
+            p.composer_binding(shortcut("x", key::Code::KeyX), true)
+        else {
+            panic!("expected deferred cut")
+        };
+        assert!(cut);
+        assert!(p.draft_selection(&Id::unique(), &turn, cut).is_none());
+        assert!(p.draft_selection(&owner, &Id::unique(), cut).is_none());
+        assert_eq!(
+            p.draft_selection(&owner, &turn, cut).as_deref(),
+            Some("下一条\nkeep this")
+        );
+        assert!(p.draft.composer_empty() && !p.draft.active.unconfirmed);
     }
 
     #[test]
@@ -2496,15 +3942,18 @@ mod tests {
             text: None,
             status: Status::Active,
         };
-        assert!(p.composer_binding(press.clone()).is_none());
+        assert!(p.composer_binding(press.clone(), false).is_none());
         press.status = Status::Focused { is_hovered: false };
-        assert!(
-            matches!(p.composer_binding(press.clone()), Some(Binding::Custom(Message::Codex(Action::SubmitShortcut(owner)))) if owner == p.owner)
-        );
+        assert!(matches!(
+            p.composer_binding(press.clone(), false),
+            Some(Binding::Custom(Message::Codex(Action::SubmitShortcut(
+                None
+            ))))
+        ));
         press.key = Key::Character("f".into());
         press.text = Some("f".into());
         assert!(matches!(
-            p.composer_binding(press),
+            p.composer_binding(press, false),
             Some(Binding::Custom(Message::Codex(Action::Find)))
         ));
         let f3 = Key::Named(key::Named::F3);
@@ -2560,6 +4009,155 @@ mod tests {
     }
 
     #[test]
+    fn find_scope_keeps_included_hits_and_falls_back_to_first_when_excluded() {
+        let mut entries = vec![
+            entry(21, "user", "test"),
+            entry(3, "assistant", "TEST"),
+            entry(4, "activity", "operation"),
+            entry(5, "user", "test again"),
+            entry(6, "assistant", "test plan"),
+            entry(0, "user", "test in flight"),
+        ];
+        entries[2].details = "test output".into();
+        entries[2].paths.push("test.rs".into());
+        entries[4].item_type = "plan".into();
+        let mut search = ConversationSearch::default();
+        search.set_query(" test ".into(), &entries);
+        assert_eq!(search.scope, FindScope::All);
+        assert_eq!(search.hits, [21, 3, 4, 5, 6, 0]);
+        search.step(true);
+        assert_eq!(search.current(), Some(0));
+        assert!(search.reveal.is_none());
+        search.step(true);
+        search.set_scope(FindScope::Replies, &entries);
+        assert_eq!(search.hits, [3, 6]);
+        assert_eq!(search.current(), Some(6));
+        search.set_scope(FindScope::Questions, &entries);
+        assert_eq!(search.hits, [21, 5]);
+        assert_eq!(search.current(), Some(21));
+        search.set_scope(FindScope::Activities, &entries);
+        assert_eq!(search.hits, [4]);
+        entries.insert(0, entry(42, "activity", "test in older turn"));
+        search.refresh(&entries);
+        assert_eq!(search.hits, [42, 4]);
+        assert_eq!(search.current(), Some(4));
+        search.set_query(String::new(), &entries);
+        assert!(search.reveal.is_none());
+        assert_eq!(search.scope, FindScope::Activities);
+    }
+
+    #[test]
+    fn reveal_tracks_only_the_selected_durable_match_and_does_not_change_the_draft() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        s.running = true;
+        s.entries = vec![
+            entry(1, "user", "match"),
+            entry(2, "activity", "unrelated"),
+            entry(3, "activity", "match"),
+            entry(4, "assistant", "match"),
+        ];
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.active.input = text_editor::Content::with_text("keep");
+        let owner = p.owner.clone();
+        p.expanded.insert(2);
+        let search = p.search.get_or_insert_with(ConversationSearch::default);
+        search.set_query("match".into(), &s.entries);
+        let old = search.reveal.clone().unwrap();
+        search.set_scope(FindScope::Activities, &s.entries);
+        search.collapsed = true;
+        let target = search.reveal.clone().unwrap();
+        p.reveal_hit(&old);
+        assert!(p.search.is_some() && p.navigation.anchor.is_none());
+        assert_eq!(p.expanded, HashSet::from([2]));
+        p.reveal_hit(&target);
+        assert!(p.search.is_none() && p.navigation.selected(3));
+        assert_eq!(p.expanded, HashSet::from([2, 3]));
+        s.entries[3].text.push('!');
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.navigation.selected(3) && p.navigation.unread);
+
+        let search = p.search.get_or_insert_with(ConversationSearch::default);
+        assert_eq!(search.scope, FindScope::All);
+        search.set_query("match".into(), &s.entries);
+        let prompt = search.reveal.clone().unwrap();
+        s.entries.remove(0);
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.reveal_hit(&prompt);
+        assert_eq!(p.search.as_ref().unwrap().current(), Some(3));
+        let before_switch = p.search.as_ref().unwrap().reveal.clone().unwrap();
+        s.thread_id = Some("two".into());
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.search.is_none());
+        s.thread_id = Some("one".into());
+        s.entries.insert(0, entry(1, "user", "match"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        let search = p.search.get_or_insert_with(ConversationSearch::default);
+        search.set_query("match".into(), &s.entries);
+        let current = search.reveal.clone().unwrap();
+        p.reveal_hit(&before_switch);
+        assert!(p.search.is_some() && p.navigation.anchor.is_none());
+        p.reveal_hit(&current);
+        assert!(p.search.is_none() && p.navigation.selected(1));
+        assert_eq!(p.navigation.question(&s.entries, true), None);
+        assert_ne!(p.owner, owner);
+        assert_eq!(p.draft.active.input.text(), "keep");
+        assert!(p.pending.is_none());
+    }
+
+    #[test]
+    fn native_find_field_owns_alt_enter_and_never_submits_or_advances_the_hit() {
+        let entries = [entry(11, "assistant", "match")];
+        let owner = Id::unique();
+        let mut search = ConversationSearch::default();
+        search.set_query("match".into(), &entries);
+        let mut view = search.toolbar(&owner, &entries, 380.0, true);
+        let mut tree = Tree::new(view.as_widget());
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let bounds = Rectangle::with_size(Size::new(344.0, 120.0));
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        assert!(node.size().height < 80.0);
+        let layout = Layout::new(&node);
+        view.as_widget_mut().operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut iced::advanced::widget::operation::focusable::focus(SEARCH_INPUT),
+        );
+        let mut messages = Vec::new();
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        for repeat in [false, true] {
+            let mut shell = Shell::new(&mut messages);
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                    modifiers: keyboard::Modifiers::ALT,
+                    location: keyboard::Location::Standard,
+                    text: None,
+                    repeat,
+                }),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &bounds,
+            );
+            assert!(shell.is_event_captured());
+        }
+        assert!(
+            matches!(&messages[..], [Message::Codex(Action::FindReveal(Some(token)))] if Some(token) == search.reveal.as_ref())
+        );
+    }
+
+    #[test]
     fn clearing_search_leaves_approval_and_expansion_state_intact() {
         let mut p = Panel::new("/project".into());
         let mut next = snapshot("/project", Some("one"));
@@ -2589,18 +4187,25 @@ mod tests {
         p.search = None;
         assert!(p.expanded.contains(&4));
         assert_eq!(p.state.approval.as_ref().unwrap().token, 27);
-        assert!(matches!(p.escape_action(), Action::Stop));
+        assert!(matches!(p.escape_action(), Action::Stop(_)));
+        let search = p.search.get_or_insert_with(ConversationSearch::default);
+        search.set_scope(FindScope::Activities, &p.state.entries);
+        search.set_query("missing".into(), &p.state.entries);
+        let token = search.reveal.clone().unwrap();
+        p.reveal_hit(&token);
+        assert!(p.navigation.selected(4));
+        assert_eq!(p.state.approval.as_ref().unwrap().token, 27);
     }
 
     #[test]
     fn drafts_follow_confirmed_project_and_thread_including_the_unsent_first_message() {
         let mut p = Panel::new("/project".into());
         p.apply_snapshot(Arc::new(snapshot("/project", None)));
-        p.draft.input = text_editor::Content::with_text("new thread");
+        p.draft.active.input = text_editor::Content::with_text("new thread");
         p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
         assert!(p.draft.is_empty());
         let owner = p.owner.clone();
-        p.draft.input = text_editor::Content::with_text("project one\n草稿");
+        p.draft.active.input = text_editor::Content::with_text("project one\n草稿");
         p.search = Some(ConversationSearch::default());
         p.image_path = Some("pending.png".into());
         p.switching = true;
@@ -2614,15 +4219,15 @@ mod tests {
         assert!(p.search.is_none() && p.image_path.is_none());
         assert!(!p.switching && p.draft.is_empty());
         assert_ne!(p.owner, owner);
-        p.draft.input = text_editor::Content::with_text("second");
+        p.draft.active.input = text_editor::Content::with_text("second");
         p.apply_snapshot(Arc::default());
         p.apply_snapshot(Arc::new(snapshot("/different", Some("one"))));
         assert!(p.draft.is_empty());
         p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
-        assert_eq!(p.draft.input.text(), "project one\n草稿");
+        assert_eq!(p.draft.active.input.text(), "project one\n草稿");
         assert_ne!(p.owner, owner);
         p.apply_snapshot(Arc::new(snapshot("/project", None)));
-        assert_eq!(p.draft.input.text(), "new thread");
+        assert_eq!(p.draft.active.input.text(), "new thread");
     }
 
     #[test]
@@ -2630,7 +4235,7 @@ mod tests {
         let mut p = Panel::new("/project".into());
         p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
         assert!(p.request_close());
-        p.draft.input = text_editor::Content::with_text("keep me");
+        p.draft.active.input = text_editor::Content::with_text("keep me");
         p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
         assert!(!p.request_close());
         let first = p.close_confirmation.clone().unwrap();
@@ -2638,13 +4243,16 @@ mod tests {
         assert!(matches!(p.escape_action(), Action::CancelClose));
         p.close_confirmation = None;
         p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
-        assert_eq!(p.draft.input.text(), "keep me");
+        assert_eq!(p.draft.active.input.text(), "keep me");
         p.mark_queued();
         assert!(!p.request_close());
         assert_ne!(p.close_confirmation, Some(first));
         p.close_confirmation = None;
-        p.draft.failed.push(p.pending.take().unwrap());
+        p.draft.save_unconfirmed(p.pending.take().unwrap());
         assert!(p.draft.composer_empty());
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
+        assert!(p.has_draft("one"));
+        assert!(!p.has_draft("two"));
         assert!(!p.request_close());
         assert!(matches!(p.escape_action(), Action::CancelClose));
     }
@@ -2654,38 +4262,72 @@ mod tests {
         let mut p = Panel::new("/project".into());
         let idle = snapshot("/project", None);
         p.apply_snapshot(Arc::new(idle.clone()));
-        p.draft.input = text_editor::Content::with_text("before start");
+        p.draft.active.input = text_editor::Content::with_text("before start");
         p.mark_queued();
         let mut stopping = idle.clone();
         stopping.running = true;
         stopping.entries.push(entry(0, "user", "before start"));
         p.apply_snapshot(Arc::new(stopping));
         p.apply_snapshot(Arc::new(idle));
-        assert_eq!(p.draft.input.text(), "before start");
+        assert_eq!(p.draft.active.input.text(), "before start");
         assert!(p.pending.is_none());
+    }
+
+    #[test]
+    fn repeated_failures_rotate_all_followups_without_reusing_a_turn_token() {
+        let mut p = Panel::new("/project".into());
+        let mut s = snapshot("/project", Some("one"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        p.draft.active.input = text_editor::Content::with_text("first");
+        for followup in ["second", "unsent"] {
+            let turn = p.turn.clone();
+            p.mark_queued();
+            assert_ne!(p.turn, turn);
+            s.error = None;
+            s.running = true;
+            p.apply_snapshot(Arc::new(s.clone()));
+            assert!(!p.can_switch_draft());
+            p.draft.active.input = text_editor::Content::with_text(followup);
+            s.running = false;
+            s.error = Some("failed".into());
+            p.apply_snapshot(Arc::new(s.clone()));
+            assert_eq!(p.draft.active.input.text(), followup);
+            assert!(!p.draft.active.unconfirmed);
+        }
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
+        assert!(p.draft.is_empty());
+        p.apply_snapshot(Arc::new(s));
+        assert!(p.can_switch_draft());
+        for (text, unconfirmed) in [("second", true), ("first", true), ("unsent", false)] {
+            assert!(p.draft.switch());
+            assert_eq!(p.draft.active.input.text(), text);
+            assert_eq!(p.draft.active.unconfirmed, unconfirmed);
+            assert_eq!(p.draft.saved.len(), 2);
+            assert!(p.pending.is_none());
+        }
     }
 
     #[test]
     fn failed_turn_restores_only_unconfirmed_messages_and_never_overwrites_follow_up() {
         let mut p = Panel::new("/project".into());
         p.apply_snapshot(Arc::new(snapshot("/project", None)));
-        p.draft.input = text_editor::Content::with_text("send me");
+        p.draft.active.input = text_editor::Content::with_text("send me");
         p.mark_queued();
-        p.draft.input = text_editor::Content::with_text("next draft");
+        p.draft.active.input = text_editor::Content::with_text("next draft");
         let mut running = snapshot("/project", Some("one"));
         running.running = true;
         running.entries.push(entry(0, "user", "send me"));
         p.apply_snapshot(Arc::new(running));
         assert!(p.pending.is_some());
-        assert_eq!(p.draft.input.text(), "next draft");
+        assert_eq!(p.draft.active.input.text(), "next draft");
         let mut failure = snapshot("/project", Some("one"));
         failure.error = Some("turn/start failed".into());
         p.apply_snapshot(Arc::new(failure.clone()));
-        assert_eq!(p.draft.input.text(), "next draft");
+        assert_eq!(p.draft.active.input.text(), "next draft");
         assert!(!p.draft.recover());
-        p.draft.input = text_editor::Content::new();
+        p.draft.active.input = text_editor::Content::new();
         assert!(p.draft.recover());
-        assert_eq!(p.draft.input.text(), "send me");
+        assert_eq!(p.draft.active.input.text(), "send me");
 
         p.mark_queued();
         failure.entries.push(entry(8, "user", "send me"));
@@ -2694,11 +4336,11 @@ mod tests {
             p.draft.is_empty(),
             "a failed tool must not duplicate an accepted message"
         );
-        p.draft.input = text_editor::Content::with_text("send me");
+        p.draft.active.input = text_editor::Content::with_text("send me");
         p.mark_queued();
         p.apply_snapshot(Arc::new(failure));
         assert_eq!(
-            p.draft.input.text(),
+            p.draft.active.input.text(),
             "send me",
             "an earlier identical prompt is not an acknowledgement"
         );
@@ -2714,6 +4356,8 @@ mod tests {
         let project = root.to_str().unwrap();
         let mut p = Panel::new(project.into());
         let mut state = snapshot(project, Some("one"));
+        state.entries.push(entry(2, "user", "look"));
+        state.entries[0].paths.push("other.png".into());
         p.apply_snapshot(Arc::new(state.clone()));
         let old = p.owner.clone();
         for path in ["图.png", "./图.png"] {
@@ -2721,18 +4365,20 @@ mod tests {
             p.attach().unwrap();
         }
         assert_ne!(old, p.owner);
-        assert_eq!(p.draft.images.len(), 1);
-        p.draft.input = text_editor::Content::with_text("look");
+        assert_eq!(p.draft.active.images.len(), 1);
+        let attached = p.draft.checked_paths(&root).unwrap();
+        assert!(p.add_to_draft(&p.owner.clone(), 2, "look"));
+        assert_eq!(p.draft.checked_paths(&root).unwrap(), attached);
         p.mark_queued();
         state.error = Some("turn/start failed".into());
         p.apply_snapshot(Arc::new(state.clone()));
-        assert_eq!(p.draft.input.text(), "look");
+        assert_eq!(p.draft.active.input.text(), "look");
         assert_eq!(
             p.draft.checked_paths(&root).unwrap(),
             [file.to_str().unwrap()]
         );
         p.apply_snapshot(Arc::new(snapshot(project, Some("two"))));
-        assert!(p.draft.images.is_empty());
+        assert!(p.draft.active.images.is_empty());
         p.apply_snapshot(Arc::new(state));
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();

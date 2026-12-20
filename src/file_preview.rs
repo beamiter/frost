@@ -118,6 +118,43 @@ fn relative_path(path: &str, cwd: &Path) -> Result<PathBuf, String> {
     Ok(result)
 }
 
+/// Lexical only. Listing an App Server reference never authorizes a file read.
+/// Keep the original target for the inspector's exact-name / line fallback.
+pub(crate) fn codex_project_reference(root: &Path, raw: &str) -> Option<String> {
+    if root.parent().is_none()
+        || root
+            .components()
+            .any(|part| part == Component::ParentDir || part.as_os_str() == ".git")
+        || root.to_str().is_none_or(|value| {
+            value
+                .chars()
+                .any(jterm_core::review_input::is_terminal_visual_spoofing_character)
+        })
+        || raw.len() > 2048
+        || raw.starts_with("//")
+        || raw.contains(['\\', '?', '#', '%', '\u{fffd}', '\u{2028}', '\u{2029}'])
+        || raw
+            .chars()
+            .any(jterm_core::review_input::is_terminal_visual_spoofing_character)
+    {
+        return None;
+    }
+    let path = source_location(raw).map_or(raw, |(path, _, _)| path);
+    if path.contains(':') || path.ends_with('/') || path.ends_with("/.") {
+        return None;
+    }
+    let relative = relative_path(path, root).ok()?;
+    if Path::new(path).components().any(|part| {
+        part == Component::ParentDir
+            || part.as_os_str() == ".git"
+            || part.as_os_str().to_str().is_none_or(|s| s.trim() != s)
+    }) {
+        return None;
+    }
+    let name = relative.into_os_string().into_string().ok()?;
+    (!name.starts_with('~')).then_some(name)
+}
+
 #[derive(Debug)]
 struct OpenError {
     message: String,
@@ -195,6 +232,7 @@ struct ReadTarget {
     fallback: Option<(PathBuf, usize, Option<usize>)>,
     location: Option<SourceLocation>,
     remote: Option<RemoteRead>,
+    codex_scope: Option<iced::widget::Id>,
 }
 
 #[derive(Clone)]
@@ -222,7 +260,15 @@ impl ReadTarget {
             fallback,
             location,
             remote: None,
+            codex_scope: None,
         })
+    }
+
+    fn codex_reference(path: &str, root: &Path, scope: iced::widget::Id) -> Result<Self, String> {
+        codex_project_reference(root, path).ok_or("Choose a safe Codex project reference")?;
+        let mut target = Self::reference(path, root, None)?;
+        target.codex_scope = Some(scope);
+        Ok(target)
     }
 
     fn tree_file(path: &Path) -> Result<Self, String> {
@@ -242,12 +288,19 @@ impl ReadTarget {
             fallback: None,
             location: None,
             remote: None,
+            codex_scope: None,
         })
     }
 
-    fn is_current(&self, sidebar: &sidebar::Sidebar) -> bool {
+    fn is_current(
+        &self,
+        sidebar: &sidebar::Sidebar,
+        codex: Option<&crate::codex_workspace::Panel>,
+    ) -> bool {
         self.remote.as_ref().is_none_or(|remote| {
             sidebar.accepts_generation(remote.generation) && !sidebar.location_change_pending()
+        }) && self.codex_scope.as_ref().is_none_or(|scope| {
+            codex.and_then(|panel| panel.preview_scope(&self.base)) == Some(scope)
         })
     }
 
@@ -258,6 +311,7 @@ impl ReadTarget {
             fallback,
             location,
             remote,
+            codex_scope,
         } = self;
         if let Some(remote) = remote {
             let path = base.join(relative);
@@ -267,7 +321,18 @@ impl ReadTarget {
             return decode_preview(bytes, path, None, image);
         }
         let mut location = location.map(|location| (location.line, location.column));
-        let file = match open_regular(&base, &relative) {
+        // A project directory or an ancestor can be replaced while the
+        // confirmation card is open. Check every component from the root,
+        // including on reload and when falling back to a source location.
+        let open = |relative: &Path| {
+            if codex_scope.is_some() {
+                let target = Self::tree_file(&base.join(relative)).map_err(OpenError::rejected)?;
+                open_regular(&target.base, &target.relative)
+            } else {
+                open_regular(&base, relative)
+            }
+        };
+        let file = match open(&relative) {
             Ok(file) => file,
             Err(original) => {
                 // Only a missing final component permits the disclosed fallback.
@@ -278,7 +343,7 @@ impl ReadTarget {
                 };
                 relative = path;
                 location = Some((line, column));
-                open_regular(&base, &relative).map_err(|error| error.message)?
+                open(&relative).map_err(|error| error.message)?
             }
         };
         read_preview(file, base.join(relative), location)
@@ -873,7 +938,9 @@ impl Frost {
             && self.reference_inspector_tab == InspectorTab::Files
             && self.file_preview.page.as_ref().is_some_and(|page| {
                 page.view_token == owner.view_token
-                    && page.target.is_current(&self.sidebar)
+                    && page
+                        .target
+                        .is_current(&self.sidebar, self.codex_ide.as_ref())
                     && self.sessions.get(self.active).is_some_and(|session| {
                         session.id == page.session
                             && !session.transcript_read_only()
@@ -1044,7 +1111,14 @@ impl Frost {
         let Some(session) = self.sessions.get(self.active) else {
             return Task::none();
         };
-        let target = ReadTarget::reference(path, root, None);
+        let Some(scope) = self
+            .codex_ide
+            .as_ref()
+            .and_then(|panel| panel.preview_scope(root))
+        else {
+            return Task::none();
+        };
+        let target = ReadTarget::codex_reference(path, root, scope.clone());
         self.present_file_preview(session.id, target, true)
     }
 
@@ -1189,7 +1263,10 @@ impl Frost {
         let Some(page) = &mut self.file_preview.page else {
             return Task::none();
         };
-        if !page.target.is_current(&self.sidebar) {
+        if !page
+            .target
+            .is_current(&self.sidebar, self.codex_ide.as_ref())
+        {
             self.file_preview.close();
             return Task::none();
         }
@@ -1226,12 +1303,11 @@ impl Frost {
         result: Result<Preview, String>,
     ) -> Task<Message> {
         let active = self.sessions.get(self.active).map(|session| session.id);
-        if self
-            .file_preview
-            .page
-            .as_ref()
-            .is_some_and(|page| !page.target.is_current(&self.sidebar))
-        {
+        if self.file_preview.page.as_ref().is_some_and(|page| {
+            !page
+                .target
+                .is_current(&self.sidebar, self.codex_ide.as_ref())
+        }) {
             self.file_preview.close();
         }
         let Some(page) = self.file_preview.accept_completion(session, token, active) else {
@@ -1249,7 +1325,9 @@ impl Frost {
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
             page.token == token
                 && Some(page.session) == active.map(|session| session.id)
-                && page.target.is_current(&self.sidebar)
+                && page
+                    .target
+                    .is_current(&self.sidebar, self.codex_ide.as_ref())
         }) else {
             return Task::none();
         };
@@ -1259,12 +1337,15 @@ impl Frost {
                     !session.managed_remote
                         && !session.transcript_read_only()
                         && session.observed_ssh_command().is_none()
-                        && session
+                        // Codex owns an explicitly selected local project.
+                        // Its scope and root are checked above, independently
+                        // of changes to the background shell's directory.
+                        && (page.target.codex_scope.is_some() || session
                             .cwd_cache
                             .clone()
                             .or_else(|| session.cwd())
                             .as_deref()
-                            == page.target.base.to_str()
+                            == page.target.base.to_str())
                 });
                 if !still_local {
                     page.notice =
@@ -1489,11 +1570,12 @@ impl Frost {
         if let Some(notebook) = self.file_preview.notebook.view(active) {
             return notebook;
         }
-        let Some(page) =
-            self.file_preview.page.as_ref().filter(|page| {
-                Some(page.session) == active && page.target.is_current(&self.sidebar)
-            })
-        else {
+        let Some(page) = self.file_preview.page.as_ref().filter(|page| {
+            Some(page.session) == active
+                && page
+                    .target
+                    .is_current(&self.sidebar, self.codex_ide.as_ref())
+        }) else {
             return self.sidebar_files_view();
         };
         let event = |action| Message::FilePreviewAction(page.token, action);
@@ -1542,16 +1624,19 @@ impl Frost {
         let mut body = column![header].spacing(6).padding(10);
         if matches!(page.phase, Phase::Confirm) {
             let exact = page.target.base.join(&page.target.relative);
-            let mut disclosure =
-                column![
-                text("Confirm that the terminal reference belongs to this computer before reading.")
-                    .size(chrome_size),
+            let mut disclosure = column![
+                text(if page.target.codex_scope.is_some() {
+                    "Confirm the local Codex project file before reading."
+                } else {
+                    "Confirm that the terminal reference belongs to this computer before reading."
+                })
+                .size(chrome_size),
                 text(display_path(&exact))
                     .size(chrome_size - 0.5)
                     .font(iced::Font::MONOSPACE)
                     .color(heading_fg),
             ]
-                .spacing(8);
+            .spacing(8);
             if let Some(location) = page.target.location {
                 disclosure = disclosure.push(
                     text(location_label(location.line, location.column))
@@ -2880,6 +2965,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn codex_reference_rechecks_project_and_ancestors_on_exact_and_fallback_reads() {
+        let f = Fixture::new();
+        let root = f.0.join("parent/project");
+        let other = f.0.join("alternate/project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for dir in [&root, &other] {
+            std::fs::write(dir.join("app.rs"), "first\nsecond").unwrap();
+        }
+        let scoped = |name| ReadTarget::codex_reference(name, &root, iced::widget::Id::unique());
+        let direct = scoped("app.rs").unwrap();
+        let line = scoped("app.rs:2:1").unwrap();
+        assert_eq!(direct.clone().load().unwrap().path, root.join("app.rs"));
+        assert_eq!(line.clone().load().unwrap().location, Some((2, Some(1))));
+        assert!(scoped(".git/config").is_err());
+        assert!(scoped("ma\u{fff9}in.rs").is_err());
+        std::fs::rename(&root, f.0.join("old")).unwrap();
+        symlink(&other, &root).unwrap();
+        assert!(direct.clone().load().is_err());
+        assert!(line.clone().load().is_err());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::remove_dir(f.0.join("parent")).unwrap();
+        symlink(f.0.join("alternate"), f.0.join("parent")).unwrap();
+        assert!(direct.load().is_err());
+        assert!(line.load().is_err());
     }
 
     #[test]

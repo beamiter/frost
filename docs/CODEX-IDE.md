@@ -6,7 +6,11 @@ The IDE uses the installed Codex CLI on PATH and its local login. It opens a pri
 
 Commands, changes, image views and tools are grouped in the conversation. Expand the disclosure for details. Click a file or image to show the existing Files inspector, then confirm the local read. A local reference must resolve under the project. The IDE does not download remote images from assistant output.
 
+The progress bar shows the current plan step, completed count or reasoning summary when provided. Choose **展开** to scroll the full plan and summary independently. **收起** returns that space to the conversation. On compact screens the approval card temporarily uses the transcript area. Review the command or diff and scroll to **请求原文** for the full request before choosing **拒绝** or **仅允许这一次**.
+
 ## Navigate a long conversation
+
+Open **提问目录** to see a numbered list of confirmed prompts in the loaded history. Click a preview to jump directly to that prompt. The selected prompt is marked with a dot. **Esc** returns to the same reading position without interrupting a reply. Loading earlier turns updates the count and numbering.
 
 Use **上一问** at the end of a conversation to jump to the most recent confirmed prompt. Use **上一问** and **下一问** to move through the loaded prompts in order. The buttons stop at either end. At the top, choose **加载更早的对话记录** when available to load another page.
 
@@ -16,9 +20,25 @@ Scrolling up or jumping to a prompt pauses automatic scrolling while Codex conti
 
 Use **查找对话** or **Ctrl+F** to search the loaded messages, activity details and file paths. The search is local, literal and case-insensitive. Each matching message counts once. **Enter** in the search field or **F3** advances, **Shift+F3** goes back. Results wrap. Loading earlier turns and streaming updates keep the selected message when it still matches. **清空** restores the full transcript. **Esc** closes search before it can interrupt a running turn. Approvals remain available. The history field filters only conversation titles and IDs.
 
+Choose **全部** for all messages, **提问** for confirmed prompts, **回复** for replies and plans, or **操作** for activities. Changing the scope keeps the current match when possible and otherwise selects the first match. Reopening search starts with **全部**.
+
+Click **定位原文** or press **Alt+Enter** in the search field to read the selected message in context. This closes search, pauses automatic scrolling and opens the selected activity if needed. Other activities retain their previous state. A pending prompt cannot be a jump target. Use **Esc** instead to return to your original position.
+
+## Files mentioned in a conversation
+
+Open **会话文件** to filter the 128 most recent distinct project paths present in loaded messages. The list uses references supplied by Codex and skips pending prompts and unsafe paths. Opening it does no directory scan or file read. **变更记录** means that Codex reported a file change for that path. The file may have changed again or the operation may have failed. Grouped activities without per-file provenance appear as **提及**.
+
+**预览** opens the Files inspector and asks before reading. It uses the most recently cited line and column when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments. **定位** jumps to the latest mention and opens its activity if needed. **Esc** returns to the previous reading position, even during a reply.
+
 ## Drafts and project images
 
-Unsent text and confirmed attachments stay in memory by project and conversation, including a separate draft for a new conversation. Reopening a thread in this panel restores its draft. Clear or send a draft before archiving. If a send fails before a user message is confirmed, Frost restores it in an empty composer or offers **恢复消息** once later edits have been cleared or sent. If the turn finishes without a confirmed user message, use **恢复消息** to review the original input. Check the conversation before sending it again.
+Choose **复用** beside your prompt to append its text to the draft, or **引用** beside a Codex reply to append a Markdown quote. Continue typing at the end. Both actions keep your existing text and attachments, leave old images behind and wait for you to send. If the combined text would exceed 128 KiB in UTF-8, the draft stays unchanged.
+
+Use **引用代码** beside **复制代码** to append only that code block, including its language tag when safe. Frost chooses a Markdown fence longer than any run of backticks in the code and leaves a blank line for your next instruction. The snippet retains literal links and is never executed or sent automatically.
+
+While a reply streams, you can write the next message, add images or quote the text already shown. Frost keeps this draft separate from the pending submission. **Ctrl+Enter** during a turn does not queue a send. Send the follow-up yourself once the turn ends. An approval temporarily takes the place of the editor and leaves the draft intact.
+
+Unsent text and confirmed attachments stay in memory by project and conversation, including a separate draft for a new conversation. History marks conversations with unsent or recoverable drafts as **[草稿]** and shows no draft text. Reopening a thread in this panel restores its draft. Clear or send all drafts before archiving. If a submission fails before confirmation, Frost restores it in an empty composer or saves it separately. Use **恢复消息** when the composer is empty or **切换暂存草稿** to cycle between saved messages and your follow-up, including their attachments. Check the conversation before resending an unconfirmed message.
 
 Returning to the terminal asks before discarding drafts from any project, recoverable messages or unconfirmed sends. **Esc** cancels this prompt. Only **丢弃并返回终端** discards those drafts and closes the panel. Closing cannot retract messages already submitted.
 
