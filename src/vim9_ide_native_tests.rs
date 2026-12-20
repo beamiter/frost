@@ -157,7 +157,7 @@ fn real_vim9_native_pty() {
     let editor = Vim9Session::start(Vim9EntryRequest::user_action(first.clone()))
         .expect("Vim9 must be installed for the explicit native test");
     assert_eq!(editor.root(), scratch.0);
-    let mut session = editor_session(&editor, &config, true).unwrap();
+    let mut session = editor_session(&editor, &config, true, None).unwrap();
     wait_for(&mut session, &editor, |s| {
         s.connected && s.file == first.to_str().unwrap() && s.mode == "n"
     });
@@ -287,6 +287,7 @@ fn embedded_body_first_focus_and_active_clicks_preserve_modified_vim_mouse_gestu
         let ownership = std::sync::Arc::new(parking_lot::Mutex::new(Default::default()));
         let (mut ide, _) = Ide::new(
             request,
+            None,
             config,
             None,
             ownership,

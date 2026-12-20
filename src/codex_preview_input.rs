@@ -1,0 +1,258 @@
+//! Keep the temporary path view and editor bound to the initiating PTY.
+use super::codex_preview::{self, Action, Poll, Preview, Target};
+use super::{
+    projected_live_grid_cell, vim9_ide, Frost, Message, MouseButton, MouseInput, Session, Task,
+    TerminalAttachment, ToastKind,
+};
+use jterm_core::vim9::Vim9EntryRequest;
+
+#[derive(Default)]
+pub(super) struct Input {
+    pending: Option<(TerminalAttachment, i32, Preview)>,
+    press: Option<(usize, Action)>,
+}
+
+impl Session {
+    // Refuse to queue a synthetic key that could outlive this foreground job.
+    fn toggle_preview_path(&self, group: i32) -> bool {
+        self.chat_backlog().is_some_and(|queue| queue.is_empty())
+            && self.pty_is_alive()
+            && self
+                .pty
+                .try_write_control_byte(b'p', |current| current == group)
+    }
+
+    fn preview_screen(&self) -> Option<String> {
+        let term = &self.terminal;
+        if self.managed_remote
+            || self.transcript_read_only()
+            || !self.paste_order.is_empty()
+            || !term.is_alt_buffer_active()
+            || term.codex_state.is_none()
+            || term.vt.sync_output.active
+            || term.is_cursor_visible()
+            || term.scroll_offset != 0
+            || !term.preedit_text.is_empty()
+        {
+            return None;
+        }
+        let grid = &term.vt.screen.grid;
+        let mut screen = String::new();
+        for row in 0..grid.rows() {
+            for (col, cell) in grid[row].iter().enumerate() {
+                if cell.flags.concealed() {
+                    return None;
+                }
+                if !cell.flags.wide_continuation() {
+                    if let Some(cluster) = self.projection.native_cluster_text(row, col) {
+                        screen.push_str(cluster);
+                    } else {
+                        screen.push(cell.character);
+                    }
+                }
+            }
+            screen.push('\n');
+        }
+        Some(screen)
+    }
+}
+
+impl Frost {
+    fn preview_request(&self, action: Action) -> Option<Preview> {
+        if !self.focused
+            || !self.terminal_input_active()
+            || !self.active_projection_interaction_allowed()
+        {
+            return None;
+        }
+        let session = self.sessions.get(self.active)?;
+        let mut preview = Preview::begin(&session.preview_screen()?, session.child_pid, action)?;
+        let grid = &session.terminal.vt.screen.grid;
+        preview
+            .capture(|row, col| {
+                let cell = grid.row_slice(row)?.get(col)?;
+                Some((
+                    cell.flags.dim(),
+                    cell.background != crate::terminal::Color::Default,
+                ))
+            })
+            .then_some(preview)
+    }
+
+    pub(super) fn begin_preview_open(&mut self, action: Action) -> bool {
+        let Some(preview) = self.preview_request(action) else {
+            return false;
+        };
+        let session = &mut self.sessions[self.active];
+        let Some(ticket) = session.view_attachment.input_ticket() else {
+            return false;
+        };
+        let Some(group) = jterm_core::process::tty_foreground_pgid(session.master_fd) else {
+            return false;
+        };
+        if session.toggle_preview_path(group) {
+            self.preview_input.pending = Some((ticket, group, preview));
+        } else {
+            self.push_toast(
+                "Codex is busy. Try opening the file again.",
+                ToastKind::Warning,
+            );
+        }
+        true
+    }
+
+    pub(super) fn preview_mouse(&mut self, id: usize, input: MouseInput) -> bool {
+        if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
+            self.cancel_preview_request();
+        }
+        match input {
+            MouseInput::Press {
+                button: MouseButton::Left,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                app_eligible: true,
+                link: false,
+                count,
+                col,
+                row,
+                ..
+            } => {
+                self.preview_input.press = None;
+                let session = &self.sessions[self.active];
+                let action = Action::Click {
+                    row,
+                    col,
+                    double: count == 2,
+                };
+                if session.id == id
+                    && (count == 2
+                        || (count == 1
+                            && row > 0
+                            && row.saturating_add(8) >= session.terminal.vt.screen.grid.rows()))
+                    && projected_live_grid_cell(&session.terminal, &session.projection, row, col)
+                        == Some((col, row))
+                    && self.preview_request(action).is_some()
+                {
+                    self.preview_input.press = Some((id, action));
+                    return true;
+                }
+            }
+            MouseInput::Release {
+                button: MouseButton::Left,
+                row,
+                col,
+            } => {
+                if self.preview_input.press.is_some_and(|press| press.0 == id) {
+                    if let Some((
+                        _,
+                        Action::Click {
+                            row: start,
+                            col: column,
+                            double,
+                        },
+                    )) = self.preview_input.press.take()
+                    {
+                        if (row, col) == (start, column) && self.sessions[self.active].id == id {
+                            self.begin_preview_open(Action::Click { row, col, double });
+                        }
+                    }
+                    return true;
+                }
+            }
+            MouseInput::Drag { .. } | MouseInput::Press { .. } => self.preview_input.press = None,
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn cancel_preview_request(&mut self) {
+        self.preview_input.pending = None;
+    }
+
+    pub(super) fn clear_stale_preview(&mut self) {
+        if (self.preview_input.pending.is_some() || self.preview_input.press.is_some())
+            && (!self.focused
+                || !self.terminal_input_active()
+                || self.sessions.get(self.active).is_none_or(|session| {
+                    self.preview_input
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(ticket, _, _)| !session.view_attachment.matches(ticket))
+                        || self
+                            .preview_input
+                            .press
+                            .is_some_and(|press| press.0 != session.id)
+                }))
+        {
+            self.preview_input = Input::default();
+        }
+    }
+
+    // Only check newly parsed output of the originating pane. No idle polling or
+    // clipboard reads. Wait out split synchronized frames.
+    pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
+        let (ticket, group, request) = self.preview_input.pending.as_ref()?;
+        let group = *group;
+        let session = self.sessions.get(self.active)?;
+        if session.terminal.vt.sync_output.active {
+            return None;
+        }
+        let result = if self.focused
+            && self.terminal_input_active()
+            && session.view_attachment.matches(ticket)
+        {
+            session
+                .preview_screen()
+                .map(|screen| request.poll(&screen, session.child_pid))
+        } else {
+            None
+        };
+        if result == Some(Poll::Waiting) {
+            return None;
+        }
+        self.preview_input.pending = None;
+        let Poll::Restore(target) = result? else {
+            return None;
+        };
+        let session = &mut self.sessions[self.active];
+        let id = session.id;
+        if !session.toggle_preview_path(group) {
+            return None;
+        }
+        match target {
+            Some(Target::System(path)) => {
+                if let Err(error) = codex_preview::open_system(&path) {
+                    self.push_toast(format!("Cannot open file: {error}"), ToastKind::Warning);
+                }
+            }
+            Some(Target::Reference(text)) => {
+                self.push_toast("Copied Markdown reference", ToastKind::Info);
+                return Some(iced::clipboard::write(text));
+            }
+            Some(Target::Vim(path, start)) => {
+                let (editor, task) = vim9_ide::Ide::embedded(
+                    Vim9EntryRequest::user_action(path),
+                    start,
+                    None,
+                    self.config.clone(),
+                    self.native_enter_ownership.clone(),
+                    self.win_size,
+                );
+                if editor.finished() {
+                    self.push_toast("Cannot start Vim9 for this file", ToastKind::Warning);
+                } else {
+                    self.vim9_tabs.insert(id, editor);
+                    return Some(
+                        task.map(move |message| Message::EmbeddedVim(id, Box::new(message))),
+                    );
+                }
+            }
+            None => self.push_toast(
+                "Could not read the full Codex file path",
+                ToastKind::Warning,
+            ),
+        }
+        None
+    }
+}

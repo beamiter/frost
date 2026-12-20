@@ -28,6 +28,8 @@ mod block_review;
 mod block_search_layout;
 mod chat_mode;
 mod close_diagnostics;
+mod codex_preview;
+mod codex_preview_input;
 mod codex_workspace;
 mod color;
 mod command_correction;
@@ -8013,6 +8015,7 @@ struct Frost {
     reference_context_copy_gen: u64,
     debug_copied_gen: Option<u64>,
     debug_copy_seq: u64,
+    preview_input: codex_preview_input::Input,
     vim9_tabs: std::collections::HashMap<usize, vim9_ide::Ide>,
     input_dock_hold: Option<native_shell::InputDockHold>,
     input_dock_hold_generation: u64,
@@ -8455,6 +8458,7 @@ impl Frost {
             reference_context_copy_gen: 0,
             debug_copied_gen: None,
             debug_copy_seq: 0,
+            preview_input: Default::default(),
             vim9_tabs: Default::default(),
             input_dock_hold: None,
             input_dock_hold_generation: 0,
@@ -16479,6 +16483,12 @@ impl Frost {
             return Task::none();
         }
 
+        if self.preview_mouse(source_session_id, input) {
+            self.click_tracker.cancel();
+            self.terminal_mouse_gestures[MouseButton::Left.slot()] = None;
+            return Task::none();
+        }
+
         // Resolve each event to the stable pane chosen at press time. Focus may
         // move (or an overlay may open) while buttons are held; neither may
         // redirect the trailing event to the newly active PTY.
@@ -19225,6 +19235,7 @@ impl Frost {
         let previous_navigation = active_navigation(self);
         let was_dragging = self.dragging_tab.is_some() || self.pane_drag.is_some();
         let task = self.update_owner(message);
+        self.clear_stale_preview();
         // Record the final target of the event. Hover previews and temporary
         // selections used for inserting or sorting tabs are not visits.
         if self.dragging_tab.is_none() && self.pane_drag.is_none() {
@@ -19990,7 +20001,9 @@ impl Frost {
                         continue;
                     }
                     let (editor, task) = vim9_ide::Ide::embedded(
-                        invocation,
+                        invocation.request,
+                        None,
+                        Some(invocation.completion),
                         self.config.clone(),
                         self.native_enter_ownership.clone(),
                         self.win_size,
@@ -20401,6 +20414,9 @@ impl Frost {
                 }
 
                 let mut tasks: Vec<Task<Message>> = Vec::new();
+                if is_active_output {
+                    tasks.extend(self.preview_output());
+                }
                 let session_index = self
                     .sessions
                     .iter()
@@ -23081,6 +23097,21 @@ impl Frost {
                     if self.sidebar_files_focused && self.files_surface_visible() {
                         return Task::none();
                     }
+                    if no_modifier && !repeat {
+                        if let keyboard::Key::Character(value) = &key {
+                            if value.len() == 1
+                                && text.as_deref().is_none_or(|text| text == value.as_str())
+                                && value
+                                    .chars()
+                                    .next()
+                                    .and_then(codex_preview::Action::key)
+                                    .is_some_and(|action| self.begin_preview_open(action))
+                            {
+                                return Task::none();
+                            }
+                        }
+                    }
+                    self.cancel_preview_request();
                     let mut dead_input = false;
                     let Some(sess) = self.sessions.get_mut(self.active) else {
                         return Task::none();

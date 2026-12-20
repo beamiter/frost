@@ -190,6 +190,7 @@ pub(super) fn run_if_requested() -> Option<iced::Result> {
                     .expect("IDE launch lock")
                     .take()
                     .expect("explicit IDE launch is consumed once"),
+                None,
                 config.clone(),
                 loaded.diagnostic.clone(),
                 native.clone(),
@@ -827,13 +828,19 @@ fn quick_window(selected: usize, count: usize, rows: usize) -> std::ops::Range<u
     start..(start + rows).min(count)
 }
 
-fn editor_session(editor: &Vim9Session, config: &Config, clean: bool) -> anyhow::Result<Session> {
+fn editor_session(
+    editor: &Vim9Session,
+    config: &Config,
+    clean: bool,
+    start: Option<crate::codex_preview::VimStart>,
+) -> anyhow::Result<Session> {
     let launch = editor.launch();
     let mut argv = vec![launch.program.clone()];
     if clean {
         argv.extend(["-u", "NONE", "-i", "NONE", "-n"].map(str::to_owned));
     }
     argv.extend(launch.args.iter().cloned());
+    crate::codex_preview::position_vim(&mut argv, start);
     let env: Vec<_> = launch
         .env
         .iter()
@@ -852,7 +859,9 @@ fn editor_session(editor: &Vim9Session, config: &Config, clean: bool) -> anyhow:
 
 impl Ide {
     pub(super) fn embedded(
-        invocation: vim9::Vim9ShellInvocation,
+        request: Vim9EntryRequest,
+        start: Option<crate::codex_preview::VimStart>,
+        completion: Option<vim9::Vim9ShellCompletion>,
         mut config: Config,
         native: native_enter::SharedOwnership,
         size: Size,
@@ -861,12 +870,14 @@ impl Ide {
         config.terminal_mode = Some(config::TerminalMode::Normal);
         config.disable_alt_screen = false;
         config.ascii_organism_enabled = false;
-        let (mut editor, task) = Self::new(invocation.request, config, None, native, size, None);
+        let (mut editor, task) = Self::new(request, start, config, None, native, size, None);
         editor.embedded = true;
-        editor.completion = Some(invocation.completion);
+        editor.completion = completion;
         if editor.session.is_none() {
             editor.child_exited = true;
-            editor.completion.take().unwrap().finish(1);
+            if let Some(completion) = editor.completion.take() {
+                completion.finish(1);
+            }
         }
         (editor, task)
     }
@@ -924,6 +935,7 @@ impl Ide {
 
     fn new(
         request: Vim9EntryRequest,
+        start: Option<crate::codex_preview::VimStart>,
         config: Config,
         diagnostic: Option<String>,
         native_enter: native_enter::SharedOwnership,
@@ -948,7 +960,7 @@ impl Ide {
         match Vim9Session::start(request) {
             Ok(controller) => {
                 root = controller.root().to_owned();
-                match editor_session(&controller, &config, false) {
+                match editor_session(&controller, &config, false, start) {
                     Ok(mut terminal) => {
                         super::apply_theme_colors(&mut terminal.terminal, &theme);
                         terminal.refresh();
