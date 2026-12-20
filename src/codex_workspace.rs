@@ -86,6 +86,7 @@ pub(crate) enum Action {
     Expand(u64),
     Preview(Id, u64, String),
     Raw(usize, Option<u64>),
+    ReadCli(usize, Option<u64>, Option<f32>),
     Fold(usize, Option<u64>, u64),
     File(usize, Option<u64>, String),
 }
@@ -96,6 +97,9 @@ pub(crate) struct Reader {
     scope: Option<Option<u64>>,
     raw: bool,
     model: Conversation,
+    // A bounded CLI projection has no message IDs. Pin one snapshot so
+    // rotation of the 240-row input window cannot move text under the reader.
+    reading: Option<(f32, Conversation)>,
     expanded: HashSet<u64>,
     last: Option<Instant>,
     pub(crate) dirty: bool,
@@ -107,6 +111,54 @@ impl Reader {
             direct,
             ..Default::default()
         }
+    }
+
+    fn shown(&self) -> &Conversation {
+        self.reading
+            .as_ref()
+            .map_or(&self.model, |(_, model)| model)
+    }
+
+    fn read(&mut self, offset: Option<f32>) {
+        if let Some(y) = offset {
+            self.reading
+                .get_or_insert_with(|| (y, self.model.clone()))
+                .0 = y;
+        } else {
+            self.reading = None;
+        }
+    }
+
+    fn native_prompt(screen: &str) -> bool {
+        let lines = screen.lines().map(str::to_owned).collect::<Vec<_>>();
+        // Esc closes a picker but keeps the draft, including its / or @.
+        // An open slash menu has a second marker on the selected command.
+        let mut prompts = lines.iter().rev().filter_map(|line| {
+            line.trim_start()
+                .strip_prefix(['›', '❯'])
+                .map(str::trim_start)
+        });
+        let slash_menu = prompts.next().is_some_and(|s| s.starts_with('/'))
+            && prompts
+                .next()
+                .is_some_and(|s| s.starts_with('/') && s.contains("  "));
+        if slash_menu
+            || lines.iter().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("reverse-i-search:")
+                    || line.starts_with("forward-i-search:")
+                    // The CLI elides the end of the hint on narrow screens.
+                    || line.starts_with("enter select ·")
+                    || line.starts_with("enter/tab insert")
+            })
+        {
+            return true;
+        }
+        // The shared projection checks its final 18 lines. Long command
+        // previews can put an approval near the top of a tall terminal.
+        lines
+            .chunks(18)
+            .any(|part| conversation::project(part).blocked)
     }
 
     pub(crate) fn capture(&mut self, t: &TerminalState) {
@@ -127,6 +179,30 @@ impl Reader {
             }
             self.scope = Some(epoch);
         }
+        let end = t.scrollback_len() + t.vt.screen.grid.rows();
+        let mut split = end.saturating_sub(NATIVE_ROWS);
+        // Short sessions can have a prompt near the top of a tall terminal.
+        // Keep the actual cursor row in the native layer instead of rendering
+        // a second stale, non-interactive copy as assistant prose.
+        if t.is_cursor_visible() {
+            split = split.min(t.scrollback_len() + t.get_cursor_pos().0);
+        }
+        // Interactive overlays must win on the very first terminal refresh,
+        // even while the user is reading history or projection is throttled.
+        let start = floor.max(t.scrollback_len());
+        let blocked = split <= floor || end.saturating_sub(start) > 256 || {
+            let (screen, capped) = t.rows_text(start, end, 96 * 1024);
+            capped || Self::native_prompt(&screen)
+        };
+        if blocked {
+            self.model = Conversation {
+                blocked: true,
+                ..Conversation::default()
+            };
+            self.dirty = false;
+            self.last = None;
+            return;
+        }
         let now = Instant::now();
         if self
             .last
@@ -137,31 +213,20 @@ impl Reader {
         }
         self.last = Some(now);
         self.dirty = false;
-        let end = t.scrollback_len() + t.vt.screen.grid.rows();
-        let mut split = end.saturating_sub(NATIVE_ROWS);
-        // Short sessions can have a prompt near the top of a tall terminal.
-        // Keep the actual cursor row in the native layer instead of rendering
-        // a second stale, non-interactive copy as assistant prose.
-        if t.is_cursor_visible() {
-            split = split.min(t.scrollback_len() + t.get_cursor_pos().0);
+        let (body, capped) = t.rows_text(floor.max(split.saturating_sub(240)), split, 96 * 1024);
+        let mut model = conversation::project(&body.lines().map(str::to_owned).collect::<Vec<_>>());
+        if capped || (model.groups == 0 && conversation::links(&body).is_empty()) {
+            model = Conversation {
+                blocked: capped,
+                ..Conversation::default()
+            };
         }
-        if split <= floor {
-            self.model = Conversation::default();
-            return;
-        }
-        let (input, _) = t.rows_text(split, end, 16 * 1024);
-        let (body, _) = t.rows_text(floor.max(split.saturating_sub(240)), split, 96 * 1024);
-        let project =
-            |s: &str| conversation::project(&s.lines().map(str::to_owned).collect::<Vec<_>>());
-        let mut model = project(&body);
-        if project(&input).blocked
-            || model.blocked
-            || (model.groups == 0 && conversation::links(&body).is_empty())
-        {
-            model = Conversation::default();
-        }
+        let shown = self
+            .reading
+            .as_ref()
+            .map_or(&model, |(_, snapshot)| snapshot);
         self.expanded.retain(|id| {
-            model
+            shown
                 .items
                 .iter()
                 .any(|v| matches!(v, Item::Activity { id: i, .. } if i == id))
@@ -598,8 +663,12 @@ impl Navigation {
 
 struct Transcript<'a, R: iced::advanced::Renderer> {
     content: Element<'a, Message, iced::Theme, R>,
-    navigation: &'a Navigation,
-    state: &'a Snapshot,
+    position: Position<'a>,
+}
+
+enum Position<'a> {
+    Project(&'a Navigation, &'a Snapshot),
+    Cli(usize, Option<u64>, Option<f32>),
 }
 
 #[derive(Default)]
@@ -641,12 +710,12 @@ impl<R: iced::advanced::Renderer> Transcript<'_, R> {
         offset.y
     }
 
-    fn rows<'a>(&'a self, content: Layout<'a>) -> impl Iterator<Item = (u64, f32)> + 'a {
+    fn rows<'a>(state: &'a Snapshot, content: Layout<'a>) -> impl Iterator<Item = (u64, f32)> + 'a {
         let top = content.bounds().y;
         content
             .children()
-            .skip(usize::from(self.state.has_more_turns))
-            .zip(&self.state.entries)
+            .skip(usize::from(state.has_more_turns))
+            .zip(&state.entries)
             .map(move |(row, e)| (e.id, row.bounds().y - top))
     }
 }
@@ -673,15 +742,16 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
         let layout = Layout::new(&node);
         let content = layout.children().next().unwrap();
         let bottom = (content.bounds().height - layout.bounds().height).max(0.0);
-        let y = self
-            .navigation
-            .anchor
-            .and_then(|anchor| {
-                self.rows(content)
+        let y = match self.position {
+            Position::Project(navigation, state) => navigation.anchor.and_then(|anchor| {
+                Self::rows(state, content)
                     .find(|(id, _)| *id == anchor.id)
-                    .map(|(_, top)| (top + anchor.inset).clamp(0.0, bottom))
-            })
-            .unwrap_or(bottom);
+                    .map(|(_, top)| top + anchor.inset)
+            }),
+            Position::Cli(_, _, offset) => offset,
+        }
+        .unwrap_or(bottom)
+        .clamp(0.0, bottom);
         self.content.as_widget_mut().operate(
             tree,
             layout,
@@ -713,10 +783,22 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
             return;
         }
         let content = layout.children().next().unwrap();
-        let anchor = if y + layout.bounds().height >= content.bounds().height - 1.0 {
+        let at_end = y + layout.bounds().height >= content.bounds().height - 1.0;
+        let (navigation, state) = match self.position {
+            Position::Cli(owner, epoch, _) => {
+                shell.publish(Message::Codex(Action::ReadCli(
+                    owner,
+                    epoch,
+                    (!at_end).then_some(y),
+                )));
+                return;
+            }
+            Position::Project(navigation, state) => (navigation, state),
+        };
+        let anchor = if at_end {
             None
         } else {
-            let mut rows = self.rows(content);
+            let mut rows = Self::rows(state, content);
             let first = rows.next();
             rows.take_while(|(_, top)| *top <= y)
                 .last()
@@ -724,7 +806,7 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
                 .map(|(id, top)| Anchor { id, inset: y - top })
         };
         shell.publish(Message::Codex(Action::Read(
-            self.navigation.scope.clone(),
+            navigation.scope.clone(),
             anchor,
         )));
     }
@@ -2120,6 +2202,7 @@ impl Frost {
                 }
             }
             Action::Raw(owner, epoch)
+            | Action::ReadCli(owner, epoch, _)
             | Action::Fold(owner, epoch, _)
             | Action::File(owner, epoch, _) => {
                 let Some(sess) = self.sessions.get_mut(self.active).filter(|s| {
@@ -2131,11 +2214,13 @@ impl Frost {
                     return Task::none();
                 };
                 let reader = &mut sess.codex_reader;
-                if reader.scope != Some(epoch) {
+                if reader.scope != Some(epoch) || reader.model.blocked {
                     return Task::none();
                 }
                 match action {
                     Action::Raw(..) => reader.raw = !reader.raw,
+                    _ if reader.raw => return Task::none(),
+                    Action::ReadCli(_, _, offset) => reader.read(offset),
                     Action::Fold(_, _, id) => {
                         if !reader.expanded.insert(id) {
                             reader.expanded.remove(&id);
@@ -2429,8 +2514,11 @@ impl Frost {
         let Some(epoch) = r.scope else {
             return terminal;
         };
-        if r.model.items.is_empty()
+        let shown = r.shown();
+        let width = sess.terminal.vt.screen.grid.cols() as f32 * self.metrics.cell_w;
+        if shown.items.is_empty()
             || r.model.blocked
+            || width < 240.0
             || sess.terminal.vt.screen.grid.rows() <= NATIVE_ROWS + 5
             || (sess.terminal.is_cursor_visible() && sess.cursor.0 < 7)
             || sess.terminal.inline_cli_scope_floor().is_none()
@@ -2450,7 +2538,7 @@ impl Frost {
             container(toggle).align_right(Length::Fill).into()
         } else {
             let mut transcript = column![].spacing(9).padding([6, 12]).width(Length::Fill);
-            for item in &r.model.items {
+            for item in &shown.items {
                 let mut paths = Vec::new();
                 match item {
                     Item::User(q) => {
@@ -2495,10 +2583,18 @@ impl Frost {
             }
             let head = row![
                 text("Codex").size(16),
-                text(format!("{} 组活动", r.model.groups))
+                (width >= 340.0).then(|| text(format!("{} 组活动", shown.groups))
                     .size(12)
-                    .color(self.c_text_dim()),
+                    .color(self.c_text_dim())),
                 Space::new().width(Length::Fill),
+                r.reading.as_ref().map(|(_, pinned)| control(
+                    if pinned == &r.model {
+                        "回到最新"
+                    } else {
+                        "有新内容 ↓"
+                    },
+                    Action::ReadCli(id, epoch, None),
+                )),
                 toggle
             ]
             .align_y(Alignment::Center)
@@ -2507,7 +2603,10 @@ impl Frost {
             let card = container(
                 column![
                     head,
-                    scrollable(transcript).anchor_bottom().height(Length::Fill)
+                    Element::new(Transcript {
+                        content: scrollable(transcript).height(Length::Fill).into(),
+                        position: Position::Cli(id, epoch, r.reading.as_ref().map(|(y, _)| *y)),
+                    })
                 ]
                 .spacing(8),
             )
@@ -2997,8 +3096,7 @@ impl Frost {
                         p.navigation.scope.clone(),
                         Element::new(Transcript {
                             content: scrollable(transcript).height(Length::Fill).into(),
-                            navigation: &p.navigation,
-                            state,
+                            position: Position::Project(&p.navigation, state),
                         }),
                     ))
                 };
@@ -3208,6 +3306,84 @@ mod tests {
     }
 
     #[test]
+    fn cli_commands_pickers_and_reverse_search_keep_their_native_focus() {
+        for prompt in [
+            "› /model   choose model\n  /permissions\n  /keymap\n  /vim\n\n› /\n  gpt-5.4",
+            "  /model\n› /permissions   choose permissions\n\n› /per",
+            "  enter/tab insert · esc close · ↑/↓ select\n\n› compare @Cargo",
+            "  enter/tab insert · es…\n\n› @",
+            "› /model  choose what model and reasoning\n  effort to use\n\n› /mo",
+            "Select Model and Effort\n› 1. GPT-5.4\n  2. GPT-5.3\n  enter select · esc back",
+            "  enter select · esc back",
+            "› Ask anything\n  gpt-5.4\n  reverse-i-search: text",
+        ] {
+            assert!(Reader::native_prompt(prompt), "{prompt}");
+        }
+        for draft in [
+            "› /",
+            "› /model",
+            "› @",
+            "› compare @Cargo",
+            "› 1. Explain this",
+            "› /model\n  Model changed\n› check src/main.rs\n• Would you like to run this?\n›",
+        ] {
+            assert!(!Reader::native_prompt(draft), "{draft}");
+        }
+    }
+
+    #[test]
+    fn cli_scroll_pins_the_bounded_snapshot_and_resumes_at_the_bottom() {
+        use crate::test_renderer::{software_renderer, HeadlessRenderer};
+        let mut r = Reader::new(true);
+        r.model = conversation::project(&["› first".to_owned(), "• See src/main.rs".to_owned()]);
+        let frame = |y, wheel| {
+            let renderer = software_renderer();
+            let mut view = Transcript::<HeadlessRenderer> {
+                content: scrollable(Space::new().width(360).height(500))
+                    .height(Length::Fill)
+                    .into(),
+                position: Position::Cli(7, Some(3), y),
+            };
+            let mut tree = Tree::new(view.content.as_widget());
+            let bounds = Rectangle::with_size(Size::new(360.0, 150.0));
+            let node = view.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let layout = Layout::new(&node);
+            let mut messages = Vec::new();
+            view.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: wheel },
+                }),
+                layout,
+                mouse::Cursor::Available(iced::Point::new(35.0, 45.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            let [Message::Codex(Action::ReadCli(7, Some(3), offset))] = messages.as_slice() else {
+                panic!("missing scoped reader scroll event");
+            };
+            *offset
+        };
+        let original = r.model.clone();
+        r.read(frame(None, 42.0));
+        assert_eq!(r.reading.as_ref().unwrap().0, 308.0);
+        // All the original rows have now rotated out of the live tail.
+        r.model = conversation::project(&["› second".to_owned(), "• See Cargo.toml".to_owned()]);
+        r.read(frame(Some(308.0), 10.0));
+        assert_eq!(r.shown(), &original);
+        assert_ne!(r.shown(), &r.model);
+        r.read(frame(Some(298.0), -60.0));
+        assert!(r.reading.is_none());
+        assert_eq!(r.shown(), &r.model);
+    }
+
+    #[test]
     fn fold_never_rewrites_a_row_and_approval_exposes_the_terminal() {
         let mut t = TerminalState::new(92, 30);
         t.set_inline_cli_launch(true);
@@ -3220,13 +3396,28 @@ mod tests {
         r.capture(&t);
         assert_eq!(r.model.groups, 1);
         assert_eq!(t.rows_text(0, 30, 2000), before);
-        t.process_input(b"\x1b[27;1HWould you like to run this command?");
-        r.last = None;
+        r.read(Some(32.0));
+        // Above both the native footer and the last 18 rows of the body.
+        // The next refresh must expose it even within the normal 100ms throttle.
+        t.process_input(b"\x1b[5;1HWould you like to run this command?\x1b[27;1H");
         r.capture(&t);
         assert!(r.model.items.is_empty());
+        assert!(r.model.blocked);
+        t.process_input(b"\x1b[5;1H\x1b[2K\x1b[24;1H");
+        r.capture(&t);
+        assert!(!r.model.blocked);
+        assert_eq!(r.shown().groups, 1);
+        assert_eq!(r.reading.as_ref().unwrap().0, 32.0);
+        t.process_input("\x1b[20;1H› /model  choose model\x1b[24;1H› /".as_bytes());
+        r.capture(&t);
+        assert!(r.model.blocked);
+        t.process_input(b"\x1b[20;1H\x1b[2K\x1b[24;4H");
+        r.capture(&t);
+        assert!(!r.model.blocked);
         t.set_inline_cli_launch(false);
         r.capture(&t);
         assert_eq!(r.scope, None);
+        assert!(r.reading.is_none());
     }
 
     #[test]
@@ -3285,8 +3476,7 @@ mod tests {
             }
             let mut view = Transcript::<HeadlessRenderer> {
                 content: scrollable(column).height(Length::Fill).into(),
-                navigation: &p.navigation,
-                state: &p.state,
+                position: Position::Project(&p.navigation, &p.state),
             };
             let mut tree = Tree::new(view.content.as_widget());
             let bounds = Rectangle::with_size(Size::new(360.0, 150.0));

@@ -48,6 +48,10 @@ Click **+ 图片**, enter a project-relative or absolute path, then **确认添�
 
 ## Existing terminal sessions
 
-Running an interactive Codex CLI in a local terminal keeps the original process in control. The reader projects recent decoded text into prompt, answer and activity sections. It can be switched back to raw output at any time. Unrecognized rows remain available in the original terminal. A visible prompt, an approval or a full-screen program takes priority over the reader.
+Running an interactive Codex CLI keeps the original process in control. In main-screen mode, the reader appears when Frost recognizes activities or file references in recent output. Very small panes and full-screen applications keep the native terminal visible. Choose **原始终端** to inspect the original output and **Codex 对话** to return.
+
+Scroll up inside the reader to hold the current text in place, even as new lines arrive. Scroll to the bottom or click **回到最新** to follow output again. The button changes to **有新内容 ↓** when the latest projection differs. The reader covers up to 240 terminal rows and 96 KiB of output. Use the original terminal for older scrollback.
+
+Slash commands, file suggestions, model selection, **Ctrl+R** history search and approval prompts temporarily show the full CLI, including while reading older output. Press **Esc** to dismiss a slash or file menu and resume reading with the draft intact. The reader does not answer approvals or send keystrokes.
 
 The terminal fallback is a bounded text projection. App Server conversations use structured items, including turn and thread identifiers. The two modes do not automatically attach to or import each other's running turns.
