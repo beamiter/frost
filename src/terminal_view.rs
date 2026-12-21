@@ -4563,6 +4563,64 @@ mod tests {
     }
 }
 
+// Four nonoverlapping rectangles cover the complement of an admitted band.
+fn stationary_regions(clip: Rectangle, band: Rectangle) -> [Rectangle; 4] {
+    [
+        Rectangle {
+            height: band.y - clip.y,
+            ..clip
+        },
+        Rectangle {
+            y: band.y + band.height,
+            height: clip.y + clip.height - band.y - band.height,
+            ..clip
+        },
+        Rectangle {
+            y: band.y,
+            height: band.height,
+            width: band.x - clip.x,
+            ..clip
+        },
+        Rectangle {
+            x: band.x + band.width,
+            y: band.y,
+            height: band.height,
+            width: clip.x + clip.width - band.x - band.width,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod codex_stationary_tests {
+    use super::*;
+    #[test]
+    fn split_motion_paints_each_stationary_pixel_once() {
+        let clip = Rectangle {
+            x: 10.,
+            y: 20.,
+            width: 100.,
+            height: 200.,
+        };
+        let band = Rectangle {
+            x: 70.,
+            y: 40.,
+            width: 30.,
+            height: 100.,
+        };
+        let pieces = stationary_regions(clip, band);
+        let area: f32 = pieces.iter().map(|r| r.width * r.height).sum();
+        assert_eq!(area + band.width * band.height, clip.width * clip.height);
+        for (i, a) in pieces.iter().enumerate() {
+            assert!(a
+                .intersection(&band)
+                .is_none_or(|r| r.width * r.height == 0.));
+            for b in &pieces[i + 1..] {
+                assert!(a.intersection(b).is_none_or(|r| r.width * r.height == 0.));
+            }
+        }
+    }
+}
+
 impl<Message> TermWidget<'_, Message> {
     fn paint_canvas_surface<Renderer>(
         &self,
@@ -7116,6 +7174,23 @@ where
             .filter(|_| self.canvas.head)
             .map(|row| self.row_y(bounds, row))
             .filter(|y| *y > clip.y && *y < clip.y + clip.height);
+        // The moving body is painted below. Only paint its complement here,
+        // so each visible glyph is rasterized once during an animation.
+        let travel = self
+            .codex_wheel
+            .and_then(|m| m.transition.as_ref())
+            .map(|t| (t, t.remaining()))
+            .filter(|(t, remaining)| *remaining > 0. && t.old.row_view().len() == self.grid.len());
+        let moving = travel.and_then(|(t, _)| {
+            let x = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
+            Rectangle {
+                x: x + t.columns.start as f32 * self.metrics.cell_w,
+                width: t.columns.len() as f32 * self.metrics.cell_w,
+                y: self.row_y(bounds, t.band.start),
+                height: t.band.len() as f32 * self.metrics.cell_h,
+            }
+            .intersection(&clip)
+        });
         if let Some(y) = dock {
             for region in [
                 Rectangle {
@@ -7134,16 +7209,22 @@ where
                     );
                 });
             }
+        } else if let Some(band) = moving {
+            for region in stationary_regions(clip, band) {
+                if region.width > 0. && region.height > 0. {
+                    renderer.with_layer(region, |renderer| {
+                        self.paint_canvas_surface(
+                            tree, renderer, bounds, cursor, viewport, region, None,
+                        );
+                    });
+                }
+            }
         } else {
             renderer.with_layer(clip, |renderer| {
                 self.paint_canvas_surface(tree, renderer, bounds, cursor, viewport, clip, None);
             });
         }
-        if let Some(travel) = self
-            .codex_wheel
-            .and_then(|m| m.transition.as_ref())
-            .filter(|t| t.remaining() > 0. && t.old.row_view().len() == self.grid.len())
-        {
+        if let Some((travel, remaining)) = travel {
             // Anchor the clip to the same physical grid as the text painter.
             // Its neighbor and the separator stay on the live surface.
             let x = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
@@ -7161,7 +7242,7 @@ where
                     1.
                 };
                 let delta = (travel.rows as f32 * self.metrics.cell_h * scale).round() / scale;
-                let tail = (delta * travel.remaining() * scale).round() / scale;
+                let tail = (delta * remaining * scale).round() / scale;
                 renderer.with_layer(band, |renderer| {
                     let bg = self
                         .dynamic_bg
@@ -7204,7 +7285,10 @@ where
                                     bounds,
                                     mouse::Cursor::Unavailable,
                                     viewport,
-                                    band,
+                                    Rectangle {
+                                        y: region.y - dy,
+                                        ..region
+                                    },
                                     view,
                                 );
                             });
