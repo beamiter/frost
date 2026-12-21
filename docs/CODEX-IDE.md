@@ -1,6 +1,6 @@
 # Codex in Frost
 
-Use **Codex IDE** in the top bar (shown as **IDE** at compact widths). Check or edit the absolute path of a local project, then start the service. The terminal keeps its own session in the background. Returning to the terminal closes this IDE client.
+Use the **Codex IDE** conversation icon below Search in the left activity rail. Check or edit the absolute path of a local project, then start the service. The terminal keeps its own session in the background. Returning to the terminal closes this IDE client.
 
 The IDE uses the installed Codex CLI on PATH and its local login. It opens a private stdio App Server with workspace writes and on-request approvals. Messages go to the selected Codex thread. The first message creates a thread. Use the history control to reopen a conversation for this exact project, or start a new one. A stop request interrupts the current turn. Each approval is scoped to the displayed request. Unsupported requests are declined or reported to the client.
 
@@ -55,3 +55,8 @@ Scroll up inside the reader to hold the current text in place, even as new lines
 Slash commands, file suggestions, model selection, **Ctrl+R** history search and approval prompts temporarily show the full CLI, including while reading older output. Press **Esc** to dismiss a slash or file menu and resume reading with the draft intact. The reader does not answer approvals or send keystrokes.
 
 The terminal fallback is a bounded text projection. App Server conversations use structured items, including turn and thread identifiers. The two modes do not automatically attach to or import each other's running turns.
+
+The Codex IDE entry lives in the left activity rail below Search. Hover the
+conversation icon to see the Codex IDE tooltip. The rail remains available
+when the navigation sidebar is hidden or the window is narrow. Opening the
+workspace keeps the same Codex app-server behavior.

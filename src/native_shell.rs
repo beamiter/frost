@@ -788,7 +788,6 @@ impl Frost {
         } else {
             mode_width * 4.0 + 18.0
         }) + 32.0
-            + 88.0
             + if self.eva.is_some() { 48.0 } else { 0.0 }
             + if self.win_size.width >= 500.0 {
                 28.0 + 4.0 * shell::METADATA_GAP
@@ -821,21 +820,6 @@ impl Frost {
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .width(Length::Fill);
-        right = right.push(
-            button(self.chrome_label(
-                if self.win_size.width < 640.0 {
-                    "IDE"
-                } else {
-                    "Codex IDE"
-                },
-                12.0,
-                false,
-                false,
-            ))
-            .on_press(Message::Codex(crate::codex_workspace::Action::Open))
-            .style(mode_control(self.codex_ide.is_some()))
-            .padding([4, 8]),
-        );
         if !compact {
             for choice in config::TerminalMode::PRESENTATIONS {
                 right = right.push(mode_button(choice.label(), choice, mode == choice));
@@ -964,6 +948,14 @@ impl Frost {
                 title
             };
             rail = rail.push(entry(Icon::from_key(key), title, action, selected));
+            if key == "search" {
+                rail = rail.push(entry(
+                    Icon::Conversation,
+                    "Codex IDE",
+                    Message::Codex(crate::codex_workspace::Action::Open),
+                    self.codex_ide.is_some(),
+                ));
+            }
         }
         let initial = std::env::var("USER")
             .unwrap_or_else(|_| "User".into())
