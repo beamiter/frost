@@ -11,6 +11,7 @@ use jterm_core::vim9::Vim9EntryRequest;
 pub(super) struct Input {
     pending: Option<(TerminalAttachment, i32, Preview)>,
     press: Option<(usize, Action)>,
+    sandbox_press: Option<(usize, usize, usize, String)>,
 }
 
 pub(super) fn key_action(
@@ -130,6 +131,87 @@ impl Frost {
         Some(Task::none())
     }
 
+    pub(super) fn sandbox_mouse(&mut self, id: usize, input: MouseInput) {
+        let candidate = |this: &Self, row, col| -> Option<String> {
+            if !this.focused
+                || !this.terminal_input_active()
+                || !this.active_projection_interaction_allowed()
+            {
+                return None;
+            }
+            let session = this.sessions.get(this.active)?;
+            if session.id != id
+                || session.managed_remote
+                || session.transcript_read_only()
+                || !session.view_attachment.attached()
+                || !session.terminal.preedit_text.is_empty()
+                || session.presentation_held()
+                || !session.terminal.is_alt_buffer_active()
+                || codex_preview::foreground_codex(session.child_pid).is_none()
+                || projected_live_grid_cell(&session.terminal, &session.projection, row, col)
+                    != Some((col, row))
+            {
+                return None;
+            }
+            let cells = session.projection.row_view().get(row)?;
+            let mut text = String::new();
+            let mut index = None;
+            for (x, cell) in cells.iter().enumerate() {
+                if cell.flags.wide_continuation() {
+                    continue;
+                }
+                if x == col
+                    || (x + 1 == col && cells.get(col).is_some_and(|c| c.flags.wide_continuation()))
+                {
+                    index = Some(text.chars().count());
+                }
+                if cell.flags.concealed() {
+                    text.push(' ');
+                } else if let Some(cluster) = session.projection.native_cluster_text(row, x) {
+                    text.push_str(cluster);
+                } else {
+                    text.push(cell.character);
+                }
+            }
+            codex_preview::sandbox::link_at(&text, index?).map(str::to_owned)
+        };
+        match input {
+            MouseInput::Press {
+                button: MouseButton::Left,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                count: 1,
+                row,
+                col,
+                link: false,
+                ..
+            } => {
+                self.preview_input.sandbox_press =
+                    candidate(self, row, col).map(|uri| (id, row, col, uri));
+            }
+            MouseInput::Release {
+                button: MouseButton::Left,
+                row,
+                col,
+            } => {
+                if let Some((owner, r, c, uri)) = self.preview_input.sandbox_press.take() {
+                    if (owner, r, c) == (id, row, col)
+                        && candidate(self, row, col).as_deref() == Some(uri.as_str())
+                    {
+                        if let Err(error) = codex_preview::sandbox::open(&uri) {
+                            self.push_toast(error.to_string(), ToastKind::Warning);
+                        }
+                    }
+                }
+            }
+            MouseInput::Drag { .. } | MouseInput::Press { .. } | MouseInput::Wheel { .. } => {
+                self.preview_input.sandbox_press = None
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn preview_mouse(&mut self, id: usize, input: MouseInput) -> Option<Task<Message>> {
         if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
             self.cancel_preview_request();
@@ -197,6 +279,7 @@ impl Frost {
     }
 
     pub(super) fn cancel_preview_request(&mut self) {
+        self.preview_input.sandbox_press = None;
         self.preview_input.pending = None;
     }
 

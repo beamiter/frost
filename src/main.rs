@@ -16531,6 +16531,8 @@ impl Frost {
             return task;
         }
 
+        self.sandbox_mouse(source_session_id, input);
+
         // Resolve each event to the stable pane chosen at press time. Focus may
         // move (or an overlay may open) while buttons are held; neither may
         // redirect the trailing event to the newly active PTY.
@@ -23790,6 +23792,9 @@ impl Frost {
                 }
                 let resumed = f && !self.focused;
                 self.focused = f;
+                if !f {
+                    self.cancel_preview_request();
+                }
                 if resumed {
                     // Event-driven reattach after a missing/disconnected bus.
                     self.sync_organism_motion(true);

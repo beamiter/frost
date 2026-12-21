@@ -27,17 +27,19 @@ pub(crate) struct Motion {
     pending: Option<(Instant, i32, Arc<ProjectedViewport>)>,
     pub transition: Option<Transition>,
     pending_duration: Duration,
+    pending_text: Option<String>,
+    scratch: String,
 }
-fn text(view: &ProjectedViewport) -> String {
+fn text(view: &ProjectedViewport, text: &mut String) {
     let rows = view.row_view();
-    let mut text = String::with_capacity(rows.len() * (view.key().cols + 1));
+    text.clear();
+    text.reserve(rows.len() * (view.key().cols + 1));
     for (index, row) in rows.iter().enumerate() {
         if index != 0 {
             text.push('\n');
         }
         text.extend(row.iter().map(|cell| cell.character));
     }
-    text
 }
 impl Motion {
     pub fn has_deadline(&self) -> bool {
@@ -50,6 +52,7 @@ impl Motion {
             .is_some_and(|(at, _, _)| at.elapsed() > Duration::from_millis(250))
         {
             self.pending = None;
+            self.pending_text = None;
         }
         if self
             .transition
@@ -62,6 +65,8 @@ impl Motion {
 
     pub fn cancel(&mut self) {
         self.pending = None;
+        self.pending_text = None;
+        self.scratch.clear();
         self.transition = None;
     }
     pub fn arm(&mut self, view: &Arc<ProjectedViewport>, direction: i32) {
@@ -78,6 +83,7 @@ impl Motion {
         {
             self.transition = None;
         }
+        self.pending_text = None;
         self.pending = Some((Instant::now(), direction, Arc::clone(view)));
     }
     pub fn output(&mut self, view: &Arc<ProjectedViewport>) {
@@ -112,13 +118,18 @@ impl Motion {
         if Arc::ptr_eq(old, view) {
             return;
         }
-        let a = text(old);
-        let b = text(view);
-        if a == b {
+        let a = self.pending_text.get_or_insert_with(|| {
+            let mut text_buffer = String::new();
+            text(old, &mut text_buffer);
+            text_buffer
+        });
+        text(view, &mut self.scratch);
+        let b = &self.scratch;
+        if *a == *b {
             return;
         }
         if let Some((shift, side)) =
-            detector::detect_columns(&a, &b, *direction, |s| s.chars().count())
+            detector::detect_columns(a, b, *direction, |s| s.chars().count())
         {
             let cols = view.key().cols;
             if old.key().cols != cols || old.row_view().len() != view.row_view().len() {
@@ -172,6 +183,7 @@ impl Motion {
                 duration,
             });
             self.pending = None;
+            self.pending_text = None;
         }
     }
 }

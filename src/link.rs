@@ -1873,4 +1873,13 @@ mod local_preview_links {
             .detect_links_in_line("app.tsx.exe app.tsx:bad", 0)
             .is_empty());
     }
+    #[test]
+    fn sandbox_scheme_does_not_become_a_partial_plain_file_link() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let links = detector.detect_links_in_line(
+            "图片 sandbox:/mnt/data/plot.jpg 和 sandbox:/mnt/data/report.md",
+            0,
+        );
+        assert!(links.is_empty(), "{links:?}");
+    }
 }
