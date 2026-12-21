@@ -55,6 +55,14 @@ Click **未阅** to mark a file as read. The header counts reviewed files across
 
 Reading marks are local to this conversation and project. They survive closing the pane. A new change to a path, an updated diff or status, or the loss of a record from the index clears the affected marks. Switching projects or conversations clears them all. Marking a file never accepts an approval, reads a file or sends a message.
 
+### Annotate changed files
+
+Use **写批注** beside a changed file and **保存批注** to keep a note in this conversation. Press Enter for a new line. Use **改批注** to edit or clear a note, or Esc to cancel an edit. Each note can contain up to 2,000 Unicode characters. The limit is 32 files. Notes survive closing the Files pane. Switching projects or conversations clears them.
+
+Choose **批注** to see all annotated files. When a change is revised or drops out of the index, its note stays available as **待核对**. Review the new change and choose **按新版保存** before using that note again. If the change is unavailable, you can still copy or clear the note.
+
+**汇总有效批注** appends a question with all current notes and their project-relative paths in save order, even when a filter hides some of them. It skips notes awaiting review. It keeps your draft, images, saved notes and selected locations. If the combined draft would exceed 128 KiB, nothing is appended. Sending, opening files and approving changes remain separate actions.
+
 ### Prepare a multi-file review
 
 **仅变更** lists paths with any loaded change record. **本轮变更** limits the paths to those with a structured file change after the most recent confirmed question in the loaded conversation. A pending question does not start a turn. If no confirmed question is loaded, the list stays empty until one is available. Both filters leave earlier mentions and your existing selections intact.

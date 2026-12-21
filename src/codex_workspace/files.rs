@@ -1,9 +1,12 @@
 //! Project references already supplied by the current Codex conversation.
 //! No path probing, directory enumeration or file reads when building this list.
 use super::{control, Action, Message, Panel};
+mod notes;
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
+pub(crate) use notes::NoteAction;
+pub(super) use notes::{button_label, Note};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -23,6 +26,7 @@ pub(crate) enum Scope {
     Changes,
     TurnChanges,
     Pending,
+    Notes,
     Picked,
 }
 
@@ -32,6 +36,8 @@ pub(crate) enum Batch {
     AddVisible,
     Clear,
     Append { owner: Id, review: bool },
+    Annotate(String),
+    AppendNotes(Id),
 }
 
 #[derive(Debug, Clone)]
@@ -148,11 +154,14 @@ impl Reference {
             .is_some_and(|change| reviews.get(&self.path) == Some(&change))
     }
 
-    fn matches(&self, scope: Scope, query: &str, reviews: &Reviews) -> bool {
+    fn matches(&self, scope: Scope, query: &str, reviews: &Reviews, notes: &[Note]) -> bool {
         let included = match scope {
             Scope::Changes => self.change.is_some(),
             Scope::TurnChanges => self.turn_change,
             Scope::Pending => self.change.is_some() && !self.reviewed(reviews),
+            Scope::Notes => {
+                self.change.is_some() && notes.iter().any(|note| note.path == self.path)
+            }
             Scope::All | Scope::Picked => true,
         };
         included && (query.is_empty() || self.path.to_lowercase().contains(query))
@@ -181,6 +190,7 @@ pub(super) struct Index {
     batch: Id,
     items: Vec<Reference>,
     limited: bool,
+    editor: Option<notes::Editor>,
 }
 
 fn sources(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &Entry> {
@@ -200,6 +210,7 @@ impl Index {
             batch: Id::unique(),
             items: vec![],
             limited: false,
+            editor: None,
         };
         index.rebuild(snapshot);
         index
@@ -286,16 +297,25 @@ impl Index {
         }
     }
 
-    fn matches<'a>(&'a self, reviews: &'a Reviews) -> impl Iterator<Item = &'a Reference> {
+    fn matches<'a>(
+        &'a self,
+        reviews: &'a Reviews,
+        notes: &'a [Note],
+    ) -> impl Iterator<Item = &'a Reference> {
         let query = self.query.trim().to_lowercase();
         self.items
             .iter()
-            .filter(move |item| item.matches(self.scope, &query, reviews))
+            .filter(move |item| item.matches(self.scope, &query, reviews, notes))
     }
 
-    fn visible<'a>(&'a self, picks: &[Pick], reviews: &'a Reviews) -> Vec<&'a Reference> {
+    fn visible<'a>(
+        &'a self,
+        picks: &[Pick],
+        reviews: &'a Reviews,
+        notes: &'a [Note],
+    ) -> Vec<&'a Reference> {
         if self.scope != Scope::Picked {
-            return self.matches(reviews).collect();
+            return self.matches(reviews, notes).collect();
         }
         let query = self.query.trim().to_lowercase();
         picks
@@ -303,7 +323,7 @@ impl Index {
             .filter_map(|p| {
                 self.items
                     .iter()
-                    .find(|r| r.path == p.path && r.matches(self.scope, &query, reviews))
+                    .find(|r| r.path == p.path && r.matches(self.scope, &query, reviews, notes))
             })
             .collect()
     }
@@ -311,6 +331,12 @@ impl Index {
     fn toolbar<'a>(&self, panel: &Panel, visible: &[&Reference]) -> Element<'a, Message> {
         let picks = &panel.file_picks;
         let count = picks.len();
+        let notes = panel.file_notes.len();
+        let valid = panel
+            .file_notes
+            .iter()
+            .filter(|note| note.is_current())
+            .count();
         let remaining = MAX_PICKS - count;
         let available = if self.scope == Scope::Picked || remaining == 0 {
             0
@@ -365,11 +391,18 @@ impl Index {
                 scope("仅变更", Scope::Changes),
                 scope("本轮变更", Scope::TurnChanges),
                 scope("待审查", Scope::Pending),
+                scope(&format!("批注 {notes}/{}", notes::MAX_NOTES), Scope::Notes),
                 scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
                 action(add_label, Batch::AddVisible, available > 0, false),
                 action("清空已选".into(), Batch::Clear, count > 0, false),
                 append("插入已选", false),
                 append("生成审查草稿", true),
+                (notes > 0).then(|| action(
+                    format!("汇总有效批注 ({valid})"),
+                    Batch::AppendNotes(panel.owner.clone()),
+                    valid > 0 && panel.can_append(),
+                    false,
+                )),
             ]
             .spacing(5)
             .align_y(Alignment::Center)
@@ -379,8 +412,9 @@ impl Index {
 
     pub(super) fn view<'a>(&'a self, panel: &'a Panel, narrow: bool) -> Element<'a, Message> {
         let mut rows = column![].spacing(5).padding([0, 10]).width(Length::Fill);
-        let visible = self.visible(&panel.file_picks, &panel.file_reviews);
-        let count = visible.len();
+        let visible = self.visible(&panel.file_picks, &panel.file_reviews, &panel.file_notes);
+        let detached = self.detached(&panel.file_notes);
+        let count = visible.len() + detached.len();
         let changes = self
             .items
             .iter()
@@ -404,6 +438,7 @@ impl Index {
                 .size(14)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill);
+            let saved = panel.file_notes.iter().find(|note| note.path == item.path);
             let mut controls = if item.change.is_some() {
                 let reviewed = item.reviewed(&panel.file_reviews);
                 row![
@@ -416,6 +451,7 @@ impl Index {
                             button::secondary
                         })
                         .on_press(Message::Codex(action(Command::ToggleReviewed))),
+                    self.note_button(&item.path, saved, panel.file_notes.len()),
                 ]
             } else {
                 row![text("提及").size(12)]
@@ -476,6 +512,7 @@ impl Index {
                     .align_y(Alignment::Center)
                     .into()
             };
+            let content = column![content, saved.map(Note::preview)].spacing(4);
             rows = rows.push(crate::widget_identity_scope::scope_key(
                 (item.token.clone(), panel.owner.clone()),
                 container(content)
@@ -483,6 +520,9 @@ impl Index {
                     .padding([6, 8])
                     .style(container::rounded_box),
             ));
+        }
+        for note in detached {
+            rows = rows.push(self.detached_row(note));
         }
         if count == 0 {
             rows = rows.push(
@@ -497,6 +537,8 @@ impl Index {
                         "已加载的消息中暂无文件变更记录。"
                     } else if self.scope == Scope::Pending && panel.file_reviews.len() == changes {
                         "所有变更文件均已阅。可在「仅变更」中点「已阅」恢复待审查状态。"
+                    } else if self.scope == Scope::Notes && panel.file_notes.is_empty() {
+                        "在变更文件旁点「写批注」，可将多条批注汇总成后续问题。"
                     } else if self.items.is_empty() {
                         "已加载的消息中暂无可用的项目文件引用。"
                     } else if self.scope == Scope::Picked && panel.file_picks.is_empty() {
@@ -510,8 +552,16 @@ impl Index {
         }
         let title = format!(
             "会话文件 · {count}/{}{} · 已阅 {}/{changes}",
-            self.items.len(),
-            if self.limited { "（最近）" } else { "" },
+            if self.scope == Scope::Notes {
+                panel.file_notes.len()
+            } else {
+                self.items.len()
+            },
+            if self.limited && self.scope != Scope::Notes {
+                "（最近）"
+            } else {
+                ""
+            },
             panel.file_reviews.len(),
         );
         let filter = text_input("筛选项目路径…", &self.query)
@@ -535,13 +585,13 @@ impl Index {
                 .align_y(Alignment::Center)
                 .into()
         };
-        column![
+        let contents = column![
             header,
             toolbar,
             scrollable(rows).id(LIST).height(Length::Fill)
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        self.with_editor(contents.into(), &panel.file_notes)
     }
 }
 
@@ -554,7 +604,10 @@ impl Panel {
             // change. Ignore unrelated streamed prose and command output.
             (e.id, &e.kind, &e.item_type, &e.paths, change_record(e))
         }
-        if (self.files.is_none() && self.file_picks.is_empty() && self.file_reviews.is_empty())
+        if (self.files.is_none()
+            && self.file_picks.is_empty()
+            && self.file_reviews.is_empty()
+            && self.file_notes.is_empty())
             || sources(&self.state.entries)
                 .map(keys)
                 .eq(sources(&next.entries).map(keys))
@@ -564,9 +617,12 @@ impl Panel {
         if let Some(files) = &mut self.files {
             files.rebuild(next);
             files.prune(&mut self.file_picks, &mut self.file_reviews);
+            files.refresh_notes(&mut self.file_notes);
         } else {
             // Evicted or changed mentions cannot be resurrected on reopening.
-            Index::new(next).prune(&mut self.file_picks, &mut self.file_reviews);
+            let mut index = Index::new(next);
+            index.prune(&mut self.file_picks, &mut self.file_reviews);
+            index.refresh_notes(&mut self.file_notes);
         }
     }
 
@@ -575,19 +631,23 @@ impl Panel {
         if self.switching || self.close_confirmation.is_some() {
             return Task::none();
         }
-        let Some(files) = self.files.as_mut().filter(|f| &f.batch == token) else {
+        let Some(files) = self
+            .files
+            .as_mut()
+            .filter(|f| &f.batch == token && !f.editing())
+        else {
             return Task::none();
         };
         match batch {
             Batch::Show(scope) => {
-                if scope == Scope::Picked {
+                if matches!(scope, Scope::Picked | Scope::Notes) {
                     // Always reveal all picked references from filtered results.
                     files.query.clear();
                 }
                 files.scope = scope;
             }
             Batch::AddVisible if files.scope != Scope::Picked => {
-                for item in files.matches(&self.file_reviews) {
+                for item in files.matches(&self.file_reviews, &self.file_notes) {
                     Pick::add(&mut self.file_picks, item);
                     if self.file_picks.len() == MAX_PICKS {
                         break;
@@ -596,6 +656,26 @@ impl Panel {
             }
             Batch::AddVisible => return Task::none(),
             Batch::Clear => self.file_picks.clear(),
+            Batch::Annotate(path) => {
+                return files.edit_note(
+                    &path,
+                    &self.file_notes,
+                    &self.file_picks,
+                    &self.file_reviews,
+                );
+            }
+            Batch::AppendNotes(owner) => {
+                if owner != self.owner || !self.can_append() {
+                    return Task::none();
+                }
+                if let Some(body) = notes::body(&self.file_notes) {
+                    if self.append_to_draft(&body, false) {
+                        self.files = None;
+                        return operation::focus(self.owner.clone());
+                    }
+                }
+                return Task::none();
+            }
             Batch::Append { owner, review } => {
                 if self.file_picks.is_empty() || owner != self.owner || !self.can_append() {
                     return Task::none();
@@ -637,16 +717,14 @@ impl Panel {
         if self.switching || self.close_confirmation.is_some() {
             return Outcome::Ignore;
         }
-        let Some(files) = self.files.as_mut() else {
+        let Some(files) = self.files.as_mut().filter(|f| !f.editing()) else {
             return Outcome::Ignore;
         };
         let scope = files.scope;
         let query = files.query.trim().to_lowercase();
-        let Some(item) = files
-            .items
-            .iter_mut()
-            .find(|r| &r.token == token && r.matches(scope, &query, &self.file_reviews))
-        else {
+        let Some(item) = files.items.iter_mut().find(|r| {
+            &r.token == token && r.matches(scope, &query, &self.file_reviews, &self.file_notes)
+        }) else {
             return Outcome::Ignore;
         };
         let picked = self.file_picks.iter().position(|p| p.path == item.path);
@@ -740,7 +818,7 @@ mod tests {
     use iced::widget::text_editor;
     use std::sync::Arc;
 
-    fn fixture() -> Snapshot {
+    pub(super) fn fixture() -> Snapshot {
         let mut state = snapshot("/project", Some("one"));
         let mut change = entry(9, "activity", "file");
         change.item_type = "fileChange".into();
@@ -758,14 +836,14 @@ mod tests {
         state
     }
 
-    fn files_open(state: &Snapshot) -> Panel {
+    pub(super) fn files_open(state: &Snapshot) -> Panel {
         let mut p = Panel::new(state.root.clone());
         p.apply_snapshot(Arc::new(state.clone()));
         let _ = p.open_files(&p.navigation.scope.clone());
         p
     }
 
-    fn batch(p: &mut Panel, command: Batch) {
+    pub(super) fn batch(p: &mut Panel, command: Batch) {
         let token = p.files.as_ref().unwrap().batch.clone();
         let _ = p.file_batch(&token, command);
     }
@@ -774,11 +852,11 @@ mod tests {
         p.files.as_ref().unwrap().items[index].token.clone()
     }
 
-    fn visible_paths(p: &Panel) -> Vec<&str> {
+    pub(super) fn visible_paths(p: &Panel) -> Vec<&str> {
         p.files
             .as_ref()
             .unwrap()
-            .visible(&p.file_picks, &p.file_reviews)
+            .visible(&p.file_picks, &p.file_reviews, &p.file_notes)
             .into_iter()
             .map(|r| r.path.as_str())
             .collect()
@@ -972,7 +1050,7 @@ mod tests {
         let files = p.files.as_ref().unwrap();
         assert_eq!(
             files
-                .visible(&p.file_picks, &p.file_reviews)
+                .visible(&p.file_picks, &p.file_reviews, &p.file_notes)
                 .iter()
                 .map(|r| r.path.as_str())
                 .collect::<Vec<_>>(),
@@ -1051,7 +1129,7 @@ mod tests {
             p.files
                 .as_ref()
                 .unwrap()
-                .matches(&p.file_reviews)
+                .matches(&p.file_reviews, &p.file_notes)
                 .map(|r| r.path.clone())
                 .collect::<Vec<_>>()
         };
@@ -1095,7 +1173,7 @@ mod tests {
             .files
             .as_ref()
             .unwrap()
-            .matches(&p.file_reviews)
+            .matches(&p.file_reviews, &p.file_notes)
             .next()
             .unwrap()
             .token
@@ -1108,7 +1186,7 @@ mod tests {
             p.files
                 .as_ref()
                 .unwrap()
-                .matches(&p.file_reviews)
+                .matches(&p.file_reviews, &p.file_notes)
                 .next()
                 .unwrap()
                 .current()
@@ -1222,7 +1300,7 @@ mod tests {
         let mut index = Index::new(&state);
         assert_eq!(
             index
-                .matches(&reviews)
+                .matches(&reviews, &[])
                 .map(|r| (r.path.as_str(), r.current().entry, r.change.is_some()))
                 .collect::<Vec<_>>(),
             [
@@ -1232,22 +1310,27 @@ mod tests {
             ]
         );
         index.query = " MAIN ".into();
-        assert_eq!(index.matches(&reviews).count(), 1);
+        assert_eq!(index.matches(&reviews, &[]).count(), 1);
         assert_eq!(
-            index.matches(&reviews).next().unwrap().current().raw,
+            index.matches(&reviews, &[]).next().unwrap().current().raw,
             "/project/src/main.rs:22:3"
         );
         let mut plain = entry(10, "assistant", "a newer mention without a line");
         plain.paths.push("src/main.rs".into());
         state.entries.push(plain);
         index.rebuild(&state);
-        let file = index.matches(&reviews).next().unwrap();
+        let file = index.matches(&reviews, &[]).next().unwrap();
         assert_eq!(file.current().entry, 10);
         assert_eq!(file.current().raw, "src/main.rs");
         assert_eq!(file.mentions[1].raw, "/project/src/main.rs:22:3");
         state.entries[1].item_type = "activityGroup".into();
         index.rebuild(&state);
-        assert!(index.matches(&reviews).next().unwrap().change.is_none());
+        assert!(index
+            .matches(&reviews, &[])
+            .next()
+            .unwrap()
+            .change
+            .is_none());
         index.query.clear();
         state.entries[1].item_type = "fileChange".into();
         for n in 0..LIMIT {
@@ -1311,7 +1394,10 @@ mod tests {
         p.apply_snapshot(Arc::new(s));
         let files = p.files.as_mut().unwrap();
         files.query = "MAIN".into();
-        let file = files.matches(&p.file_reviews).next().unwrap();
+        let file = files
+            .matches(&p.file_reviews, &p.file_notes)
+            .next()
+            .unwrap();
         assert_eq!(file.mentions.len(), 4);
         assert_eq!(file.selected, Some(2));
         let token = file.token.clone();

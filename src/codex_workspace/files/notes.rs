@@ -1,0 +1,614 @@
+//! Local annotations refer to the latest structured change, never a path
+//! mention. A revision makes the text recoverable but ineligible for export.
+use super::{
+    control, Action, Change, Element, Id, Index, Message, Panel, Pick, Reviews, Scope, Task,
+};
+use iced::widget::{
+    button, column, container, opaque, operation, row, scrollable, stack, text, text_editor,
+};
+use iced::{Alignment, Length};
+
+pub(super) const MAX_NOTES: usize = 32;
+const MAX_CHARS: usize = 2_000;
+const FOLLOW_UP: &str =
+    "请逐项核对以下文件批注，结合最新变更解释原因并建议解决方案。先不要修改文件。";
+
+pub(in crate::codex_workspace) fn button_label(picks: usize, notes: usize) -> String {
+    let mut label = String::from("会话文件");
+    if picks > 0 {
+        label.push_str(&format!(" · 已选 {picks}"));
+    }
+    if notes > 0 {
+        label.push_str(&format!(" · 批注 {notes}"));
+    }
+    label
+}
+
+pub(in crate::codex_workspace) struct Note {
+    pub(super) path: String,
+    change: Option<Change>,
+    body: String,
+}
+
+impl Note {
+    pub(super) fn is_current(&self) -> bool {
+        self.change.is_some()
+    }
+
+    pub(super) fn preview(&self) -> Element<'_, Message> {
+        let prefix = if self.is_current() {
+            "批注"
+        } else {
+            "待核对 · 不参与汇总"
+        };
+        let excerpt = super::super::single_line_preview(&self.body);
+        text(format!("{prefix} · {excerpt}"))
+            .size(13)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into()
+    }
+}
+
+pub(super) fn body(notes: &[Note]) -> Option<String> {
+    let mut result = String::new();
+    for note in notes.iter().filter(|n| n.is_current()) {
+        if result.is_empty() {
+            result.push_str(FOLLOW_UP);
+        }
+        result.push_str("\n\n- ");
+        result.push_str(&note.path);
+        for line in note.body.lines() {
+            result.push_str("\n  ");
+            result.push_str(line);
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum NoteAction {
+    Edit(text_editor::Action),
+    Save(Id),
+    Clear,
+    Copy,
+    Cancel,
+}
+
+pub(super) struct Editor {
+    id: Id,
+    save: Id,
+    path: String,
+    change: Option<Change>,
+    recheck: bool,
+    input: text_editor::Content,
+    overflow: bool,
+}
+
+impl Editor {
+    fn update(&mut self, edit: text_editor::Action) {
+        if !edit.is_edit() {
+            self.input.perform(edit);
+            return;
+        }
+        // A huge paste should never be shaped by the text editor. Preserve
+        // the original text, selection and cursor if an edit exceeds budget.
+        if matches!(&edit, text_editor::Action::Edit(text_editor::Edit::Paste(s)) if s.chars().take(MAX_CHARS + 1).count() > MAX_CHARS)
+        {
+            self.overflow = true;
+            return;
+        }
+        let before = self.input.text();
+        let cursor = self.input.cursor();
+        self.input.perform(edit);
+        self.overflow = self.input.text().chars().count() > MAX_CHARS;
+        if self.overflow {
+            self.input = text_editor::Content::with_text(&before);
+            self.input.move_to(cursor);
+        }
+    }
+
+    fn view(&self, existing: bool) -> Element<'_, Message> {
+        let action = |event| Action::FileNote(self.id.clone(), event);
+        let body = self.input.text();
+        let status = if self.overflow {
+            "超出 2000 字，未应用刚才的输入。".to_owned()
+        } else {
+            format!("{}/{MAX_CHARS}", body.chars().count())
+        };
+        let advice = if self.change.is_none() {
+            "变更已移出列表。可复制批注或清除，不参与汇总。"
+        } else if self.recheck {
+            "变更已更新。请重新核对，按新版保存后方可汇总。"
+        } else {
+            "仅保存在本次会话中，切换项目或对话会清除。"
+        };
+        let save = action(NoteAction::Save(self.save.clone()));
+        let commands = row![
+            button(
+                text(if self.recheck {
+                    "按新版保存"
+                } else {
+                    "保存批注"
+                })
+                .size(13)
+            )
+            .padding([6, 9])
+            .on_press_maybe(
+                (self.change.is_some() && !body.trim().is_empty()).then_some(Message::Codex(save))
+            ),
+            control("取消  Esc", action(NoteAction::Cancel)),
+            control("复制批注", action(NoteAction::Copy)),
+            existing.then(|| control("清除批注", action(NoteAction::Clear)).style(button::danger)),
+            text(status).size(12),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap();
+        let input = text_editor(&self.input)
+            .id(self.id.clone())
+            .size(14)
+            .height(Length::Fixed(92.))
+            .placeholder("记录问题或建议，可用 Enter 换行…")
+            .on_action(move |a| {
+                Message::Codex(Action::FileNote(self.id.clone(), NoteAction::Edit(a)))
+            });
+        let form = column![
+            text(format!("文件批注 · {}", self.path))
+                .size(14)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            input,
+            text(advice).size(12),
+            crate::widget_identity_scope::scope_key(self.save.clone(), commands)
+        ]
+        .spacing(8)
+        .padding(12);
+        crate::widget_identity_scope::scope_key(
+            self.id.clone(),
+            opaque(
+                container(scrollable(form))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(container::rounded_box),
+            ),
+        )
+    }
+}
+
+impl Index {
+    pub(in crate::codex_workspace) fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub(in crate::codex_workspace) fn focus(&self) -> Id {
+        self.editor.as_ref().map_or(super::FILTER, |e| e.id.clone())
+    }
+
+    pub(in crate::codex_workspace) fn escape(&self) -> Action {
+        if let Some(editor) = &self.editor {
+            Action::FileNote(editor.id.clone(), NoteAction::Cancel)
+        } else {
+            Action::FilesClose(self.session.clone())
+        }
+    }
+
+    fn change_for(&self, path: &str) -> Option<Change> {
+        self.items
+            .iter()
+            .find(|item| item.path == path)
+            .and_then(|item| item.change)
+    }
+
+    pub(super) fn refresh_notes(&mut self, notes: &mut [Note]) {
+        for note in notes {
+            if note.change != self.change_for(&note.path) {
+                // A later retransmission of an old patch must not restore consent.
+                note.change = None;
+            }
+        }
+        if let Some(editor) = &mut self.editor {
+            let current = self
+                .items
+                .iter()
+                .find(|r| r.path == editor.path)
+                .and_then(|r| r.change);
+            if editor.change != current {
+                editor.save = Id::unique();
+                editor.recheck = true;
+                editor.change = current;
+            }
+        }
+    }
+
+    pub(super) fn detached<'a>(&self, notes: &'a [Note]) -> Vec<&'a Note> {
+        if self.scope != Scope::Notes {
+            return vec![];
+        }
+        let query = self.query.trim().to_lowercase();
+        notes
+            .iter()
+            .filter(|note| {
+                self.change_for(&note.path).is_none() && note.path.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub(super) fn note_button<'a>(
+        &self,
+        path: &str,
+        note: Option<&Note>,
+        total: usize,
+    ) -> iced::widget::Button<'a, Message> {
+        let label = match note {
+            None if total >= MAX_NOTES => "已达上限",
+            None => "写批注",
+            Some(n) if n.is_current() => "改批注",
+            Some(_) => "待核对",
+        };
+        button(text(label).size(13))
+            .style(button::secondary)
+            .padding([4, 6])
+            .on_press_maybe((note.is_some() || total < MAX_NOTES).then(|| {
+                Message::Codex(Action::FileBatch(
+                    self.batch.clone(),
+                    super::Batch::Annotate(path.to_owned()),
+                ))
+            }))
+    }
+
+    pub(super) fn detached_row<'a>(&self, note: &'a Note) -> Element<'a, Message> {
+        crate::widget_identity_scope::scope_key(
+            (self.batch.clone(), note.path.clone()),
+            container(
+                column![
+                    row![
+                        text(format!("{} · 变更已移出", note.path))
+                            .width(Length::Fill)
+                            .size(14),
+                        self.note_button(&note.path, Some(note), MAX_NOTES)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    note.preview(),
+                ]
+                .spacing(4),
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    }
+
+    pub(super) fn with_editor<'a>(
+        &'a self,
+        list: Element<'a, Message>,
+        notes: &[Note],
+    ) -> Element<'a, Message> {
+        // Keep the same stack and scrollable alive under the editor.
+        let mut layers = stack![list];
+        if let Some(editor) = &self.editor {
+            layers = layers.push(editor.view(notes.iter().any(|note| note.path == editor.path)));
+        }
+        layers.into()
+    }
+
+    pub(super) fn edit_note(
+        &mut self,
+        path: &str,
+        notes: &[Note],
+        picks: &[Pick],
+        reviews: &Reviews,
+    ) -> Task<Message> {
+        let existing = notes.iter().find(|note| note.path == path);
+        let change = self.change_for(path);
+        let available = if change.is_some() {
+            (existing.is_some() || notes.len() < MAX_NOTES)
+                && self
+                    .visible(picks, reviews, notes)
+                    .iter()
+                    .any(|item| item.path == path)
+        } else {
+            self.detached(notes).iter().any(|note| note.path == path)
+        };
+        if !available {
+            return Task::none();
+        }
+        let mut input = text_editor::Content::with_text(existing.map_or("", |n| &n.body));
+        input.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        self.editor = Some(Editor {
+            path: path.into(),
+            id: Id::unique(),
+            save: Id::unique(),
+            change,
+            recheck: existing.is_some_and(|n| !n.is_current()),
+            input,
+            overflow: false,
+        });
+        self.session = Id::unique();
+        self.retire_actions();
+        operation::focus(self.focus())
+    }
+}
+
+impl Panel {
+    pub(in crate::codex_workspace) fn file_note(
+        &mut self,
+        token: &Id,
+        event: NoteAction,
+    ) -> Task<Message> {
+        self.refresh();
+        if self.switching || self.close_confirmation.is_some() {
+            return Task::none();
+        }
+        let Some(files) = self.files.as_mut() else {
+            return Task::none();
+        };
+        let Some(editor) = files.editor.as_mut().filter(|e| &e.id == token) else {
+            return Task::none();
+        };
+        match event {
+            NoteAction::Copy => return iced::clipboard::write(editor.input.text()),
+            NoteAction::Edit(action) => {
+                if editor.change.is_some() || !action.is_edit() {
+                    editor.update(action);
+                }
+                return Task::none();
+            }
+            NoteAction::Save(save) => {
+                let Some(change) = editor.change.filter(|_| editor.save == save) else {
+                    return Task::none();
+                };
+                let body = editor.input.text();
+                if body.trim().is_empty() || body.chars().count() > MAX_CHARS {
+                    return Task::none();
+                }
+                let note = Note {
+                    path: editor.path.clone(),
+                    body,
+                    change: Some(change),
+                };
+                if let Some(old) = self.file_notes.iter_mut().find(|n| n.path == editor.path) {
+                    *old = note;
+                } else if self.file_notes.len() < MAX_NOTES {
+                    self.file_notes.push(note);
+                } else {
+                    return Task::none();
+                }
+            }
+            NoteAction::Clear => self.file_notes.retain(|n| n.path != editor.path),
+            NoteAction::Cancel => {}
+        }
+        files.editor = None;
+        files.session = Id::unique();
+        files.retire_actions();
+        operation::focus(super::FILTER)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex_workspace::{
+        files::{
+            tests::{batch, files_open, fixture, visible_paths},
+            Batch, Command, Outcome, Pick,
+        },
+        tests::{entry, sized_draft, snapshot},
+        MAX_PROMPT_BYTES,
+    };
+    use iced::widget::text_editor::{Action as EditAction, Edit};
+    use std::sync::Arc;
+
+    fn editor(p: &Panel) -> &Editor {
+        p.files.as_ref().unwrap().editor.as_ref().unwrap()
+    }
+
+    fn apply(p: &mut Panel, action: NoteAction) {
+        let token = editor(p).id.clone();
+        let _ = p.file_note(&token, action);
+    }
+
+    fn paste(p: &mut Panel, value: &str) {
+        apply(
+            p,
+            NoteAction::Edit(EditAction::Edit(Edit::Paste(Arc::new(value.into())))),
+        );
+    }
+
+    fn save(p: &mut Panel) {
+        let token = editor(p).save.clone();
+        apply(p, NoteAction::Save(token));
+    }
+
+    fn add(p: &mut Panel, path: &str, value: &str) {
+        batch(p, Batch::Annotate(path.into()));
+        paste(p, value);
+        save(p);
+    }
+
+    fn append(p: &mut Panel) {
+        let owner = p.owner.clone();
+        batch(p, Batch::AppendNotes(owner));
+    }
+
+    #[test]
+    fn notes_follow_changes_and_export_all_active_paths_independently_of_filters_and_picks() {
+        let mut p = files_open(&fixture());
+        p.draft.active.input = text_editor::Content::with_text("保留原有草稿 ");
+        let before = p.owner.clone();
+        let item = p.files.as_ref().unwrap().items[0].token.clone();
+        assert!(matches!(
+            p.file_action(&item, Command::Toggle),
+            Outcome::Selected
+        ));
+        batch(&mut p, Batch::Annotate("docs/说明.md".into()));
+        assert!(!p.files.as_ref().unwrap().editing());
+        add(&mut p, "src/main.rs", "分页有重复？\n增加回归测试。");
+        add(&mut p, "src/lib.rs", "空列表如何处理？");
+        batch(&mut p, Batch::Show(Scope::Notes));
+        assert_eq!(visible_paths(&p), ["src/main.rs", "src/lib.rs"]);
+        p.files.as_mut().unwrap().set_query("MAIN".into());
+        assert_eq!(visible_paths(&p), ["src/main.rs"]);
+        let stale = p.files.as_ref().unwrap().batch.clone();
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        assert!(matches!(
+            p.escape_action(),
+            Action::FileNote(_, NoteAction::Cancel)
+        ));
+        paste(&mut p, "丢弃此次修改");
+        apply(&mut p, NoteAction::Cancel);
+        let _ = p.file_batch(&stale, Batch::AppendNotes(before.clone()));
+        batch(&mut p, Batch::AppendNotes(Id::unique()));
+        assert_eq!(p.owner, before);
+        append(&mut p);
+        assert!(p.files.is_none() && p.pending.is_none());
+        assert_ne!(p.owner, before);
+        assert_eq!(p.draft.active.input.text(), format!("保留原有草稿 \n\n{FOLLOW_UP}\n\n- src/main.rs\n  分页有重复？\n  增加回归测试。\n\n- src/lib.rs\n  空列表如何处理？"));
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/main.rs:22:3");
+        assert_eq!(p.file_notes.len(), 2);
+        assert!(p.file_reviews.is_empty());
+    }
+
+    #[test]
+    fn revisions_require_fresh_confirmation_and_keep_editor_and_orphan_text() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        add(&mut p, "src/main.rs", "待核对");
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        let old = editor(&p).save.clone();
+        paste(&mut p, "的问题");
+        s.entries[1].details = "changed".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        apply(&mut p, NoteAction::Save(old));
+        assert!(editor(&p).recheck);
+        assert_eq!(editor(&p).input.text(), "待核对的问题");
+        assert!(body(&p.file_notes).is_none());
+        save(&mut p);
+        assert!(body(&p.file_notes).unwrap().ends_with("待核对的问题"));
+        p.files = None;
+        s.entries.remove(1);
+        p.apply_snapshot(Arc::new(s.clone()));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        batch(&mut p, Batch::Show(Scope::Notes));
+        let files = p.files.as_ref().unwrap();
+        assert_eq!(files.detached(&p.file_notes).len(), 1);
+        append(&mut p);
+        assert!(p.draft.is_empty());
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        paste(&mut p, "不会保存");
+        save(&mut p);
+        assert_eq!(editor(&p).input.text(), "待核对的问题");
+        apply(&mut p, NoteAction::Clear);
+        assert!(p.file_notes.is_empty());
+    }
+
+    #[test]
+    fn unchanged_stream_keeps_notes_while_project_and_thread_switches_clear_them() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        add(&mut p, "src/lib.rs", "问题一");
+        s.entries[2].text.push_str(" another delta");
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(body(&p.file_notes).is_some());
+        assert!(!p.request_close());
+        p.close_confirmation = None;
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        let old = editor(&p).id.clone();
+        p.apply_snapshot(Arc::new(snapshot("/project", Some("two"))));
+        assert!(p.files.is_none() && p.file_notes.is_empty());
+        p.apply_snapshot(Arc::new(s));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        add(&mut p, "src/lib.rs", "问题二");
+        let _ = p.file_note(&old, NoteAction::Clear);
+        assert_eq!(p.file_notes.len(), 1);
+        p.apply_snapshot(Arc::new(snapshot("/another", Some("one"))));
+        assert!(p.file_notes.is_empty());
+    }
+
+    #[test]
+    fn native_note_editor_receives_enter_without_submitting_even_in_a_narrow_pane() {
+        use iced::advanced::{layout, widget::operation::focusable, widget::Tree, Layout, Shell};
+        use iced::{keyboard, mouse, Event, Rectangle, Size};
+
+        let mut p = files_open(&fixture());
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        let files = p.files.as_ref().unwrap();
+        let mut view = files.view(&p, true);
+        let mut tree = Tree::new(view.as_widget());
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let bounds = Rectangle::with_size(Size::new(325.0, 300.0));
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let layout = Layout::new(&node);
+        view.as_widget_mut().operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut focusable::focus(files.focus()),
+        );
+        let mut messages = Vec::new();
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        view.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                modifiers: keyboard::Modifiers::empty(),
+                location: keyboard::Location::Standard,
+                text: None,
+                repeat: false,
+            }),
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+        assert!(matches!(&messages[..],
+            [Message::Codex(Action::FileNote(id, NoteAction::Edit(EditAction::Edit(Edit::Enter))))] if *id == editor(&p).id
+        ));
+        assert!(p.draft.is_empty() && p.pending.is_none());
+    }
+
+    #[test]
+    fn scalar_and_file_limits_preserve_edits_and_overflow_keeps_the_original_draft() {
+        let mut s = fixture();
+        for id in 0..=MAX_NOTES {
+            let mut change = entry(id as u64 + 100, "activity", "change");
+            change.item_type = "fileChange".into();
+            change.paths = vec![format!("f{id}.rs")];
+            s.entries.push(change);
+        }
+        let mut p = files_open(&s);
+        let maximum = "文".repeat(MAX_CHARS);
+        batch(&mut p, Batch::Annotate("f0.rs".into()));
+        paste(&mut p, &maximum);
+        paste(&mut p, "x");
+        assert!(editor(&p).overflow);
+        assert_eq!(editor(&p).input.text(), maximum);
+        apply(&mut p, NoteAction::Edit(EditAction::SelectAll));
+        paste(&mut p, &"x".repeat(MAX_CHARS + 1));
+        assert_eq!(editor(&p).input.text(), maximum);
+        paste(&mut p, "替代");
+        save(&mut p);
+        assert_eq!(p.file_notes[0].body, "替代");
+        for id in 1..MAX_NOTES {
+            add(&mut p, &format!("f{id}.rs"), "评注");
+        }
+        batch(&mut p, Batch::Annotate(format!("f{MAX_NOTES}.rs")));
+        assert!(!p.files.as_ref().unwrap().editing());
+        assert_eq!(p.file_notes.len(), MAX_NOTES);
+        let draft = sized_draft(MAX_PROMPT_BYTES - 1);
+        p.draft.active.input = text_editor::Content::with_text(&draft);
+        let owner = p.owner.clone();
+        append(&mut p);
+        assert_eq!(p.draft.active.input.text(), draft);
+        assert!(p.files.is_some() && p.error.is_some());
+        assert_eq!(p.owner, owner);
+        assert_eq!(p.file_notes.len(), MAX_NOTES);
+    }
+}

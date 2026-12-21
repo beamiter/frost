@@ -58,6 +58,7 @@ pub(crate) enum Action {
     FilesClose(Id),
     FileEntry(Id, files::Command),
     FileBatch(Id, files::Batch),
+    FileNote(Id, files::NoteAction),
     Progress(Id),
     Read(Id, Option<Anchor>),
     Tick,
@@ -1007,6 +1008,7 @@ pub(crate) struct Panel {
     files: Option<files::Index>,
     file_picks: Vec<files::Pick>,
     file_reviews: files::Reviews,
+    file_notes: Vec<files::Note>,
     progress_open: bool,
     navigation: Navigation,
     history_filter: String,
@@ -1038,8 +1040,8 @@ impl Panel {
         if self.history || self.state.approval.is_some() || self.navigation.directory {
             return Task::none();
         }
-        operation::focus(if self.files.is_some() {
-            files::FILTER
+        operation::focus(if let Some(files) = &self.files {
+            files.focus()
         } else if self.image_path.is_some() {
             IMAGE_INPUT
         } else if self.search.is_some() {
@@ -1134,7 +1136,7 @@ impl Panel {
         } else if self.history {
             Action::History
         } else if let Some(files) = &self.files {
-            Action::FilesClose(files.session.clone())
+            files.escape()
         } else if self.navigation.directory {
             Action::Questions(self.navigation.scope.clone())
         } else if self.image_path.is_some() {
@@ -1342,6 +1344,8 @@ impl Panel {
             return false;
         }
         if self.draft.is_empty()
+            && self.file_notes.is_empty()
+            && self.files.as_ref().is_none_or(|files| !files.editing())
             && self.drafts.is_empty()
             && self.pending.is_none()
             && self.image_path.as_deref().is_none_or(str::is_empty)
@@ -1481,6 +1485,7 @@ impl Panel {
             files: None,
             file_picks: Vec::new(),
             file_reviews: HashMap::new(),
+            file_notes: Vec::new(),
             progress_open: false,
             navigation: Navigation::new(),
             history_filter: String::new(),
@@ -1539,6 +1544,7 @@ impl Panel {
             self.files = None;
             self.file_picks.clear();
             self.file_reviews.clear();
+            self.file_notes.clear();
             self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();
@@ -2306,13 +2312,22 @@ impl Frost {
                 if panel.close_confirmation.is_some() {
                     return Task::none();
                 }
+                if panel.files.as_ref().is_some_and(files::Index::editing)
+                    && matches!(other, Action::Find | Action::History)
+                {
+                    return Task::none();
+                }
                 match other {
                     Action::Root(root) if !panel.connected() => panel.root = root,
                     Action::Questions(scope) => return panel.toggle_questions(&scope),
                     Action::Files(scope) => return panel.open_files(&scope),
                     Action::Progress(turn) => return panel.toggle_progress(&turn),
                     Action::FilesFilter(session, query) => {
-                        if let Some(files) = panel.files.as_mut().filter(|f| f.session == session) {
+                        if let Some(files) = panel
+                            .files
+                            .as_mut()
+                            .filter(|f| f.session == session && !f.editing())
+                        {
                             files.set_query(query);
                             return operation::snap_to(
                                 files::LIST,
@@ -2321,11 +2336,16 @@ impl Frost {
                         }
                     }
                     Action::FilesClose(session) => {
-                        if panel.files.as_ref().is_some_and(|f| f.session == session) {
+                        if panel
+                            .files
+                            .as_ref()
+                            .is_some_and(|f| f.session == session && !f.editing())
+                        {
                             panel.files = None;
                             return operation::focus(panel.owner.clone());
                         }
                     }
+                    Action::FileNote(token, event) => return panel.file_note(&token, event),
                     Action::FileBatch(token, batch) => return panel.file_batch(&token, batch),
                     Action::FileEntry(token, command) => match panel.file_action(&token, command) {
                         files::Outcome::Ignore
@@ -2798,7 +2818,7 @@ impl Frost {
         if let Some(token) = &p.close_confirmation {
             let prompt = column![
                 text("丢弃草稿并返回终端？").size(20),
-                text("关闭 Codex IDE 会清除本面板所有项目和对话的草稿、附件及待恢复消息。已经提交的消息可能已送达。")
+                text("关闭 Codex IDE 会清除本面板所有项目和对话的草稿、批注、附件及待恢复消息。已经提交的消息可能已送达。")
                     .size(14).wrapping(text::Wrapping::WordOrGlyph),
                 row![
                     control("取消  Esc", Action::CancelClose),
@@ -3035,11 +3055,7 @@ impl Frost {
                             .then_some(Message::Codex(latest))
                     ),
                     control(
-                        if p.file_picks.is_empty() {
-                            "会话文件".to_owned()
-                        } else {
-                            format!("会话文件 · 已选 {}", p.file_picks.len())
-                        },
+                        files::button_label(p.file_picks.len(), p.file_notes.len()),
                         Action::Files(navigation.scope.clone())
                     ),
                     control("查找对话  Ctrl+F", Action::Find),
@@ -3156,7 +3172,7 @@ impl Frost {
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
             } else if let Some(files) = &p.files {
-                main = main.push(files.view(p, pane_width < 680.0));
+                main = main.push(files.view(p, pane_width < 780.0));
             } else if p.navigation.directory {
                 main = main.push(p.navigation.directory_view(state, idle));
             } else {
