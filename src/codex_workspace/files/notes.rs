@@ -26,7 +26,7 @@ pub(in crate::codex_workspace) fn button_label(picks: usize, notes: usize) -> St
 
 pub(in crate::codex_workspace) struct Note {
     pub(super) path: String,
-    change: Option<Change>,
+    pub(super) change: Option<Change>,
     body: String,
 }
 
@@ -265,7 +265,7 @@ impl Index {
         }
     }
 
-    fn change_for(&self, path: &str) -> Option<Change> {
+    pub(super) fn change_for(&self, path: &str) -> Option<Change> {
         self.items
             .iter()
             .find(|item| item.path == path)
@@ -467,7 +467,7 @@ impl Panel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::codex_workspace::{
         files::{
@@ -501,7 +501,7 @@ mod tests {
         apply(p, NoteAction::Save(token));
     }
 
-    fn add(p: &mut Panel, path: &str, value: &str) {
+    pub(in crate::codex_workspace::files) fn add(p: &mut Panel, path: &str, value: &str) {
         batch(p, Batch::Annotate(path.into()));
         paste(p, value);
         save(p);
@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_stream_keeps_notes_while_project_and_thread_switches_clear_them() {
+    fn unchanged_stream_keeps_notes_while_thread_switches_isolate_them() {
         let mut s = fixture();
         let mut p = files_open(&s);
         add(&mut p, "src/lib.rs", "问题一");

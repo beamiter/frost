@@ -1017,6 +1017,7 @@ pub(crate) struct Panel {
     file_picks: Vec<files::Pick>,
     file_reviews: files::Reviews,
     file_notes: Vec<files::Note>,
+    review_memory: files::Memory,
     progress_open: bool,
     navigation: Navigation,
     history_filter: String,
@@ -1362,6 +1363,7 @@ impl Panel {
         }
         if self.draft.is_empty()
             && self.file_notes.is_empty()
+            && !self.review_memory.has_notes()
             && self.files.as_ref().is_none_or(|files| !files.editing())
             && self.drafts.is_empty()
             && self.pending.is_none()
@@ -1511,6 +1513,7 @@ impl Panel {
             file_picks: Vec::new(),
             file_reviews: HashMap::new(),
             file_notes: Vec::new(),
+            review_memory: files::Memory::default(),
             progress_open: false,
             navigation: Navigation::new(),
             history_filter: String::new(),
@@ -1567,10 +1570,6 @@ impl Panel {
             self.owner = Id::unique();
             self.turn = Id::unique();
             self.search = None;
-            self.files = None;
-            self.file_picks.clear();
-            self.file_reviews.clear();
-            self.file_notes.clear();
             self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();
@@ -1636,13 +1635,24 @@ impl Panel {
         if let Some(search) = &mut self.search {
             search.refresh(&next.entries);
         }
-        self.refresh_files(&next);
+        self.reconcile_review(&next);
         if changed || next.active_plan.is_none() && next.reasoning_summary.is_none() {
             self.progress_open = false;
         }
         self.expanded
             .retain(|id| next.entries.iter().any(|e| e.id == *id));
         self.state = next;
+    }
+
+    fn can_resume(&self, thread: &str) -> bool {
+        // Selecting the active row must not reload a healthy transcript.
+        // The core may already have selected it when its first page fails.
+        self.state.thread_id.as_deref() != Some(thread)
+            || (self.state.ready
+                && !self.state.running
+                && self.state.error.is_some()
+                && self.state.entries.is_empty()
+                && !self.state.has_more_turns)
     }
 
     fn has_draft(&self, thread: &str) -> bool {
@@ -2634,6 +2644,12 @@ impl Frost {
                         panel.history = !panel.history;
                     }
                     cmd => {
+                        if let Action::Resume(id) = &cmd {
+                            panel.refresh();
+                            if !panel.can_resume(id) {
+                                return Task::none();
+                            }
+                        }
                         let Some(c) = &panel.client else {
                             return Task::none();
                         };
@@ -2700,6 +2716,7 @@ impl Frost {
                         if result.is_ok()
                             && matches!(cmd, Action::Resume(_) | Action::New | Action::Archive(_))
                         {
+                            panel.review_request(&cmd);
                             panel.switching = true;
                             panel.switch_focus =
                                 focus::Destination::requested(&panel.state.root, &cmd);
@@ -3191,10 +3208,13 @@ impl Frost {
                     for t in visible {
                         let active = state.thread_id.as_deref() == Some(t.id.as_str());
                         let draft = p.has_draft(&t.id);
+                        let resume = idle && p.can_resume(&t.id);
                         let label = format!(
-                            "{}{}{}",
+                            "{}{}{}{}{}",
                             if active { "●  " } else { "" },
+                            if active && resume { "[重试] " } else { "" },
                             if draft { "[草稿] " } else { "" },
+                            if p.has_review(&t.id) { "[审查] " } else { "" },
                             t.title
                         );
                         list = list.push(
@@ -3208,7 +3228,7 @@ impl Frost {
                                         button::secondary
                                     })
                                     .on_press_maybe(
-                                        idle.then_some(Message::Codex(Action::Resume(
+                                        resume.then_some(Message::Codex(Action::Resume(
                                             t.id.clone()
                                         )))
                                     ),

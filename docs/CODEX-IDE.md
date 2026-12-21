@@ -61,17 +61,27 @@ Click **未阅** to mark a file as read. The header counts reviewed files across
 
 Use **写批注** or **改批注** in the review bar to annotate the named path, including when the file list filter hides it. Saving, clearing or cancelling a note returns to the same review position. **Esc** cancels the editor first. Opening and saving notes leave read marks unchanged. If the current change is revised, use **下一未阅 · 全索引** to locate its new version before reopening the note.
 
-Reading marks are local to this conversation and project. They survive closing the pane. A new change to a path, an updated diff or status, or the loss of a record from the index clears the affected marks. Switching projects or conversations clears them all. Marking a file never accepts an approval, reads a file or sends a message.
+Reading marks are local to this conversation and project. They survive closing the pane. A new change to a path, an updated diff or status, or the loss of a record from the index clears the affected marks. Marking a file never accepts an approval, reads a file or sends a message.
 
 ### Annotate changed files
 
-Use **写批注** beside a changed file and **保存批注** to keep a note in this conversation. Press Enter for a new line. Use **改批注** to edit or clear a note, or Esc to cancel an edit. Each note can contain up to 2,000 Unicode characters. The limit is 32 files. Notes survive closing the Files pane. Switching projects or conversations clears them.
+Use **写批注** beside a changed file and **保存批注** to keep a note in this conversation. Press Enter for a new line. Use **改批注** to edit or clear a note, or Esc to cancel an edit. Each note can contain up to 2,000 Unicode characters. The limit is 32 files per conversation. Notes survive closing the Files pane.
 
 Holding **Esc** dismisses at most one layer. Release it before pressing again to leave another view. During input method composition, candidate **Esc**, **Backspace** and **Delete** do not cancel the note or remove committed text. A **Ctrl+Enter** used to confirm a candidate cannot submit the message.
 
 Choose **批注** to see all annotated files. In this view the filter matches the text of a note or its project-relative path, ignoring case. Other views search only paths. When a change is revised or drops out of the index, its note stays available as **待核对**. Review the new change and choose **按新版保存** before using that note again. If the change is unavailable, you can still copy or clear the note.
 
 **汇总有效批注** appends a question with all current notes and their project-relative paths in save order, even when a filter hides some of them. It skips notes awaiting review. It keeps your draft, images, saved notes and selected locations. If the combined draft would exceed 128 KiB, nothing is appended. Sending, opening files and approving changes remain separate actions.
+
+### Resume a review
+
+History marks conversations with saved notes or reading marks as **[审查]**. In the same panel and project, Frost keeps the active review and the eight most recently used other reviews in memory. Switching conversations discards file selections and unsaved note edits. Save your note before switching. Frost writes no review data to disk.
+
+When history loads, Frost compares the latest recorded change for each path. Matching completed changes keep their reading marks and current notes even when reloading assigns new local message numbers. A changed, missing, incomplete or possibly truncated diff clears its mark and leaves its note **待核对**. Loading an older page later does not automatically approve that note.
+
+If the first history page fails to load, open **历史** and choose the active row marked **[重试]**. After the retry, inspect and save any notes marked **待核对** again. The active row is disabled while its conversation is already loaded.
+
+Archiving a conversation successfully removes its review. Switching projects, disconnecting explicitly or closing the IDE panel clears all reviews. Conversations without a thread ID cannot retain a review across switches.
 
 ### Copy a review checklist
 

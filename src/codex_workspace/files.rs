@@ -1,11 +1,13 @@
 //! Project references already supplied by the current Codex conversation.
 //! No path probing, directory enumeration or file reads when building this list.
 use super::{control, Action, Message, Panel};
+mod memory;
 mod notes;
 mod review;
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
+pub(super) use memory::Memory;
 pub(crate) use notes::NoteAction;
 pub(super) use notes::{button_label, Note};
 use std::{
@@ -120,6 +122,7 @@ impl Pick {
 pub(super) struct Change {
     entry: u64,
     fingerprint: u64,
+    resumable: bool,
 }
 
 pub(super) type Reviews = HashMap<String, Change>;
@@ -135,12 +138,41 @@ impl Change {
         }
     }
 
+    fn complete_details(entry: &Entry) -> bool {
+        // The projected activity includes its one-line summary before the patch.
+        let details = entry
+            .details
+            .strip_prefix(&entry.text)
+            .unwrap_or(&entry.details)
+            .trim_start();
+        // The core strips CRs after clipping each diff. An ellipsis can be
+        // inside a multi-file preview that lacks the normal size warning.
+        if details.trim().is_empty() || details.contains('…') {
+            return false;
+        }
+        // In formatted multi-file changes, a section with only the header
+        // cannot distinguish different revisions of that file.
+        !details.starts_with("--- ")
+            || details.split("\n\n--- ").all(|section| {
+                section
+                    .split_once('\n')
+                    .is_some_and(|(_, body)| !body.trim().is_empty())
+            })
+    }
+
     fn of(entry: &Entry) -> Self {
         let mut hasher = DefaultHasher::new();
         (&entry.status, &entry.text, &entry.details, &entry.paths).hash(&mut hasher);
         Self {
             entry: entry.id,
             fingerprint: hasher.finish(),
+            // The core may only expose the beginning of a large change.
+            // A new client-side id cannot prove that its hidden tail matches.
+            resumable: entry.status == "completed"
+                && Self::complete_details(entry)
+                && !entry.text.contains("差异预览已达上限")
+                && !entry.text.contains("仅统计前 24 项")
+                && !entry.text.contains("仅索引前 24 个路径"),
         }
     }
 }
@@ -637,7 +669,7 @@ impl Index {
 }
 
 impl Panel {
-    pub(super) fn refresh_files(&mut self, next: &Snapshot) {
+    fn refresh_files(&mut self, next: &Snapshot) {
         // Ordinary text deltas rarely affect paths. Keep click tokens intact
         // until the supplied sources actually change.
         fn keys(e: &Entry) -> (u64, &str, &str, &[String], Option<&Entry>) {
@@ -748,6 +780,7 @@ impl Panel {
     pub(super) fn open_files(&mut self, scope: &Id) -> Task<Message> {
         self.refresh();
         if self.switching
+            || self.review_memory.is_loading()
             || scope != &self.navigation.scope
             || self.history
             || self.search.is_some()
