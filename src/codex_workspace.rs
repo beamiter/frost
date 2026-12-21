@@ -17,7 +17,9 @@ use iced::widget::{operation, Id};
 use iced::{keyboard, Alignment, Color, Element, Length, Task};
 use iced::{Event, Rectangle, Size};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
-use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
+use jterm_core::codex_ide::{
+    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -69,7 +71,12 @@ pub(crate) enum Action {
     ImagePicker(Id),
     ImagePath(Id, String),
     Attach(Id),
-    RemoveImage(Id, String),
+    RemoveImage(Id, usize),
+    PasteStart(Id, Id),
+    PasteFallback(Id, Id),
+    ClipboardImage(Id, Id, Result<Option<PastedImage>, String>),
+    ChoosePermission(Id, u64, Permission),
+    ConfirmFull(Id, u64, bool),
     Send(Id, Id),
     SubmitShortcut(Option<(Id, Id)>),
     Recover(Id),
@@ -868,7 +875,7 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
 #[derive(Default)]
 struct Composer {
     input: text_editor::Content,
-    images: Vec<crate::file_preview::WorkspaceImage>,
+    images: Vec<Attachment<crate::file_preview::WorkspaceImage>>,
     unconfirmed: bool,
 }
 
@@ -955,13 +962,20 @@ impl Draft {
         true
     }
 
-    fn checked_paths(&self, root: &Path) -> Result<Vec<String>, String> {
+    fn checked_attachments(&self, root: &Path) -> Result<Vec<Attachment>, String> {
         let mut paths = Vec::new();
-        for image in &self.active.images {
+        for item in &self.active.images {
+            let image = match item {
+                Attachment::Pasted(image) => {
+                    paths.push(Attachment::Pasted(image.clone()));
+                    continue;
+                }
+                Attachment::File(image) => image,
+            };
             if &crate::file_preview::WorkspaceImage::check(root, &image.path)? != image {
                 return Err("图片已变化，请移除后重新确认添加".into());
             }
-            paths.push(image.path.clone());
+            paths.push(Attachment::File(image.path.clone()));
         }
         Ok(paths)
     }
@@ -988,6 +1002,9 @@ pub(crate) struct Panel {
     error: Option<String>,
     history: bool,
     close_confirmation: Option<Id>,
+    confirm_full: Option<u64>,
+    paste_fallback: bool,
+    reading_image: Option<Id>,
 }
 
 impl Panel {
@@ -1077,7 +1094,10 @@ impl Panel {
             && self.state.ready
             && !self.state.running
             && self.state.approval.is_none()
-            && !self.draft.active.input.text().trim().is_empty()
+            && self.reading_image.as_ref() != Some(&self.owner)
+            && self.confirm_full.is_none()
+            && (!self.draft.active.input.text().trim().is_empty()
+                || !self.draft.active.images.is_empty())
     }
 
     fn can_switch_draft(&self) -> bool {
@@ -1316,6 +1336,13 @@ impl Panel {
         {
             return true;
         }
+        // The close dialog ignores background UI actions. Retire outstanding
+        // reads now so cancelling close cannot leave the send button blocked.
+        if self.reading_image.take().is_some() {
+            self.owner = Id::unique();
+        }
+        self.paste_fallback = false;
+        self.confirm_full = None;
         self.close_confirmation = Some(Id::unique());
         false
     }
@@ -1367,6 +1394,20 @@ impl Panel {
         // a frame, read the selection after those earlier actions instead.
         use text_editor::Binding;
         match Binding::from_key_press(key)? {
+            // Iced emits Edit::Paste synchronously for text. Probe image
+            // targets only if that event was absent, preserving caret order.
+            #[cfg(target_os = "linux")]
+            Binding::Paste => Some(Binding::Sequence(vec![
+                Binding::Custom(Message::Codex(Action::PasteStart(
+                    self.owner.clone(),
+                    self.turn.clone(),
+                ))),
+                Binding::Paste,
+                Binding::Custom(Message::Codex(Action::PasteFallback(
+                    self.owner.clone(),
+                    self.turn.clone(),
+                ))),
+            ])),
             binding @ (Binding::Copy | Binding::Cut) if queued_edit => {
                 Some(Binding::Custom(Message::Codex(Action::DraftSelection {
                     owner: self.owner.clone(),
@@ -1379,6 +1420,12 @@ impl Panel {
     }
 
     fn edit_draft(&mut self, action: text_editor::Action) {
+        if let text_editor::Action::Edit(text_editor::Edit::Paste(text)) = &action {
+            if text.is_empty() {
+                return;
+            }
+            self.paste_fallback = false;
+        }
         self.draft.active.input.perform(action);
         if self.draft.composer_empty() {
             self.draft.active.unconfirmed = false;
@@ -1427,6 +1474,9 @@ impl Panel {
             error: None,
             history: false,
             close_confirmation: None,
+            confirm_full: None,
+            paste_fallback: false,
+            reading_image: None,
         }
     }
 
@@ -1443,6 +1493,9 @@ impl Panel {
     }
 
     fn apply_snapshot(&mut self, next: Arc<Snapshot>) {
+        if self.state.revision != next.revision || self.state.thread_id != next.thread_id {
+            self.confirm_full = None;
+        }
         let project_changed = self.state.root != next.root;
         let changed = project_changed || self.state.thread_id != next.thread_id;
         // thread/start assigns an id after the first send. Follow-up text typed
@@ -1568,9 +1621,9 @@ impl Panel {
             .active
             .images
             .iter()
-            .any(|other| other.path == image.path)
+            .any(|other| matches!(other,Attachment::File(file) if file.path == image.path))
         {
-            self.draft.active.images.push(image);
+            self.draft.active.images.push(Attachment::File(image));
             // A click queued before this attachment was shown cannot send it.
             self.owner = Id::unique();
         }
@@ -1588,11 +1641,13 @@ impl Panel {
         {
             return Ok(());
         }
-        let paths = self.draft.checked_paths(Path::new(&self.state.root))?;
+        let paths = self
+            .draft
+            .checked_attachments(Path::new(&self.state.root))?;
         let Some(client) = &self.client else {
             return Ok(());
         };
-        client.send_with_images(&self.draft.active.input.text(), paths)?;
+        client.send_with_attachments(&self.draft.active.input.text(), paths)?;
         self.mark_queued();
         Ok(())
     }
@@ -2369,8 +2424,85 @@ impl Frost {
                     Action::Attach(owner) if owner == panel.owner => {
                         panel.error = panel.attach().err();
                     }
-                    Action::RemoveImage(owner, path) if owner == panel.owner => {
-                        panel.draft.active.images.retain(|image| image.path != path);
+                    Action::PasteStart(owner, turn)
+                        if owner == panel.owner && turn == panel.turn =>
+                    {
+                        panel.paste_fallback = true;
+                    }
+                    #[cfg(target_os = "linux")]
+                    Action::PasteFallback(owner, turn)
+                        if owner == panel.owner
+                            && turn == panel.turn
+                            && std::mem::take(&mut panel.paste_fallback)
+                            && panel.reading_image.as_ref() != Some(&owner) =>
+                    {
+                        panel.reading_image = Some(owner.clone());
+                        return Task::perform(
+                            async {
+                                tokio::task::spawn_blocking(PastedImage::read_clipboard)
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                            },
+                            move |result| {
+                                Message::Codex(Action::ClipboardImage(
+                                    owner.clone(),
+                                    turn.clone(),
+                                    result,
+                                ))
+                            },
+                        );
+                    }
+                    Action::ClipboardImage(owner, turn, result)
+                        if panel.reading_image.as_ref() == Some(&owner) =>
+                    {
+                        panel.reading_image = None;
+                        if owner == panel.owner && turn == panel.turn && !panel.switching {
+                            match result {
+                                Ok(Some(image)) => {
+                                    panel.error = Attachment::paste_into(
+                                        &mut panel.draft.active.images,
+                                        image,
+                                    )
+                                    .err();
+                                    if panel.error.is_none() {
+                                        // Retire any submit queued before the image became visible.
+                                        panel.turn = Id::unique();
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => panel.error = Some(e),
+                            }
+                        }
+                    }
+                    Action::ChoosePermission(owner, revision, mode)
+                        if owner == panel.owner
+                            && revision == panel.state.revision
+                            && !panel.switching
+                            && panel.pending.is_none() =>
+                    {
+                        panel.confirm_full = None;
+                        if let Some(client) = &panel.client {
+                            if mode == Permission::Full {
+                                panel.confirm_full = Some(revision);
+                            } else {
+                                panel.error = client.set_permission(mode).err();
+                            }
+                        }
+                    }
+                    Action::ConfirmFull(owner, revision, allow)
+                        if owner == panel.owner && panel.confirm_full == Some(revision) =>
+                    {
+                        panel.confirm_full = None;
+                        if let Some(client) = &panel.client {
+                            if allow && !panel.switching && client.snapshot().revision == revision {
+                                panel.error = client.set_permission(Permission::Full).err();
+                            }
+                        }
+                    }
+                    Action::RemoveImage(owner, index)
+                        if owner == panel.owner && index < panel.draft.active.images.len() =>
+                    {
+                        panel.draft.active.images.remove(index);
                         if panel.draft.composer_empty() {
                             panel.draft.active.unconfirmed = false;
                         }
@@ -2454,7 +2586,7 @@ impl Frost {
                                         Some(next.id.clone()),
                                         next.default_effort
                                             .clone()
-                                            .or_else(|| panel.state.selected_effort.clone()),
+                                            .or_else(|| next.efforts.first().cloned()),
                                     )
                                 }
                             }
@@ -2720,6 +2852,28 @@ impl Frost {
                     );
                 }
             }
+            if idle {
+                let permission = pick_list(
+                    Permission::ALL.map(Permission::label),
+                    Some(state.permission.label()),
+                    move |label| {
+                        let mode = Permission::ALL
+                            .into_iter()
+                            .find(|mode| mode.label() == label)
+                            .unwrap_or_default();
+                        Message::Codex(Action::ChoosePermission(
+                            p.owner.clone(),
+                            state.revision,
+                            mode,
+                        ))
+                    },
+                )
+                .text_size(13)
+                .padding([6, 8]);
+                header = header.push(permission);
+            } else {
+                header = header.push(text(state.permission.label()).size(13));
+            }
             let history_btn = control("历史", Action::History).style(if p.history {
                 button::primary
             } else {
@@ -2757,6 +2911,15 @@ impl Frost {
             .spacing(if compact { 6 } else { 12 })
             .width(Length::Fill)
             .height(Length::Fill);
+        if let Some(revision) = p.confirm_full {
+            main = main.push(column![
+                text("完全访问允许读写项目外文件、联网并执行命令，无需逐次批准。切换对话后恢复工作区权限。").size(14).style(text::danger),
+                row![
+                    control("取消",Action::ConfirmFull(p.owner.clone(),revision,false)),
+                    control("允许本对话完全访问",Action::ConfirmFull(p.owner.clone(),revision,true)).style(button::danger)
+                ].spacing(8)
+            ].spacing(6));
+        }
         if let Some(err) = p.error.as_ref().or(state.error.as_ref()) {
             main = main.push(
                 container(scrollable(
@@ -3175,17 +3338,18 @@ impl Frost {
                 }
                 if image_count > 0 {
                     let mut images = column![].spacing(3);
-                    for image in &p.draft.active.images {
+                    for (index, item) in p.draft.active.images.iter().enumerate() {
+                        let label = match item {
+                            Attachment::Pasted(image) => image.label(),
+                            Attachment::File(image) => image.path.as_str(),
+                        };
                         images = images.push(
                             row![
-                                text(&image.path)
+                                text(label)
                                     .size(12)
                                     .width(Length::Fill)
                                     .wrapping(text::Wrapping::WordOrGlyph),
-                                control(
-                                    "移除",
-                                    Action::RemoveImage(p.owner.clone(), image.path.clone())
-                                )
+                                control("移除", Action::RemoveImage(p.owner.clone(), index))
                             ]
                             .align_y(Alignment::Center)
                             .spacing(6),
@@ -3253,9 +3417,9 @@ impl Frost {
                             .placeholder(if composing {
                                 "继续写下一条，当前回合结束后手动发送…"
                             } else if image_count == 0 {
-                                "询问代码或描述要完成的修改…（Ctrl+Enter 发送）"
+                                "描述任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
                             } else {
-                                "输入消息后点击发送，图片将交给 Codex 读取"
+                                "可补充说明，点击发送后图片才会交给 Codex"
                             })
                             .size(15)
                             .height(Length::Fixed(84.))
@@ -4092,7 +4256,7 @@ mod tests {
         ));
         assert!(matches!(
             p.composer_binding(shortcut("v", key::Code::KeyV), true),
-            Some(Binding::Paste)
+            Some(Binding::Sequence(parts)) if matches!(parts.as_slice(), [Binding::Custom(_), Binding::Paste, Binding::Custom(_)])
         ));
         let Some(Binding::Custom(Message::Codex(Action::DraftSelection { owner, turn, cut }))) =
             p.composer_binding(copy, true)
@@ -4423,6 +4587,19 @@ mod tests {
     }
 
     #[test]
+    fn closing_during_paste_retires_the_read_and_permission_confirmation() {
+        let mut p = Panel::new("/project".into());
+        p.draft.active.input = text_editor::Content::with_text("preserve");
+        let old = p.owner.clone();
+        p.reading_image = Some(old.clone());
+        p.confirm_full = Some(1);
+        assert!(!p.request_close());
+        assert!(p.reading_image.is_none() && p.confirm_full.is_none());
+        assert_ne!(old, p.owner);
+        assert_eq!(p.draft.active.input.text(), "preserve");
+    }
+
+    #[test]
     fn closing_protects_parked_pending_and_recoverable_drafts_until_explicit_discard() {
         let mut p = Panel::new("/project".into());
         p.apply_snapshot(Arc::new(snapshot("/project", Some("one"))));
@@ -4558,23 +4735,23 @@ mod tests {
         }
         assert_ne!(old, p.owner);
         assert_eq!(p.draft.active.images.len(), 1);
-        let attached = p.draft.checked_paths(&root).unwrap();
+        let attached = p.draft.checked_attachments(&root).unwrap();
         assert!(p.add_to_draft(&p.owner.clone(), 2, "look"));
-        assert_eq!(p.draft.checked_paths(&root).unwrap(), attached);
+        assert_eq!(p.draft.checked_attachments(&root).unwrap(), attached);
         p.mark_queued();
         state.error = Some("turn/start failed".into());
         p.apply_snapshot(Arc::new(state.clone()));
         assert_eq!(p.draft.active.input.text(), "look");
         assert_eq!(
-            p.draft.checked_paths(&root).unwrap(),
-            [file.to_str().unwrap()]
+            p.draft.checked_attachments(&root).unwrap(),
+            [Attachment::from(file.to_str().unwrap())]
         );
         p.apply_snapshot(Arc::new(snapshot(project, Some("two"))));
         assert!(p.draft.active.images.is_empty());
         p.apply_snapshot(Arc::new(state));
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
-        assert!(p.draft.checked_paths(&root).is_err());
+        assert!(p.draft.checked_attachments(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

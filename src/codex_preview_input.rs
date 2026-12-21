@@ -421,6 +421,7 @@ mod tests {
             ("w", Action::Bundle),
             ("l", Action::Links),
             ("i", Action::Check),
+            ("n", Action::Relocate),
             ("g", Action::Prune),
             ("u", Action::Undo),
             ("z", Action::Clear),

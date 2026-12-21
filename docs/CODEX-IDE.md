@@ -8,6 +8,21 @@ Commands, changes, image views and tools are grouped in the conversation. Expand
 
 The progress bar shows the current plan step, completed count or reasoning summary when provided. Choose **展开** to scroll the full plan and summary independently. **收起** returns that space to the conversation. On compact screens the approval card temporarily uses the transcript area. Review the command or diff and scroll to **请求原文** for the full request before choosing **拒绝** or **仅允许这一次**.
 
+Choose the model and reasoning effort while the IDE is idle. The available
+levels come from the local Codex server, including `max`, `ultra` and
+`persistent` on models that offer them.
+
+Select **只读**, **工作区写入** (default) or **完全访问** for the next message.
+Confirm full access only for trusted work. It allows commands, network
+access and edits outside the project without individual prompts. Starting
+or resuming another conversation clears full access. The selection does
+not change the global configuration or override managed policies.
+
+Press **Ctrl+V** in the composer to attach a screenshot to the current draft.
+Review or remove it before sending. Pasted images are sent inline without
+saving files in the project. The limit is eight attachments and 8 MiB of
+pasted PNG, JPEG, WebP or GIF data per message. On Linux, image-only clipboard reads use `xclip` on X11 or `wl-paste` on Wayland.
+
 ## Navigate a long conversation
 
 Open **提问目录** to see a numbered list of confirmed prompts in the loaded history. Click a preview to jump directly to that prompt. The selected prompt is marked with a dot. **Esc** returns to the same reading position without interrupting a reply. Loading earlier turns updates the count and numbering.
