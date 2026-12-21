@@ -2258,6 +2258,9 @@ impl Frost {
                     .and_then(|s| s.cwd_cache.clone().or_else(|| s.cwd()))
                     .unwrap_or_default();
                 self.codex_ide = Some(Panel::new(root));
+                self.native_enter_ownership
+                    .lock()
+                    .set_codex_open(self.owner_window, true);
             }
             Action::Close | Action::DiscardAndClose(_) => {
                 let Some(panel) = self.codex_ide.as_mut() else {
@@ -2273,6 +2276,9 @@ impl Frost {
                     return Task::none();
                 }
                 self.codex_ide = None;
+                self.native_enter_ownership
+                    .lock()
+                    .set_codex_open(self.owner_window, false);
                 return Self::focus_terminal_input_widget();
             }
             Action::CancelClose => {

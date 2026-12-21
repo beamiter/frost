@@ -63,6 +63,8 @@ Reading marks are local to this conversation and project. They survive closing t
 
 Use **写批注** beside a changed file and **保存批注** to keep a note in this conversation. Press Enter for a new line. Use **改批注** to edit or clear a note, or Esc to cancel an edit. Each note can contain up to 2,000 Unicode characters. The limit is 32 files. Notes survive closing the Files pane. Switching projects or conversations clears them.
 
+Holding **Esc** dismisses at most one layer. Release it before pressing again to leave another view. During input method composition, candidate **Esc**, **Backspace** and **Delete** do not cancel the note or remove committed text. A **Ctrl+Enter** used to confirm a candidate cannot submit the message.
+
 Choose **批注** to see all annotated files. In this view the filter matches the text of a note or its project-relative path, ignoring case. Other views search only paths. When a change is revised or drops out of the index, its note stays available as **待核对**. Review the new change and choose **按新版保存** before using that note again. If the change is unavailable, you can still copy or clear the note.
 
 **汇总有效批注** appends a question with all current notes and their project-relative paths in save order, even when a filter hides some of them. It skips notes awaiting review. It keeps your draft, images, saved notes and selected locations. If the combined draft would exceed 128 KiB, nothing is appended. Sending, opening files and approving changes remain separate actions.

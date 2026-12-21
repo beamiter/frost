@@ -64,6 +64,16 @@ impl NativeEnterOwnership {
             .is_some_and(|window| window.ime.composing)
     }
 
+    pub(crate) fn set_codex_open(&mut self, owner: Option<Id>, open: bool) {
+        if let Some(id) = owner.or(self.focused) {
+            let state = self.windows.entry(id).or_default();
+            // Keep held keys claimed when closing the IDE so repeats do not
+            // leak into the newly visible terminal.
+            state.codex_open = open;
+            state.ime.cancel_pending = false;
+        }
+    }
+
     pub(crate) fn claim_held(&mut self) {
         if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
             state.native.claim_pressed();
@@ -147,35 +157,13 @@ impl NativeEnterOwnership {
                 if event.state.is_pressed() {
                     self.focused = Some(id);
                 }
-                let logical_enter =
-                    matches!(event.key_without_modifiers(), Key::Named(NamedKey::Enter));
-                let is_enter = logical_enter
-                    || matches!(
-                        event.physical_key,
-                        PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
-                    );
-                let state = self.windows.entry(id).or_default();
-                let consumed = state.native.transition(
+                return self.windows.entry(id).or_default().filter_key(
                     event.physical_key,
+                    &event.key_without_modifiers(),
                     event.state.is_pressed(),
                     *is_synthetic,
-                    is_enter,
+                    event.repeat,
                 );
-                // This observer runs before Iced dispatches widget messages.
-                // Subscription-level suppression arrives too late to stop a
-                // composer custom binding from submitting on candidate Return.
-                if state.ime.key(event.state.is_pressed(), is_enter) && !is_synthetic {
-                    state.native.claim_pressed();
-                    return true;
-                }
-                // Iced delivers widget messages before subscription key messages.
-                // Keep a count until each forwarded Enter press is acknowledged,
-                // even if native key-up arrived before that delivery.
-                if !is_synthetic && event.state.is_pressed() && logical_enter && !consumed {
-                    let pending = state.pending.entry(event.physical_key).or_default();
-                    *pending = pending.saturating_add(1);
-                }
-                return consumed;
             }
             _ => {}
         }
@@ -185,6 +173,8 @@ impl NativeEnterOwnership {
 
 #[derive(Default)]
 struct WindowEnterState {
+    codex_open: bool,
+    codex_held: HashSet<PhysicalKey>,
     native: EnterState,
     ime: ImeReturn,
     pending: HashMap<PhysicalKey, usize>,
@@ -195,6 +185,7 @@ struct WindowEnterState {
 struct ImeReturn {
     composing: bool,
     confirmation_pending: bool,
+    cancel_pending: bool,
 }
 
 impl ImeReturn {
@@ -202,14 +193,18 @@ impl ImeReturn {
         use iced_winit::winit::event::Ime;
         match event {
             Ime::Preedit(text, _) => {
+                // Empty preedit may precede the Escape that cancelled a candidate.
+                self.cancel_pending = text.is_empty() && (self.composing || self.cancel_pending);
                 self.composing = !text.is_empty();
                 self.confirmation_pending |= self.composing;
             }
             Ime::Commit(_) => {
+                self.cancel_pending = false;
                 self.composing = false;
                 self.confirmation_pending = true;
             }
             Ime::CommitFromConsumedKey(_) => {
+                self.cancel_pending = false;
                 // Winit's X11 lookup never also delivers its originating
                 // event as keyboard input. Any separately held Return still
                 // belongs to EnterState until its real release.
@@ -219,7 +214,7 @@ impl ImeReturn {
             // A backend can disable IME after committing but before delivering
             // the confirming key. Keep that Return owned until release.
             Ime::Disabled => self.composing = false,
-            Ime::Enabled => {}
+            Ime::Enabled => self.cancel_pending = false,
         }
     }
 
@@ -237,6 +232,76 @@ impl ImeReturn {
 }
 
 impl WindowEnterState {
+    fn filter_key(
+        &mut self,
+        key: PhysicalKey,
+        logical: &Key,
+        pressed: bool,
+        synthetic: bool,
+        repeat: bool,
+    ) -> bool {
+        let logical_enter = matches!(logical, Key::Named(NamedKey::Enter));
+        let is_enter = logical_enter
+            || matches!(
+                key,
+                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+            );
+        let codex_owned = self.claim_codex_key(key, logical, pressed, synthetic, repeat);
+        let consumed = self.native.transition(key, pressed, synthetic, is_enter);
+        // This observer runs before Iced dispatches widget messages.
+        // Subscription-level suppression arrives too late to stop a
+        // composer custom binding from submitting on candidate Return.
+        if self.ime.key(pressed, is_enter) && !synthetic {
+            self.native.claim_pressed();
+            return true;
+        }
+        // Iced delivers widget messages before subscription key messages.
+        // Keep a count until each forwarded Enter press is acknowledged,
+        // even if native key-up arrived before that delivery.
+        if !synthetic && pressed && logical_enter && !consumed && !codex_owned {
+            let pending = self.pending.entry(key).or_default();
+            *pending = pending.saturating_add(1);
+        }
+        consumed || codex_owned
+    }
+
+    // Iced unfocuses a text editor on Escape, then sends that same press to
+    // the application. Intercept candidate keys before either can happen.
+    fn claim_codex_key(
+        &mut self,
+        key: PhysicalKey,
+        logical: &Key,
+        pressed: bool,
+        synthetic: bool,
+        repeat: bool,
+    ) -> bool {
+        let escape = matches!(logical, Key::Named(NamedKey::Escape));
+        let cancelling = self.ime.cancel_pending;
+        if !synthetic && (pressed || escape) {
+            self.ime.cancel_pending = false;
+        }
+        if !pressed {
+            if !synthetic {
+                self.codex_held.remove(&key);
+            }
+            return false;
+        }
+        // X11 may report a fresh-looking press on refocus. Only a real
+        // release permits another dismissal, even after a view transition.
+        if self.codex_held.contains(&key) {
+            return !synthetic;
+        }
+        // Some backends also deliver the key used to edit a candidate.
+        // Iced would otherwise delete already committed text.
+        let candidate_edit = self.ime.composing
+            && matches!(logical, Key::Named(NamedKey::Backspace | NamedKey::Delete));
+        if !self.codex_open || !(escape || candidate_edit) {
+            return false;
+        }
+        self.codex_held.insert(key);
+        !synthetic && (repeat || self.ime.composing || cancelling)
+    }
+
     fn claim_pressed(&mut self) {
         self.native.claim_pressed();
         self.pending_owned
@@ -651,5 +716,184 @@ mod tests {
         assert!(ownership.ime_composing());
         ownership.observe(id, &WindowEvent::Focused(false));
         assert!(!ownership.ime_composing());
+    }
+
+    const ESCAPE: PhysicalKey = PhysicalKey::Code(KeyCode::Escape);
+
+    fn escape(state: &mut WindowEnterState, pressed: bool, synthetic: bool, repeat: bool) -> bool {
+        state.filter_key(
+            ESCAPE,
+            &Key::Named(NamedKey::Escape),
+            pressed,
+            synthetic,
+            repeat,
+        )
+    }
+
+    #[test]
+    fn codex_escape_cannot_dismiss_multiple_layers_across_focus_or_return_to_the_terminal() {
+        let mut native = NativeEnterOwnership::default();
+        let id = Id::unique();
+        native.set_codex_open(Some(id), true);
+        let state = native.windows.get_mut(&id).unwrap();
+        assert!(!escape(state, true, false, false));
+        assert!(escape(state, true, false, true));
+        assert!(!escape(state, false, true, false));
+        native.observe(id, &WindowEvent::Focused(false));
+        native.observe(id, &WindowEvent::Focused(true));
+        assert!(escape(
+            native.windows.get_mut(&id).unwrap(),
+            true,
+            false,
+            false
+        ));
+        native.set_codex_open(Some(id), false);
+        let state = native.windows.get_mut(&id).unwrap();
+        assert!(escape(state, true, false, true));
+        assert!(!escape(state, false, false, false));
+        assert!(!escape(state, true, false, false));
+        assert!(!escape(state, true, false, true));
+        native.set_codex_open(Some(id), true);
+        let state = native.windows.get_mut(&id).unwrap();
+        assert!(escape(state, true, false, true));
+        assert!(!escape(state, false, false, false));
+        assert!(!escape(state, true, false, false));
+    }
+
+    #[test]
+    fn codex_ime_escape_preserves_the_focused_editor_and_admits_only_committed_text() {
+        use iced::advanced::{
+            input_method::Event as Input, layout, widget::operation::focusable, widget::Tree,
+            Layout, Shell,
+        };
+        use iced::widget::{text_editor, Id as WidgetId};
+        use iced::{keyboard, mouse, Event, Rectangle, Size};
+        use iced_winit::winit::event::Ime;
+
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        for clear_first in [false, true] {
+            let mut state = WindowEnterState {
+                codex_open: true,
+                ..Default::default()
+            };
+            let content = text_editor::Content::with_text("批注草稿");
+            let id = WidgetId::unique();
+            let mut view: iced::Element<'_, text_editor::Action> = text_editor(&content)
+                .id(id.clone())
+                .on_action(std::convert::identity)
+                .into();
+            let mut tree = Tree::new(view.as_widget());
+            let bounds = Rectangle::with_size(Size::new(320., 92.));
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let layout = Layout::new(&node);
+            view.as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut focusable::focus(id));
+            let mut fire = |event| {
+                let mut messages = Vec::new();
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &bounds,
+                );
+                messages
+            };
+            assert!(fire(Event::InputMethod(Input::Opened)).is_empty());
+            state.ime.observe(&Ime::Preedit("ni".into(), None));
+            assert!(fire(Event::InputMethod(Input::Preedit("ni".into(), None))).is_empty());
+            if clear_first {
+                state.ime.observe(&Ime::Preedit(String::new(), None));
+                assert!(fire(Event::InputMethod(Input::Preedit(String::new(), None))).is_empty());
+            }
+            if !escape(&mut state, true, false, false) {
+                let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+                fire(Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                    modifiers: keyboard::Modifiers::empty(),
+                    location: keyboard::Location::Standard,
+                    text: None,
+                    repeat: false,
+                }));
+            }
+            assert_eq!(content.text(), "批注草稿");
+            state.ime.observe(&Ime::Commit("你".into()));
+            assert!(matches!(
+                &fire(Event::InputMethod(Input::Commit("你".into())))[..],
+                [text_editor::Action::Edit(text_editor::Edit::Paste(value))] if value.as_str() == "你"
+            ));
+            assert!(escape(&mut state, true, false, true));
+            assert!(!escape(&mut state, false, false, false));
+            assert!(!escape(&mut state, true, false, false));
+        }
+    }
+
+    #[test]
+    fn codex_candidate_deletion_cannot_remove_committed_text_on_repeat() {
+        use iced_winit::winit::event::Ime;
+        for (key, name) in [
+            (KeyCode::Backspace, NamedKey::Backspace),
+            (KeyCode::Delete, NamedKey::Delete),
+        ] {
+            let key = PhysicalKey::Code(key);
+            let logical = Key::Named(name);
+            let mut state = WindowEnterState {
+                codex_open: true,
+                ..Default::default()
+            };
+            assert!(!state.filter_key(key, &logical, true, false, false));
+            assert!(!state.filter_key(key, &logical, false, false, false));
+            state.ime.observe(&Ime::Preedit("候选".into(), None));
+            assert!(state.filter_key(key, &logical, true, false, false));
+            state.ime.observe(&Ime::Preedit(String::new(), None));
+            assert!(state.filter_key(key, &logical, true, false, true));
+            assert!(!state.filter_key(key, &logical, false, false, false));
+            assert!(!state.filter_key(key, &logical, true, false, false));
+            state.codex_open = false;
+            state.ime.observe(&Ime::Preedit("候选".into(), None));
+            assert!(!state.filter_key(key, &logical, true, false, false));
+        }
+    }
+
+    #[test]
+    fn codex_ime_ctrl_enter_cannot_reach_the_submit_binding_until_a_new_press() {
+        use iced::keyboard::{key, Key as IcedKey, Modifiers};
+        use iced::widget::text_editor::{KeyPress, Status};
+        use iced_winit::winit::event::Ime;
+        let submit = KeyPress {
+            key: IcedKey::Named(key::Named::Enter),
+            modified_key: IcedKey::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            modifiers: Modifiers::CTRL,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+        };
+        assert!(crate::ai_chats::composer_submit_key(&submit, false));
+        for key in [MAIN, PAD] {
+            let mut state = WindowEnterState {
+                codex_open: true,
+                ..Default::default()
+            };
+            state.ime.observe(&Ime::Preedit("候选".into(), None));
+            let enter = Key::Named(NamedKey::Enter);
+            assert!(state.filter_key(key, &enter, true, false, false));
+            state
+                .ime
+                .observe(&Ime::CommitFromConsumedKey("候选".into()));
+            assert!(state.filter_key(key, &enter, true, false, true));
+            assert!(state.pending.is_empty());
+            assert!(!state.filter_key(key, &enter, false, false, false));
+            assert!(!state.filter_key(key, &enter, true, false, false));
+            assert_eq!(state.pending.get(&key), Some(&1));
+        }
     }
 }
