@@ -83,6 +83,69 @@ impl Editor {
     }
 }
 
+// harfrust 0.5.2 uses a u16 iterator for legacy pair kerning. A single
+// unbroken word can exhaust it. Keep advanced shaping and every byte of
+// the input, including the user's own line endings and cursor offsets.
+fn guard_kerning(line: &mut cosmic_text::BufferLine) {
+    use cosmic_text::{Attrs, AttrsList, FeatureTag, FontFeatures};
+
+    let limit = usize::from(u16::MAX);
+    let long = line.text().len() > limit && line.text().chars().count() > limit;
+    let list = line.attrs_list();
+    let mut defaults = list.defaults();
+    let matches = |features: &FontFeatures| {
+        features.features.iter().any(|feature| {
+            feature.tag == FeatureTag::KERNING && feature.value == 0
+        }) == long
+    };
+    if matches(&defaults.font_features)
+        && list
+            .spans_iter()
+            .all(|(_, span)| matches(&span.font_features))
+    {
+        return;
+    }
+
+    // Splits, joins and pastes can inherit the old line's attributes.
+    // Restore normal kerning when the affected text becomes short again.
+    let apply = |attrs: &mut Attrs<'_>| {
+        attrs.font_features.features.retain(|feature| {
+            feature.tag != FeatureTag::KERNING || feature.value != 0
+        });
+        if long {
+            let _ = attrs.font_features.disable(FeatureTag::KERNING);
+        }
+    };
+    apply(&mut defaults);
+    let mut next = AttrsList::new(&defaults);
+    for (range, span) in list.spans_iter() {
+        let mut attrs = span.as_attrs();
+        apply(&mut attrs);
+        next.add_span(range.clone(), &attrs);
+    }
+    let _ = line.set_attrs_list(next);
+}
+
+fn shape_editor(
+    editor: &mut cosmic_text::Editor<'_>,
+    fonts: &mut cosmic_text::FontSystem,
+) {
+    editor.shape_as_needed(fonts, false);
+
+    // Font changes and syntax highlighting can invalidate the caret's
+    // layout outside the visible portion of a long document. selection()
+    // reads that layout too. Shape only the missing line without scrolling.
+    let cursor = editor.cursor().line;
+    let buffer = buffer_mut_from_editor(editor);
+    if buffer
+        .lines
+        .get(cursor)
+        .is_some_and(|line| line.layout_opt().is_none())
+    {
+        let _ = buffer.line_layout(fonts, cursor);
+    }
+}
+
 impl editor::Editor for Editor {
     type Font = Font;
 
@@ -102,6 +165,9 @@ impl editor::Editor for Editor {
             None,
         );
 
+        if text.len() > usize::from(u16::MAX) {
+            buffer.lines.iter_mut().for_each(guard_kerning);
+        }
         buffer.shape_until_scroll(font_system.raw(), false);
 
         Editor(Some(Arc::new(Internal {
@@ -456,14 +522,14 @@ impl editor::Editor for Editor {
                     }
 
                     let cursor = editor.cursor();
-                    let selection_start = editor
-                        .selection_bounds()
-                        .map(|(start, _)| start)
-                        .unwrap_or(cursor);
-
-                    internal.topmost_line_changed = Some(
-                        selection_start.line.min(topmost_line_before_edit),
-                    );
+                    let (start, end) =
+                        editor.selection_bounds().unwrap_or((cursor, cursor));
+                    let first = start.line.min(topmost_line_before_edit);
+                    let lines = &mut buffer_mut_from_editor(editor).lines;
+                    if let Some(changed) = lines.get_mut(first..=end.line) {
+                        changed.iter_mut().for_each(guard_kerning);
+                    }
+                    internal.topmost_line_changed = Some(first);
                 }
 
                 // Mouse events
@@ -577,6 +643,9 @@ impl editor::Editor for Editor {
                     let _ = line.set_attrs_list(cosmic_text::AttrsList::new(
                         &text::to_attributes(new_font),
                     ));
+                    if line.text().len() > usize::from(u16::MAX) {
+                        guard_kerning(line);
+                    }
                 }
 
                 internal.font = new_font;
@@ -626,7 +695,7 @@ impl editor::Editor for Editor {
                 new_highlighter.change_line(topmost_line_changed);
             }
 
-            internal.editor.shape_as_needed(font_system.raw(), false);
+            shape_editor(&mut internal.editor, font_system.raw());
         });
     }
 
@@ -703,9 +772,12 @@ impl editor::Editor for Editor {
             }
 
             let _ = line.set_attrs_list(list);
+            if line.text().len() > usize::from(u16::MAX) {
+                guard_kerning(line);
+            }
         }
 
-        internal.editor.shape_as_needed(font_system.raw(), false);
+        shape_editor(&mut internal.editor, font_system.raw());
 
         self.0 = Some(Arc::new(internal));
     }

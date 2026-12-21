@@ -78,6 +78,135 @@ fn dirs_seven_retains_path_api_types() {
 }
 
 #[test]
+fn editor_content_round_trips_a_128_kib_word_without_soft_break_characters() {
+    use iced::widget::text_editor::{Action, Content, Edit};
+    let word = "a".repeat(128 * 1024);
+    let mut input: Content = Content::with_text(&word);
+    assert_eq!(input.line_count(), 1);
+    assert_eq!(input.text(), word);
+    input.perform(Action::SelectAll);
+    assert_eq!(input.selection().as_deref(), Some(word.as_str()));
+    let replacement = "中文\r\n界 e\u{301}\n";
+    input.perform(Action::Edit(Edit::Paste(replacement.to_owned().into())));
+    assert_eq!(input.text(), replacement);
+}
+
+#[test]
+fn editor_reflows_long_pastes_and_restores_kerning_after_splitting() {
+    use iced::advanced::graphics::text::Editor;
+    use iced::advanced::text::{highlighter, Editor as _, LineHeight, Wrapping};
+    use iced::widget::text_editor::{Action, Cursor, Edit, Position, Selection};
+    use iced::{Font, Pixels, Size};
+
+    let reflow = |editor: &mut Editor, font| {
+        editor.update(
+            Size::new(400., 240.),
+            font,
+            Pixels(14.),
+            LineHeight::default(),
+            Wrapping::WordOrGlyph,
+            &mut highlighter::PlainText,
+        );
+        assert!(matches!(editor.selection(), Selection::Caret(_)));
+    };
+    let word = "a".repeat(80_000);
+    let mut editor = Editor::with_text("");
+    let paste = format!("中文\r\n{word}\n尾");
+    editor.perform(Action::Edit(Edit::Paste(paste.into())));
+    for font in [Font::DEFAULT, Font::MONOSPACE, Font::DEFAULT] {
+        reflow(&mut editor, font);
+        assert_eq!(editor.cursor().position.line, 2);
+        let line = &editor.buffer().lines[1];
+        assert_eq!(line.text(), word);
+        assert!(line.layout_opt().unwrap().len() > 1);
+        let attrs = line.attrs_list().defaults();
+        assert!(attrs
+            .font_features
+            .features
+            .iter()
+            .any(|f| { f.tag == cosmic_text::FeatureTag::KERNING && f.value == 0 }));
+    }
+    editor.move_to(Cursor {
+        position: Position {
+            line: 1,
+            column: 40_000,
+        },
+        selection: None,
+    });
+    editor.perform(Action::Edit(Edit::Enter));
+    reflow(&mut editor, Font::DEFAULT);
+    assert_eq!(editor.line_count(), 4);
+    for line in &editor.buffer().lines {
+        assert!(line
+            .attrs_list()
+            .defaults()
+            .font_features
+            .features
+            .is_empty());
+    }
+    editor.perform(Action::Edit(Edit::Backspace));
+    reflow(&mut editor, Font::DEFAULT);
+    assert_eq!(editor.line_count(), 3);
+    assert_eq!(editor.line(1).unwrap().text, word.as_str());
+}
+
+#[test]
+fn highlighting_a_wrapped_word_keeps_the_offscreen_caret_and_highlight() {
+    use iced::advanced::graphics::text::Editor;
+    use iced::advanced::text::{highlighter, Editor as _, LineHeight, Wrapping};
+    use iced::widget::text_editor::{Action, Selection};
+    use iced::{Color, Font, Pixels, Size};
+
+    struct FullLine;
+    impl highlighter::Highlighter for FullLine {
+        type Settings = ();
+        type Highlight = ();
+        type Iterator<'a> = std::iter::Once<(std::ops::Range<usize>, ())>;
+        fn new(_: &()) -> Self {
+            Self
+        }
+        fn update(&mut self, _: &()) {}
+        fn change_line(&mut self, _: usize) {}
+        fn current_line(&self) -> usize {
+            0
+        }
+        fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+            std::iter::once((0..line.len(), ()))
+        }
+    }
+
+    let mut editor = Editor::with_text(&format!("中文\n{}\n尾", "a".repeat(70_000)));
+    let reflow = |editor: &mut Editor| {
+        editor.update(
+            Size::new(400., 240.),
+            Font::DEFAULT,
+            Pixels(14.),
+            LineHeight::default(),
+            Wrapping::WordOrGlyph,
+            &mut FullLine,
+        );
+    };
+    reflow(&mut editor);
+    editor.perform(Action::Scroll { lines: 100 });
+    reflow(&mut editor);
+    let scroll = editor.buffer().scroll();
+    assert!(scroll.line > editor.cursor().position.line);
+    editor.highlight(Font::DEFAULT, &mut FullLine, |_| highlighter::Format {
+        color: Some(Color::WHITE),
+        font: Some(Font::DEFAULT),
+    });
+    assert!(matches!(editor.selection(), Selection::Caret(_)));
+    assert_eq!(editor.buffer().scroll(), scroll);
+    let span = editor.buffer().lines[1].attrs_list().get_span(0);
+    assert!(span.color_opt.is_some());
+    assert!(span
+        .font_features
+        .features
+        .iter()
+        .any(|f| { f.tag == cosmic_text::FeatureTag::KERNING && f.value == 0 }));
+}
+
+#[test]
 fn iced_cache_and_paragraph_flush_lazy_layout_before_reading() {
     use iced::advanced::graphics::text::{cache, Cache, Paragraph};
     use iced::advanced::text::{self, Paragraph as _, Text};

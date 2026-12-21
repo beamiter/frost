@@ -19,6 +19,11 @@ Changes from the published graphics/software-backend sources:
    this covers the text cache, plain/rich paragraphs and paragraph resizing.
 4. Shape the initial Iced editor buffer explicitly. Subsequent editor updates
    already finish with `shape_as_needed`.
+5. Keep advanced shaping in the editor. Disable pair kerning on logical lines
+   longer than 65,535 Unicode scalars to avoid the legacy kerning iterator
+   overflow in harfrust 0.5.2. Restore it when the line shrinks. If reflow
+   places the caret outside the shaped viewport, lay out its line on demand.
+   Recheck the long-word editor tests when upgrading harfrust.
 
 The software renderer and cryoglyph keep their rendering code: compilation
 checks their LayoutGlyph, CacheKey and rasterization API against the same
