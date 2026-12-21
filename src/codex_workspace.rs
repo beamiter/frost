@@ -21,7 +21,7 @@ use iced::{keyboard, Alignment, Color, Element, Length, Task};
 use iced::{Event, Rectangle, Size};
 use jterm_core::codex_conversation::{self as conversation, Conversation, Item};
 use jterm_core::codex_ide::{
-    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot,
+    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot, Thread,
 };
 use std::{
     cell::RefCell,
@@ -1664,6 +1664,35 @@ impl Panel {
         }
     }
 
+    fn matching_threads(&self) -> Vec<&Thread> {
+        let query = self.history_filter.trim().to_lowercase();
+        let (first, rest) = query
+            .split_once(char::is_whitespace)
+            .unwrap_or((&query, ""));
+        // Only the first whole word can be a filter. A doubled @ searches
+        // for the literal prefix, even when the following word is reserved.
+        let needle = match first {
+            "@review" | "@draft" => rest.trim_start(),
+            "@@draft" | "@@review" => &query[1..],
+            _ => &query,
+        };
+        self.state
+            .threads
+            .iter()
+            .filter(|thread| {
+                let include = match first {
+                    "@review" => self.has_review(&thread.id),
+                    "@draft" => self.has_draft(&thread.id),
+                    _ => true,
+                };
+                include
+                    && (needle.is_empty()
+                        || thread.title.to_lowercase().contains(needle)
+                        || thread.id.to_lowercase().contains(needle))
+            })
+            .collect()
+    }
+
     fn attach(&mut self) -> Result<(), String> {
         let Some(path) = &self.image_path else {
             return Ok(());
@@ -3173,11 +3202,10 @@ impl Frost {
                 // Preserve the reading anchor and all filters while the
                 // approval owns the available scrolling space.
             } else if p.history {
-                let query = p.history_filter.trim().to_ascii_lowercase();
                 let mut list = column![row![
                     text("最近的项目对话").size(14),
                     Space::new().width(Length::Fill),
-                    text_input("筛选标题或 ID…", &p.history_filter)
+                    text_input("标题或 ID · @review · @draft", &p.history_filter)
                         .on_input(|s| Message::Codex(Action::HistoryFilter(s)))
                         .size(13)
                         .width(Length::Fixed(220.0))
@@ -3185,15 +3213,7 @@ impl Frost {
                 ]
                 .align_y(Alignment::Center)]
                 .spacing(6);
-                let visible: Vec<_> = state
-                    .threads
-                    .iter()
-                    .filter(|t| {
-                        query.is_empty()
-                            || t.title.to_ascii_lowercase().contains(&query)
-                            || t.id.to_ascii_lowercase().contains(&query)
-                    })
-                    .collect();
+                let visible = p.matching_threads();
                 if visible.is_empty() {
                     list = list.push(
                         text(if state.threads.is_empty() {

@@ -73,6 +73,12 @@ Choose **批注** to see all annotated files. In this view the filter matches th
 
 **汇总有效批注** appends a question with all current notes and their project-relative paths in save order, even when a filter hides some of them. It skips notes awaiting review. It keeps your draft, images, saved notes and selected locations. If the combined draft would exceed 128 KiB, nothing is appended. Sending, opening files and approving changes remain separate actions.
 
+### Filter conversation history
+
+Open **历史** and type `@review` to find conversations marked **[审查]**, or `@draft` for **[草稿]**. Add a space followed by a title fragment or thread ID to narrow the list, for example `@review orders`. Matching ignores case and surrounding whitespace. Only the first word can be a filter. Use `@@review` to search for the literal text `@review`. A word such as `@reviewed` is already a literal search.
+
+Filtering checks only the displayed conversation markers, titles and IDs. It leaves the active conversation and drafts in place. Note and draft contents stay out of the search.
+
 ### Resume a review
 
 History marks conversations with saved notes or reading marks as **[审查]**. In the same panel and project, Frost keeps the active review and the eight most recently used other reviews in memory. Switching conversations discards file selections and unsaved note edits. Save your note before switching. Frost writes no review data to disk.

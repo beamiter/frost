@@ -500,4 +500,64 @@ mod tests {
         p.apply_snapshot(Arc::new(resumed));
         expect_restored(&p);
     }
+
+    #[test]
+    fn history_filters_only_thread_labels_without_touching_active_or_parked_reviews() {
+        use iced::widget::text_editor;
+
+        let mut p = reviewed(&session("one"));
+        p.draft.active.input = text_editor::Content::with_text("private draft one");
+        p.apply_snapshot(Arc::new(session("two")));
+        record(&mut p);
+        let mut state = session("three");
+        state.threads = [
+            ("three", "Résumé"),
+            ("one", "订单 api @draft"),
+            ("two", "订单 API"),
+            ("four", "@reviewed"),
+            ("five", "@review CLI"),
+        ]
+        .into_iter()
+        .map(|(id, title)| Thread {
+            id: id.into(),
+            title: title.into(),
+        })
+        .collect();
+        p.apply_snapshot(Arc::new(state));
+        p.draft.active.input = text_editor::Content::with_text("private draft three");
+        let owner = p.owner.clone();
+        for (query, expected) in [
+            ("  @ReVieW  ", vec!["one", "two"]),
+            ("@REVIEW\t订单 Api ", vec!["one", "two"]),
+            ("@review TWO", vec!["two"]),
+            ("@review @draft", vec!["one"]),
+            ("@DraFt", vec!["three", "one"]),
+            ("@draft  RÉSUMÉ", vec!["three"]),
+            ("@draft private", vec![]),
+            ("@review 核对", vec![]),
+            ("@reviewed", vec!["four"]),
+            ("@@reviewed", vec![]),
+            ("@@review", vec!["four", "five"]),
+            ("@@DRAFT", vec!["one"]),
+            (" @@review CLI ", vec!["five"]),
+            ("订单", vec!["one", "two"]),
+            ("  ", vec!["three", "one", "two", "four", "five"]),
+        ] {
+            p.history_filter = query.into();
+            assert_eq!(
+                p.matching_threads()
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{query:?}"
+            );
+        }
+        assert_eq!(p.owner, owner);
+        assert_eq!(p.state.thread_id.as_deref(), Some("three"));
+        assert_eq!(p.draft.active.input.text(), "private draft three");
+        p.apply_snapshot(Arc::new(session("one")));
+        assert_eq!(p.draft.active.input.text(), "private draft one");
+        expect_restored(&p);
+    }
 }
