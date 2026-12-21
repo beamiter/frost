@@ -29,6 +29,61 @@ pub(super) fn key_action(
     Action::key(value.chars().next()?)
 }
 
+fn sandbox_prefix(chars: impl Iterator<Item = char>) -> bool {
+    let prefix = b"sandbox:/mnt/data/";
+    let mut matched = 0;
+    for ch in chars {
+        if ch == char::from(prefix[matched]) {
+            matched += 1;
+            if matched == prefix.len() {
+                return true;
+            }
+        } else {
+            matched = usize::from(ch == 's');
+        }
+    }
+    false
+}
+
+pub(super) fn sandbox_row_candidate(view: &super::terminal::ProjectedViewport, row: usize) -> bool {
+    view.row_view().get(row).is_some_and(|cells| {
+        sandbox_prefix(cells.iter().map(|cell| {
+            if cell.flags.concealed() {
+                ' '
+            } else {
+                cell.character
+            }
+        }))
+    })
+}
+
+pub(super) fn sandbox_uri(
+    view: &super::terminal::ProjectedViewport,
+    row: usize,
+    col: usize,
+) -> Option<String> {
+    let cells = view.row_view().get(row)?;
+    let mut text = String::new();
+    let mut index = None;
+    for (x, cell) in cells.iter().enumerate() {
+        if cell.flags.wide_continuation() {
+            continue;
+        }
+        if x == col || (x + 1 == col && cells.get(col).is_some_and(|c| c.flags.wide_continuation()))
+        {
+            index = Some(text.chars().count());
+        }
+        if cell.flags.concealed() {
+            text.push(' ');
+        } else if let Some(cluster) = view.native_cluster_text(row, x) {
+            text.push_str(cluster);
+        } else {
+            text.push(cell.character);
+        }
+    }
+    codex_preview::sandbox::link_at(&text, index?).map(str::to_owned)
+}
+
 impl Session {
     // Refuse to queue a synthetic key that could outlive this foreground job.
     fn toggle_preview_path(&self, group: i32) -> bool {
@@ -153,27 +208,7 @@ impl Frost {
             {
                 return None;
             }
-            let cells = session.projection.row_view().get(row)?;
-            let mut text = String::new();
-            let mut index = None;
-            for (x, cell) in cells.iter().enumerate() {
-                if cell.flags.wide_continuation() {
-                    continue;
-                }
-                if x == col
-                    || (x + 1 == col && cells.get(col).is_some_and(|c| c.flags.wide_continuation()))
-                {
-                    index = Some(text.chars().count());
-                }
-                if cell.flags.concealed() {
-                    text.push(' ');
-                } else if let Some(cluster) = session.projection.native_cluster_text(row, x) {
-                    text.push_str(cluster);
-                } else {
-                    text.push(cell.character);
-                }
-            }
-            codex_preview::sandbox::link_at(&text, index?).map(str::to_owned)
+            sandbox_uri(&session.projection, row, col)
         };
         match input {
             MouseInput::Press {
@@ -396,6 +431,28 @@ mod tests {
             assert_eq!(key_action(&key, Some(value), false, false), None);
             assert_eq!(key_action(&key, Some("A"), true, false), None);
             assert_eq!(key_action(&key, Some("aw"), true, false), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sandbox_hover_tests {
+    #[test]
+    fn candidate_filter_accepts_only_complete_visible_prefixes() {
+        for row in [
+            "plain text",
+            "sandbox:/mnt/other/x.md",
+            "sandbox: /mnt/data/x.md",
+            "sandbox:/mnt/dat",
+            "ｓandbox:/mnt/data/a.md",
+        ] {
+            assert!(!super::sandbox_prefix(row.chars()), "{row}");
+        }
+        for row in [
+            "☁️ 下载 sandbox:/mnt/data/a.csv",
+            "ssandbox:/mnt/data/x.jpg",
+        ] {
+            assert!(super::sandbox_prefix(row.chars()), "{row}");
         }
     }
 }

@@ -1150,6 +1150,8 @@ pub struct TermWidget<'a, Message> {
     canvas: crate::transcript_canvas::CanvasGeometry,
     canvas_position: Option<f64>,
     codex_wheel: Option<&'a crate::codex_wheel::Motion>,
+    sandbox_child: Option<i32>,
+    sandbox_projection: Option<&'a crate::terminal::ProjectedViewport>,
     canvas_animating: bool,
     canvas_app_mouse: bool,
     app_wheel_reporting: bool,
@@ -1299,6 +1301,8 @@ impl<'a, Message> TermWidget<'a, Message> {
             canvas: crate::transcript_canvas::CanvasGeometry::default(),
             canvas_position: None,
             codex_wheel: None,
+            sandbox_child: None,
+            sandbox_projection: None,
             canvas_animating: false,
             canvas_app_mouse: false,
             app_wheel_reporting: false,
@@ -2210,6 +2214,16 @@ impl<'a, Message> TermWidget<'a, Message> {
             self.on_canvas_scroll = Some(Box::new(scroll));
             self.on_canvas_pause = Some(Box::new(pause));
         }
+        self
+    }
+
+    pub(crate) fn sandbox_child(
+        mut self,
+        child: Option<i32>,
+        projection: &'a crate::terminal::ProjectedViewport,
+    ) -> Self {
+        self.sandbox_child = child;
+        self.sandbox_projection = child.map(|_| projection);
         self
     }
 
@@ -7179,7 +7193,10 @@ where
         let travel = self
             .codex_wheel
             .and_then(|m| m.transition.as_ref())
-            .map(|t| (t, t.remaining()))
+            .map(|t| {
+                t.begin_paint();
+                (t, t.remaining())
+            })
             .filter(|(t, remaining)| *remaining > 0. && t.old.row_view().len() == self.grid.len());
         let moving = travel.and_then(|(t, _)| {
             let x = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
@@ -7304,7 +7321,7 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
@@ -7330,6 +7347,27 @@ where
                     block.collapsed_summary.is_some()
                         || self.organism_toggle_at(p, layout.bounds(), viewport)
                         || (block.selectable && (c < block.header_end_col || self.shift))
+                })
+            {
+                return mouse::Interaction::Pointer;
+            }
+            let state = tree.state.downcast_ref::<State>();
+            if !self.shift
+                && !self.ctrl
+                && !self.alt
+                && !state.dragging
+                && !state.scrollbar_dragging
+                && !state.published_presses.iter().any(|pressed| *pressed)
+                && !self.selection.iter().any(Option::is_some)
+                && self.link_cell_at_position(p, layout.bounds()).is_some()
+                && self
+                    .sandbox_projection
+                    .is_some_and(|view| crate::codex_preview_input::sandbox_row_candidate(view, r))
+                && self
+                    .sandbox_child
+                    .is_some_and(|child| crate::codex_preview::foreground_codex(child).is_some())
+                && self.sandbox_projection.is_some_and(|view| {
+                    crate::codex_preview_input::sandbox_uri(view, r, c).is_some()
                 })
             {
                 return mouse::Interaction::Pointer;

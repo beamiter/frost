@@ -31335,6 +31335,17 @@ impl Frost {
             sess.projection.max_scroll_offset(),
         )
         .native_projection(&sess.projection)
+        .sandbox_child(
+            (focused
+                && !sess.managed_remote
+                && !sess.transcript_read_only()
+                && sess.view_attachment.attached()
+                && !sess.presentation_held()
+                && sess.terminal.is_alt_buffer_active()
+                && sess.terminal.preedit_text.is_empty())
+            .then_some(sess.child_pid),
+            &sess.projection,
+        )
         .codex_wheel(
             (self.config.codex_smooth_scroll
                 && !self.organism_motion_control.system_reduced()

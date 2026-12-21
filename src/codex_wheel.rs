@@ -1,6 +1,7 @@
 //! Display-only motion after a real local Codex wheel response.
 use crate::terminal::ProjectedViewport;
 use std::{
+    cell::Cell,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,13 +14,50 @@ pub(crate) struct Transition {
     pub band: std::ops::Range<usize>,
     pub columns: std::ops::Range<usize>,
     pub rows: i32,
-    started: Instant,
+    clock: PresentationClock,
     duration: Duration,
 }
-impl Transition {
-    pub fn remaining(&self) -> f32 {
-        let t = (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
+struct PresentationClock {
+    started: Cell<Option<Instant>>,
+    created: Instant,
+}
+impl Default for PresentationClock {
+    fn default() -> Self {
+        Self {
+            started: Cell::new(None),
+            created: Instant::now(),
+        }
+    }
+}
+impl PresentationClock {
+    fn remaining(&self, now: Instant, duration: Duration) -> f32 {
+        if self.started.get().is_none()
+            && now.saturating_duration_since(self.created) >= Duration::from_secs(1)
+        {
+            return 0.;
+        }
+        let elapsed = self
+            .started
+            .get()
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        let t = ((elapsed + Duration::from_millis(8)).as_secs_f32() / duration.as_secs_f32())
+            .clamp(0., 1.);
         (1. - t).powi(2)
+    }
+    fn begin(&self, now: Instant) {
+        if self.started.get().is_none()
+            && now.saturating_duration_since(self.created) < Duration::from_secs(1)
+        {
+            self.started.set(Some(now));
+        }
+    }
+}
+impl Transition {
+    pub fn begin_paint(&self) {
+        self.clock.begin(Instant::now());
+    }
+    pub fn remaining(&self) -> f32 {
+        self.clock.remaining(Instant::now(), self.duration)
     }
 }
 #[derive(Default)]
@@ -179,7 +217,7 @@ impl Motion {
                 band: shift.band,
                 columns,
                 rows: shift.rows,
-                started: Instant::now() - Duration::from_millis(8),
+                clock: PresentationClock::default(),
                 duration,
             });
             self.pending = None;
@@ -199,6 +237,34 @@ fn response_duration(previous: Option<(i32, bool)>, direction: i32) -> Duration 
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+    #[test]
+    fn waiting_for_layout_does_not_consume_the_first_visible_transition() {
+        let clock = PresentationClock::default();
+        let now = Instant::now();
+        let duration = Duration::from_millis(64);
+        let lead = clock.remaining(now, duration);
+        assert_eq!(
+            clock.remaining(now + Duration::from_millis(500), duration),
+            lead
+        );
+        assert_eq!(clock.remaining(now + Duration::from_secs(2), duration), 0.);
+        let paint = now + Duration::from_millis(500);
+        clock.begin(paint);
+        assert_eq!(clock.remaining(paint, duration), lead);
+        clock.begin(paint + Duration::from_millis(20));
+        assert!(clock.remaining(paint + Duration::from_millis(20), duration) < lead);
+        assert_eq!(clock.remaining(paint + duration, duration), 0.);
+    }
+
+    #[test]
+    fn expired_unpainted_snapshot_cannot_restart_at_draw() {
+        let clock = PresentationClock::default();
+        let later = clock.created + Duration::from_secs(2);
+        clock.begin(later);
+        assert!(clock.started.get().is_none());
+        assert_eq!(clock.remaining(later, Duration::from_millis(64)), 0.);
+    }
+
     #[test]
     fn wheel_catches_up_and_reverses_without_extending_travel() {
         assert_eq!(response_duration(None, 1).as_millis(), 64);
