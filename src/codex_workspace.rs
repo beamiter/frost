@@ -1671,6 +1671,19 @@ impl Panel {
         .then_some(id)
     }
 
+    fn retry_button(&self, action: Action) -> Element<'static, Message> {
+        // Check the identity at press time as well as when dispatching.
+        // Iced obtains the callback from the frame that receives release.
+        crate::widget_identity_scope::scope_key(
+            (
+                self.owner.clone(),
+                self.state.thread_id.clone(),
+                self.state.revision,
+            ),
+            control("重试加载", action).style(button::primary),
+        )
+    }
+
     fn has_draft(&self, thread: &str) -> bool {
         if self.state.thread_id.as_deref() == Some(thread) {
             !self.draft.is_empty()
@@ -1707,6 +1720,63 @@ impl Panel {
                         || thread.id.to_lowercase().contains(needle))
             })
             .collect()
+    }
+
+    fn history_row(
+        &self,
+        thread: &Thread,
+        idle: bool,
+        retry: Option<&Action>,
+    ) -> Element<'static, Message> {
+        let id = &thread.id;
+        let active = self.state.thread_id.as_ref() == Some(id);
+        let draft = self.has_draft(id);
+        let resume = if active {
+            retry.cloned()
+        } else {
+            idle.then(|| Action::Resume(id.clone()))
+        };
+        let archive = (idle && !draft).then(|| Action::Archive(id.clone()));
+        let label = format!(
+            "{}{}{}{}{}",
+            if active { "●  " } else { "" },
+            if active && resume.is_some() {
+                "[重试] "
+            } else {
+                ""
+            },
+            if draft { "[草稿] " } else { "" },
+            if self.has_review(id) { "[审查] " } else { "" },
+            thread.title
+        );
+        // Iced retains pressed buttons by position. A filter or refresh may
+        // replace the row before release, even with an identical title.
+        crate::widget_identity_scope::scope_key(
+            (
+                self.owner.clone(),
+                id.clone(),
+                active.then_some(self.state.revision),
+                resume.is_some(),
+                archive.is_some(),
+            ),
+            row![
+                button(text(label).size(13))
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe(resume.map(Message::Codex)),
+                button(text("归档").size(13))
+                    .padding([6, 10])
+                    .style(button::secondary)
+                    .on_press_maybe(archive.map(Message::Codex)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
     }
 
     fn attach(&mut self) -> Result<(), String> {
@@ -3097,12 +3167,9 @@ impl Frost {
             .max_height(if compact { 34 } else { 64 });
             main = if let Some(action) = retry.clone() {
                 main.push(
-                    row![
-                        message.width(Length::Fill),
-                        control("重试加载", action).style(button::primary)
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    row![message.width(Length::Fill), p.retry_button(action)]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                 )
             } else {
                 main.push(message)
@@ -3266,44 +3333,7 @@ impl Frost {
                     );
                 } else {
                     for t in visible {
-                        let active = state.thread_id.as_deref() == Some(t.id.as_str());
-                        let draft = p.has_draft(&t.id);
-                        let resume = if active {
-                            retry.clone()
-                        } else {
-                            idle.then(|| Action::Resume(t.id.clone()))
-                        };
-                        let label = format!(
-                            "{}{}{}{}{}",
-                            if active { "●  " } else { "" },
-                            if active && resume.is_some() {
-                                "[重试] "
-                            } else {
-                                ""
-                            },
-                            if draft { "[草稿] " } else { "" },
-                            if p.has_review(&t.id) { "[审查] " } else { "" },
-                            t.title
-                        );
-                        list = list.push(
-                            row![
-                                button(text(label).size(13))
-                                    .padding([8, 12])
-                                    .width(Length::Fill)
-                                    .style(if active {
-                                        button::primary
-                                    } else {
-                                        button::secondary
-                                    })
-                                    .on_press_maybe(resume.map(Message::Codex)),
-                                control("归档", Action::Archive(t.id.clone())).on_press_maybe(
-                                    (idle && !draft)
-                                        .then_some(Message::Codex(Action::Archive(t.id.clone())))
-                                ),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        );
+                        list = list.push(p.history_row(t, idle, retry.as_ref()));
                     }
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
@@ -3792,6 +3822,113 @@ mod tests {
             thread_id: thread.map(str::to_owned),
             ready: true,
             ..Snapshot::default()
+        }
+    }
+
+    fn release_history_press(
+        old: Element<'static, Message>,
+        new: Element<'static, Message>,
+        column: Option<usize>,
+    ) -> Vec<Message> {
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let bounds = Rectangle::with_size(Size::new(350.0, 80.0));
+        let mut tree = Tree::new(old.as_widget());
+        let mut messages = Vec::new();
+        for (mut view, event) in [
+            (old, mouse::Event::ButtonPressed(mouse::Button::Left)),
+            (new, mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            tree.diff(view.as_widget());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let layout = Layout::new(&node);
+            let target = column.map_or(layout, |index| layout.children().nth(index).unwrap());
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                layout,
+                mouse::Cursor::Available(target.bounds().center()),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+        messages
+    }
+
+    #[test]
+    fn history_press_cannot_transfer_to_an_identically_named_thread_or_project() {
+        let thread = |id: &str| Thread {
+            id: id.into(),
+            title: "相同标题".into(),
+        };
+        let panel = Panel::new("/project".into());
+        let other = Panel::new("/other".into());
+        for index in [0, 1] {
+            for (target, id, expect_click) in [
+                (&panel, "B", false),
+                (&other, "A", false),
+                (&panel, "A", true),
+            ] {
+                let old = panel.history_row(&thread("A"), true, None);
+                let new = target.history_row(&thread(id), true, None);
+                let messages = release_history_press(old, new, Some(index));
+                if !expect_click {
+                    assert!(messages.is_empty());
+                } else if index == 0 {
+                    assert!(
+                        matches!(&messages[..], [Message::Codex(Action::Resume(id))] if id == "A")
+                    );
+                } else {
+                    assert!(
+                        matches!(&messages[..], [Message::Codex(Action::Archive(id))] if id == "A")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retry_press_cannot_transfer_to_another_failed_snapshot() {
+        let mut p = Panel::new("/project".into());
+        let mut failed = snapshot("/project", Some("A"));
+        failed.error = Some("first page failed".into());
+        failed.threads = ["A", "B"]
+            .into_iter()
+            .map(|id| Thread {
+                id: id.into(),
+                title: "同名".into(),
+            })
+            .collect();
+        let button = |p: &Panel| {
+            assert!(p.retry_thread(&p.owner, p.state.revision).is_some());
+            p.retry_button(Action::RetryHistory(p.owner.clone(), p.state.revision))
+        };
+        for (root, thread, revision) in [
+            ("/project", "B", 0),
+            ("/other", "A", 0),
+            ("/project", "A", 1),
+            ("/project", "A", 0),
+        ] {
+            p.apply_snapshot(Arc::new(failed.clone()));
+            let old = button(&p);
+            let mut next = failed.clone();
+            next.root = root.into();
+            next.thread_id = Some(thread.into());
+            next.revision = revision;
+            p.apply_snapshot(Arc::new(next));
+            let messages = release_history_press(old, button(&p), None);
+            if (root, thread, revision) == ("/project", "A", 0) {
+                assert!(
+                    matches!(&messages[..], [Message::Codex(Action::RetryHistory(owner, 0))] if owner == &p.owner)
+                );
+            } else {
+                assert!(messages.is_empty());
+            }
         }
     }
 
