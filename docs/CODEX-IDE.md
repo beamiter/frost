@@ -79,6 +79,8 @@ Open **历史** and type `@review` to find conversations marked **[审查]**, or
 
 Filtering checks only the displayed conversation markers, titles and IDs. It leaves the active conversation and drafts in place. Note and draft contents stay out of the search.
 
+A new conversation initially shows its thread ID. A pending or rejected first message never becomes its local search title. When the server confirms the first user message, Frost can use that message as the title. Refreshing history uses the names or previews supplied by the server.
+
 ### Resume a review
 
 History marks conversations with saved notes or reading marks as **[审查]**. In the same panel and project, Frost keeps the active review and the eight most recently used other reviews in memory. Switching conversations discards file selections and unsaved note edits. Save your note before switching. Frost writes no review data to disk.

@@ -1355,8 +1355,9 @@ archived Codex conversations must be unarchived with Codex first. The library
 reads local history without modifying it or calling a model service.
 
 Frost uses the shared `jterm_core` session catalog and read-only Workspace
-controllers. Cargo locks the core, engine and runtime at
-`902a84287aab38bee2d6e8baaac924101f1127cc`. The shared session actor handles
+controllers. See [the production core receipt](packaging/jterm-core-production.json)
+for the exact Git revision that Cargo locks for the core, engine and runtime.
+The shared session actor handles
 terminal and Vim9 PTY input and output. Frost retains its title admission,
 outbound sanitization, RIS title retention and display projection. The
 `packaging/jterm-core-*` archives record earlier source revisions with their
