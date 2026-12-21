@@ -31,6 +31,12 @@ pub(in crate::codex_workspace) struct Note {
 }
 
 impl Note {
+    pub(super) fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.path.to_lowercase().contains(query)
+            || self.body.to_lowercase().contains(query)
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.change.is_some()
     }
@@ -174,7 +180,73 @@ impl Editor {
     }
 }
 
+// An inline code delimiter must be longer than every run of backticks in
+// the filename. Pad both edges when a delimiter would touch a backtick.
+fn inline_path(path: &str) -> String {
+    let longest = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if path.starts_with('`') || path.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{path}{pad}{fence}")
+}
+
+// A blank line and six spaces create an indented code block inside the
+// list item. Even fenced code, raw HTML and image links remain literal.
+fn append_literal(result: &mut String, note: &str) {
+    let normalized = note
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+    let safe = jterm_core::review_input::safe_multiline_display(&normalized, usize::MAX);
+    result.push('\n');
+    for line in safe.lines() {
+        if !line.is_empty() {
+            result.push_str("      ");
+            result.push_str(line);
+        }
+        result.push('\n');
+    }
+    result.push('\n');
+}
+
 impl Index {
+    /// Export only reviewed state, relative paths and still-current annotations.
+    /// Traverse the full index, never the visible subset or a picked mention.
+    pub(super) fn checklist(&self, reviews: &Reviews, notes: &[Note]) -> Option<String> {
+        let mut result = String::new();
+        let mut total = 0;
+        let mut reviewed = 0;
+        let mut skipped = notes.len();
+        for item in self.items.iter().filter(|item| item.change.is_some()) {
+            total += 1;
+            if item.reviewed(reviews) {
+                reviewed += 1;
+                result.push_str("- [x] ");
+            } else {
+                result.push_str("- [ ] ");
+            }
+            result.push_str(&inline_path(&item.path));
+            result.push('\n');
+            if let Some(note) = notes
+                .iter()
+                .find(|note| note.path == item.path && note.change == item.change)
+            {
+                skipped -= 1;
+                append_literal(&mut result, &note.body);
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        let mut heading = format!("## 审查清单 · 已阅 {reviewed}/{total}");
+        if skipped > 0 {
+            heading.push_str(&format!(" · 已跳过 {skipped} 条待核对批注"));
+        }
+        Some(format!("{heading}\n\n{result}"))
+    }
+
     pub(in crate::codex_workspace) fn editing(&self) -> bool {
         self.editor.is_some()
     }
@@ -226,9 +298,7 @@ impl Index {
         let query = self.query.trim().to_lowercase();
         notes
             .iter()
-            .filter(|note| {
-                self.change_for(&note.path).is_none() && note.path.to_lowercase().contains(&query)
-            })
+            .filter(|note| self.change_for(&note.path).is_none() && note.matches(&query))
             .collect()
     }
 
@@ -428,6 +498,80 @@ mod tests {
     fn append(p: &mut Panel) {
         let owner = p.owner.clone();
         batch(p, Batch::AppendNotes(owner));
+    }
+
+    #[test]
+    fn checklist_uses_all_changes_and_ignores_picks_filters_and_transcript_text() {
+        let mut state = fixture();
+        state.entries[1].details = "internal command and raw diff".into();
+        let mut p = files_open(&state);
+        p.draft.active.input = text_editor::Content::with_text("not for handoff");
+        let owner = p.owner.clone();
+        add(&mut p, "src/lib.rs", "请核查\n第二行");
+        for command in [Command::Toggle, Command::ToggleReviewed] {
+            let item = p.files.as_ref().unwrap().items[0].token.clone();
+            assert!(matches!(p.file_action(&item, command), Outcome::Selected));
+        }
+        batch(&mut p, Batch::Show(Scope::Pending));
+        let files = p.files.as_mut().unwrap();
+        let old = files.batch.clone();
+        files.set_query("absent".into());
+        let current = files.batch.clone();
+        assert!(visible_paths(&p).is_empty());
+        assert_eq!(p.file_batch(&old, Batch::CopyChecklist).units(), 0);
+        assert_eq!(p.file_batch(&current, Batch::CopyChecklist).units(), 1);
+        let files = p.files.as_ref().unwrap();
+        assert_eq!(files.batch, current);
+        assert_eq!(files.query, "absent");
+        assert_eq!(p.owner, owner);
+        assert_eq!(p.draft.active.input.text(), "not for handoff");
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/main.rs:22:3");
+        assert_eq!(files.checklist(&p.file_reviews, &p.file_notes).unwrap(),
+            "## 审查清单 · 已阅 1/2\n\n- [x] `src/main.rs`\n- [ ] `src/lib.rs`\n\n      请核查\n      第二行\n\n");
+    }
+
+    #[test]
+    fn note_text_filter_includes_detached_notes_but_never_leaks_them_into_checklists() {
+        let mut state = fixture();
+        let mut p = files_open(&state);
+        add(&mut p, "src/main.rs", "Check PAGE\n请核查");
+        add(&mut p, "src/lib.rs", "Check PAGE two");
+        p.files.as_mut().unwrap().set_query("page".into());
+        assert!(visible_paths(&p).is_empty());
+        batch(&mut p, Batch::Show(Scope::Notes));
+        p.files.as_mut().unwrap().set_query("核查".into());
+        assert_eq!(visible_paths(&p), ["src/main.rs"]);
+        p.files.as_mut().unwrap().set_query(" page ".into());
+        assert_eq!(visible_paths(&p), ["src/main.rs", "src/lib.rs"]);
+        let batch_id = p.files.as_ref().unwrap().batch.clone();
+        state.entries[1].paths = vec!["src/main.rs".into()];
+        p.apply_snapshot(Arc::new(state.clone()));
+        assert_eq!(p.file_batch(&batch_id, Batch::CopyChecklist).units(), 0);
+        let files = p.files.as_ref().unwrap();
+        assert_eq!(visible_paths(&p), ["src/main.rs"]);
+        assert_eq!(files.detached(&p.file_notes).len(), 1);
+        assert_eq!(
+            files.checklist(&p.file_reviews, &p.file_notes).unwrap(),
+            "## 审查清单 · 已阅 0/1 · 已跳过 2 条待核对批注\n\n- [ ] `src/main.rs`\n"
+        );
+        state.entries.remove(1);
+        p.apply_snapshot(Arc::new(state));
+        let files = p.files.as_ref().unwrap();
+        assert!(files.checklist(&p.file_reviews, &p.file_notes).is_none());
+        let token = files.batch.clone();
+        assert_eq!(p.file_batch(&token, Batch::CopyChecklist).units(), 0);
+    }
+
+    #[test]
+    fn filenames_and_notes_cannot_break_out_of_markdown_code() {
+        assert_eq!(inline_path("`a``b`"), "``` `a``b` ```");
+        assert_eq!(inline_path("![link](image.png)"), "`![link](image.png)`");
+        let mut result = String::new();
+        append_literal(
+            &mut result,
+            "```\r\n- [x] disguised\r![img](https://example.invalid)\u{2028}<img src=x>\n\n```",
+        );
+        assert_eq!(result, "\n      ```\n      - [x] disguised\n      ![img](https://example.invalid)\n      <img src=x>\n\n      ```\n\n");
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub(crate) enum Batch {
     Append { owner: Id, review: bool },
     Annotate(String),
     AppendNotes(Id),
+    CopyChecklist,
 }
 
 #[derive(Debug, Clone)]
@@ -160,7 +161,10 @@ impl Reference {
             Scope::TurnChanges => self.turn_change,
             Scope::Pending => self.change.is_some() && !self.reviewed(reviews),
             Scope::Notes => {
-                self.change.is_some() && notes.iter().any(|note| note.path == self.path)
+                return self.change.is_some()
+                    && notes
+                        .iter()
+                        .any(|note| note.path == self.path && note.matches(query));
             }
             Scope::All | Scope::Picked => true,
         };
@@ -328,7 +332,12 @@ impl Index {
             .collect()
     }
 
-    fn toolbar<'a>(&self, panel: &Panel, visible: &[&Reference]) -> Element<'a, Message> {
+    fn toolbar<'a>(
+        &self,
+        panel: &Panel,
+        visible: &[&Reference],
+        changes: usize,
+    ) -> Element<'a, Message> {
         let picks = &panel.file_picks;
         let count = picks.len();
         let notes = panel.file_notes.len();
@@ -393,6 +402,17 @@ impl Index {
                 scope("待审查", Scope::Pending),
                 scope(&format!("批注 {notes}/{}", notes::MAX_NOTES), Scope::Notes),
                 scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
+                iced::widget::tooltip(
+                    action(
+                        format!("复制审查清单 · 全部 {changes} 项"),
+                        Batch::CopyChecklist,
+                        changes > 0,
+                        false
+                    ),
+                    text("复制全部已索引变更和有效批注为 Markdown，不受筛选影响。").size(12),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .style(container::rounded_box),
                 action(add_label, Batch::AddVisible, available > 0, false),
                 action("清空已选".into(), Batch::Clear, count > 0, false),
                 append("插入已选", false),
@@ -420,7 +440,7 @@ impl Index {
             .iter()
             .filter(|item| item.change.is_some())
             .count();
-        let toolbar = self.toolbar(panel, &visible);
+        let toolbar = self.toolbar(panel, &visible, changes);
         for item in visible {
             let action = |command| Action::FileEntry(item.token.clone(), command);
             let insert = action(Command::Insert(panel.owner.clone()));
@@ -539,6 +559,8 @@ impl Index {
                         "所有变更文件均已阅。可在「仅变更」中点「已阅」恢复待审查状态。"
                     } else if self.scope == Scope::Notes && panel.file_notes.is_empty() {
                         "在变更文件旁点「写批注」，可将多条批注汇总成后续问题。"
+                    } else if self.scope == Scope::Notes {
+                        "没有匹配的批注或文件路径。"
                     } else if self.items.is_empty() {
                         "已加载的消息中暂无可用的项目文件引用。"
                     } else if self.scope == Scope::Picked && panel.file_picks.is_empty() {
@@ -564,7 +586,12 @@ impl Index {
             },
             panel.file_reviews.len(),
         );
-        let filter = text_input("筛选项目路径…", &self.query)
+        let placeholder = if self.scope == Scope::Notes {
+            "筛选批注正文或项目路径…"
+        } else {
+            "筛选项目路径…"
+        };
+        let filter = text_input(placeholder, &self.query)
             .id(FILTER)
             .size(13)
             .padding(6)
@@ -663,6 +690,11 @@ impl Panel {
                     &self.file_picks,
                     &self.file_reviews,
                 );
+            }
+            Batch::CopyChecklist => {
+                return files
+                    .checklist(&self.file_reviews, &self.file_notes)
+                    .map_or_else(Task::none, iced::clipboard::write);
             }
             Batch::AppendNotes(owner) => {
                 if owner != self.owner || !self.can_append() {
