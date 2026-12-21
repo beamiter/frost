@@ -3,6 +3,7 @@
 mod files;
 mod focus;
 mod steering;
+mod unconfirmed;
 
 use crate::preview_syntax::{
     parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
@@ -3273,6 +3274,9 @@ impl Frost {
                         )
                     });
                     let block: Element<'_, Message> = match e.kind.as_str() {
+                        "status" if e.item_type == "unconfirmedInput" => {
+                            unconfirmed::view(e, &p.navigation.scope)
+                        }
                         "user" => row![
                             bubble(
                                 &e.text,
