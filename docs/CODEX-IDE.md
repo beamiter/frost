@@ -14,7 +14,9 @@ Choose the model and reasoning effort while the IDE is idle. The available
 levels come from the local Codex server, including `max`, `ultra` and
 `persistent` on models that offer them.
 
-Select **只读**, **工作区写入** (default) or **完全访问** for the next message.
+Select **只读**, **工作区写入** (default) or **完全访问**
+to set permissions starting with the next message. The selection stays in
+effect for later messages in this conversation until you change it.
 Confirm full access only for trusted work. It allows commands, network
 access and edits outside the project without individual prompts. Starting
 or resuming another conversation clears full access. The selection does
