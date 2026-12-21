@@ -258,6 +258,8 @@ impl Index {
     pub(in crate::codex_workspace) fn escape(&self) -> Action {
         if let Some(editor) = &self.editor {
             Action::FileNote(editor.id.clone(), NoteAction::Cancel)
+        } else if self.reviewing() {
+            Action::FileBatch(self.batch.clone(), super::Batch::EndReview)
         } else {
             Action::FilesClose(self.session.clone())
         }
@@ -493,6 +495,20 @@ mod tests {
         batch(p, Batch::Annotate(path.into()));
         paste(p, value);
         save(p);
+    }
+
+    #[test]
+    fn unread_navigation_keeps_note_filters_and_annotations_intact() {
+        let mut p = files_open(&fixture());
+        add(&mut p, "src/lib.rs", "审查说明");
+        batch(&mut p, Batch::Show(Scope::Notes));
+        p.files.as_mut().unwrap().set_query("审查".into());
+        let before = body(&p.file_notes);
+        batch(&mut p, Batch::NextUnread);
+        assert!(p.files.as_ref().unwrap().reviewing());
+        batch(&mut p, Batch::EndReview);
+        assert_eq!(body(&p.file_notes), before);
+        assert_eq!(visible_paths(&p), ["src/lib.rs"]);
     }
 
     fn append(p: &mut Panel) {

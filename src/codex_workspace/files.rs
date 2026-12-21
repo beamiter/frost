@@ -2,6 +2,7 @@
 //! No path probing, directory enumeration or file reads when building this list.
 use super::{control, Action, Message, Panel};
 mod notes;
+mod review;
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
@@ -39,6 +40,9 @@ pub(crate) enum Batch {
     Annotate(String),
     AppendNotes(Id),
     CopyChecklist,
+    NextUnread,
+    ToggleCurrent,
+    EndReview,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +129,12 @@ fn change_record(entry: &Entry) -> Option<&Entry> {
 }
 
 impl Change {
+    fn toggle_review(self, path: &str, reviews: &mut Reviews) {
+        if reviews.remove(path) != Some(self) {
+            reviews.insert(path.to_owned(), self);
+        }
+    }
+
     fn of(entry: &Entry) -> Self {
         let mut hasher = DefaultHasher::new();
         (&entry.status, &entry.text, &entry.details, &entry.paths).hash(&mut hasher);
@@ -195,6 +205,7 @@ pub(super) struct Index {
     items: Vec<Reference>,
     limited: bool,
     editor: Option<notes::Editor>,
+    review: Option<review::Current>,
 }
 
 fn sources(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &Entry> {
@@ -215,6 +226,7 @@ impl Index {
             items: vec![],
             limited: false,
             editor: None,
+            review: None,
         };
         index.rebuild(snapshot);
         index
@@ -294,6 +306,7 @@ impl Index {
                 }
             }
         }
+        self.refresh_review();
         for item in &mut self.items {
             if let Some(id) = selected.get(&item.path) {
                 item.selected = item.mentions.iter().position(|m| m.entry == *id);
@@ -599,15 +612,16 @@ impl Index {
                 Message::Codex(Action::FilesFilter(self.session.clone(), query))
             });
         let close = control("返回对话  Esc", Action::FilesClose(self.session.clone()));
+        let next = self.next_button(changes > panel.file_reviews.len());
         let header: Element<'_, Message> = if narrow {
             column![
                 row![text(title).size(14).width(Length::Fill), close].align_y(Alignment::Center),
-                filter
+                row![filter, next].spacing(6).align_y(Alignment::Center)
             ]
             .spacing(5)
             .into()
         } else {
-            row![text(title).size(14), filter, close]
+            row![text(title).size(14), next, filter, close]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
@@ -666,6 +680,10 @@ impl Panel {
             return Task::none();
         };
         match batch {
+            Batch::NextUnread | Batch::ToggleCurrent | Batch::EndReview => {
+                return self.review_step(batch);
+            }
+            _ if files.reviewing() => return Task::none(),
             Batch::Show(scope) => {
                 if matches!(scope, Scope::Picked | Scope::Notes) {
                     // Always reveal all picked references from filtered results.
@@ -749,7 +767,11 @@ impl Panel {
         if self.switching || self.close_confirmation.is_some() {
             return Outcome::Ignore;
         }
-        let Some(files) = self.files.as_mut().filter(|f| !f.editing()) else {
+        let Some(files) = self
+            .files
+            .as_mut()
+            .filter(|f| !f.editing() && !f.reviewing())
+        else {
             return Outcome::Ignore;
         };
         let scope = files.scope;
@@ -774,11 +796,7 @@ impl Panel {
                 let Some(change) = item.change else {
                     return Outcome::Ignore;
                 };
-                if item.reviewed(&self.file_reviews) {
-                    self.file_reviews.remove(&item.path);
-                } else {
-                    self.file_reviews.insert(item.path.clone(), change);
-                }
+                change.toggle_review(&item.path, &mut self.file_reviews);
                 item.token = Id::unique();
                 files.batch = Id::unique();
                 return Outcome::Selected;

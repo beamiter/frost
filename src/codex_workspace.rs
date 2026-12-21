@@ -1044,15 +1044,17 @@ impl Panel {
         if self.history || self.state.approval.is_some() || self.navigation.directory {
             return Task::none();
         }
-        operation::focus(if let Some(files) = &self.files {
-            files.focus()
-        } else if self.image_path.is_some() {
-            IMAGE_INPUT
-        } else if self.search.is_some() {
-            SEARCH_INPUT
-        } else {
-            self.owner.clone()
-        })
+        operation::focus(
+            if let Some(files) = self.files.as_ref().filter(|f| !f.reviewing()) {
+                files.focus()
+            } else if self.image_path.is_some() {
+                IMAGE_INPUT
+            } else if self.search.is_some() {
+                SEARCH_INPUT
+            } else {
+                self.owner.clone()
+            },
+        )
     }
 
     fn progress_view<'a>(&'a self, caption: String, compact: bool) -> Element<'a, Message> {
@@ -1157,7 +1159,7 @@ impl Panel {
     fn read(&mut self, scope: &Id, anchor: Option<Anchor>) {
         if scope != &self.navigation.scope
             || self.history
-            || self.files.is_some()
+            || self.files.as_ref().is_some_and(|f| !f.reviewing())
             || self
                 .search
                 .as_ref()
@@ -3189,11 +3191,14 @@ impl Frost {
                     }
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
-            } else if let Some(files) = &p.files {
+            } else if let Some(files) = p.files.as_ref().filter(|f| !f.reviewing()) {
                 main = main.push(files.view(p, pane_width < 780.0));
             } else if p.navigation.directory {
                 main = main.push(p.navigation.directory_view(state, idle));
             } else {
+                if let Some(bar) = p.files.as_ref().and_then(|files| files.review_bar(p)) {
+                    main = main.push(bar);
+                }
                 let filtering = p.search.as_ref().filter(|s| !s.query.trim().is_empty());
                 let mut transcript = column![].spacing(12).padding([6, 10]).width(Length::Fill);
                 if state.has_more_turns {
