@@ -1676,6 +1676,7 @@ static AI_SUGGESTION_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
     Info,
+    CodexPreview(usize),
     Success,
     Warning,
 }
@@ -12086,6 +12087,11 @@ impl Frost {
         const MAX_TOASTS: usize = 4;
         let text = crate::review_text::bound_toast_text(text);
         let expires_at = std::time::Instant::now() + ttl;
+        // A new preview action supersedes the previous count or warning
+        // from this session. Keep unrelated notifications in place.
+        if matches!(kind, ToastKind::CodexPreview(_)) {
+            self.toasts.retain(|toast| toast.kind != kind);
+        }
         // Key auto-repeat — holding a chord that refuses, like prompt
         // navigation at the oldest prompt — would otherwise stack four copies
         // of one message and bury the terminal. Refresh the live duplicate
@@ -27007,7 +27013,12 @@ impl Frost {
         let text_color = Theme::rgb_to_color32(self.theme.ui.text);
         for (idx, t) in self.toasts.iter().enumerate() {
             let (glyph, accent) = match t.kind {
-                ToastKind::Info => ("ℹ", self.c_accent()),
+                ToastKind::CodexPreview(id)
+                    if self.sessions.get(self.active).is_none_or(|s| s.id != id) =>
+                {
+                    continue;
+                }
+                ToastKind::Info | ToastKind::CodexPreview(_) => ("ℹ", self.c_accent()),
                 ToastKind::Success => ("✓", Color::from_rgb8(88, 214, 152)),
                 ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
             };

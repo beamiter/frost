@@ -102,18 +102,19 @@ impl Frost {
         let ticket = session.view_attachment.input_ticket()?;
         let group = jterm_core::process::tty_foreground_pgid(session.master_fd)?;
         if let Some(feedback) = session.codex_collection.local(&preview) {
+            let kind = ToastKind::CodexPreview(session.id);
             self.cancel_preview_request();
             return Some(match feedback {
                 Feedback::Notice(message) => {
                     self.push_toast_for(
-                        message,
-                        ToastKind::Info,
+                        message.replace('\n', "  |  "),
+                        kind,
                         std::time::Duration::from_secs(8),
                     );
                     Task::none()
                 }
                 Feedback::Copy { text, message } => {
-                    self.push_toast(message, ToastKind::Info);
+                    self.push_toast(message, kind);
                     iced::clipboard::write(text)
                 }
             });
@@ -258,10 +259,10 @@ impl Frost {
             Some(Target::Notice(message)) => self.push_toast(message, ToastKind::Warning),
             Some(Target::Collect(excerpt)) => {
                 let message = session.codex_collection.add(excerpt);
-                self.push_toast(message, ToastKind::Info);
+                self.push_toast(message, ToastKind::CodexPreview(id));
             }
             Some(Target::Copy { text, message }) => {
-                self.push_toast(message, ToastKind::Info);
+                self.push_toast(message, ToastKind::CodexPreview(id));
                 return Some(iced::clipboard::write(text));
             }
             Some(Target::Vim(path, start)) => {
@@ -300,6 +301,9 @@ mod tests {
         for (value, action) in [
             ("a", Action::Add),
             ("w", Action::Bundle),
+            ("l", Action::Links),
+            ("i", Action::Check),
+            ("g", Action::Prune),
             ("u", Action::Undo),
             ("z", Action::Clear),
         ] {
