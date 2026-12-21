@@ -74,6 +74,7 @@ impl Frost {
                 Some((
                     cell.flags.dim(),
                     cell.background != crate::terminal::Color::Default,
+                    cell.flags.inverse(),
                 ))
             })
             .then_some(preview)
@@ -83,6 +84,10 @@ impl Frost {
         let Some(preview) = self.preview_request(action) else {
             return false;
         };
+        if let Some(message) = preview.notice() {
+            self.push_toast_for(message, ToastKind::Info, std::time::Duration::from_secs(8));
+            return true;
+        }
         let session = &mut self.sessions[self.active];
         let Some(ticket) = session.view_attachment.input_ticket() else {
             return false;
@@ -226,8 +231,9 @@ impl Frost {
                     self.push_toast(format!("Cannot open file: {error}"), ToastKind::Warning);
                 }
             }
-            Some(Target::Reference(text)) => {
-                self.push_toast("Copied Markdown reference", ToastKind::Info);
+            Some(Target::Notice(message)) => self.push_toast(message, ToastKind::Warning),
+            Some(Target::Copy { text, message }) => {
+                self.push_toast(message, ToastKind::Info);
                 return Some(iced::clipboard::write(text));
             }
             Some(Target::Vim(path, start)) => {

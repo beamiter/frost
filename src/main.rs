@@ -12072,10 +12072,18 @@ impl Frost {
 
     /// Push a transient bottom-right toast. Auto-expires; dismissable.
     fn push_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
-        const TOAST_TTL_MS: u64 = 2400;
+        self.push_toast_for(text, kind, std::time::Duration::from_millis(2400));
+    }
+
+    fn push_toast_for(
+        &mut self,
+        text: impl Into<String>,
+        kind: ToastKind,
+        ttl: std::time::Duration,
+    ) {
         const MAX_TOASTS: usize = 4;
         let text = crate::review_text::bound_toast_text(text);
-        let expires_at = std::time::Instant::now() + std::time::Duration::from_millis(TOAST_TTL_MS);
+        let expires_at = std::time::Instant::now() + ttl;
         // Key auto-repeat — holding a chord that refuses, like prompt
         // navigation at the oldest prompt — would otherwise stack four copies
         // of one message and bury the terminal. Refresh the live duplicate
