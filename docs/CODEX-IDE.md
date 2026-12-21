@@ -85,7 +85,7 @@ History marks conversations with saved notes or reading marks as **[审查]**. I
 
 When history loads, Frost compares the latest recorded change for each path. Matching completed changes keep their reading marks and current notes even when reloading assigns new local message numbers. A changed, missing, incomplete or possibly truncated diff clears its mark and leaves its note **待核对**. Loading an older page later does not automatically approve that note.
 
-If the first history page fails to load, open **历史** and choose the active row marked **[重试]**. After the retry, inspect and save any notes marked **待核对** again. The active row is disabled while its conversation is already loaded.
+If the first history page fails to load, choose **重试加载** beside the error. This works even when the current filter hides the conversation after it loses its last reading mark. You can also choose the active row marked **[重试]** if it is visible in **历史**. After the retry, inspect and save any notes marked **待核对** again. The active row is disabled while its conversation is already loaded.
 
 Archiving a conversation successfully removes its review. Switching projects, disconnecting explicitly or closing the IDE panel clears all reviews. Conversations without a thread ID cannot retain a review across switches.
 

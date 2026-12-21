@@ -95,6 +95,7 @@ pub(crate) enum Action {
     CycleModel,
     CycleEffort,
     Resume(String),
+    RetryHistory(Id, u64),
     Decide(u64, bool),
     Copy(String),
     Expand(u64),
@@ -1655,6 +1656,21 @@ impl Panel {
                 && !self.state.has_more_turns)
     }
 
+    fn retry_thread(&self, owner: &Id, revision: u64) -> Option<&str> {
+        // When the last reading mark expires, the current thread can leave
+        // @review. Resolve retries against the unfiltered conversation list.
+        let id = self.state.thread_id.as_deref()?;
+        (&self.owner == owner
+            && self.state.revision == revision
+            && !self.switching
+            && self.pending.is_none()
+            && self.state.approval.is_none()
+            && !self.files.as_ref().is_some_and(files::Index::editing)
+            && self.can_resume(id)
+            && self.state.threads.iter().any(|t| t.id == id))
+        .then_some(id)
+    }
+
     fn has_draft(&self, thread: &str) -> bool {
         if self.state.thread_id.as_deref() == Some(thread) {
             !self.draft.is_empty()
@@ -2673,12 +2689,23 @@ impl Frost {
                         panel.history = !panel.history;
                     }
                     cmd => {
-                        if let Action::Resume(id) = &cmd {
-                            panel.refresh();
-                            if !panel.can_resume(id) {
-                                return Task::none();
+                        let cmd = match cmd {
+                            Action::RetryHistory(owner, revision) => {
+                                panel.refresh();
+                                let Some(id) = panel.retry_thread(&owner, revision) else {
+                                    return Task::none();
+                                };
+                                Action::Resume(id.to_owned())
                             }
-                        }
+                            Action::Resume(ref id) => {
+                                panel.refresh();
+                                if !panel.can_resume(id) {
+                                    return Task::none();
+                                }
+                                cmd
+                            }
+                            _ => cmd,
+                        };
                         let Some(c) = &panel.client else {
                             return Task::none();
                         };
@@ -3057,16 +3084,29 @@ impl Frost {
                 ].spacing(8)
             ].spacing(6));
         }
+        let retry = p
+            .retry_thread(&p.owner, state.revision)
+            .map(|_| Action::RetryHistory(p.owner.clone(), state.revision));
         if let Some(err) = p.error.as_ref().or(state.error.as_ref()) {
-            main = main.push(
-                container(scrollable(
-                    text(err)
-                        .size(13)
-                        .style(text::danger)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ))
-                .max_height(if compact { 34 } else { 64 }),
-            );
+            let message = container(scrollable(
+                text(err)
+                    .size(13)
+                    .style(text::danger)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ))
+            .max_height(if compact { 34 } else { 64 });
+            main = if let Some(action) = retry.clone() {
+                main.push(
+                    row![
+                        message.width(Length::Fill),
+                        control("重试加载", action).style(button::primary)
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+            } else {
+                main.push(message)
+            };
         }
         if !p.connected() {
             main = main.push(
@@ -3228,11 +3268,19 @@ impl Frost {
                     for t in visible {
                         let active = state.thread_id.as_deref() == Some(t.id.as_str());
                         let draft = p.has_draft(&t.id);
-                        let resume = idle && p.can_resume(&t.id);
+                        let resume = if active {
+                            retry.clone()
+                        } else {
+                            idle.then(|| Action::Resume(t.id.clone()))
+                        };
                         let label = format!(
                             "{}{}{}{}{}",
                             if active { "●  " } else { "" },
-                            if active && resume { "[重试] " } else { "" },
+                            if active && resume.is_some() {
+                                "[重试] "
+                            } else {
+                                ""
+                            },
                             if draft { "[草稿] " } else { "" },
                             if p.has_review(&t.id) { "[审查] " } else { "" },
                             t.title
@@ -3247,11 +3295,7 @@ impl Frost {
                                     } else {
                                         button::secondary
                                     })
-                                    .on_press_maybe(
-                                        resume.then_some(Message::Codex(Action::Resume(
-                                            t.id.clone()
-                                        )))
-                                    ),
+                                    .on_press_maybe(resume.map(Message::Codex)),
                                 control("归档", Action::Archive(t.id.clone())).on_press_maybe(
                                     (idle && !draft)
                                         .then_some(Message::Codex(Action::Archive(t.id.clone())))

@@ -560,4 +560,58 @@ mod tests {
         assert_eq!(p.draft.active.input.text(), "private draft one");
         expect_restored(&p);
     }
+
+    #[test]
+    fn first_page_retry_does_not_require_a_visible_review_or_draft_row() {
+        use iced::widget::text_editor;
+        for mode in ["marks", "notes", "draft"] {
+            let mut one = session("one");
+            one.threads.push(Thread {
+                id: "one".into(),
+                title: "Hello".into(),
+            });
+            let mut p = files_open(&one);
+            if mode == "draft" {
+                p.draft.active.input = text_editor::Content::with_text("unsent");
+                p.history_filter = "@draft HELLO".into();
+            } else {
+                record(&mut p);
+                if mode == "marks" {
+                    p.file_notes.clear();
+                }
+                p.history_filter = "@review HELLO".into();
+            }
+            let mut two = session("two");
+            two.threads.clone_from(&one.threads);
+            p.apply_snapshot(Arc::new(two.clone()));
+            assert_eq!(p.matching_threads().len(), 1);
+            let mut failed = one.clone();
+            failed.entries.clear();
+            failed.ready = false;
+            p.apply_snapshot(Arc::new(failed.clone()));
+            assert!(p.retry_thread(&p.owner, failed.revision).is_none());
+            failed.ready = true;
+            failed.error = Some("first page failed".into());
+            failed.revision = 7;
+            p.apply_snapshot(Arc::new(failed.clone()));
+            let owner = p.owner.clone();
+            assert_eq!(p.matching_threads().is_empty(), mode == "marks");
+            assert_eq!(p.retry_thread(&owner, 7), Some("one"));
+            assert!(p.retry_thread(&owner, 6).is_none());
+            p.apply_snapshot(Arc::new(one));
+            assert!(p.retry_thread(&owner, 7).is_none());
+            assert!(p.retry_thread(&owner, p.state.revision).is_none());
+            match mode {
+                "draft" => assert_eq!(p.draft.active.input.text(), "unsent"),
+                "notes" => expect_stale(&p),
+                _ => assert!(!p.has_review("one")),
+            }
+            p.apply_snapshot(Arc::new(two));
+            p.apply_snapshot(Arc::new(failed.clone()));
+            assert!(p.retry_thread(&owner, 7).is_none());
+            failed.threads.clear();
+            p.apply_snapshot(Arc::new(failed));
+            assert!(p.retry_thread(&p.owner, 7).is_none());
+        }
+    }
 }
