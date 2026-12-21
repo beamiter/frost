@@ -47,6 +47,16 @@ When several loaded messages mention a file, use **上一处** and **下一处**
 
 **预览** opens the Files inspector and asks before reading. It uses the last explicit line and column in the selected message when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments.
 
+### Prepare a multi-file review
+
+**仅变更** lists paths with any loaded change record. **本轮变更** limits the paths to those with a structured file change after the most recent confirmed question in the loaded conversation. A pending question does not start a turn. If no confirmed question is loaded, the list stays empty until one is available. Both filters leave earlier mentions and your existing selections intact.
+
+Pick a mention with **上一处** or **下一处**, then click **选择**. **选中当前列表** adds paths from the filtered list in display order until you have 32 distinct files. When the remaining capacity is smaller than the list, **加选前 N 项** shows exactly how many more paths will be added. Each selection keeps its original message and line or column, even if you move to another mention or a newer reply arrives.
+
+Open **已选** to see all selected locations in selection order. **定位** and **预览** here use the saved mention. To replace one location, click **取消选择** and select the other mention. **清空已选** removes all selections. Returning to the conversation keeps the selection in memory. Changing project or conversation clears it. If a saved reference changes or disappears from the loaded index, Frost removes it.
+
+**插入已选** appends the entire selection as a list of project-relative paths with available coordinates. **生成审查草稿** includes a request to review correctness, regressions and test coverage without editing files. This is a prompt, so choose **只读** separately if you need read-only permissions. Both actions preserve existing text and images and require you to send manually. Successful insertion clears the selection. If the combined draft exceeds 128 KiB, the draft and selection remain intact.
+
 ## Drafts and project images
 
 Choose **复用** beside your prompt to append its text to the draft, or **引用** beside a Codex reply to append a Markdown quote. Continue typing at the end. Both actions keep your existing text and attachments, leave old images behind and wait for you to send. If the combined text would exceed 128 KiB in UTF-8, the draft stays unchanged.

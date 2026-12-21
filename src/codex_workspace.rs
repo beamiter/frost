@@ -57,6 +57,7 @@ pub(crate) enum Action {
     FilesFilter(Id, String),
     FilesClose(Id),
     FileEntry(Id, files::Command),
+    FileBatch(Id, files::Batch),
     Progress(Id),
     Read(Id, Option<Anchor>),
     Tick,
@@ -995,6 +996,7 @@ pub(crate) struct Panel {
     image_path: Option<String>,
     search: Option<ConversationSearch>,
     files: Option<files::Index>,
+    file_picks: Vec<files::Pick>,
     progress_open: bool,
     navigation: Navigation,
     history_filter: String,
@@ -1467,6 +1469,7 @@ impl Panel {
             image_path: None,
             search: None,
             files: None,
+            file_picks: Vec::new(),
             progress_open: false,
             navigation: Navigation::new(),
             history_filter: String::new(),
@@ -1523,6 +1526,7 @@ impl Panel {
             self.turn = Id::unique();
             self.search = None;
             self.files = None;
+            self.file_picks.clear();
             self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();
@@ -1588,9 +1592,7 @@ impl Panel {
         if let Some(search) = &mut self.search {
             search.refresh(&next.entries);
         }
-        if let Some(files) = &mut self.files {
-            files.refresh(&self.state, &next);
-        }
+        self.refresh_files(&next);
         if changed || next.active_plan.is_none() && next.reasoning_summary.is_none() {
             self.progress_open = false;
         }
@@ -2299,7 +2301,7 @@ impl Frost {
                     Action::Progress(turn) => return panel.toggle_progress(&turn),
                     Action::FilesFilter(session, query) => {
                         if let Some(files) = panel.files.as_mut().filter(|f| f.session == session) {
-                            files.query = query;
+                            files.set_query(query);
                             return operation::snap_to(
                                 files::LIST,
                                 operation::RelativeOffset::START,
@@ -2312,6 +2314,7 @@ impl Frost {
                             return operation::focus(panel.owner.clone());
                         }
                     }
+                    Action::FileBatch(token, batch) => return panel.file_batch(&token, batch),
                     Action::FileEntry(token, command) => match panel.file_action(&token, command) {
                         files::Outcome::Ignore
                         | files::Outcome::Selected
@@ -3019,7 +3022,14 @@ impl Frost {
                             .is_some()
                             .then_some(Message::Codex(latest))
                     ),
-                    control("会话文件", Action::Files(navigation.scope.clone())),
+                    control(
+                        if p.file_picks.is_empty() {
+                            "会话文件".to_owned()
+                        } else {
+                            format!("会话文件 · 已选 {}", p.file_picks.len())
+                        },
+                        Action::Files(navigation.scope.clone())
+                    ),
                     control("查找对话  Ctrl+F", Action::Find),
                 ]
                 .spacing(6)
@@ -3134,7 +3144,7 @@ impl Frost {
                 }
                 main = main.push(scrollable(list).height(Length::Fill));
             } else if let Some(files) = &p.files {
-                main = main.push(files.view(p, pane_width < 550.0));
+                main = main.push(files.view(p, pane_width < 680.0));
             } else if p.navigation.directory {
                 main = main.push(p.navigation.directory_view(state, idle));
             } else {
@@ -3601,6 +3611,15 @@ mod tests {
         assert!(p.state.entries.is_empty());
     }
 
+    // Exercise the exact byte limit without shaping 128 KiB as one word.
+    // Some fonts use a legacy kerning path with a u16 glyph counter.
+    pub(super) fn sized_draft(bytes: usize) -> String {
+        let line = "let value = lookup(key);\n";
+        let mut draft = line.repeat((bytes - 1) / line.len());
+        draft.push_str(&"x".repeat(bytes - draft.len()));
+        draft
+    }
+
     pub(super) fn entry(id: u64, kind: &str, text: &str) -> Entry {
         Entry {
             id,
@@ -3832,7 +3851,7 @@ mod tests {
             "keep \n\n\n> reply\n\n```rust\nanswer()\n```\n\nsrc/demo.rs"
         );
 
-        let prefix = "x".repeat(MAX_PROMPT_BYTES - "\n\n问".len());
+        let prefix = sized_draft(MAX_PROMPT_BYTES - "\n\n问".len());
         p.draft.active.input = text_editor::Content::with_text(&format!("{prefix}\n"));
         assert!(p.append_to_draft("问", false));
         assert_eq!(p.draft.active.input.text().len(), MAX_PROMPT_BYTES);

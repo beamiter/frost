@@ -4,17 +4,36 @@ use super::{control, Action, Message, Panel};
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
-use std::{collections::HashMap, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path};
 
 pub(super) const FILTER: Id = Id::new("codex-file-filter");
 pub(super) const LIST: Id = Id::new("codex-file-list");
 const LIMIT: usize = 128;
+const MAX_PICKS: usize = 32;
+const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    All,
+    Changes,
+    TurnChanges,
+    Picked,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Batch {
+    Show(Scope),
+    AddVisible,
+    Clear,
+    Append { owner: Id, review: bool },
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
     Preview,
     Locate,
     Select(usize),
+    Toggle,
     Insert(Id),
 }
 
@@ -26,15 +45,61 @@ pub(super) enum Outcome {
     FocusDraft,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Mention {
     entry: u64,
     raw: String,
+}
+
+impl Mention {
+    fn target<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        // codex_project_reference rejects colons except for validated coordinates.
+        match self.raw.split_once(':') {
+            Some((_, location)) => Cow::Owned(format!("{path}:{location}")),
+            None => Cow::Borrowed(path),
+        }
+    }
+}
+
+// This list outlives the Files pane, but never the active project and thread.
+// Keep it separate from the live mention cursor, which may follow new output.
+pub(super) struct Pick {
+    path: String,
+    mention: Mention,
+}
+
+impl Pick {
+    fn add(picks: &mut Vec<Self>, item: &Reference) {
+        if picks.len() < MAX_PICKS && !picks.iter().any(|p| p.path == item.path) {
+            picks.push(Self {
+                path: item.path.clone(),
+                mention: item.current().clone(),
+            });
+        }
+    }
+
+    fn body(picks: &[Self], review: bool) -> String {
+        let mut body = if review {
+            format!("{REVIEW}\n\n")
+        } else {
+            String::new()
+        };
+        for (i, pick) in picks.iter().enumerate() {
+            if i != 0 {
+                body.push('\n');
+            }
+            body.push_str("- ");
+            body.push_str(&pick.mention.target(&pick.path));
+        }
+        body
+    }
 }
 
 struct Reference {
     token: Id,
     path: String,
     change: bool,
+    turn_change: bool,
     // Newest first, in transcript order. Older pages can have larger ids.
     mentions: Vec<Mention>,
     selected: Option<usize>,
@@ -45,8 +110,13 @@ impl Reference {
         &self.mentions[self.selected.unwrap_or(0)]
     }
 
-    fn matches(&self, query: &str) -> bool {
-        query.is_empty() || self.path.to_lowercase().contains(query)
+    fn matches(&self, scope: Scope, query: &str) -> bool {
+        let included = match scope {
+            Scope::Changes => self.change,
+            Scope::TurnChanges => self.turn_change,
+            Scope::All | Scope::Picked => true,
+        };
+        included && (query.is_empty() || self.path.to_lowercase().contains(query))
     }
 
     fn add(&mut self, entry: u64, raw: &str) {
@@ -67,13 +137,19 @@ impl Reference {
 
 pub(super) struct Index {
     pub(super) session: Id,
-    pub(super) query: String,
+    query: String,
+    scope: Scope,
+    batch: Id,
     items: Vec<Reference>,
     limited: bool,
 }
 
 fn sources(entries: &[Entry]) -> impl DoubleEndedIterator<Item = &Entry> {
-    entries.iter().filter(|e| e.id > 0 && !e.paths.is_empty())
+    // Pathless questions still move the current-turn boundary. The pending
+    // local echo has no durable id and cannot start a new turn.
+    entries
+        .iter()
+        .filter(|e| super::FindScope::Questions.includes(e) || (e.id > 0 && !e.paths.is_empty()))
 }
 
 impl Index {
@@ -81,6 +157,8 @@ impl Index {
         let mut index = Self {
             session: Id::unique(),
             query: String::new(),
+            scope: Scope::All,
+            batch: Id::unique(),
             items: vec![],
             limited: false,
         };
@@ -88,21 +166,21 @@ impl Index {
         index
     }
 
-    pub(super) fn refresh(&mut self, previous: &Snapshot, next: &Snapshot) {
-        // Ordinary text deltas rarely affect paths. Keep click tokens intact
-        // until the supplied sources actually change.
-        fn keys(e: &Entry) -> (u64, &str, &[String]) {
-            (e.id, &e.item_type, &e.paths)
-        }
-        if !sources(&previous.entries)
-            .map(keys)
-            .eq(sources(&next.entries).map(keys))
-        {
-            self.rebuild(next);
-        }
+    pub(super) fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.batch = Id::unique();
+    }
+
+    fn prune(&self, picks: &mut Vec<Pick>) {
+        picks.retain(|p| {
+            self.items
+                .iter()
+                .any(|r| r.path == p.path && r.mentions.contains(&p.mention))
+        });
     }
 
     fn rebuild(&mut self, snapshot: &Snapshot) {
+        self.batch = Id::unique();
         let root = Path::new(&snapshot.root);
         let selected: HashMap<_, _> = self
             .items
@@ -111,8 +189,15 @@ impl Index {
             .collect();
         self.limited = false;
         let mut seen: HashMap<String, usize> = HashMap::new();
+        // Traverse in transcript order, never by numeric id. If the question
+        // has already fallen out of history, don't guess which turn is current.
+        let mut after_question = super::questions(&snapshot.entries).next_back().is_some();
         for entry in sources(&snapshot.entries).rev() {
+            if super::FindScope::Questions.includes(entry) {
+                after_question = false;
+            }
             let change = entry.item_type == "fileChange";
+            let turn_change = change && after_question;
             for raw in entry.paths.iter().take(24).rev() {
                 let Some(path) = crate::file_preview::codex_project_reference(root, raw) else {
                     continue;
@@ -120,6 +205,7 @@ impl Index {
                 if let Some(&i) = seen.get(&path) {
                     let item = &mut self.items[i];
                     item.change |= change;
+                    item.turn_change |= turn_change;
                     item.add(entry.id, raw);
                 } else if self.items.len() == LIMIT {
                     // Older duplicate paths may still have a fileChange source.
@@ -135,6 +221,7 @@ impl Index {
                         selected: None,
                         path,
                         change,
+                        turn_change,
                     });
                 }
             }
@@ -148,17 +235,113 @@ impl Index {
 
     fn matches(&self) -> impl Iterator<Item = &Reference> {
         let query = self.query.trim().to_lowercase();
-        self.items.iter().filter(move |item| item.matches(&query))
+        self.items
+            .iter()
+            .filter(move |item| item.matches(self.scope, &query))
+    }
+
+    fn visible(&self, picks: &[Pick]) -> Vec<&Reference> {
+        if self.scope != Scope::Picked {
+            return self.matches().collect();
+        }
+        let query = self.query.trim().to_lowercase();
+        picks
+            .iter()
+            .filter_map(|p| {
+                self.items
+                    .iter()
+                    .find(|r| r.path == p.path && r.matches(self.scope, &query))
+            })
+            .collect()
+    }
+
+    fn toolbar<'a>(&self, panel: &Panel, visible: &[&Reference]) -> Element<'a, Message> {
+        let picks = &panel.file_picks;
+        let count = picks.len();
+        let remaining = MAX_PICKS - count;
+        let available = if self.scope == Scope::Picked || remaining == 0 {
+            0
+        } else {
+            visible
+                .iter()
+                .filter(|item| !picks.iter().any(|p| p.path == item.path))
+                .take(remaining + 1)
+                .count()
+        };
+        let add_label = if available > remaining {
+            format!("加选前 {remaining} 项")
+        } else {
+            "选中当前列表".to_owned()
+        };
+        let can_append = count > 0 && panel.can_append();
+        let action = |label: String, batch, enabled: bool, active: bool| {
+            button(text(label).size(13))
+                .padding([5, 8])
+                .style(if active {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press_maybe(
+                    enabled.then(|| Message::Codex(Action::FileBatch(self.batch.clone(), batch))),
+                )
+        };
+        let scope = |label: &str, target| {
+            action(
+                label.to_owned(),
+                Batch::Show(target),
+                true,
+                self.scope == target,
+            )
+        };
+        let append = |label: &str, review| {
+            action(
+                label.to_owned(),
+                Batch::Append {
+                    owner: panel.owner.clone(),
+                    review,
+                },
+                can_append,
+                false,
+            )
+        };
+        crate::widget_identity_scope::scope_key(
+            (self.batch.clone(), panel.owner.clone(), can_append),
+            row![
+                scope("全部", Scope::All),
+                scope("仅变更", Scope::Changes),
+                scope("本轮变更", Scope::TurnChanges),
+                scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
+                action(add_label, Batch::AddVisible, available > 0, false),
+                action("清空已选".into(), Batch::Clear, count > 0, false),
+                append("插入已选", false),
+                append("生成审查草稿", true),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .wrap(),
+        )
     }
 
     pub(super) fn view<'a>(&'a self, panel: &Panel, narrow: bool) -> Element<'a, Message> {
         let mut rows = column![].spacing(5).padding([0, 10]).width(Length::Fill);
-        let mut count = 0;
-        for item in self.matches() {
-            count += 1;
+        let visible = self.visible(&panel.file_picks);
+        let count = visible.len();
+        let toolbar = self.toolbar(panel, &visible);
+        for item in visible {
             let action = |command| Action::FileEntry(item.token.clone(), command);
             let insert = action(Command::Insert(panel.owner.clone()));
-            let label = text(&item.path)
+            let picked = panel.file_picks.iter().find(|p| p.path == item.path);
+            let mut name = item.current().target(&item.path);
+            if let Some(pick) = picked {
+                let frozen = pick.mention.target(&item.path);
+                if self.scope == Scope::Picked {
+                    name = frozen;
+                } else if name != frozen {
+                    name.to_mut().push_str(&format!("\n已选：{frozen}"));
+                }
+            }
+            let label = text(name)
                 .size(14)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill);
@@ -171,7 +354,7 @@ impl Index {
             .spacing(5)
             .align_y(Alignment::Center);
             let total = item.mentions.len();
-            if total > 1 {
+            if total > 1 && self.scope != Scope::Picked {
                 let pos = item.selected.unwrap_or(0);
                 let step = |label: &'static str, target: Option<usize>| {
                     button(text(label).size(12))
@@ -190,6 +373,26 @@ impl Index {
                 );
             }
             let controls = controls
+                .push(
+                    button(
+                        text(if picked.is_some() {
+                            "取消选择"
+                        } else {
+                            "选择"
+                        })
+                        .size(13),
+                    )
+                    .padding([6, 8])
+                    .style(if picked.is_some() {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe(
+                        (picked.is_some() || panel.file_picks.len() < MAX_PICKS)
+                            .then(|| Message::Codex(action(Command::Toggle))),
+                    ),
+                )
                 .push(control("预览", action(Command::Preview)))
                 .push(
                     control("插入路径", insert.clone())
@@ -214,11 +417,21 @@ impl Index {
         }
         if count == 0 {
             rows = rows.push(
-                text(if self.items.is_empty() {
-                    "已加载的消息中暂无可用的项目文件引用。"
-                } else {
-                    "没有匹配的文件路径。"
-                })
+                text(
+                    if self.scope == Scope::TurnChanges
+                        && super::questions(&panel.state.entries).next().is_none()
+                    {
+                        "已加载的消息中没有已确认的提问，无法确定本轮变更。"
+                    } else if self.scope == Scope::TurnChanges && self.query.trim().is_empty() {
+                        "本轮暂无文件变更记录。"
+                    } else if self.items.is_empty() {
+                        "已加载的消息中暂无可用的项目文件引用。"
+                    } else if self.scope == Scope::Picked && panel.file_picks.is_empty() {
+                        "尚未选择文件。请在「全部」或「仅变更」中选择要插入草稿的位置。"
+                    } else {
+                        "没有匹配的文件路径。"
+                    },
+                )
                 .size(13),
             );
         }
@@ -248,13 +461,87 @@ impl Index {
                 .align_y(Alignment::Center)
                 .into()
         };
-        column![header, scrollable(rows).id(LIST).height(Length::Fill)]
-            .spacing(8)
-            .into()
+        column![
+            header,
+            toolbar,
+            scrollable(rows).id(LIST).height(Length::Fill)
+        ]
+        .spacing(8)
+        .into()
     }
 }
 
 impl Panel {
+    pub(super) fn refresh_files(&mut self, next: &Snapshot) {
+        // Ordinary text deltas rarely affect paths. Keep click tokens intact
+        // until the supplied sources actually change.
+        fn keys(e: &Entry) -> (u64, &str, &str, &[String]) {
+            (e.id, &e.kind, &e.item_type, &e.paths)
+        }
+        if (self.files.is_none() && self.file_picks.is_empty())
+            || sources(&self.state.entries)
+                .map(keys)
+                .eq(sources(&next.entries).map(keys))
+        {
+            return;
+        }
+        if let Some(files) = &mut self.files {
+            files.rebuild(next);
+            files.prune(&mut self.file_picks);
+        } else {
+            // Evicted or changed mentions cannot be resurrected on reopening.
+            Index::new(next).prune(&mut self.file_picks);
+        }
+    }
+
+    pub(super) fn file_batch(&mut self, token: &Id, batch: Batch) -> Task<Message> {
+        self.refresh();
+        if self.switching || self.close_confirmation.is_some() {
+            return Task::none();
+        }
+        let Some(files) = self.files.as_mut().filter(|f| &f.batch == token) else {
+            return Task::none();
+        };
+        match batch {
+            Batch::Show(scope) => {
+                if scope == Scope::Picked {
+                    // Always reveal all picked references from filtered results.
+                    files.query.clear();
+                }
+                files.scope = scope;
+            }
+            Batch::AddVisible if files.scope != Scope::Picked => {
+                for item in files.matches() {
+                    Pick::add(&mut self.file_picks, item);
+                    if self.file_picks.len() == MAX_PICKS {
+                        break;
+                    }
+                }
+            }
+            Batch::AddVisible => return Task::none(),
+            Batch::Clear => self.file_picks.clear(),
+            Batch::Append { owner, review } => {
+                if self.file_picks.is_empty() || owner != self.owner || !self.can_append() {
+                    return Task::none();
+                }
+                let body = Pick::body(&self.file_picks, review);
+                if self.append_to_draft(&body, false) {
+                    self.file_picks.clear();
+                    self.files = None;
+                    return operation::focus(self.owner.clone());
+                }
+                return Task::none();
+            }
+        }
+        // Scope changes can make controls for the same path act on a frozen
+        // location instead of the live cursor. Retire both pressed and queued actions.
+        files.batch = Id::unique();
+        for item in &mut files.items {
+            item.token = Id::unique();
+        }
+        operation::snap_to(LIST, operation::RelativeOffset::START)
+    }
+
     pub(super) fn open_files(&mut self, scope: &Id) -> Task<Message> {
         self.refresh();
         if self.switching
@@ -280,26 +567,53 @@ impl Panel {
         let Some(files) = self.files.as_mut() else {
             return Outcome::Ignore;
         };
+        let scope = files.scope;
         let query = files.query.trim().to_lowercase();
         let Some(item) = files
             .items
             .iter_mut()
-            .find(|r| &r.token == token && r.matches(&query))
+            .find(|r| &r.token == token && r.matches(scope, &query))
         else {
             return Outcome::Ignore;
         };
+        let picked = self.file_picks.iter().position(|p| p.path == item.path);
+        let mention = match scope {
+            Scope::Picked => {
+                let Some(i) = picked else {
+                    return Outcome::Ignore;
+                };
+                &self.file_picks[i].mention
+            }
+            _ => item.current(),
+        };
         match command {
+            Command::Toggle => {
+                if let Some(i) = picked {
+                    self.file_picks.remove(i);
+                } else if self.file_picks.len() < MAX_PICKS {
+                    Pick::add(&mut self.file_picks, item);
+                } else {
+                    return Outcome::Ignore;
+                }
+                item.token = Id::unique();
+                files.batch = Id::unique();
+                return Outcome::Selected;
+            }
             Command::Select(pos) => {
-                if pos >= item.mentions.len() || pos.abs_diff(item.selected.unwrap_or(0)) != 1 {
+                if scope == Scope::Picked
+                    || pos >= item.mentions.len()
+                    || pos.abs_diff(item.selected.unwrap_or(0)) != 1
+                {
                     return Outcome::Ignore;
                 }
                 item.selected = Some(pos);
+                files.batch = Id::unique();
                 // A delayed preview or jump must not act on a different mention.
                 item.token = Id::unique();
                 return Outcome::Selected;
             }
             Command::Preview => {
-                return Outcome::Preview(self.state.root.clone(), item.current().raw.clone())
+                return Outcome::Preview(self.state.root.clone(), mention.raw.clone())
             }
             Command::Insert(owner) => {
                 let path = item.path.clone();
@@ -311,7 +625,7 @@ impl Panel {
                 }
             }
             Command::Locate => {
-                let entry = item.current().entry;
+                let entry = mention.entry;
                 self.reveal_entry(entry);
                 self.files = None;
                 return Outcome::Located;
@@ -326,7 +640,7 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::codex_workspace::{
-        tests::{entry, snapshot},
+        tests::{entry, sized_draft, snapshot},
         Anchor, MAX_PROMPT_BYTES,
     };
     use crate::file_preview::codex_project_reference;
@@ -349,6 +663,258 @@ mod tests {
         state.entries = vec![entry(7, "user", "q"), change, reply, pending];
         state.running = true;
         state
+    }
+
+    fn files_open(state: &Snapshot) -> Panel {
+        let mut p = Panel::new(state.root.clone());
+        p.apply_snapshot(Arc::new(state.clone()));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        p
+    }
+
+    fn batch(p: &mut Panel, command: Batch) {
+        let token = p.files.as_ref().unwrap().batch.clone();
+        let _ = p.file_batch(&token, command);
+    }
+
+    fn token(p: &Panel, index: usize) -> Id {
+        p.files.as_ref().unwrap().items[index].token.clone()
+    }
+
+    #[test]
+    fn picks_keep_exact_mentions_in_selection_order_through_filters_streams_and_reopening() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        p.draft.active.input = text_editor::Content::with_text("草稿");
+        use jterm_core::codex_ide::{Attachment, PastedImage};
+        let image = PastedImage::from_data_url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        Attachment::paste_into(&mut p.draft.active.images, image.clone()).unwrap();
+        let owner = p.owner.clone();
+        let first = token(&p, 1);
+        assert!(matches!(
+            p.file_action(&first, Command::Toggle),
+            Outcome::Selected
+        ));
+        assert!(matches!(
+            p.file_action(&first, Command::Toggle),
+            Outcome::Ignore
+        ));
+        batch(&mut p, Batch::Show(Scope::Changes));
+        batch(&mut p, Batch::AddVisible);
+        batch(&mut p, Batch::AddVisible);
+        assert_eq!(
+            Pick::body(&p.file_picks, false),
+            "- docs/说明.md\n- src/main.rs:22:3\n- src/lib.rs"
+        );
+        assert!(matches!(
+            p.file_action(&token(&p, 0), Command::Select(1)),
+            Outcome::Selected
+        ));
+        let mut newer = entry(12, "assistant", "another");
+        newer.paths.push("src/main.rs:78:1".into());
+        s.entries.push(newer);
+        p.apply_snapshot(Arc::new(s));
+        p.files.as_mut().unwrap().set_query("lib".into());
+        let live = token(&p, 0);
+        batch(&mut p, Batch::Show(Scope::Picked));
+        assert!(matches!(
+            p.file_action(&live, Command::Preview),
+            Outcome::Ignore
+        ));
+        let files = p.files.as_ref().unwrap();
+        assert_eq!(
+            files
+                .visible(&p.file_picks)
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            ["docs/说明.md", "src/main.rs", "src/lib.rs"]
+        );
+        assert!(matches!(p.file_action(&token(&p, 0), Command::Preview),
+            Outcome::Preview(_, raw) if raw == "/project/src/main.rs:22:3"));
+        assert!(matches!(
+            p.file_action(&token(&p, 0), Command::Locate),
+            Outcome::Located
+        ));
+        assert!(p.navigation.selected(3));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        batch(
+            &mut p,
+            Batch::Append {
+                owner: owner.clone(),
+                review: true,
+            },
+        );
+        assert_eq!(
+            p.draft.active.input.text(),
+            format!("草稿\n\n{REVIEW}\n\n- docs/说明.md\n- src/main.rs:22:3\n- src/lib.rs")
+        );
+        assert!(p.files.is_none() && p.file_picks.is_empty() && p.pending.is_none());
+        assert!(p.draft.active.images == [Attachment::Pasted(image)]);
+        assert_ne!(p.owner, owner);
+    }
+
+    #[test]
+    fn picks_reject_stale_batches_prune_changed_or_evicted_sources_and_reset_on_switch() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        let old = p.files.as_ref().unwrap().batch.clone();
+        p.files.as_mut().unwrap().set_query("main".into());
+        let _ = p.file_batch(&old, Batch::AddVisible);
+        assert!(p.file_picks.is_empty());
+        batch(&mut p, Batch::AddVisible);
+        assert_eq!(p.file_picks.len(), 1);
+        let old = p.files.as_ref().unwrap().batch.clone();
+        // Same path and message, replaced location. Never fall back to the other occurrence.
+        s.entries[2].paths[1] = "src/main.rs:25".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.file_picks.is_empty());
+        batch(&mut p, Batch::AddVisible);
+        let _ = p.file_batch(
+            &old,
+            Batch::Append {
+                owner: p.owner.clone(),
+                review: false,
+            },
+        );
+        assert!(p.draft.is_empty());
+        p.files = None;
+        s.entries[2].paths.clear();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.file_picks.is_empty());
+        for (root, thread) in [("/project", "two"), ("/other", "two")] {
+            let _ = p.open_files(&p.navigation.scope.clone());
+            batch(&mut p, Batch::AddVisible);
+            assert!(!p.file_picks.is_empty());
+            s.root = root.into();
+            s.thread_id = Some(thread.into());
+            p.apply_snapshot(Arc::new(s.clone()));
+            assert!(p.file_picks.is_empty() && p.files.is_none());
+        }
+    }
+
+    #[test]
+    fn turn_changes_follow_loaded_questions_and_keep_older_mentions_and_picks() {
+        let mut s = fixture();
+        s.entries.remove(0);
+        let mut p = files_open(&s);
+        batch(&mut p, Batch::Show(Scope::TurnChanges));
+        let paths = |p: &Panel| {
+            p.files
+                .as_ref()
+                .unwrap()
+                .matches()
+                .map(|r| r.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(paths(&p).is_empty()); // The pending prompt doesn't count.
+        s.entries.insert(0, entry(99, "user", "older question"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert_eq!(paths(&p), ["src/main.rs", "src/lib.rs"]);
+        assert!(matches!(
+            p.file_action(&token(&p, 0), Command::Toggle),
+            Outcome::Selected
+        ));
+        let old_batch = p.files.as_ref().unwrap().batch.clone();
+        let old_row = token(&p, 2);
+        // No paths have changed. The new confirmed question alone resets the list.
+        s.entries.insert(3, entry(1, "user", "new question"));
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(paths(&p).is_empty());
+        let _ = p.file_batch(&old_batch, Batch::Clear);
+        assert_eq!(p.file_picks.len(), 1);
+        assert!(matches!(
+            p.file_action(&old_row, Command::Toggle),
+            Outcome::Ignore
+        ));
+        assert!(matches!(
+            p.file_action(&token(&p, 2), Command::Toggle),
+            Outcome::Ignore
+        ));
+
+        let mut current = entry(2, "activity", "change");
+        current.item_type = "fileChange".into();
+        current.paths = vec!["src/main.rs:81".into()];
+        s.entries.push(current);
+        let mut reply = entry(8, "assistant", "mention");
+        reply.paths = vec!["src/lib.rs".into()];
+        s.entries.push(reply);
+        p.apply_snapshot(Arc::new(s));
+        assert_eq!(paths(&p), ["src/main.rs"]);
+        // The filter selects paths only. Navigation and the frozen location
+        // still span the older turn, even when its message IDs are higher.
+        let current = p
+            .files
+            .as_ref()
+            .unwrap()
+            .matches()
+            .next()
+            .unwrap()
+            .token
+            .clone();
+        assert!(matches!(
+            p.file_action(&current, Command::Select(1)),
+            Outcome::Selected
+        ));
+        assert_eq!(
+            p.files
+                .as_ref()
+                .unwrap()
+                .matches()
+                .next()
+                .unwrap()
+                .current()
+                .entry,
+            3
+        );
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/main.rs:22:3");
+        batch(&mut p, Batch::Show(Scope::Changes));
+        assert_eq!(paths(&p), ["src/lib.rs", "src/main.rs"]);
+    }
+
+    #[test]
+    fn batches_cap_additions_and_append_atomically_by_utf8_bytes() {
+        let mut s = fixture();
+        for n in 0..40 {
+            let mut e = entry(100 + n, "assistant", "file");
+            e.paths.push(format!("项目/{n}.rs:2"));
+            s.entries.push(e);
+        }
+        let mut p = files_open(&s);
+        batch(&mut p, Batch::AddVisible);
+        assert_eq!(p.file_picks.len(), MAX_PICKS);
+        assert_eq!(p.file_picks[31].path, "项目/8.rs");
+        assert!(matches!(
+            p.file_action(&token(&p, 32), Command::Toggle),
+            Outcome::Ignore
+        ));
+        batch(&mut p, Batch::Clear);
+        assert!(p.file_picks.is_empty());
+        p.files.as_mut().unwrap().set_query("项目/7.".into());
+        batch(&mut p, Batch::AddVisible);
+        let addition = "\n\n- 项目/7.rs:2";
+        let prefix = sized_draft(MAX_PROMPT_BYTES - addition.len());
+        batch(
+            &mut p,
+            Batch::Append {
+                owner: Id::unique(),
+                review: false,
+            },
+        );
+        assert!(p.draft.is_empty());
+        let append = Batch::Append {
+            owner: p.owner.clone(),
+            review: false,
+        };
+        p.draft.active.input = text_editor::Content::with_text(&format!("{prefix}x"));
+        batch(&mut p, append.clone());
+        assert_eq!(p.draft.active.input.text(), format!("{prefix}x"));
+        assert_eq!(p.file_picks.len(), 1);
+        assert!(p.error.as_deref().unwrap().contains("128 KiB"));
+        p.draft.active.input = text_editor::Content::with_text(&prefix);
+        batch(&mut p, append);
+        assert_eq!(p.draft.active.input.text(), format!("{prefix}{addition}"));
+        assert!(p.file_picks.is_empty() && p.pending.is_none());
     }
 
     #[test]
@@ -596,9 +1162,25 @@ mod tests {
             p.file_action(&token, insert.clone()),
             Outcome::Ignore
         ));
+        batch(&mut p, Batch::AddVisible);
+        batch(
+            &mut p,
+            Batch::Append {
+                owner: owner.clone(),
+                review: true,
+            },
+        );
+        assert_eq!(p.draft.active.input.text(), "follow up");
+        assert_eq!(p.file_picks.len(), 3);
+        batch(&mut p, Batch::Clear);
         assert_eq!(p.state.approval.as_ref().unwrap().token, 1);
         state.approval = None;
         p.apply_snapshot(Arc::new(state.clone()));
+        assert!(matches!(
+            p.file_action(&token, insert.clone()),
+            Outcome::Ignore
+        ));
+        let token = p.files.as_ref().unwrap().items[0].token.clone();
         assert!(matches!(p.file_action(&token, insert), Outcome::FocusDraft));
         assert!(p.files.is_none() && p.navigation.selected(7));
         assert_eq!(p.draft.active.input.text(), "follow up\n\nsrc/main.rs");
@@ -622,7 +1204,7 @@ mod tests {
         assert!(p.expanded.contains(&9));
         let _ = p.open_files(&scope);
         let token = p.files.as_ref().unwrap().items[0].token.clone();
-        p.draft.active.input = text_editor::Content::with_text(&"x".repeat(MAX_PROMPT_BYTES));
+        p.draft.active.input = text_editor::Content::with_text(&sized_draft(MAX_PROMPT_BYTES));
         assert!(matches!(
             p.file_action(&token, Command::Insert(p.owner.clone())),
             Outcome::Ignore
