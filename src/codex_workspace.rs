@@ -1,6 +1,7 @@
 //! Two distinct sources share one disclosure layout. A CLI projection only
 //! observes the owning terminal. A project IDE opens a private App Server.
 mod files;
+mod focus;
 mod steering;
 
 use crate::preview_syntax::{
@@ -22,7 +23,7 @@ use jterm_core::codex_ide::{
     Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
     rc::Rc,
@@ -34,6 +35,7 @@ const NATIVE_ROWS: usize = 7;
 const SEARCH_INPUT: Id = Id::new("codex-conversation-search");
 const MATCH_VIEW: Id = Id::new("codex-conversation-match");
 const QUESTION_VIEW: Id = Id::new("codex-conversation-questions");
+const PROJECT_INPUT: Id = Id::new("codex-project-root");
 const IMAGE_INPUT: Id = Id::new("codex-image-path");
 const MAX_IMAGES: usize = 8;
 // Matches the byte limit enforced by Client::send_with_images.
@@ -1006,6 +1008,7 @@ pub(crate) struct Panel {
     turn: Id,
     pending: Option<PendingSend>,
     steering: steering::State,
+    switch_focus: Option<focus::Destination>,
     switching: bool,
     image_path: Option<String>,
     search: Option<ConversationSearch>,
@@ -1499,6 +1502,7 @@ impl Panel {
             turn: Id::unique(),
             pending: None,
             steering: steering::State::Idle,
+            switch_focus: None,
             switching: false,
             image_path: None,
             search: None,
@@ -2261,6 +2265,7 @@ impl Frost {
                 self.native_enter_ownership
                     .lock()
                     .set_codex_open(self.owner_window, true);
+                return self.focus_codex_input(PROJECT_INPUT);
             }
             Action::Close | Action::DiscardAndClose(_) => {
                 let Some(panel) = self.codex_ide.as_mut() else {
@@ -2270,7 +2275,10 @@ impl Frost {
                     Action::DiscardAndClose(token) => {
                         panel.close_confirmation.as_ref() == Some(&token)
                     }
-                    _ => panel.request_close(),
+                    _ => {
+                        panel.switch_focus = None;
+                        panel.request_close()
+                    }
                 };
                 if !close {
                     return Task::none();
@@ -2301,6 +2309,9 @@ impl Frost {
                 }
                 if !changed {
                     iced_winit::redraw_control::unchanged();
+                } else if let Some(id) = self.codex_ide.as_mut().and_then(Panel::take_switch_focus)
+                {
+                    return self.focus_codex_input(id);
                 }
             }
             Action::Raw(owner, epoch)
@@ -2336,6 +2347,9 @@ impl Frost {
                 let Some(panel) = &mut self.codex_ide else {
                     return Task::none();
                 };
+                // A later user interaction owns focus, even if a previous
+                // thread/resume response has not reached the panel yet.
+                panel.switch_focus = None;
                 if panel.close_confirmation.is_some() {
                     return Task::none();
                 }
@@ -2397,10 +2411,14 @@ impl Frost {
                                 panel.error = None;
                                 panel.expanded.clear();
                                 panel.history = false;
+                                if let Some(id) = panel.composer_focus() {
+                                    return self.focus_codex_input(id);
+                                }
                             }
                             Err(e) => {
                                 panel.apply_snapshot(Arc::default());
                                 panel.error = Some(e);
+                                return self.focus_codex_input(PROJECT_INPUT);
                             }
                         }
                     }
@@ -2410,6 +2428,7 @@ impl Frost {
                         panel.expanded.clear();
                         panel.error = None;
                         panel.history = false;
+                        return self.focus_codex_input(PROJECT_INPUT);
                     }
                     Action::Find
                         if panel.connected() && !panel.history && panel.image_path.is_none() =>
@@ -2681,6 +2700,8 @@ impl Frost {
                             && matches!(cmd, Action::Resume(_) | Action::New | Action::Archive(_))
                         {
                             panel.switching = true;
+                            panel.switch_focus =
+                                focus::Destination::requested(&panel.state.root, &cmd);
                         }
                         if result.is_ok() && matches!(cmd, Action::Stop(_)) {
                             panel.steering = steering::State::Stopping;
@@ -2696,6 +2717,9 @@ impl Frost {
                             panel.history = false;
                         }
                         panel.refresh();
+                        if let Some(id) = panel.take_switch_focus() {
+                            return self.focus_codex_input(id);
+                        }
                     }
                 }
             }
@@ -3003,11 +3027,7 @@ impl Frost {
                     column![
                         text("连接本地项目").size(22),
                         text("使用本机 Codex CLI 的登录状态。Codex 可以修改工作区文件，需审批的操作将单独询问。").size(14),
-                        text_input("/path/to/project", &p.root)
-                            .on_input(|s| Message::Codex(Action::Root(s)))
-                            .on_submit(Message::Codex(Action::Connect))
-                            .size(15)
-                            .padding(10),
+                        p.project_input(),
                         control("启动 Codex App Server", Action::Connect).style(button::primary),
                         text("workspace-write   ·   on-request   ·   Enter 启动")
                             .size(12)
@@ -3483,32 +3503,11 @@ impl Frost {
                     (p.turn.clone(), state.running),
                     action,
                 ));
-                // This flag lives only as long as this editor view.
-                let queued_edit = Rc::new(Cell::new(false));
-                let edited = queued_edit.clone();
                 main = main.push(crate::widget_identity_scope::scope_key(
                     p.owner.clone(),
-                    row![
-                        text_editor(&p.draft.active.input)
-                            .id(p.owner.clone())
-                            .placeholder(if composing {
-                                "继续写草稿，当前回合结束后可手动发送…"
-                            } else if image_count == 0 {
-                                "描述任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
-                            } else {
-                                "可补充说明，点击发送后图片才会交给 Codex"
-                            })
-                            .size(15)
-                            .height(Length::Fixed(84.))
-                            .on_action(move |a| {
-                                edited.set(true);
-                                Message::Codex(Action::Edit(p.owner.clone(), a))
-                            })
-                            .key_binding(move |key| p.composer_binding(key, queued_edit.get())),
-                        actions
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::End),
+                    row![p.composer_editor(composing, image_count), actions]
+                        .spacing(10)
+                        .align_y(Alignment::End),
                 ));
             }
         }

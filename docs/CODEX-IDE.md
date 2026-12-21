@@ -2,6 +2,8 @@
 
 Use the **Codex IDE** conversation icon below Search in the left activity rail. Check or edit the absolute path of a local project, then start the service. The terminal keeps its own session in the background. Returning to the terminal closes this IDE client.
 
+Opening the IDE or disconnecting focuses the project path field. After connecting, type directly in the message editor. A new or resumed conversation receives focus once when it opens. Incoming updates leave other controls and input method composition alone.
+
 The IDE uses the installed Codex CLI on PATH and its local login. It opens a private stdio App Server with workspace writes and on-request approvals. Messages go to the selected Codex thread. The first message creates a thread. Use the history control to reopen a conversation for this exact project, or start a new one. A stop request interrupts the current turn. Each approval is scoped to the displayed request. Unsupported requests are declined or reported to the client.
 
 Commands, changes, image views and tools are grouped in the conversation. Expand the disclosure for details. Click a file or image to show the existing Files inspector, then confirm the local read. A local reference must resolve under the project. The IDE does not download remote images from assistant output.
