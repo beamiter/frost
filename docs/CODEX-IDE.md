@@ -55,6 +55,8 @@ Click **未阅** to mark a file as read. The header counts reviewed files across
 
 **下一未阅 · 全索引** jumps to the latest change for the first unread path across the entire index. The review bar names that path even when a single change covers multiple files. Click **下一未阅 · 全索引** again to advance in file-list order and wrap around. Moving to the next file leaves read marks unchanged. Use **标为已阅** or **撤销已阅** in the review bar to change the current file’s mark. If the source changes or disappears, the mark control is disabled until you navigate to a current change. **返回文件** or **Esc** returns to your filter and selected mentions. Your notes, picks and draft stay intact.
 
+Use **写批注** or **改批注** in the review bar to annotate the named path, including when the file list filter hides it. Saving, clearing or cancelling a note returns to the same review position. **Esc** cancels the editor first. Opening and saving notes leave read marks unchanged. If the current change is revised, use **下一未阅 · 全索引** to locate its new version before reopening the note.
+
 Reading marks are local to this conversation and project. They survive closing the pane. A new change to a path, an updated diff or status, or the loss of a record from the index clears the affected marks. Switching projects or conversations clears them all. Marking a file never accepts an approval, reads a file or sends a message.
 
 ### Annotate changed files

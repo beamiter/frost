@@ -1,7 +1,7 @@
 //! Browse the latest indexed change for each unread path without leaving the file index.
 use super::{control, Action, Batch, Change, Index, Message, Panel, Reviews, FILTER};
 use iced::widget::{column, container, operation, row, scrollable, text, Id};
-use iced::{Alignment, Element, Task};
+use iced::{Alignment, Element, Length, Task};
 
 pub(super) struct Current {
     path: String,
@@ -55,10 +55,25 @@ impl Index {
         )
     }
 
-    pub(in crate::codex_workspace) fn review_bar(
-        &self,
-        panel: &Panel,
-    ) -> Option<Element<'static, Message>> {
+    pub(super) fn reviewing_path(&self, path: &str) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|r| r.path == path && r.change.is_some())
+    }
+
+    pub(in crate::codex_workspace) fn review_view<'a>(
+        &'a self,
+        panel: &'a Panel,
+        transcript: Element<'a, Message>,
+        gap: u32,
+    ) -> Element<'a, Message> {
+        let review = column![self.review_bar(panel), transcript]
+            .spacing(gap)
+            .height(Length::Fill);
+        self.with_editor(review.into(), &panel.file_notes)
+    }
+
+    fn review_bar(&self, panel: &Panel) -> Option<Element<'static, Message>> {
         let current = self.review.as_ref()?;
         let unread = self
             .items
@@ -77,6 +92,11 @@ impl Index {
             text(format!("未阅 {unread}")).size(13),
             control(label, action.clone())
                 .on_press_maybe(current.change.map(|_| Message::Codex(action))),
+            current.change.map(|_| self.note_button(
+                &current.path,
+                panel.file_notes.iter().find(|n| n.path == current.path),
+                panel.file_notes.len(),
+            )),
             self.next_button(unread > 0),
             control(
                 "返回文件  Esc",

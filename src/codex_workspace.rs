@@ -1045,7 +1045,11 @@ impl Panel {
             return Task::none();
         }
         operation::focus(
-            if let Some(files) = self.files.as_ref().filter(|f| !f.reviewing()) {
+            if let Some(files) = self
+                .files
+                .as_ref()
+                .filter(|f| !f.reviewing() || f.editing())
+            {
                 files.focus()
             } else if self.image_path.is_some() {
                 IMAGE_INPUT
@@ -1159,7 +1163,10 @@ impl Panel {
     fn read(&mut self, scope: &Id, anchor: Option<Anchor>) {
         if scope != &self.navigation.scope
             || self.history
-            || self.files.as_ref().is_some_and(|f| !f.reviewing())
+            || self
+                .files
+                .as_ref()
+                .is_some_and(|f| !f.reviewing() || f.editing())
             || self
                 .search
                 .as_ref()
@@ -3007,10 +3014,8 @@ impl Frost {
             );
         } else {
             let composing = state.approval.is_none() && (state.running || p.pending.is_some());
-            let hint = if composing && state.running && !compact {
-                "  ·  可手动补充本轮，或留作下一条"
-            } else if composing && !compact {
-                "  ·  可写下一条，需手动发送"
+            let hint = if composing && !compact {
+                "  ·  可继续编辑草稿，不会自动发送"
             } else {
                 ""
             };
@@ -3196,9 +3201,6 @@ impl Frost {
             } else if p.navigation.directory {
                 main = main.push(p.navigation.directory_view(state, idle));
             } else {
-                if let Some(bar) = p.files.as_ref().and_then(|files| files.review_bar(p)) {
-                    main = main.push(bar);
-                }
                 let filtering = p.search.as_ref().filter(|s| !s.query.trim().is_empty());
                 let mut transcript = column![].spacing(12).padding([6, 10]).width(Length::Fill);
                 if state.has_more_turns {
@@ -3316,13 +3318,18 @@ impl Frost {
                         scrollable(transcript).id(MATCH_VIEW).height(Length::Fill),
                     ))
                 } else {
-                    main.push(crate::widget_identity_scope::scope_key(
+                    let transcript = crate::widget_identity_scope::scope_key(
                         p.navigation.scope.clone(),
                         Element::new(Transcript {
                             content: scrollable(transcript).height(Length::Fill).into(),
                             position: Position::Project(&p.navigation, state),
                         }),
-                    ))
+                    );
+                    main.push(if let Some(files) = &p.files {
+                        files.review_view(p, transcript, gap)
+                    } else {
+                        transcript
+                    })
                 };
             }
             if let Some(approval) = &state.approval {
@@ -3478,10 +3485,8 @@ impl Frost {
                     row![
                         text_editor(&p.draft.active.input)
                             .id(p.owner.clone())
-                            .placeholder(if state.running && image_count == 0 {
-                                "可点击「补充本轮」发送纯文本，或留到下一轮…"
-                            } else if composing {
-                                "继续写下一条，当前回合结束后手动发送…"
+                            .placeholder(if composing {
+                                "继续写草稿，当前回合结束后可手动发送…"
                             } else if image_count == 0 {
                                 "描述任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
                             } else {

@@ -372,12 +372,16 @@ impl Index {
     ) -> Task<Message> {
         let existing = notes.iter().find(|note| note.path == path);
         let change = self.change_for(path);
-        let available = if change.is_some() {
-            (existing.is_some() || notes.len() < MAX_NOTES)
-                && self
-                    .visible(picks, reviews, notes)
-                    .iter()
-                    .any(|item| item.path == path)
+        let room = existing.is_some() || notes.len() < MAX_NOTES;
+        let available = if self.reviewing() {
+            // The review bar can name a path hidden by the original filter.
+            // It never authorizes another path, even if that path is visible.
+            room && change.is_some() && self.reviewing_path(path)
+        } else if change.is_some() {
+            room && self
+                .visible(picks, reviews, notes)
+                .iter()
+                .any(|item| item.path == path)
         } else {
             self.detached(notes).iter().any(|note| note.path == path)
         };
@@ -452,7 +456,13 @@ impl Panel {
         files.editor = None;
         files.session = Id::unique();
         files.retire_actions();
-        operation::focus(super::FILTER)
+        if files.reviewing() {
+            // The review has no filter input. Leave the transcript in place
+            // and avoid moving keyboard focus to the message composer.
+            Task::none()
+        } else {
+            operation::focus(super::FILTER)
+        }
     }
 }
 
@@ -685,14 +695,119 @@ mod tests {
     }
 
     #[test]
-    fn native_note_editor_receives_enter_without_submitting_even_in_a_narrow_pane() {
+    fn reviewing_a_hidden_path_keeps_the_filter_mention_pick_and_reading_position() {
+        use crate::codex_workspace::Anchor;
+        let mut p = files_open(&fixture());
+        p.draft.active.input = text_editor::Content::with_text("保留草稿");
+        for command in [Command::Select(1), Command::Toggle] {
+            let token = p.files.as_ref().unwrap().items[0].token.clone();
+            assert!(matches!(p.file_action(&token, command), Outcome::Selected));
+        }
+        batch(&mut p, Batch::Show(Scope::Changes));
+        p.files.as_mut().unwrap().set_query("lib".into());
+        assert_eq!(visible_paths(&p), ["src/lib.rs"]);
+        batch(&mut p, Batch::NextUnread);
+        let location = Some(Anchor { id: 9, inset: 17. });
+        let scope = p.navigation.scope.clone();
+        p.read(&scope, location);
+        batch(&mut p, Batch::Annotate("src/lib.rs".into()));
+        assert!(!p.files.as_ref().unwrap().editing());
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        assert_eq!(p.files.as_ref().unwrap().focus(), editor(&p).id);
+        paste(&mut p, "审查\n建议");
+        p.read(&scope, None);
+        batch(&mut p, Batch::ToggleCurrent);
+        batch(&mut p, Batch::NextUnread);
+        batch(&mut p, Batch::EndReview);
+        save(&mut p);
+        assert!(p.files.as_ref().unwrap().reviewing_path("src/main.rs"));
+        assert_eq!(p.file_notes[0].body, "审查\n建议");
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        paste(&mut p, "取消");
+        let Action::FileNote(id, NoteAction::Cancel) = p.escape_action() else {
+            panic!("The first Escape closes the note editor");
+        };
+        let _ = p.file_note(&id, NoteAction::Cancel);
+        assert!(p.files.as_ref().unwrap().reviewing_path("src/main.rs"));
+        assert_eq!(p.file_notes[0].body, "审查\n建议");
+        assert_eq!(p.navigation.anchor, location);
+        assert!(p.file_reviews.is_empty());
+        batch(&mut p, Batch::EndReview);
+        let files = p.files.as_ref().unwrap();
+        assert_eq!(files.scope, Scope::Changes);
+        assert_eq!(files.query, "lib");
+        assert_eq!(files.items[0].selected, Some(1));
+        assert_eq!(p.file_picks.len(), 1);
+        assert_eq!(p.draft.active.input.text(), "保留草稿");
+    }
+
+    #[test]
+    fn review_note_requires_fresh_confirmation_after_revision_and_cannot_save_after_removal() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        batch(&mut p, Batch::NextUnread);
+        add(&mut p, "src/main.rs", "before");
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        paste(&mut p, " edit");
+        let id = editor(&p).id.clone();
+        let old = editor(&p).save.clone();
+        s.entries[1].details = "revised".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        apply(&mut p, NoteAction::Save(old));
+        assert!(editor(&p).recheck);
+        assert_eq!(editor(&p).id, id);
+        assert!(body(&p.file_notes).is_none());
+        save(&mut p);
+        assert_eq!(p.file_notes[0].body, "before edit");
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        assert!(!p.files.as_ref().unwrap().editing());
+        batch(&mut p, Batch::NextUnread);
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        s.entries.remove(1);
+        p.apply_snapshot(Arc::new(s));
+        paste(&mut p, "not allowed");
+        save(&mut p);
+        assert!(editor(&p).change.is_none());
+        assert_eq!(editor(&p).input.text(), "before edit");
+        apply(&mut p, NoteAction::Clear);
+        assert!(p.file_notes.is_empty());
+        assert!(p.files.as_ref().unwrap().reviewing());
+        assert!(p.file_reviews.is_empty() && p.draft.is_empty());
+    }
+
+    #[test]
+    fn review_note_editor_takes_enter_and_cannot_submit_a_draft() {
+        let mut s = fixture();
+        s.steer_token = Some(3);
+        let mut p = files_open(&s);
+        p.draft.active.input = text_editor::Content::with_text("待发送");
+        batch(&mut p, Batch::NextUnread);
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        assert!(
+            matches!(&native_enter(&p, iced::keyboard::Modifiers::empty())[..],
+                [Message::Codex(Action::FileNote(id, NoteAction::Edit(EditAction::Edit(Edit::Enter))))] if *id == editor(&p).id
+            )
+        );
+        for event in native_enter(&p, iced::keyboard::Modifiers::CTRL) {
+            assert!(matches!(
+                event,
+                Message::Codex(Action::FileNote(_, NoteAction::Edit(_)))
+            ));
+        }
+        assert!(!p.can_submit_shortcut() && p.pending.is_none());
+        assert_eq!(p.draft.active.input.text(), "待发送");
+    }
+
+    fn native_enter(p: &Panel, modifiers: iced::keyboard::Modifiers) -> Vec<Message> {
         use iced::advanced::{layout, widget::operation::focusable, widget::Tree, Layout, Shell};
         use iced::{keyboard, mouse, Event, Rectangle, Size};
 
-        let mut p = files_open(&fixture());
-        batch(&mut p, Batch::Annotate("src/main.rs".into()));
         let files = p.files.as_ref().unwrap();
-        let mut view = files.view(&p, true);
+        let mut view = if files.reviewing() {
+            files.review_view(p, iced::widget::Space::new().height(Length::Fill).into(), 6)
+        } else {
+            files.view(p, true)
+        };
         let mut tree = Tree::new(view.as_widget());
         let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
         let bounds = Rectangle::with_size(Size::new(325.0, 300.0));
@@ -716,7 +831,7 @@ mod tests {
                 key: key.clone(),
                 modified_key: key,
                 physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                modifiers: keyboard::Modifiers::empty(),
+                modifiers,
                 location: keyboard::Location::Standard,
                 text: None,
                 repeat: false,
@@ -728,6 +843,14 @@ mod tests {
             &mut Shell::new(&mut messages),
             &bounds,
         );
+        messages
+    }
+
+    #[test]
+    fn native_note_editor_receives_enter_without_submitting_even_in_a_narrow_pane() {
+        let mut p = files_open(&fixture());
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        let messages = native_enter(&p, iced::keyboard::Modifiers::empty());
         assert!(matches!(&messages[..],
             [Message::Codex(Action::FileNote(id, NoteAction::Edit(EditAction::Edit(Edit::Enter))))] if *id == editor(&p).id
         ));

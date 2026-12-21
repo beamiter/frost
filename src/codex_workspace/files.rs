@@ -422,7 +422,7 @@ impl Index {
                         changes > 0,
                         false
                     ),
-                    text("复制全部已索引变更和有效批注为 Markdown，不受筛选影响。").size(12),
+                    text("复制全部已索引变更路径、已阅标记和有效批注为 Markdown，不受筛选影响，不含差异正文。").size(12),
                     iced::widget::tooltip::Position::Top,
                 )
                 .style(container::rounded_box),
@@ -683,6 +683,14 @@ impl Panel {
             Batch::NextUnread | Batch::ToggleCurrent | Batch::EndReview => {
                 return self.review_step(batch);
             }
+            Batch::Annotate(path) => {
+                return files.edit_note(
+                    &path,
+                    &self.file_notes,
+                    &self.file_picks,
+                    &self.file_reviews,
+                );
+            }
             _ if files.reviewing() => return Task::none(),
             Batch::Show(scope) => {
                 if matches!(scope, Scope::Picked | Scope::Notes) {
@@ -701,14 +709,6 @@ impl Panel {
             }
             Batch::AddVisible => return Task::none(),
             Batch::Clear => self.file_picks.clear(),
-            Batch::Annotate(path) => {
-                return files.edit_note(
-                    &path,
-                    &self.file_notes,
-                    &self.file_picks,
-                    &self.file_reviews,
-                );
-            }
             Batch::CopyChecklist => {
                 return files
                     .checklist(&self.file_reviews, &self.file_notes)
