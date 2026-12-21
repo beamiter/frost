@@ -1149,6 +1149,7 @@ pub struct TermWidget<'a, Message> {
     shared_shell: bool,
     canvas: crate::transcript_canvas::CanvasGeometry,
     canvas_position: Option<f64>,
+    codex_wheel: Option<&'a crate::codex_wheel::Motion>,
     canvas_animating: bool,
     canvas_app_mouse: bool,
     app_wheel_reporting: bool,
@@ -1297,6 +1298,7 @@ impl<'a, Message> TermWidget<'a, Message> {
         TermWidget {
             canvas: crate::transcript_canvas::CanvasGeometry::default(),
             canvas_position: None,
+            codex_wheel: None,
             canvas_animating: false,
             canvas_app_mouse: false,
             app_wheel_reporting: false,
@@ -2208,6 +2210,11 @@ impl<'a, Message> TermWidget<'a, Message> {
             self.on_canvas_scroll = Some(Box::new(scroll));
             self.on_canvas_pause = Some(Box::new(pause));
         }
+        self
+    }
+
+    pub(crate) fn codex_wheel(mut self, motion: Option<&'a crate::codex_wheel::Motion>) -> Self {
+        self.codex_wheel = motion;
         self
     }
 
@@ -4565,10 +4572,13 @@ impl<Message> TermWidget<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
         clip: Rectangle,
+        override_view: Option<&crate::terminal::ProjectedViewport>,
     ) where
         Renderer: text::Renderer<Font = iced::Font>
             + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
     {
+        let grid = override_view.map(|v| v.row_view()).unwrap_or(self.grid);
+        let native_projection = override_view.or(self.native_projection);
         // The link currently under the pointer (brightened only while Ctrl is held).
         let hovered: Option<&crate::link::Link> = self
             .ctrl_hover_active()
@@ -4697,7 +4707,7 @@ impl<Message> TermWidget<'_, Message> {
         // once per frame, keeping normal redraws independent of the link count.
         let mut hint_rows = Vec::new();
         if let Some(target) = hovered {
-            hint_rows.resize(self.grid.len(), None);
+            hint_rows.resize(grid.len(), None);
             for link in self.links.iter().filter(|link| target.same_reference(link)) {
                 if let Some(span) = hint_rows.get_mut(link.line) {
                     *span = Some(link.col_start..link.col_end);
@@ -4706,7 +4716,7 @@ impl<Message> TermWidget<'_, Message> {
         }
 
         let mut remaining_matches = self.search_matches.as_slice();
-        for (row_idx, row) in self.grid.iter().enumerate() {
+        for (row_idx, row) in grid.iter().enumerate() {
             let y = self.row_y(bounds, row_idx);
             if !belongs(row_idx) || y + ch <= clip.y || y >= clip.y + clip.height {
                 continue;
@@ -4881,9 +4891,8 @@ impl<Message> TermWidget<'_, Message> {
                     continue;
                 }
                 let glyph = cell.character;
-                let cluster = self
-                    .native_projection
-                    .and_then(|view| view.native_cluster_text(row_idx, col_idx));
+                let cluster =
+                    native_projection.and_then(|view| view.native_cluster_text(row_idx, col_idx));
                 let concealed = cell.flags.concealed();
                 let printable = (glyph != ' ' || cluster.is_some())
                     && glyph != '\0'
@@ -5945,7 +5954,7 @@ impl<Message> TermWidget<'_, Message> {
                 .dynamic_cursor
                 .map(|(r, g, b)| Color::from_rgb8(r, g, b))
                 .unwrap_or_else(|| self.theme.cursor_color());
-            let cursor_cell = self.grid.get(cr).and_then(|r| r.get(cc));
+            let cursor_cell = grid.get(cr).and_then(|r| r.get(cc));
             // A wide (CJK) glyph occupies two cells; the cursor must cover both.
             let cursor_w = if cursor_cell.is_some_and(|c| c.flags.wide()) {
                 cw * 2.0
@@ -6277,6 +6286,13 @@ where
             if let Some(pause) = &self.on_canvas_pause {
                 shell.publish(pause());
             }
+        }
+        if self
+            .codex_wheel
+            .and_then(|m| m.transition.as_ref())
+            .is_some_and(|t| t.remaining() > 0.)
+        {
+            shell.request_redraw();
         }
         if self.canvas_animating
             && matches!(
@@ -7113,13 +7129,85 @@ where
                 },
             ] {
                 renderer.with_layer(region, |renderer| {
-                    self.paint_canvas_surface(tree, renderer, bounds, cursor, viewport, region);
+                    self.paint_canvas_surface(
+                        tree, renderer, bounds, cursor, viewport, region, None,
+                    );
                 });
             }
         } else {
             renderer.with_layer(clip, |renderer| {
-                self.paint_canvas_surface(tree, renderer, bounds, cursor, viewport, clip);
+                self.paint_canvas_surface(tree, renderer, bounds, cursor, viewport, clip, None);
             });
+        }
+        if let Some(travel) = self
+            .codex_wheel
+            .and_then(|m| m.transition.as_ref())
+            .filter(|t| t.remaining() > 0. && t.old.row_view().len() == self.grid.len())
+        {
+            let band = Rectangle {
+                y: self.row_y(bounds, travel.band.start),
+                height: travel.band.len() as f32 * self.metrics.cell_h,
+                ..clip
+            };
+            if let Some(band) = band.intersection(&clip) {
+                let scale = self.pixel_scale.unwrap_or(1.) as f32;
+                let scale = if scale.is_finite() && scale > 0. {
+                    scale
+                } else {
+                    1.
+                };
+                let delta = (travel.rows as f32 * self.metrics.cell_h * scale).round() / scale;
+                let tail = (delta * travel.remaining() * scale).round() / scale;
+                renderer.with_layer(band, |renderer| {
+                    let bg = self
+                        .dynamic_bg
+                        .map(|(r, g, b)| Color::from_rgb8(r, g, b))
+                        .unwrap_or_else(|| self.theme.terminal_background());
+                    renderer.fill_quad(solid_quad(band), Background::Color(bg));
+                    let exposed = if tail > 0. {
+                        Rectangle {
+                            y: band.y + band.height - tail,
+                            height: tail,
+                            ..band
+                        }
+                    } else {
+                        Rectangle {
+                            height: -tail,
+                            ..band
+                        }
+                    };
+                    let current = if tail > 0. {
+                        Rectangle {
+                            height: band.height - tail,
+                            ..band
+                        }
+                    } else {
+                        Rectangle {
+                            y: band.y - tail,
+                            height: band.height + tail,
+                            ..band
+                        }
+                    };
+                    for (view, dy, region) in [
+                        (Some(travel.old.as_ref()), delta - tail, exposed),
+                        (None, -tail, current),
+                    ] {
+                        renderer.with_layer(region, |renderer| {
+                            renderer.with_translation(iced::Vector::new(0., dy), |renderer| {
+                                self.paint_canvas_surface(
+                                    tree,
+                                    renderer,
+                                    bounds,
+                                    mouse::Cursor::Unavailable,
+                                    viewport,
+                                    band,
+                                    view,
+                                );
+                            });
+                        });
+                    }
+                });
+            }
         }
         renderer.with_layer(surface_clip, |renderer| {
             self.paint_scrollbar(renderer, bounds)
@@ -8173,6 +8261,7 @@ mod mode_gesture_tests {
                 }),
                 &bounds,
                 bounds,
+                None,
             );
             let mut lines = renderer
                 .layers()

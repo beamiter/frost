@@ -171,6 +171,9 @@ fn default_organism_expanded() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Animate confirmed local fullscreen Codex wheel translations.
+    #[serde(default = "default_codex_smooth_scroll")]
+    pub codex_smooth_scroll: bool,
     /// Native Vim buffer presentation is independent of optional IDE panels.
     #[serde(default)]
     pub vim9: jterm_core::vim9::Vim9UiConfig,
@@ -728,6 +731,7 @@ fn default_eva_skin() -> String {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            codex_smooth_scroll: true,
             eva_companion_enabled: true,
             eva_companion_skin: default_eva_skin(),
             eva_companion_high_contrast: false,
@@ -2738,4 +2742,8 @@ mod presentation_defaults {
             }
         }
     }
+}
+
+fn default_codex_smooth_scroll() -> bool {
+    true
 }

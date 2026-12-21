@@ -30,6 +30,8 @@ mod chat_mode;
 mod close_diagnostics;
 mod codex_preview;
 mod codex_preview_input;
+mod codex_wheel;
+mod codex_wheel_input;
 mod codex_workspace;
 mod color;
 mod command_correction;
@@ -1426,12 +1428,14 @@ fn clear_stale_hidden_match_diagnostic(error: &mut Option<String>) {
 struct ProjectionCallbackIdentity {
     key: terminal::ProjectionKey,
     view_revision: u64,
+    wheel_authority: Option<(u64, u64, jterm_protocol::terminal::Attachment)>,
 }
 impl ProjectionCallbackIdentity {
     fn capture(view: &ProjectedViewport) -> Self {
         Self {
             key: view.key(),
             view_revision: view.view_revision(),
+            wheel_authority: None,
         }
     }
 }
@@ -5466,6 +5470,7 @@ enum Message {
     BlinkTick,
     /// Redraw the compact elapsed-time badge on a visible running block.
     BlockElapsedTick,
+    CodexWheelTick,
     SearchRefreshTick,
     HistoryReflowTick(std::time::Instant),
     TerminalPresentationTick(std::time::Instant),
@@ -5735,6 +5740,9 @@ struct Session {
     inline_agent_launch: bool,
     codex_reader: codex_workspace::Reader,
     codex_collection: codex_preview::Collection,
+    codex_wheel: codex_wheel::Motion,
+    wheel_focus_epoch: u64,
+    wheel_focused: bool,
     shell_identity: companion_host::shell_identity::ShellIdentity,
     master_fd: RawFd,
     pty_wake: Arc<tokio::sync::Notify>,
@@ -6117,6 +6125,12 @@ fn apply_theme_colors(terminal: &mut TerminalState, theme: &Theme) {
 /// pane never receives FocusIn before the previous pane receives FocusOut.
 fn sync_session_focus_owners(sessions: &mut [Session], selected: Option<usize>) {
     for (index, session) in sessions.iter_mut().enumerate() {
+        let focused = Some(index) == selected && session.view_attachment.attached();
+        if focused != session.wheel_focused {
+            session.wheel_focused = focused;
+            session.wheel_focus_epoch = session.wheel_focus_epoch.saturating_add(1);
+            session.codex_wheel.cancel();
+        }
         if Some(index) != selected || !session.view_attachment.attached() {
             session.paste_order.cancel();
         }
@@ -6316,6 +6330,9 @@ impl Session {
             entry: terminal_entry::Phase::Dismissed,
             inline_agent_launch,
             codex_collection: Default::default(),
+            codex_wheel: Default::default(),
+            wheel_focus_epoch: 0,
+            wheel_focused: false,
             codex_reader: codex_workspace::Reader::new(
                 command_argv
                     .map(crate::immersive_command::codex_argv)
@@ -7276,6 +7293,13 @@ impl Session {
                     for _ in 0..lines.clamp(1, terminal_view::MAX_APP_WHEEL_LINES) {
                         self.write_pty(&report);
                     }
+                    if !self.managed_remote
+                        && self.terminal.is_alt_buffer_active()
+                        && codex_preview::foreground_codex(self.child_pid).is_some()
+                    {
+                        self.codex_wheel
+                            .arm(&self.projection, if up { 1 } else { -1 });
+                    }
                 }
             }
             return true;
@@ -7448,6 +7472,7 @@ impl Session {
     }
 
     fn write_pty_with_origin(&mut self, data: &[u8], taint_prompt: bool, paste: bool) -> bool {
+        self.codex_wheel.cancel();
         if iced::advanced::subscription::Event::input_overloaded() {
             return false;
         }
@@ -12772,6 +12797,7 @@ impl Frost {
                     .resize_with_pixels(cols, rows, (width, height))
                     .is_ok()
                 {
+                    sess.codex_wheel.cancel();
                     sess.measured_pty_size = Some(size);
                     sess.terminal
                         .set_viewport_pixel_size(width.into(), height.into());
@@ -20221,6 +20247,7 @@ impl Frost {
                     sess.flush_responses();
                     if sess.view_attachment.attached() || observed {
                         sess.refresh();
+                        sess.codex_wheel.output(&sess.projection);
                     }
                     clip_set = sess.terminal.take_osc52_clipboard_set();
                     clip_queries =
@@ -22283,6 +22310,9 @@ impl Frost {
                 return self.update(Message::Key(event, native_keyboard));
             }
             Message::Key(event, native_keyboard) => {
+                for session in &mut self.sessions {
+                    session.codex_wheel.cancel();
+                }
                 if self.recent_tab_key.consumes_repeat(&event) {
                     return Task::none();
                 }
@@ -23401,6 +23431,67 @@ impl Frost {
                 if projection_callback_is_current(&session.terminal, &session.projection, &key) {
                     return self.update_message(Message::MousePane(session_id, input, coordinates));
                 }
+                let fresh_wheel = if let MouseInput::Wheel {
+                    row,
+                    col,
+                    alt: false,
+                    ctrl: false,
+                    shift: false,
+                    app_eligible: true,
+                    alternate_generation: None,
+                    ..
+                } = input
+                {
+                    let current = session.projection.key();
+                    let authority =
+                        key.wheel_authority
+                            .as_ref()
+                            .is_some_and(|(focus, epoch, ticket)| {
+                                *focus == session.wheel_focus_epoch
+                                    && *epoch == self.terminal_interaction_epoch
+                                    && session.view_attachment.matches(ticket)
+                                    && session.wheel_focused
+                            });
+                    let geometry = |key: &terminal::ProjectionKey| codex_wheel_input::Geometry {
+                        rows: key.rows,
+                        cols: key.cols,
+                        alternate: key.source.alternate_screen,
+                        raw: key.mode != terminal::ProjectionMode::Transformed,
+                        scroll_offset: key.scroll_offset,
+                    };
+                    codex_wheel_input::can_forward(
+                        geometry(&key.key),
+                        geometry(&current),
+                        authority,
+                        self.focused
+                            && index == self.active
+                            && self.terminal_mouse_active()
+                            && self.terminal_input_active()
+                            && session.view_attachment.attached()
+                            && !session.managed_remote
+                            && !session.transcript_read_only()
+                            && !session.presentation_held()
+                            && session.terminal.is_alt_buffer_active()
+                            && session.terminal.application_owns_pointer()
+                            && session
+                                .terminal
+                                .projection_interaction_allowed(&session.projection)
+                            && projected_live_grid_cell(
+                                &session.terminal,
+                                &session.projection,
+                                row,
+                                col,
+                            )
+                            .is_some()
+                            && codex_preview::foreground_codex(session.child_pid).is_some(),
+                    )
+                } else {
+                    false
+                };
+                if fresh_wheel {
+                    return self.update_message(Message::MousePane(session_id, input, coordinates));
+                }
+                log::debug!("Rejected stale terminal mouse projection for session {session_id}");
                 if matches!(input, MouseInput::AppMotion { .. }) {
                     return Task::none();
                 }
@@ -23431,6 +23522,14 @@ impl Frost {
                     .update_message(Message::TranscriptScroll(session_id, epoch, rows, precise));
             }
             Message::MousePane(session_id, input, coordinates) => {
+                if !matches!(
+                    input,
+                    MouseInput::Wheel { .. } | MouseInput::AppMotion { .. }
+                ) {
+                    if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                        session.codex_wheel.cancel();
+                    }
+                }
                 let mut return_terminal_focus = false;
                 if matches!(
                     input,
@@ -24692,6 +24791,11 @@ impl Frost {
                 self.blink_on = !self.blink_on;
             }
             Message::BlockElapsedTick => {}
+            Message::CodexWheelTick => {
+                for session in &mut self.sessions {
+                    session.codex_wheel.tick();
+                }
+            }
             Message::SearchRefreshTick => self.refresh_search_matches(true),
             Message::TerminalPresentationTick(_) => {
                 let now = std::time::Instant::now();
@@ -31183,7 +31287,14 @@ impl Frost {
             chat_mode::ControlKind::Submit,
             self.chat_input_ready(session_id),
         );
-        let mouse_projection_key = ProjectionCallbackIdentity::capture(&sess.projection);
+        let mut mouse_projection_key = ProjectionCallbackIdentity::capture(&sess.projection);
+        if sess.terminal.is_alt_buffer_active() && !sess.managed_remote {
+            mouse_projection_key.wheel_authority = Some((
+                sess.wheel_focus_epoch,
+                self.terminal_interaction_epoch,
+                sess.view_attachment.ticket(),
+            ));
+        }
         let mouse_identity = pixel_mouse::CallbackIdentity {
             generation: sess.terminal.native_wheel_generation(),
             size: sess.measured_pty_size,
@@ -31219,6 +31330,15 @@ impl Frost {
             sess.projection.max_scroll_offset(),
         )
         .native_projection(&sess.projection)
+        .codex_wheel(
+            (self.config.codex_smooth_scroll
+                && !self.organism_motion_control.system_reduced()
+                && focused
+                && !sess.terminal.has_text_selection()
+                && sess.terminal.is_alt_buffer_active()
+                && sess.terminal.preedit_text.is_empty())
+            .then_some(&sess.codex_wheel),
+        )
         .projection_available(projection_available)
         .paint_retained_projection(paint_retained_projection)
         .retained_inline_text(retained_inline_text)
@@ -40017,6 +40137,12 @@ impl Frost {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(110))
                     .map(|_| Message::Codex(codex_workspace::Action::Tick)),
+            );
+        }
+        if self.sessions.iter().any(|s| s.codex_wheel.has_deadline()) {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(8))
+                    .map(|_| Message::CodexWheelTick),
             );
         }
         // Transfer progress poll: four updates a second while one runs, which

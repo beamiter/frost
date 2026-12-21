@@ -1639,3 +1639,10 @@ Codex CLI 0.179.0 会在保存后自动刷新预览。读取路径会短暂切�
 用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏 CLI 阅读适配及 Claude 的兼容默认值。
 
 Click the **Agent Workspace** heading to show or hide the conversation group. This preserves terminal navigation and the active conversation; `agent_workspace_enabled` is saved in config and defaults to `true`. Background sessions keep running.
+
+Fullscreen local Codex CLI wheel replies animate their verified moving text
+rows while the prompt and input area stay fixed. Set
+`codex_smooth_scroll = false` in Frost's configuration to disable this display
+animation. Desktop reduced-motion preferences also disable it. Keyboard input,
+pasting, selection and pointer presses stop the current animation. PTY wheel
+reports and Codex's own scroll distance remain unchanged.
