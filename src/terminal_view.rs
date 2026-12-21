@@ -7144,10 +7144,14 @@ where
             .and_then(|m| m.transition.as_ref())
             .filter(|t| t.remaining() > 0. && t.old.row_view().len() == self.grid.len())
         {
+            // Anchor the clip to the same physical grid as the text painter.
+            // Its neighbor and the separator stay on the live surface.
+            let x = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
             let band = Rectangle {
+                x: x + travel.columns.start as f32 * self.metrics.cell_w,
+                width: travel.columns.len() as f32 * self.metrics.cell_w,
                 y: self.row_y(bounds, travel.band.start),
                 height: travel.band.len() as f32 * self.metrics.cell_h,
-                ..clip
             };
             if let Some(band) = band.intersection(&clip) {
                 let scale = self.pixel_scale.unwrap_or(1.) as f32;

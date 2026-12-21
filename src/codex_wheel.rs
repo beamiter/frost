@@ -11,6 +11,7 @@ pub(crate) struct Transition {
     pub old: Arc<ProjectedViewport>,
     target: Arc<ProjectedViewport>,
     pub band: std::ops::Range<usize>,
+    pub columns: std::ops::Range<usize>,
     pub rows: i32,
     started: Instant,
 }
@@ -70,11 +71,12 @@ impl Motion {
                             let b = view.row_view().get(row);
                             match (a, b) {
                                 (Some(a), Some(b)) if a.len() == b.len() => {
-                                    a.iter().zip(b).enumerate().any(|(col, (a, b))| {
-                                        a.character != b.character
-                                            || t.target.native_cluster_text(row, col)
-                                                != view.native_cluster_text(row, col)
-                                    })
+                                    t.columns.end > a.len()
+                                        || t.columns.clone().any(|col| {
+                                            a[col].character != b[col].character
+                                                || t.target.native_cluster_text(row, col)
+                                                    != view.native_cluster_text(row, col)
+                                        })
                                 }
                                 _ => true,
                             }
@@ -96,7 +98,13 @@ impl Motion {
         if a == b {
             return;
         }
-        if let Some(shift) = detector::detect(&a, &b, *direction) {
+        if let Some((shift, side)) = detector::detect_columns(&a, &b, *direction, |_| 1) {
+            let cols = view.key().cols;
+            if old.key().cols != cols || old.row_view().len() != view.row_view().len() {
+                self.cancel();
+                return;
+            }
+            let columns = side.range(cols);
             let (from, to) = if *direction > 0 {
                 (old.as_ref(), view.as_ref())
             } else {
@@ -107,15 +115,16 @@ impl Motion {
             // provenance while translating the same characters. Establish the
             // translation from text, including complete native graphemes.
             if !(shift.band.start..shift.band.end.saturating_sub(distance)).all(|row| {
-                let a = from.row_view().get(row).expect("detected row").iter();
-                let b = to
-                    .row_view()
-                    .get(row + distance)
-                    .expect("detected shifted row")
-                    .iter();
-                a.len() == b.len()
-                    && a.zip(b).enumerate().all(|(col, (a, b))| {
-                        a.character == b.character
+                let Some(a) = from.row_view().get(row) else {
+                    return false;
+                };
+                let Some(b) = to.row_view().get(row + distance) else {
+                    return false;
+                };
+                a.len() == cols
+                    && b.len() == cols
+                    && columns.clone().all(|col| {
+                        a[col].character == b[col].character
                             && from.native_cluster_text(row, col)
                                 == to.native_cluster_text(row + distance, col)
                     })
@@ -127,6 +136,7 @@ impl Motion {
                 old: Arc::clone(old),
                 target: Arc::clone(view),
                 band: shift.band,
+                columns,
                 rows: shift.rows,
                 started: Instant::now() - Duration::from_millis(6),
             });
