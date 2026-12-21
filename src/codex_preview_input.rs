@@ -1,15 +1,31 @@
 //! Keep the temporary path view and editor bound to the initiating PTY.
-use super::codex_preview::{self, Action, Poll, Preview, Target};
+use super::codex_preview::{self, Action, Feedback, Poll, Preview, Target};
 use super::{
     projected_live_grid_cell, vim9_ide, Frost, Message, MouseButton, MouseInput, Session, Task,
     TerminalAttachment, ToastKind,
 };
+use iced::keyboard::Key;
 use jterm_core::vim9::Vim9EntryRequest;
 
 #[derive(Default)]
 pub(super) struct Input {
     pending: Option<(TerminalAttachment, i32, Preview)>,
     press: Option<(usize, Action)>,
+}
+
+pub(super) fn key_action(
+    key: &Key,
+    text: Option<&str>,
+    no_modifier: bool,
+    repeat: bool,
+) -> Option<Action> {
+    let Key::Character(value) = key else {
+        return None;
+    };
+    if !no_modifier || repeat || value.len() != 1 || text.is_some_and(|s| s != value.as_str()) {
+        return None;
+    }
+    Action::key(value.chars().next()?)
 }
 
 impl Session {
@@ -80,21 +96,28 @@ impl Frost {
             .then_some(preview)
     }
 
-    pub(super) fn begin_preview_open(&mut self, action: Action) -> bool {
-        let Some(preview) = self.preview_request(action) else {
-            return false;
-        };
-        if let Some(message) = preview.notice() {
-            self.push_toast_for(message, ToastKind::Info, std::time::Duration::from_secs(8));
-            return true;
-        }
+    pub(super) fn begin_preview_open(&mut self, action: Action) -> Option<Task<Message>> {
+        let preview = self.preview_request(action)?;
         let session = &mut self.sessions[self.active];
-        let Some(ticket) = session.view_attachment.input_ticket() else {
-            return false;
-        };
-        let Some(group) = jterm_core::process::tty_foreground_pgid(session.master_fd) else {
-            return false;
-        };
+        let ticket = session.view_attachment.input_ticket()?;
+        let group = jterm_core::process::tty_foreground_pgid(session.master_fd)?;
+        if let Some(feedback) = session.codex_collection.local(&preview) {
+            self.cancel_preview_request();
+            return Some(match feedback {
+                Feedback::Notice(message) => {
+                    self.push_toast_for(
+                        message,
+                        ToastKind::Info,
+                        std::time::Duration::from_secs(8),
+                    );
+                    Task::none()
+                }
+                Feedback::Copy { text, message } => {
+                    self.push_toast(message, ToastKind::Info);
+                    iced::clipboard::write(text)
+                }
+            });
+        }
         if session.toggle_preview_path(group) {
             self.preview_input.pending = Some((ticket, group, preview));
         } else {
@@ -103,10 +126,10 @@ impl Frost {
                 ToastKind::Warning,
             );
         }
-        true
+        Some(Task::none())
     }
 
-    pub(super) fn preview_mouse(&mut self, id: usize, input: MouseInput) -> bool {
+    pub(super) fn preview_mouse(&mut self, id: usize, input: MouseInput) -> Option<Task<Message>> {
         if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
             self.cancel_preview_request();
         }
@@ -140,7 +163,7 @@ impl Frost {
                     && self.preview_request(action).is_some()
                 {
                     self.preview_input.press = Some((id, action));
-                    return true;
+                    return Some(Task::none());
                 }
             }
             MouseInput::Release {
@@ -159,16 +182,17 @@ impl Frost {
                     )) = self.preview_input.press.take()
                     {
                         if (row, col) == (start, column) && self.sessions[self.active].id == id {
-                            self.begin_preview_open(Action::Click { row, col, double });
+                            let task = self.begin_preview_open(Action::Click { row, col, double });
+                            return Some(task.unwrap_or_else(Task::none));
                         }
                     }
-                    return true;
+                    return Some(Task::none());
                 }
             }
             MouseInput::Drag { .. } | MouseInput::Press { .. } => self.preview_input.press = None,
             _ => {}
         }
-        false
+        None
     }
 
     pub(super) fn cancel_preview_request(&mut self) {
@@ -232,6 +256,10 @@ impl Frost {
                 }
             }
             Some(Target::Notice(message)) => self.push_toast(message, ToastKind::Warning),
+            Some(Target::Collect(excerpt)) => {
+                let message = session.codex_collection.add(excerpt);
+                self.push_toast(message, ToastKind::Info);
+            }
             Some(Target::Copy { text, message }) => {
                 self.push_toast(message, ToastKind::Info);
                 return Some(iced::clipboard::write(text));
@@ -260,5 +288,27 @@ impl Frost {
             ),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_keys_reject_repeat_modifiers_and_mismatched_text() {
+        for (value, action) in [
+            ("a", Action::Add),
+            ("w", Action::Bundle),
+            ("u", Action::Undo),
+            ("z", Action::Clear),
+        ] {
+            let key = Key::Character(value.into());
+            assert_eq!(key_action(&key, Some(value), true, false), Some(action));
+            assert_eq!(key_action(&key, Some(value), true, true), None);
+            assert_eq!(key_action(&key, Some(value), false, false), None);
+            assert_eq!(key_action(&key, Some("A"), true, false), None);
+            assert_eq!(key_action(&key, Some("aw"), true, false), None);
+        }
     }
 }

@@ -5733,6 +5733,7 @@ struct Session {
     /// Exact user/task launch argv identifies a direct agent without shell OSC.
     inline_agent_launch: bool,
     codex_reader: codex_workspace::Reader,
+    codex_collection: codex_preview::Collection,
     shell_identity: companion_host::shell_identity::ShellIdentity,
     master_fd: RawFd,
     pty_wake: Arc<tokio::sync::Notify>,
@@ -6313,6 +6314,7 @@ impl Session {
             command_owned: command_argv.is_some(),
             entry: terminal_entry::Phase::Dismissed,
             inline_agent_launch,
+            codex_collection: Default::default(),
             codex_reader: codex_workspace::Reader::new(
                 command_argv
                     .map(crate::immersive_command::codex_argv)
@@ -16491,10 +16493,10 @@ impl Frost {
             return Task::none();
         }
 
-        if self.preview_mouse(source_session_id, input) {
+        if let Some(task) = self.preview_mouse(source_session_id, input) {
             self.click_tracker.cancel();
             self.terminal_mouse_gestures[MouseButton::Left.slot()] = None;
-            return Task::none();
+            return task;
         }
 
         // Resolve each event to the stable pane chosen at press time. Focus may
@@ -23105,19 +23107,11 @@ impl Frost {
                     if self.sidebar_files_focused && self.files_surface_visible() {
                         return Task::none();
                     }
-                    if no_modifier && !repeat {
-                        if let keyboard::Key::Character(value) = &key {
-                            if value.len() == 1
-                                && text.as_deref().is_none_or(|text| text == value.as_str())
-                                && value
-                                    .chars()
-                                    .next()
-                                    .and_then(codex_preview::Action::key)
-                                    .is_some_and(|action| self.begin_preview_open(action))
-                            {
-                                return Task::none();
-                            }
-                        }
+                    if let Some(task) =
+                        codex_preview_input::key_action(&key, text.as_deref(), no_modifier, repeat)
+                            .and_then(|action| self.begin_preview_open(action))
+                    {
+                        return task;
                     }
                     self.cancel_preview_request();
                     let mut dead_input = false;
