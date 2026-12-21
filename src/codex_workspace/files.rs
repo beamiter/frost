@@ -4,7 +4,12 @@ use super::{control, Action, Message, Panel};
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
-use std::{borrow::Cow, collections::HashMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+};
 
 pub(super) const FILTER: Id = Id::new("codex-file-filter");
 pub(super) const LIST: Id = Id::new("codex-file-list");
@@ -17,6 +22,7 @@ pub(crate) enum Scope {
     All,
     Changes,
     TurnChanges,
+    Pending,
     Picked,
 }
 
@@ -32,6 +38,8 @@ pub(crate) enum Batch {
 pub(crate) enum Command {
     Preview,
     Locate,
+    LocateChange,
+    ToggleReviewed,
     Select(usize),
     Toggle,
     Insert(Id),
@@ -95,10 +103,35 @@ impl Pick {
     }
 }
 
+// A reading mark belongs to one project path and the exact change record
+// shown for it. Keep a compact fingerprint instead of copying diffs per file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Change {
+    entry: u64,
+    fingerprint: u64,
+}
+
+pub(super) type Reviews = HashMap<String, Change>;
+
+fn change_record(entry: &Entry) -> Option<&Entry> {
+    (entry.kind == "activity" && entry.item_type == "fileChange").then_some(entry)
+}
+
+impl Change {
+    fn of(entry: &Entry) -> Self {
+        let mut hasher = DefaultHasher::new();
+        (&entry.status, &entry.text, &entry.details, &entry.paths).hash(&mut hasher);
+        Self {
+            entry: entry.id,
+            fingerprint: hasher.finish(),
+        }
+    }
+}
+
 struct Reference {
     token: Id,
     path: String,
-    change: bool,
+    change: Option<Change>,
     turn_change: bool,
     // Newest first, in transcript order. Older pages can have larger ids.
     mentions: Vec<Mention>,
@@ -110,10 +143,16 @@ impl Reference {
         &self.mentions[self.selected.unwrap_or(0)]
     }
 
-    fn matches(&self, scope: Scope, query: &str) -> bool {
+    fn reviewed(&self, reviews: &Reviews) -> bool {
+        self.change
+            .is_some_and(|change| reviews.get(&self.path) == Some(&change))
+    }
+
+    fn matches(&self, scope: Scope, query: &str, reviews: &Reviews) -> bool {
         let included = match scope {
-            Scope::Changes => self.change,
+            Scope::Changes => self.change.is_some(),
             Scope::TurnChanges => self.turn_change,
+            Scope::Pending => self.change.is_some() && !self.reviewed(reviews),
             Scope::All | Scope::Picked => true,
         };
         included && (query.is_empty() || self.path.to_lowercase().contains(query))
@@ -168,14 +207,26 @@ impl Index {
 
     pub(super) fn set_query(&mut self, query: String) {
         self.query = query;
-        self.batch = Id::unique();
+        self.retire_actions();
     }
 
-    fn prune(&self, picks: &mut Vec<Pick>) {
+    fn retire_actions(&mut self) {
+        self.batch = Id::unique();
+        for item in &mut self.items {
+            item.token = Id::unique();
+        }
+    }
+
+    fn prune(&self, picks: &mut Vec<Pick>, reviews: &mut Reviews) {
         picks.retain(|p| {
             self.items
                 .iter()
                 .any(|r| r.path == p.path && r.mentions.contains(&p.mention))
+        });
+        reviews.retain(|path, seen| {
+            self.items
+                .iter()
+                .any(|r| &r.path == path && r.change == Some(*seen))
         });
     }
 
@@ -196,15 +247,17 @@ impl Index {
             if super::FindScope::Questions.includes(entry) {
                 after_question = false;
             }
-            let change = entry.item_type == "fileChange";
-            let turn_change = change && after_question;
+            let change = change_record(entry).map(Change::of);
+            let turn_change = change.is_some() && after_question;
             for raw in entry.paths.iter().take(24).rev() {
                 let Some(path) = crate::file_preview::codex_project_reference(root, raw) else {
                     continue;
                 };
                 if let Some(&i) = seen.get(&path) {
                     let item = &mut self.items[i];
-                    item.change |= change;
+                    // Newest-first: a later prose mention must not mask a
+                    // change, and a prepended page cannot supersede it.
+                    item.change = item.change.or(change);
                     item.turn_change |= turn_change;
                     item.add(entry.id, raw);
                 } else if self.items.len() == LIMIT {
@@ -233,16 +286,16 @@ impl Index {
         }
     }
 
-    fn matches(&self) -> impl Iterator<Item = &Reference> {
+    fn matches<'a>(&'a self, reviews: &'a Reviews) -> impl Iterator<Item = &'a Reference> {
         let query = self.query.trim().to_lowercase();
         self.items
             .iter()
-            .filter(move |item| item.matches(self.scope, &query))
+            .filter(move |item| item.matches(self.scope, &query, reviews))
     }
 
-    fn visible(&self, picks: &[Pick]) -> Vec<&Reference> {
+    fn visible<'a>(&'a self, picks: &[Pick], reviews: &'a Reviews) -> Vec<&'a Reference> {
         if self.scope != Scope::Picked {
-            return self.matches().collect();
+            return self.matches(reviews).collect();
         }
         let query = self.query.trim().to_lowercase();
         picks
@@ -250,7 +303,7 @@ impl Index {
             .filter_map(|p| {
                 self.items
                     .iter()
-                    .find(|r| r.path == p.path && r.matches(self.scope, &query))
+                    .find(|r| r.path == p.path && r.matches(self.scope, &query, reviews))
             })
             .collect()
     }
@@ -311,6 +364,7 @@ impl Index {
                 scope("全部", Scope::All),
                 scope("仅变更", Scope::Changes),
                 scope("本轮变更", Scope::TurnChanges),
+                scope("待审查", Scope::Pending),
                 scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
                 action(add_label, Batch::AddVisible, available > 0, false),
                 action("清空已选".into(), Batch::Clear, count > 0, false),
@@ -323,10 +377,15 @@ impl Index {
         )
     }
 
-    pub(super) fn view<'a>(&'a self, panel: &Panel, narrow: bool) -> Element<'a, Message> {
+    pub(super) fn view<'a>(&'a self, panel: &'a Panel, narrow: bool) -> Element<'a, Message> {
         let mut rows = column![].spacing(5).padding([0, 10]).width(Length::Fill);
-        let visible = self.visible(&panel.file_picks);
+        let visible = self.visible(&panel.file_picks, &panel.file_reviews);
         let count = visible.len();
+        let changes = self
+            .items
+            .iter()
+            .filter(|item| item.change.is_some())
+            .count();
         let toolbar = self.toolbar(panel, &visible);
         for item in visible {
             let action = |command| Action::FileEntry(item.token.clone(), command);
@@ -345,12 +404,22 @@ impl Index {
                 .size(14)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill);
-            let mut controls = row![text(if item.change {
-                "变更记录"
+            let mut controls = if item.change.is_some() {
+                let reviewed = item.reviewed(&panel.file_reviews);
+                row![
+                    control("看变更", action(Command::LocateChange)).padding([4, 6]),
+                    button(text(if reviewed { "已阅" } else { "未阅" }).size(13))
+                        .padding([4, 6])
+                        .style(if reviewed {
+                            button::primary
+                        } else {
+                            button::secondary
+                        })
+                        .on_press(Message::Codex(action(Command::ToggleReviewed))),
+                ]
             } else {
-                "提及"
-            })
-            .size(12)]
+                row![text("提及").size(12)]
+            }
             .spacing(5)
             .align_y(Alignment::Center);
             let total = item.mentions.len();
@@ -424,6 +493,10 @@ impl Index {
                         "已加载的消息中没有已确认的提问，无法确定本轮变更。"
                     } else if self.scope == Scope::TurnChanges && self.query.trim().is_empty() {
                         "本轮暂无文件变更记录。"
+                    } else if self.scope == Scope::Pending && changes == 0 {
+                        "已加载的消息中暂无文件变更记录。"
+                    } else if self.scope == Scope::Pending && panel.file_reviews.len() == changes {
+                        "所有变更文件均已阅。可在「仅变更」中点「已阅」恢复待审查状态。"
                     } else if self.items.is_empty() {
                         "已加载的消息中暂无可用的项目文件引用。"
                     } else if self.scope == Scope::Picked && panel.file_picks.is_empty() {
@@ -436,9 +509,10 @@ impl Index {
             );
         }
         let title = format!(
-            "会话文件 · {count}/{}{}",
+            "会话文件 · {count}/{}{} · 已阅 {}/{changes}",
             self.items.len(),
-            if self.limited { "（最近）" } else { "" }
+            if self.limited { "（最近）" } else { "" },
+            panel.file_reviews.len(),
         );
         let filter = text_input("筛选项目路径…", &self.query)
             .id(FILTER)
@@ -475,10 +549,12 @@ impl Panel {
     pub(super) fn refresh_files(&mut self, next: &Snapshot) {
         // Ordinary text deltas rarely affect paths. Keep click tokens intact
         // until the supplied sources actually change.
-        fn keys(e: &Entry) -> (u64, &str, &str, &[String]) {
-            (e.id, &e.kind, &e.item_type, &e.paths)
+        fn keys(e: &Entry) -> (u64, &str, &str, &[String], Option<&Entry>) {
+            // A change can complete or receive a new diff without a path
+            // change. Ignore unrelated streamed prose and command output.
+            (e.id, &e.kind, &e.item_type, &e.paths, change_record(e))
         }
-        if (self.files.is_none() && self.file_picks.is_empty())
+        if (self.files.is_none() && self.file_picks.is_empty() && self.file_reviews.is_empty())
             || sources(&self.state.entries)
                 .map(keys)
                 .eq(sources(&next.entries).map(keys))
@@ -487,10 +563,10 @@ impl Panel {
         }
         if let Some(files) = &mut self.files {
             files.rebuild(next);
-            files.prune(&mut self.file_picks);
+            files.prune(&mut self.file_picks, &mut self.file_reviews);
         } else {
             // Evicted or changed mentions cannot be resurrected on reopening.
-            Index::new(next).prune(&mut self.file_picks);
+            Index::new(next).prune(&mut self.file_picks, &mut self.file_reviews);
         }
     }
 
@@ -511,7 +587,7 @@ impl Panel {
                 files.scope = scope;
             }
             Batch::AddVisible if files.scope != Scope::Picked => {
-                for item in files.matches() {
+                for item in files.matches(&self.file_reviews) {
                     Pick::add(&mut self.file_picks, item);
                     if self.file_picks.len() == MAX_PICKS {
                         break;
@@ -535,10 +611,7 @@ impl Panel {
         }
         // Scope changes can make controls for the same path act on a frozen
         // location instead of the live cursor. Retire both pressed and queued actions.
-        files.batch = Id::unique();
-        for item in &mut files.items {
-            item.token = Id::unique();
-        }
+        files.retire_actions();
         operation::snap_to(LIST, operation::RelativeOffset::START)
     }
 
@@ -572,7 +645,7 @@ impl Panel {
         let Some(item) = files
             .items
             .iter_mut()
-            .find(|r| &r.token == token && r.matches(scope, &query))
+            .find(|r| &r.token == token && r.matches(scope, &query, &self.file_reviews))
         else {
             return Outcome::Ignore;
         };
@@ -587,6 +660,19 @@ impl Panel {
             _ => item.current(),
         };
         match command {
+            Command::ToggleReviewed => {
+                let Some(change) = item.change else {
+                    return Outcome::Ignore;
+                };
+                if item.reviewed(&self.file_reviews) {
+                    self.file_reviews.remove(&item.path);
+                } else {
+                    self.file_reviews.insert(item.path.clone(), change);
+                }
+                item.token = Id::unique();
+                files.batch = Id::unique();
+                return Outcome::Selected;
+            }
             Command::Toggle => {
                 if let Some(i) = picked {
                     self.file_picks.remove(i);
@@ -624,8 +710,15 @@ impl Panel {
                     return Outcome::Ignore;
                 }
             }
-            Command::Locate => {
-                let entry = mention.entry;
+            Command::Locate | Command::LocateChange => {
+                let entry = if matches!(command, Command::LocateChange) {
+                    let Some(change) = item.change else {
+                        return Outcome::Ignore;
+                    };
+                    change.entry
+                } else {
+                    mention.entry
+                };
                 self.reveal_entry(entry);
                 self.files = None;
                 return Outcome::Located;
@@ -681,6 +774,161 @@ mod tests {
         p.files.as_ref().unwrap().items[index].token.clone()
     }
 
+    fn visible_paths(p: &Panel) -> Vec<&str> {
+        p.files
+            .as_ref()
+            .unwrap()
+            .visible(&p.file_picks, &p.file_reviews)
+            .into_iter()
+            .map(|r| r.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn change_jump_uses_the_latest_activity_even_with_a_frozen_earlier_mention() {
+        let mut s = fixture();
+        // Older history can carry higher numeric IDs than the latest change.
+        let mut earlier = s.entries[1].clone();
+        earlier.id = 99;
+        earlier.paths = vec!["src/main.rs:7".into()];
+        s.entries.insert(0, earlier);
+        let mut p = files_open(&s);
+        for command in [Command::LocateChange, Command::ToggleReviewed] {
+            assert!(matches!(
+                p.file_action(&token(&p, 1), command),
+                Outcome::Ignore
+            ));
+        }
+        for command in [Command::Select(1), Command::Select(2), Command::Toggle] {
+            assert!(matches!(
+                p.file_action(&token(&p, 0), command),
+                Outcome::Selected
+            ));
+        }
+        batch(&mut p, Batch::Show(Scope::Picked));
+        let jump = token(&p, 0);
+        assert!(matches!(
+            p.file_action(&jump, Command::LocateChange),
+            Outcome::Located
+        ));
+        assert!(p.navigation.selected(9) && p.expanded.contains(&9));
+        assert!(p.files.is_none() && p.file_reviews.is_empty());
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/main.rs:7");
+        let _ = p.open_files(&p.navigation.scope.clone());
+        assert!(matches!(
+            p.file_action(&jump, Command::ToggleReviewed),
+            Outcome::Ignore
+        ));
+        batch(&mut p, Batch::Show(Scope::Picked));
+        assert!(matches!(
+            p.file_action(&token(&p, 0), Command::Locate),
+            Outcome::Located
+        ));
+        assert!(p.navigation.selected(99));
+    }
+
+    #[test]
+    fn pending_review_tracks_paths_across_turns_and_retires_stale_batches() {
+        let mut s = fixture();
+        s.entries.push(entry(12, "user", "Next question"));
+        let mut p = files_open(&s);
+        batch(&mut p, Batch::Show(Scope::TurnChanges));
+        assert!(visible_paths(&p).is_empty());
+        batch(&mut p, Batch::Show(Scope::Pending));
+        assert_eq!(visible_paths(&p), ["src/main.rs", "src/lib.rs"]);
+        let old_batch = p.files.as_ref().unwrap().batch.clone();
+        let main = token(&p, 0);
+        assert!(matches!(
+            p.file_action(&main, Command::ToggleReviewed),
+            Outcome::Selected
+        ));
+        assert_eq!(visible_paths(&p), ["src/lib.rs"]);
+        let _ = p.file_batch(&old_batch, Batch::AddVisible);
+        assert!(p.file_picks.is_empty());
+        assert!(matches!(
+            p.file_action(&main, Command::ToggleReviewed),
+            Outcome::Ignore
+        ));
+        batch(&mut p, Batch::AddVisible);
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/lib.rs");
+
+        let old = token(&p, 2);
+        p.files.as_mut().unwrap().set_query("main".into());
+        assert!(visible_paths(&p).is_empty());
+        p.files.as_mut().unwrap().set_query(String::new());
+        assert!(matches!(
+            p.file_action(&old, Command::LocateChange),
+            Outcome::Ignore
+        ));
+        batch(&mut p, Batch::Clear);
+        p.files = None;
+        let mut prose = entry(13, "assistant", "See the implementation");
+        prose.paths.push("src/main.rs:81".into());
+        s.entries.push(prose);
+        p.apply_snapshot(Arc::new(s));
+        let _ = p.open_files(&p.navigation.scope.clone());
+        batch(&mut p, Batch::Show(Scope::Pending));
+        assert_eq!(visible_paths(&p), ["src/lib.rs"]);
+        batch(&mut p, Batch::Show(Scope::Changes));
+        assert!(matches!(
+            p.file_action(&token(&p, 0), Command::ToggleReviewed),
+            Outcome::Selected
+        ));
+        assert!(p.file_reviews.is_empty() && p.draft.is_empty() && p.pending.is_none());
+    }
+
+    #[test]
+    fn reviews_expire_on_diff_status_replacement_eviction_and_scope_switch() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        let mark = |p: &mut Panel| {
+            assert!(matches!(
+                p.file_action(&token(p, 0), Command::ToggleReviewed),
+                Outcome::Selected
+            ));
+            assert!(p.file_reviews.contains_key("src/main.rs"));
+        };
+        mark(&mut p);
+        let old = token(&p, 0);
+        s.entries[1].details = "+ update".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.file_reviews.is_empty());
+        assert!(matches!(
+            p.file_action(&old, Command::ToggleReviewed),
+            Outcome::Ignore
+        ));
+        mark(&mut p);
+        p.files = None;
+        s.entries[1].status = "failed".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.file_reviews.is_empty());
+        let _ = p.open_files(&p.navigation.scope.clone());
+        mark(&mut p);
+        assert!(matches!(
+            p.file_action(&token(&p, 2), Command::ToggleReviewed),
+            Outcome::Selected
+        ));
+        let mut newer = s.entries[1].clone();
+        newer.id = 1;
+        newer.paths = vec!["src/main.rs".into()];
+        s.entries.push(newer);
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert_eq!(p.file_reviews.len(), 1);
+        assert!(p.file_reviews.contains_key("src/lib.rs"));
+        mark(&mut p);
+        s.entries.pop();
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(!p.file_reviews.contains_key("src/main.rs"));
+        for (root, thread) in [("/project", "two"), ("/other", "two")] {
+            mark(&mut p);
+            s.root = root.into();
+            s.thread_id = Some(thread.into());
+            p.apply_snapshot(Arc::new(s.clone()));
+            assert!(p.file_reviews.is_empty() && p.files.is_none());
+            let _ = p.open_files(&p.navigation.scope.clone());
+        }
+    }
+
     #[test]
     fn picks_keep_exact_mentions_in_selection_order_through_filters_streams_and_reopening() {
         let mut s = fixture();
@@ -724,7 +972,7 @@ mod tests {
         let files = p.files.as_ref().unwrap();
         assert_eq!(
             files
-                .visible(&p.file_picks)
+                .visible(&p.file_picks, &p.file_reviews)
                 .iter()
                 .map(|r| r.path.as_str())
                 .collect::<Vec<_>>(),
@@ -803,7 +1051,7 @@ mod tests {
             p.files
                 .as_ref()
                 .unwrap()
-                .matches()
+                .matches(&p.file_reviews)
                 .map(|r| r.path.clone())
                 .collect::<Vec<_>>()
         };
@@ -847,7 +1095,7 @@ mod tests {
             .files
             .as_ref()
             .unwrap()
-            .matches()
+            .matches(&p.file_reviews)
             .next()
             .unwrap()
             .token
@@ -860,7 +1108,7 @@ mod tests {
             p.files
                 .as_ref()
                 .unwrap()
-                .matches()
+                .matches(&p.file_reviews)
                 .next()
                 .unwrap()
                 .current()
@@ -969,12 +1217,13 @@ mod tests {
 
     #[test]
     fn transcript_order_and_change_source_survive_dedup_filtering_and_limit() {
+        let reviews = Reviews::new();
         let mut state = fixture();
         let mut index = Index::new(&state);
         assert_eq!(
             index
-                .matches()
-                .map(|r| (r.path.as_str(), r.current().entry, r.change))
+                .matches(&reviews)
+                .map(|r| (r.path.as_str(), r.current().entry, r.change.is_some()))
                 .collect::<Vec<_>>(),
             [
                 ("src/main.rs", 3, true),
@@ -983,22 +1232,22 @@ mod tests {
             ]
         );
         index.query = " MAIN ".into();
-        assert_eq!(index.matches().count(), 1);
+        assert_eq!(index.matches(&reviews).count(), 1);
         assert_eq!(
-            index.matches().next().unwrap().current().raw,
+            index.matches(&reviews).next().unwrap().current().raw,
             "/project/src/main.rs:22:3"
         );
         let mut plain = entry(10, "assistant", "a newer mention without a line");
         plain.paths.push("src/main.rs".into());
         state.entries.push(plain);
         index.rebuild(&state);
-        let file = index.matches().next().unwrap();
+        let file = index.matches(&reviews).next().unwrap();
         assert_eq!(file.current().entry, 10);
         assert_eq!(file.current().raw, "src/main.rs");
         assert_eq!(file.mentions[1].raw, "/project/src/main.rs:22:3");
         state.entries[1].item_type = "activityGroup".into();
         index.rebuild(&state);
-        assert!(!index.matches().next().unwrap().change);
+        assert!(index.matches(&reviews).next().unwrap().change.is_none());
         index.query.clear();
         state.entries[1].item_type = "fileChange".into();
         for n in 0..LIMIT {
@@ -1016,7 +1265,7 @@ mod tests {
         assert!(index.limited);
         assert_eq!(index.items.len(), LIMIT);
         assert_eq!(index.items[0].path, "src/lib.rs");
-        assert!(index.items[0].change);
+        assert!(index.items[0].change.is_some());
     }
 
     #[test]
@@ -1062,7 +1311,7 @@ mod tests {
         p.apply_snapshot(Arc::new(s));
         let files = p.files.as_mut().unwrap();
         files.query = "MAIN".into();
-        let file = files.matches().next().unwrap();
+        let file = files.matches(&p.file_reviews).next().unwrap();
         assert_eq!(file.mentions.len(), 4);
         assert_eq!(file.selected, Some(2));
         let token = file.token.clone();

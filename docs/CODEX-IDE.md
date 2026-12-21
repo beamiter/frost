@@ -41,11 +41,19 @@ Click **定位原文** or press **Alt+Enter** in the search field to read the se
 
 ## Files mentioned in a conversation
 
-Open **会话文件** to filter the 128 most recent distinct project paths present in loaded messages. The list uses references supplied by Codex and skips pending prompts and unsafe paths. Opening it does no directory scan or file read. **变更记录** means that Codex reported a file change for that path. The file may have changed again or the operation may have failed. Grouped activities without per-file provenance appear as **提及**.
+Open **会话文件** to filter the 128 most recent distinct project paths present in loaded messages. The list uses references supplied by Codex and skips pending prompts and unsafe paths. Opening it does no directory scan or file read. **看变更** appears when Codex reported a file change for that path. The file may have changed again or the operation may have failed. Grouped activities without per-file provenance appear as **提及**.
 
 When several loaded messages mention a file, use **上一处** and **下一处** to choose a message. Each message counts once, from oldest to newest. The list starts at the latest mention. Filtering and streaming preserve your selection while that message remains available. **定位** jumps to the selected message and opens its activity if needed. **Esc** returns to the previous reading position, even during a reply.
 
 **预览** opens the Files inspector and asks before reading. It uses the last explicit line and column in the selected message when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments.
+
+### Track what you have reviewed
+
+Choose **看变更** to jump to the latest recorded change for a file and expand its details. This works even if a later reply links to the file or you picked a different mention. Opening the change leaves your reading marks and picks intact.
+
+Click **未阅** to mark a file as read. The header counts reviewed files across all indexed paths with change records, regardless of the filter. **待审查** shows the remaining paths across all loaded turns. Use **选中当前列表** to prepare a draft from that list. To put a file back, choose **仅变更** and click **已阅**.
+
+Reading marks are local to this conversation and project. They survive closing the pane. A new change to a path, an updated diff or status, or the loss of a record from the index clears the affected marks. Switching projects or conversations clears them all. Marking a file never accepts an approval, reads a file or sends a message.
 
 ### Prepare a multi-file review
 

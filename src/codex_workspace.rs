@@ -997,6 +997,7 @@ pub(crate) struct Panel {
     search: Option<ConversationSearch>,
     files: Option<files::Index>,
     file_picks: Vec<files::Pick>,
+    file_reviews: files::Reviews,
     progress_open: bool,
     navigation: Navigation,
     history_filter: String,
@@ -1470,6 +1471,7 @@ impl Panel {
             search: None,
             files: None,
             file_picks: Vec::new(),
+            file_reviews: HashMap::new(),
             progress_open: false,
             navigation: Navigation::new(),
             history_filter: String::new(),
@@ -1527,6 +1529,7 @@ impl Panel {
             self.search = None;
             self.files = None;
             self.file_picks.clear();
+            self.file_reviews.clear();
             self.navigation = Navigation::new();
             self.image_path = None;
             self.expanded.clear();

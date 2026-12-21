@@ -4642,8 +4642,7 @@ impl<Message> TermWidget<'_, Message> {
         renderer: &mut Renderer,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        clip: Rectangle,
+        (viewport, clip): (&Rectangle, Rectangle),
         override_view: Option<&crate::terminal::ProjectedViewport>,
     ) where
         Renderer: text::Renderer<Font = iced::Font>
@@ -7222,7 +7221,12 @@ where
             ] {
                 renderer.with_layer(region, |renderer| {
                     self.paint_canvas_surface(
-                        tree, renderer, bounds, cursor, viewport, region, None,
+                        tree,
+                        renderer,
+                        bounds,
+                        cursor,
+                        (viewport, region),
+                        None,
                     );
                 });
             }
@@ -7231,14 +7235,19 @@ where
                 if region.width > 0. && region.height > 0. {
                     renderer.with_layer(region, |renderer| {
                         self.paint_canvas_surface(
-                            tree, renderer, bounds, cursor, viewport, region, None,
+                            tree,
+                            renderer,
+                            bounds,
+                            cursor,
+                            (viewport, region),
+                            None,
                         );
                     });
                 }
             }
         } else {
             renderer.with_layer(clip, |renderer| {
-                self.paint_canvas_surface(tree, renderer, bounds, cursor, viewport, clip, None);
+                self.paint_canvas_surface(tree, renderer, bounds, cursor, (viewport, clip), None);
             });
         }
         if let Some((travel, remaining)) = travel {
@@ -7301,11 +7310,13 @@ where
                                     renderer,
                                     bounds,
                                     mouse::Cursor::Unavailable,
-                                    viewport,
-                                    Rectangle {
-                                        y: region.y - dy,
-                                        ..region
-                                    },
+                                    (
+                                        viewport,
+                                        Rectangle {
+                                            y: region.y - dy,
+                                            ..region
+                                        },
+                                    ),
                                     view,
                                 );
                             });
@@ -8385,8 +8396,7 @@ mod mode_gesture_tests {
                         y - 3.,
                     ))
                 }),
-                &bounds,
-                bounds,
+                (&bounds, bounds),
                 None,
             );
             let mut lines = renderer
