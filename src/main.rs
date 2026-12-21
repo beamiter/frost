@@ -40139,9 +40139,12 @@ impl Frost {
                     .map(|_| Message::Codex(codex_workspace::Action::Tick)),
             );
         }
+        // The terminal widget already requests the next redraw at presentation
+        // time. This timer only releases expired snapshots. Polling at 125 Hz
+        // also performed a full UI update while waiting for the PTY.
         if self.sessions.iter().any(|s| s.codex_wheel.has_deadline()) {
             subs.push(
-                iced::time::every(std::time::Duration::from_millis(8))
+                iced::time::every(std::time::Duration::from_millis(64))
                     .map(|_| Message::CodexWheelTick),
             );
         }

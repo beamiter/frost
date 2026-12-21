@@ -14,10 +14,11 @@ pub(crate) struct Transition {
     pub columns: std::ops::Range<usize>,
     pub rows: i32,
     started: Instant,
+    duration: Duration,
 }
 impl Transition {
     pub fn remaining(&self) -> f32 {
-        let t = (self.started.elapsed().as_secs_f32() / 0.082).clamp(0., 1.);
+        let t = (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
         (1. - t).powi(2)
     }
 }
@@ -25,13 +26,18 @@ impl Transition {
 pub(crate) struct Motion {
     pending: Option<(Instant, i32, Arc<ProjectedViewport>)>,
     pub transition: Option<Transition>,
+    pending_duration: Duration,
 }
 fn text(view: &ProjectedViewport) -> String {
-    view.row_view()
-        .iter()
-        .map(|row| row.iter().map(|c| c.character).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let rows = view.row_view();
+    let mut text = String::with_capacity(rows.len() * (view.key().cols + 1));
+    for (index, row) in rows.iter().enumerate() {
+        if index != 0 {
+            text.push('\n');
+        }
+        text.extend(row.iter().map(|cell| cell.character));
+    }
+    text
 }
 impl Motion {
     pub fn has_deadline(&self) -> bool {
@@ -59,6 +65,19 @@ impl Motion {
         self.transition = None;
     }
     pub fn arm(&mut self, view: &Arc<ProjectedViewport>, direction: i32) {
+        self.pending_duration = response_duration(
+            self.transition
+                .as_ref()
+                .map(|t| (t.rows.signum(), t.remaining() > 0.)),
+            direction,
+        );
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.rows.signum() != direction)
+        {
+            self.transition = None;
+        }
         self.pending = Some((Instant::now(), direction, Arc::clone(view)));
     }
     pub fn output(&mut self, view: &Arc<ProjectedViewport>) {
@@ -98,7 +117,9 @@ impl Motion {
         if a == b {
             return;
         }
-        if let Some((shift, side)) = detector::detect_columns(&a, &b, *direction, |_| 1) {
+        if let Some((shift, side)) =
+            detector::detect_columns(&a, &b, *direction, |s| s.chars().count())
+        {
             let cols = view.key().cols;
             if old.key().cols != cols || old.row_view().len() != view.row_view().len() {
                 self.cancel();
@@ -132,15 +153,45 @@ impl Motion {
                 self.cancel();
                 return;
             }
+            // A change of pane starts a fresh transition. Repeated input in
+            // the same pane catches up without accumulating visual travel.
+            let duration = if self.transition.as_ref().is_some_and(|t| {
+                t.remaining() > 0. && t.rows.signum() == shift.rows.signum() && t.columns != columns
+            }) {
+                Duration::from_millis(64)
+            } else {
+                self.pending_duration
+            };
             self.transition = Some(Transition {
                 old: Arc::clone(old),
                 target: Arc::clone(view),
                 band: shift.band,
                 columns,
                 rows: shift.rows,
-                started: Instant::now() - Duration::from_millis(6),
+                started: Instant::now() - Duration::from_millis(8),
+                duration,
             });
             self.pending = None;
         }
+    }
+}
+
+fn response_duration(previous: Option<(i32, bool)>, direction: i32) -> Duration {
+    Duration::from_millis(match previous {
+        Some((prior, true)) if prior != direction => 44,
+        Some((_, true)) => 48,
+        _ => 64,
+    })
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    #[test]
+    fn wheel_catches_up_and_reverses_without_extending_travel() {
+        assert_eq!(response_duration(None, 1).as_millis(), 64);
+        assert_eq!(response_duration(Some((1, true)), 1).as_millis(), 48);
+        assert_eq!(response_duration(Some((1, true)), -1).as_millis(), 44);
+        assert_eq!(response_duration(Some((-1, false)), 1).as_millis(), 64);
     }
 }
