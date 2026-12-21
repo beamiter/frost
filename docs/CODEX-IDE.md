@@ -85,7 +85,11 @@ Choose **复用** beside your prompt to append its text to the draft, or **引�
 
 Use **引用代码** beside **复制代码** to append only that code block, including its language tag when safe. Frost chooses a Markdown fence longer than any run of backticks in the code and leaves a blank line for your next instruction. The snippet retains literal links and is never executed or sent automatically.
 
-While a reply streams, you can write the next message, add images or quote the text already shown. Frost keeps this draft separate from the pending submission. **Ctrl+Enter** during a turn does not queue a send. Send the follow-up yourself once the turn ends. An approval temporarily takes the place of the editor and leaves the draft intact.
+While a reply streams, you can write the next message, add images or quote the text already shown. Frost keeps this draft separate from the pending submission. **Ctrl+Enter** during a turn does not send or queue anything. An approval temporarily takes the place of the editor and leaves the draft intact.
+
+To guide the active turn, click **补充本轮**. This sends the entire composer as plain text, up to 64 KiB in UTF-8. It requires a running turn that accepts follow-ups, with no pending approval, image or image import. To save the message for the next turn instead, leave it in the editor and click **发送** after the turn ends.
+
+While **补充中…** appears you can keep editing. Frost clears the original text only after the server confirms that specific follow-up in this conversation. New text and attachments stay in place. If the request fails, times out or is interrupted, check the conversation before retrying. Frost keeps your draft and never retries automatically.
 
 Unsent text and confirmed attachments stay in memory by project and conversation, including a separate draft for a new conversation. History marks conversations with unsent or recoverable drafts as **[草稿]** and shows no draft text. Reopening a thread in this panel restores its draft. Clear or send all drafts before archiving. If a submission fails before confirmation, Frost restores it in an empty composer or saves it separately. Use **恢复消息** when the composer is empty or **切换暂存草稿** to cycle between saved messages and your follow-up, including their attachments. Check the conversation before resending an unconfirmed message.
 

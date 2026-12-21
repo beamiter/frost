@@ -1,6 +1,7 @@
 //! Two distinct sources share one disclosure layout. A CLI projection only
 //! observes the owning terminal. A project IDE opens a private App Server.
 mod files;
+mod steering;
 
 use crate::preview_syntax::{
     parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
@@ -80,6 +81,7 @@ pub(crate) enum Action {
     ChoosePermission(Id, u64, Permission),
     ConfirmFull(Id, u64, bool),
     Send(Id, Id),
+    Steer(steering::Request),
     SubmitShortcut(Option<(Id, Id)>),
     Recover(Id),
     Stop(Id),
@@ -886,6 +888,7 @@ impl<R: iced::advanced::Renderer> Widget<Message, iced::Theme, R> for Transcript
 #[derive(Default)]
 struct Composer {
     input: text_editor::Content,
+    edits: u64,
     images: Vec<Attachment<crate::file_preview::WorkspaceImage>>,
     unconfirmed: bool,
 }
@@ -1002,6 +1005,7 @@ pub(crate) struct Panel {
     owner: Id,
     turn: Id,
     pending: Option<PendingSend>,
+    steering: steering::State,
     switching: bool,
     image_path: Option<String>,
     search: Option<ConversationSearch>,
@@ -1348,6 +1352,7 @@ impl Panel {
             && self.files.as_ref().is_none_or(|files| !files.editing())
             && self.drafts.is_empty()
             && self.pending.is_none()
+            && !matches!(self.steering, steering::State::Waiting(_))
             && self.image_path.as_deref().is_none_or(str::is_empty)
         {
             return true;
@@ -1442,6 +1447,11 @@ impl Panel {
             }
             self.paste_fallback = false;
         }
+        // Keep focus and queued keystrokes, but retire any follow-up tied to
+        // the previous text even when an edit later restores identical bytes.
+        if matches!(action, text_editor::Action::Edit(_)) {
+            self.draft.active.edits = self.draft.active.edits.wrapping_add(1);
+        }
         self.draft.active.input.perform(action);
         if self.draft.composer_empty() {
             self.draft.active.unconfirmed = false;
@@ -1479,6 +1489,7 @@ impl Panel {
             owner: Id::unique(),
             turn: Id::unique(),
             pending: None,
+            steering: steering::State::Idle,
             switching: false,
             image_path: None,
             search: None,
@@ -1517,6 +1528,7 @@ impl Panel {
         }
         let project_changed = self.state.root != next.root;
         let changed = project_changed || self.state.thread_id != next.thread_id;
+        self.reconcile_steer(&next, changed);
         // thread/start assigns an id after the first send. Follow-up text typed
         // while that request was in flight already belongs to this new thread.
         let assigned = self.pending.is_some()
@@ -2545,6 +2557,7 @@ impl Frost {
                         panel.error = None;
                     }
                     Action::Send(owner, turn) => panel.error = panel.send(owner, turn, false).err(),
+                    Action::Steer(request) => panel.steer(request),
                     Action::Recover(owner) if owner == panel.owner && panel.can_switch_draft() => {
                         if panel.draft.switch() {
                             panel.owner = Id::unique();
@@ -2653,6 +2666,9 @@ impl Frost {
                             && matches!(cmd, Action::Resume(_) | Action::New | Action::Archive(_))
                         {
                             panel.switching = true;
+                        }
+                        if result.is_ok() && matches!(cmd, Action::Stop(_)) {
+                            panel.steering = steering::State::Stopping;
                         }
                         panel.error = result.err();
                         if !matches!(
@@ -2989,7 +3005,9 @@ impl Frost {
             );
         } else {
             let composing = state.approval.is_none() && (state.running || p.pending.is_some());
-            let hint = if composing && !compact {
+            let hint = if composing && state.running && !compact {
+                "  ·  可手动补充本轮，或留作下一条"
+            } else if composing && !compact {
                 "  ·  可写下一条，需手动发送"
             } else {
                 ""
@@ -3440,6 +3458,9 @@ impl Frost {
                 {
                     actions = actions.push(control("+ 图片", Action::ImagePicker(p.owner.clone())));
                 }
+                if state.running && !p.history && p.files.is_none() {
+                    actions = actions.push(p.steer_button());
+                }
                 actions = actions.push(crate::widget_identity_scope::scope_key(
                     (p.turn.clone(), state.running),
                     action,
@@ -3452,7 +3473,9 @@ impl Frost {
                     row![
                         text_editor(&p.draft.active.input)
                             .id(p.owner.clone())
-                            .placeholder(if composing {
+                            .placeholder(if state.running && image_count == 0 {
+                                "可点击「补充本轮」发送纯文本，或留到下一轮…"
+                            } else if composing {
                                 "继续写下一条，当前回合结束后手动发送…"
                             } else if image_count == 0 {
                                 "描述任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
