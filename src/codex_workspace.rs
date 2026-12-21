@@ -250,10 +250,17 @@ pub(crate) enum FindScope {
     Questions,
     Replies,
     Activities,
+    Changes,
 }
 
 impl FindScope {
-    const OPTIONS: [Self; 4] = [Self::All, Self::Questions, Self::Replies, Self::Activities];
+    const OPTIONS: [Self; 5] = [
+        Self::All,
+        Self::Questions,
+        Self::Replies,
+        Self::Activities,
+        Self::Changes,
+    ];
 
     fn includes(self, e: &Entry) -> bool {
         match self {
@@ -261,6 +268,7 @@ impl FindScope {
             Self::Questions => e.kind == "user" && e.id != 0,
             Self::Replies => e.kind == "assistant",
             Self::Activities => e.kind == "activity",
+            Self::Changes => e.kind == "activity" && e.item_type == "fileChange",
         }
     }
 }
@@ -272,6 +280,7 @@ impl std::fmt::Display for FindScope {
             Self::Questions => "提问",
             Self::Replies => "回复",
             Self::Activities => "操作",
+            Self::Changes => "变更",
         })
     }
 }
@@ -4397,6 +4406,7 @@ mod tests {
             entry(0, "user", "test in flight"),
         ];
         entries[2].details = "test output".into();
+        entries[2].item_type = "fileChange".into();
         entries[2].paths.push("test.rs".into());
         entries[4].item_type = "plan".into();
         let mut search = ConversationSearch::default();
@@ -4419,6 +4429,12 @@ mod tests {
         search.refresh(&entries);
         assert_eq!(search.hits, [42, 4]);
         assert_eq!(search.current(), Some(4));
+        search.set_scope(FindScope::Changes, &entries);
+        assert_eq!(search.hits, [4]);
+        entries[3].item_type = "commandExecution".into();
+        search.refresh(&entries);
+        assert!(search.hits.is_empty());
+        search.set_scope(FindScope::Activities, &entries);
         search.set_query(String::new(), &entries);
         assert!(search.reveal.is_none());
         assert_eq!(search.scope, FindScope::Activities);

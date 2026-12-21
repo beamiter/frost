@@ -35,7 +35,7 @@ Scrolling up or jumping to a prompt pauses automatic scrolling while Codex conti
 
 Use **查找对话** or **Ctrl+F** to search the loaded messages, activity details and file paths. The search is local, literal and case-insensitive. Each matching message counts once. **Enter** in the search field or **F3** advances, **Shift+F3** goes back. Results wrap. Loading earlier turns and streaming updates keep the selected message when it still matches. **清空** restores the full transcript. **Esc** closes search before it can interrupt a running turn. Approvals remain available. The history field filters only conversation titles and IDs.
 
-Choose **全部** for all messages, **提问** for confirmed prompts, **回复** for replies and plans, or **操作** for activities. Changing the scope keeps the current match when possible and otherwise selects the first match. Reopening search starts with **全部**.
+Choose **全部** for all messages, **提问** for confirmed prompts, **回复** for replies and plans, **操作** for activities, or **变更** to search only recorded file changes and their diff previews. Changing the scope keeps the current match when possible and otherwise selects the first match. Reopening search starts with **全部**.
 
 Click **定位原文** or press **Alt+Enter** in the search field to read the selected message in context. This closes search, pauses automatic scrolling and opens the selected activity if needed. Other activities retain their previous state. A pending prompt cannot be a jump target. Use **Esc** instead to return to your original position.
 
