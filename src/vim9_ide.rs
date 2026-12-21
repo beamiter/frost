@@ -21,7 +21,7 @@ use jterm_core::pty_input::{self, PasteModes, PastePolicy, UnbracketedMultiline}
 use jterm_core::vim9::{
     self, parse_vim9_location as goto_position, ProjectEntry, Vim9Command, Vim9EntryRequest,
     Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9ProjectSnapshot, Vim9SearchCase,
-    Vim9SearchOptions, Vim9Session, Vim9Snapshot,
+    Vim9SearchOptions, Vim9Session, Vim9Snapshot, Vim9WorkbenchAction,
 };
 
 use super::{config, native_enter, terminal, terminal_ime, terminal_view};
@@ -315,9 +315,81 @@ impl FormKind {
 #[derive(Debug, Clone)]
 struct Form {
     kind: FormKind,
+    pressed_shortcut: Option<WorkbenchShortcut>,
     value: String,
     selected: usize,
     error: Option<String>,
+}
+
+// A delayed click must never retarget a different Vim window or cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkbenchShortcut {
+    action: Vim9WorkbenchAction,
+    source: (i64, i64, u64, u64, u64),
+}
+
+impl WorkbenchShortcut {
+    fn source(snapshot: &Vim9Snapshot) -> (i64, i64, u64, u64, u64) {
+        (
+            snapshot.window,
+            snapshot.buffer,
+            snapshot.changedtick,
+            snapshot.line,
+            snapshot.column,
+        )
+    }
+
+    fn available<'a>(
+        picker: &Form,
+        snapshot: &'a Vim9Snapshot,
+    ) -> impl Iterator<Item = (Self, &'static str)> + 'a {
+        let show = picker.kind == FormKind::QuickOpen && picker.value.is_empty();
+        let source = Self::source(snapshot);
+        Vim9WorkbenchAction::QUICK_ACTIONS
+            .into_iter()
+            .filter(move |(action, _)| {
+                show && Vim9PaletteCommand::Workbench(*action)
+                    .unavailable_reason(snapshot)
+                    .is_none()
+            })
+            .map(move |(action, label)| (Self { action, source }, label))
+    }
+
+    fn command(self, picker: &Form, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
+        if picker.kind != FormKind::QuickOpen
+            || !picker.value.is_empty()
+            || self.source != Self::source(snapshot)
+        {
+            return Err("The Vim source or query changed. Choose an action again.");
+        }
+        Vim9PaletteCommand::Workbench(self.action).command(snapshot)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PaletteClick {
+    Result {
+        command: Vim9PaletteCommand,
+        query: String,
+    },
+    Shortcut(WorkbenchShortcut),
+}
+
+impl PaletteClick {
+    fn resolve(
+        self,
+        form: &mut Form,
+        snapshot: &Vim9Snapshot,
+    ) -> Option<Result<Vim9Command, &'static str>> {
+        match self {
+            Self::Result { command, query } => quick_palette_click(form, &query, command, snapshot),
+            // The row may have reflowed between the press and release.
+            Self::Shortcut(shortcut) => (form.pressed_shortcut.take() == Some(shortcut)
+                && form.kind == FormKind::QuickOpen
+                && form.value.is_empty())
+            .then(|| shortcut.command(form, snapshot)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -364,10 +436,8 @@ pub(super) enum Message {
         path: PathBuf,
         query: String,
     },
-    QuickPaletteCommand {
-        command: Vim9PaletteCommand,
-        query: String,
-    },
+    QuickShortcutPress(Option<WorkbenchShortcut>),
+    QuickPaletteCommand(PaletteClick),
     QuickWorkbenchSection {
         query: String,
         previous_query: String,
@@ -690,7 +760,7 @@ fn quick_palette_command(
     snapshot: &Vim9Snapshot,
 ) -> Result<Vim9Command, &'static str> {
     let query = vim9::vim9_palette_query(value).ok_or("Type > to search editor commands")?;
-    let matches = vim9::vim9_palette_matches(query, QUICK_MATCH_LIMIT);
+    let matches = vim9::vim9_palette_matches(query, usize::MAX);
     let command = match clicked {
         Some(command) => matches.into_iter().find(|candidate| *candidate == command),
         None => matches.get(selected).copied(),
@@ -725,6 +795,7 @@ fn select_workbench_section(
     {
         return false;
     }
+    form.pressed_shortcut = None;
     form.value = query.to_owned();
     form.selected = 0;
     form.error = None;
@@ -1280,6 +1351,7 @@ impl Ide {
         };
         self.form = Some(Form {
             kind,
+            pressed_shortcut: None,
             value,
             selected: 0,
             error: None,
@@ -1456,7 +1528,7 @@ impl Ide {
             .filter(|form| form.kind == FormKind::QuickOpen)
         {
             if let Some(query) = vim9::vim9_palette_query(&form.value) {
-                let count = vim9::vim9_palette_matches(query, QUICK_MATCH_LIMIT).len();
+                let count = vim9::vim9_palette_matches(query, usize::MAX).len();
                 form.selected = moved_selection(form.selected, delta, count);
                 form.error = None;
             } else {
@@ -1807,6 +1879,7 @@ impl Ide {
             Message::ShowForm(kind) => return self.form(kind),
             Message::FormInput(value) => {
                 if let Some(form) = &mut self.form {
+                    form.pressed_shortcut = None;
                     form.value = if form.kind == FormKind::QuickOpen {
                         bounded_quick_query(value)
                     } else {
@@ -1875,7 +1948,12 @@ impl Ide {
                     }
                 }
             }
-            Message::QuickPaletteCommand { command, query } => {
+            Message::QuickShortcutPress(item) => {
+                if let Some(form) = &mut self.form {
+                    form.pressed_shortcut = item;
+                }
+            }
+            Message::QuickPaletteCommand(click) => {
                 self.snapshot = self
                     .editor
                     .as_ref()
@@ -1883,8 +1961,8 @@ impl Ide {
                     .unwrap_or_else(|| self.snapshot.clone());
                 if let Some(action) = self
                     .form
-                    .as_ref()
-                    .and_then(|form| quick_palette_click(form, &query, command, &self.snapshot))
+                    .as_mut()
+                    .and_then(|form| click.resolve(form, &self.snapshot))
                 {
                     let result = action.map_err(str::to_owned).and_then(|command| {
                         self.native_enter.lock().claim_pressed();
@@ -2990,7 +3068,7 @@ impl Ide {
         // Match identities depend only on the query. Availability always uses
         // this render's snapshot, including changes while the picker is idle.
         let palette_matches = palette_query
-            .map(|query| vim9::vim9_palette_matches(query, QUICK_MATCH_LIMIT))
+            .map(|query| vim9::vim9_palette_matches(query, usize::MAX))
             .unwrap_or_default();
         let field = text_input(
             if command_mode {
@@ -3023,6 +3101,30 @@ impl Ide {
             let context = self.snapshot.workbench.status_text();
             if !context.is_empty() {
                 dialog_body = dialog_body.push(text(visible_label(&context)).size(12));
+            }
+            let mut shortcuts = WorkbenchShortcut::available(form, &self.snapshot).peekable();
+            if shortcuts.peek().is_some() {
+                let mut strip = row![].spacing(6);
+                for (item, label) in shortcuts {
+                    strip = strip.push(tooltip(
+                        mouse_area(container(text(label).size(13)).padding([5, 10]).style(
+                            if form.pressed_shortcut == Some(item) {
+                                container::secondary
+                            } else {
+                                container::primary
+                            },
+                        ))
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Message::QuickShortcutPress(Some(item)))
+                        .on_exit(Message::QuickShortcutPress(None))
+                        .on_release(Message::QuickPaletteCommand(PaletteClick::Shortcut(item))),
+                        container(text(item.action.title()).size(12))
+                            .padding(8)
+                            .style(container::rounded_box),
+                        tooltip::Position::Bottom,
+                    ));
+                }
+                dialog_body = dialog_body.push(strip.wrap());
             }
             let sections = self.snapshot.workbench.sections();
             if !sections.is_empty() {
@@ -3168,10 +3270,12 @@ impl Ide {
                         } else {
                             button::text
                         })
-                        .on_press_maybe(reason.is_none().then_some(Message::QuickPaletteCommand {
-                            command,
-                            query: form.value.clone(),
-                        })),
+                        .on_press_maybe(reason.is_none().then_some(Message::QuickPaletteCommand(
+                            PaletteClick::Result {
+                                command,
+                                query: form.value.clone(),
+                            },
+                        ))),
                 );
             }
             if palette_matches.is_empty() {
@@ -3814,6 +3918,7 @@ mod tests {
         };
         let form = Form {
             kind: FormKind::QuickOpen,
+            pressed_shortcut: None,
             value: ">save all".into(),
             selected: 0,
             error: None,
@@ -3850,6 +3955,91 @@ mod tests {
     }
 
     #[test]
+    fn workbench_shortcuts_require_the_painted_source_and_an_empty_picker() {
+        let mut picker = Form {
+            kind: FormKind::QuickOpen,
+            pressed_shortcut: None,
+            value: String::new(),
+            selected: 0,
+            error: None,
+        };
+        let mut source = Vim9Snapshot {
+            connected: true,
+            mode: "n".into(),
+            buffer: 3,
+            window: 1001,
+            changedtick: 7,
+            line: 4,
+            column: 8,
+            ..Default::default()
+        };
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        source.capabilities = vec!["simple_changes".into(), "simple_actions".into()];
+        let buttons = WorkbenchShortcut::available(&picker, &source).collect::<Vec<_>>();
+        assert_eq!(
+            buttons.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+            ["Actions", "Changes"]
+        );
+        let item = buttons[0].0;
+        picker.pressed_shortcut = Some(buttons[1].0);
+        assert!(PaletteClick::Shortcut(item)
+            .resolve(&mut picker, &source)
+            .is_none());
+        assert!(picker.pressed_shortcut.is_none());
+        picker.pressed_shortcut = Some(item);
+        assert_eq!(
+            serde_json::to_value(
+                PaletteClick::Shortcut(item)
+                    .resolve(&mut picker, &source)
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"action":"workbench", "command":"simple_actions", "buffer":3, "window":1001, "changedtick":7, "line":4, "column":8})
+        );
+        for change in [
+            |s: &mut Vim9Snapshot| s.buffer += 1,
+            |s: &mut Vim9Snapshot| s.window += 1,
+            |s: &mut Vim9Snapshot| s.changedtick += 1,
+            |s: &mut Vim9Snapshot| s.line += 1,
+            |s: &mut Vim9Snapshot| s.column += 1,
+            |s: &mut Vim9Snapshot| s.connected = false,
+            |s: &mut Vim9Snapshot| s.waiting_for_input = true,
+            |s: &mut Vim9Snapshot| s.capabilities.clear(),
+        ] {
+            let mut source = source.clone();
+            change(&mut source);
+            picker.pressed_shortcut = Some(item);
+            assert!(PaletteClick::Shortcut(item)
+                .resolve(&mut picker, &source)
+                .unwrap()
+                .is_err());
+        }
+        picker.kind = FormKind::Goto;
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        picker.pressed_shortcut = Some(item);
+        assert!(PaletteClick::Shortcut(item)
+            .resolve(&mut picker, &source)
+            .is_none());
+        picker.kind = FormKind::QuickOpen;
+        picker.value = ">".into();
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        picker.pressed_shortcut = Some(item);
+        assert!(PaletteClick::Shortcut(item)
+            .resolve(&mut picker, &source)
+            .is_none());
+        // The complete command list can be longer than the file result limit.
+        let commands = vim9::vim9_palette_matches("", usize::MAX);
+        let last = commands.len() - 1;
+        assert!(last >= QUICK_MATCH_LIMIT);
+        source.capabilities = Vim9WorkbenchAction::ALL
+            .iter()
+            .map(|action| action.capability().into())
+            .collect();
+        assert!(quick_palette_command(">", last, None, &source).is_ok());
+    }
+
+    #[test]
     fn workbench_sections_only_filter_live_pickers_and_keep_source_bound_actions() {
         let mut snapshot = Vim9Snapshot {
             connected: true,
@@ -3865,6 +4055,7 @@ mod tests {
         snapshot.workbench.provider = "simple".into();
         let mut form = Form {
             kind: FormKind::QuickOpen,
+            pressed_shortcut: None,
             value: ">save".into(),
             selected: 9,
             error: Some("old feedback".into()),
