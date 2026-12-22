@@ -5109,6 +5109,7 @@ enum Message {
     AgentWorkspaceScrolled(bool, f32),
     WorkspaceProject(Option<std::path::PathBuf>),
     WorkspaceConversationScope(workspace_scope::ConversationScope),
+    WorkspaceCodexCliOnly(bool),
     WorkspaceActivity(agent_sessions::WorkspaceActivity),
     WorkspaceClearFilters,
     AiChatsComposerAction(
@@ -13514,6 +13515,7 @@ impl Frost {
             }
             C::AiChatToggle => self.toggle_ai_chats(),
             C::AgentSessions => Task::done(Message::AgentSessionsToggle),
+            C::ShowCodexCli => self.show_codex_cli_conversations(),
             // Same path as the palette's Toggle Tasks Dashboard, including the
             // explanation toast while the dashboard is disabled.
             C::TaskToggle => Task::done(Message::TaskPanelToggle),
@@ -17548,6 +17550,7 @@ impl Frost {
                 Task::none()
             }
             PaletteAction::AgentSessions => Task::done(Message::AgentSessionsToggle),
+            PaletteAction::ShowCodexCli => self.show_codex_cli_conversations(),
             PaletteAction::LaunchCodex => {
                 Task::done(Message::AgentLaunch(agent_task::AgentProvider::Codex))
             }
@@ -21248,10 +21251,13 @@ impl Frost {
             Message::AgentLaunch(provider) => self.agent_launch_in_tab(provider),
             Message::AgentWorkspaceToggle => {
                 self.native_enter_ownership.lock().claim_held();
-                self.config.agent_workspace_enabled = !self.config.agent_workspace_enabled;
-                let visible = self.config.agent_workspace_enabled;
+                let visible = !self.workspace_expanded();
+                self.agent_sessions.workspace_revealed = false;
+                if self.config.agent_workspace_enabled != visible {
+                    self.config.agent_workspace_enabled = visible;
+                    self.config_dirty = true;
+                }
                 self.agent_sessions.workspace_scroll.toggled(visible);
-                self.config_dirty = true;
                 if let Some(y) = self.agent_sessions.workspace_scroll.restore_offset(visible) {
                     return iced::widget::operation::scroll_to(
                         iced::widget::Id::new(agent_sessions::WORKSPACE_NAVIGATION_SCROLL_ID),
@@ -21260,11 +21266,10 @@ impl Frost {
                 }
             }
             Message::AgentWorkspaceScrolled(rendered_expanded, offset) => {
-                self.agent_sessions.workspace_scroll.record(
-                    rendered_expanded,
-                    self.config.agent_workspace_enabled,
-                    offset,
-                );
+                let visible = self.workspace_expanded();
+                self.agent_sessions
+                    .workspace_scroll
+                    .record(rendered_expanded, visible, offset);
             }
             Message::WorkspaceApiPin(id, pinned) => self.ai_chats.workspace.pin(id, pinned),
             Message::WorkspaceApiUseShared(id) => {
@@ -21464,15 +21469,18 @@ impl Frost {
                 }
             }
             Message::WorkspaceConversationScope(scope) => {
-                self.agent_sessions.scope = scope;
-                self.agent_sessions.apply_filters();
+                self.agent_sessions.set_workspace_scope(scope);
+            }
+            Message::WorkspaceCodexCliOnly(enabled) => {
+                self.agent_sessions.set_codex_cli_only(enabled);
+                return self.focus_workspace_search();
             }
             Message::WorkspaceActivity(activity) => {
                 self.agent_sessions.set_workspace_activity(activity)
             }
             Message::WorkspaceClearFilters => {
                 self.agent_sessions.clear_filters();
-                return iced::widget::operation::focus(WORKSPACE_SEARCH_INPUT_ID.clone());
+                return self.focus_workspace_search();
             }
             Message::WorkspaceProject(project) => {
                 self.agent_sessions.project_only = false;
@@ -21761,8 +21769,7 @@ impl Frost {
                 return self.agent_sessions_scroll_task();
             }
             Message::AgentSessionsProvider(provider) => {
-                self.agent_sessions.provider = provider;
-                self.agent_sessions.apply_filters();
+                self.agent_sessions.set_provider(provider);
                 return self.agent_sessions_scroll_task();
             }
             Message::AgentSessionsStatus(status) => {
@@ -33484,6 +33491,13 @@ impl Frost {
                     );
                 }
                 let mut info = row![labels].spacing(10).align_y(iced::Alignment::Center);
+                if item.action == command_palette::PaletteAction::ShowCodexCli {
+                    info = info.push(reference_icon::icon(
+                        reference_icon::Icon::Terminal,
+                        accent,
+                        font_size + 3.0,
+                    ));
+                }
                 // Read from the live binding table, not from a baked-in
                 // default: a user who rebound or unbound this command must be
                 // shown what they actually have.
@@ -36381,6 +36395,7 @@ impl Frost {
 
     fn agent_sessions_idle_poll_needed(&self) -> bool {
         self.sidebar_open
+            || self.reference_navigation_drawer_visible()
             || self.agent_sessions.missions.open
             || self.reference_inspector_visible()
             || self.agent_sessions.open

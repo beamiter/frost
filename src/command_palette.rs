@@ -48,6 +48,7 @@ pub enum PaletteAction {
     AskAiGenerate,
     ToggleTasks,
     AgentSessions,
+    ShowCodexCli,
     OpenSettings,
     QuickTabSwitch,
     OpenHelp,
@@ -389,6 +390,13 @@ impl PaletteState {
                 binding: None,
                 shortcut: "",
                 action: PaletteAction::AskAiGenerate,
+            },
+            PaletteItem {
+                name: "Show Codex CLI conversations",
+                description: "Focus sidebar search for Codex sessions with the current project and activity filters",
+                binding: Some("agent_workspace:codex"),
+                shortcut: "",
+                action: PaletteAction::ShowCodexCli,
             },
             PaletteItem {
                 name: "Agent Sessions: Resume Codex / Claude",
@@ -1050,6 +1058,18 @@ impl PaletteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_sidebar_is_searchable_separately_from_launch() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        for query in ["codex", "codex sidebar", "Codex CLI conversations"] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(PaletteAction::ShowCodexCli));
+        }
+        palette.set_query("Open Codex in new tab");
+        assert_eq!(palette.selected_action(), Some(PaletteAction::LaunchCodex));
+    }
 
     #[test]
     fn quick_select_preserves_real_rows_but_rejects_stale_clicks_and_commands() {

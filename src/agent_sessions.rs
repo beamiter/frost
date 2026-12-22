@@ -11,7 +11,7 @@ use jterm_core::agent_sessions::{
 use jterm_core::agent_task::{
     AgentRuntimeManager, AgentTask, DashboardActivity, TaskId, TaskManager,
 };
-use jterm_core::agent_workspace::{ConversationId, WorkspaceRow};
+use jterm_core::agent_workspace::{ConversationId, ConversationKind, WorkspaceRow};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -190,6 +190,7 @@ pub(crate) struct SessionLibrary {
     pub(crate) workspace_task: Option<jterm_core::agent_task::TaskId>,
     pub(crate) task_read_positions: HashMap<jterm_core::agent_task::TaskId, f32>,
     pub(crate) workspace_scroll: crate::workspace_visibility::ScrollBookmark,
+    pub(crate) workspace_revealed: bool,
     catalog_epoch: u64,
     pub(crate) workspace: crate::workspace_sessions_bridge::WorkspaceSessions,
     workspace_source: Option<OpenSessionKey>,
@@ -198,8 +199,11 @@ pub(crate) struct SessionLibrary {
     pub catalog: SessionCatalog,
     pub scanner: SessionScanner,
     pub query: String,
-    pub(crate) scope: ConversationScope,
-    pub provider: Option<SessionProvider>,
+    scope: ConversationScope,
+    provider: Option<SessionProvider>,
+    // The shortcut temporarily overrides exactly these two filters. Other
+    // edits made while browsing Codex conversations survive the round trip.
+    before_codex: Option<(ConversationScope, Option<SessionProvider>)>,
     pub status: Option<SessionStatus>,
     pub live_only: bool,
     pub pinned_only: bool,
@@ -446,14 +450,55 @@ impl SessionLibrary {
 
     fn project_workspace_rows(
         &self,
+        kind: ConversationKind,
         filter: &jterm_core::agent_workspace::WorkspaceFilter,
         rows: &[jterm_core::agent_workspace::WorkspaceRow],
     ) -> Vec<jterm_core::agent_workspace::WorkspaceRow> {
+        if !self.scope.includes(kind) {
+            return Vec::new();
+        }
         let mut result = filter.project(rows);
         if let Some(project) = self.filter_project() {
             result.retain(|row| std::path::Path::new(&row.cwd).starts_with(project));
         }
         result
+    }
+
+    fn restore_workspace_scope(&mut self) {
+        if let Some((scope, provider)) = self.before_codex.take() {
+            self.scope = scope;
+            self.provider = provider;
+        }
+    }
+
+    pub(crate) fn set_codex_cli_only(&mut self, enabled: bool) {
+        // A long project picker can push the scope and results out of view.
+        // Keep the selected directory, but dismiss the chooser itself.
+        self.show_projects = false;
+        if enabled == self.before_codex.is_some() {
+            self.cancel_confirmation();
+            return;
+        }
+        if enabled {
+            self.before_codex = Some((self.scope, self.provider));
+            self.scope = ConversationScope::Cli;
+            self.provider = Some(SessionProvider::Codex);
+        } else {
+            self.restore_workspace_scope();
+        }
+        self.apply_filters();
+    }
+
+    pub(crate) fn set_workspace_scope(&mut self, scope: ConversationScope) {
+        self.restore_workspace_scope();
+        self.scope = scope;
+        self.apply_filters();
+    }
+
+    pub(crate) fn set_provider(&mut self, provider: Option<SessionProvider>) {
+        self.restore_workspace_scope();
+        self.provider = provider;
+        self.apply_filters();
     }
 
     pub(crate) fn set_workspace_activity(&mut self, activity: WorkspaceActivity) {
@@ -475,7 +520,7 @@ impl SessionLibrary {
         row_for: impl Fn(&AgentSession) -> Option<&'a jterm_core::agent_workspace::WorkspaceRow> + 'a,
         candidate: impl Fn(&AgentSession) -> bool + 'a,
     ) -> Option<impl Iterator<Item = (usize, bool)> + 'a> {
-        use jterm_core::agent_workspace::{ConversationKind, WorkspaceQuery};
+        use jterm_core::agent_workspace::WorkspaceQuery;
         if !self.scope.includes(ConversationKind::Cli) {
             return None;
         }
@@ -483,6 +528,24 @@ impl SessionLibrary {
         let query = WorkspaceQuery::parse(&filter.query).ok()?;
         let query_archived = query.includes_archived();
         let project = self.filter_project();
+        // For a type/provider shortcut there is no need to decode the native
+        // ID and lowercase every title, tag and preview on each redraw.
+        // Pin, attention and activity are already checked against live facts.
+        let scope_only = self.query.trim().is_empty()
+            && project.is_none()
+            && self.archive != SessionArchiveFilter::Archived;
+        let matches_indexed = move |row: &WorkspaceRow| {
+            if query.is_empty() {
+                return true;
+            }
+            if !scope_only {
+                return query.matches(row);
+            }
+            self.scope.includes(row.kind)
+                && self
+                    .provider
+                    .is_none_or(|provider| row.provider.eq_ignore_ascii_case(provider.label()))
+        };
         let live = std::cell::OnceCell::new();
         Some(
             self.catalog
@@ -524,8 +587,7 @@ impl SessionLibrary {
                     // to the scanner's process observations and plain metadata search.
                     let matches = match row {
                         Some(row) => {
-                            (!filter.live_only || row.runtime.is_live())
-                                && (query.is_empty() || query.matches(row))
+                            (!filter.live_only || row.runtime.is_live()) && matches_indexed(row)
                         }
                         None => {
                             (!filter.live_only
@@ -601,6 +663,7 @@ impl SessionLibrary {
             workspace_task: None,
             task_read_positions: HashMap::new(),
             workspace_scroll: Default::default(),
+            workspace_revealed: false,
             catalog_epoch: 0,
             workspace: Default::default(),
             workspace_source: None,
@@ -611,6 +674,7 @@ impl SessionLibrary {
             query: String::new(),
             scope: ConversationScope::All,
             provider: None,
+            before_codex: None,
             status: None,
             live_only: false,
             pinned_only: false,
@@ -923,6 +987,7 @@ impl SessionLibrary {
     /// Withdraw an armed resume and any live-session warning. Every explicit
     /// navigation, filter, refresh or organization action goes through here.
     pub fn cancel_confirmation(&mut self) {
+        self.workspace_pending = false;
         self.pending_confirm = None;
         self.resume_warning = None;
     }
@@ -1347,6 +1412,7 @@ impl SessionLibrary {
     pub fn clear_filters(&mut self) {
         self.cancel_confirmation();
         self.query.clear();
+        self.before_codex = None;
         self.scope = ConversationScope::All;
         self.provider = None;
         self.status = None;
@@ -1673,6 +1739,37 @@ impl super::Frost {
         self.resume_agent_session(&session_key(&reference.session));
     }
 
+    pub(crate) fn workspace_expanded(&self) -> bool {
+        self.config.agent_workspace_enabled || self.agent_sessions.workspace_revealed
+    }
+
+    pub(crate) fn show_codex_cli_conversations(&mut self) -> iced::Task<super::Message> {
+        self.native_enter_ownership.lock().claim_held();
+        // Reveal the list without dispatching any terminal, file or task action.
+        self.reference_navigation_drawer = self.reference_navigation_drawer_required();
+        if !self.reference_navigation_drawer && !self.sidebar_open {
+            self.sidebar_open = true;
+            self.sync_reference_inspector_geometry();
+        }
+        // A palette search may reveal a collapsed group for this window, but
+        // only the heading's explicit toggle changes the saved preference.
+        self.agent_sessions.workspace_revealed = !self.config.agent_workspace_enabled;
+        self.agent_sessions.set_codex_cli_only(true);
+        self.focus_workspace_search()
+    }
+
+    pub(crate) fn focus_workspace_search(&mut self) -> iced::Task<super::Message> {
+        use iced::widget::{operation, scrollable, Id};
+        self.agent_sessions.workspace_scroll = Default::default();
+        iced::Task::batch([
+            operation::scroll_to(
+                Id::new(WORKSPACE_NAVIGATION_SCROLL_ID),
+                scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+            ),
+            operation::focus(super::WORKSPACE_SEARCH_INPUT_ID.clone()),
+        ])
+    }
+
     pub(crate) fn workspace_navigation(&self) -> iced::Element<'_, super::Message> {
         use super::Message as M;
         use iced::widget::{
@@ -1680,12 +1777,12 @@ impl super::Frost {
             text_input, tooltip,
         };
         use iced::Length;
-        use jterm_core::agent_workspace::{ConversationKind, WorkspaceAction as Action};
+        use jterm_core::agent_workspace::WorkspaceAction as Action;
         let state = &self.agent_sessions;
         let filter = state.workspace_filter();
         let workspace_error = filter.query_error();
         let size = self.chrome_font_size() * (13.0 / 14.0);
-        let visible = self.config.agent_workspace_enabled;
+        let visible = self.workspace_expanded();
         let mut list = column![button(
             text(if visible {
                 "▾ Agent Workspace"
@@ -1699,7 +1796,11 @@ impl super::Frost {
         .style(button::text)]
         .spacing(8);
         if visible {
-            let task_rows = if self.config.experimental_task_sidebar {
+            // The project chooser still offers every project when a type is
+            // selected. Otherwise avoid building excluded tasks on every repaint.
+            let task_rows = if self.config.experimental_task_sidebar
+                && (state.show_projects || state.scope.includes(ConversationKind::Task))
+            {
                 self.workspace_task_projections()
             } else {
                 Vec::new()
@@ -1756,10 +1857,19 @@ impl super::Frost {
                     .wrap(),
                 ))
                 .push(
-                    text_input("Search workspace", &state.query)
-                        .id(super::WORKSPACE_SEARCH_INPUT_ID.clone())
-                        .on_input(M::AgentSessionsQuery)
-                        .size(size),
+                    text_input(
+                        if state.before_codex.is_some() {
+                            "Search Codex CLI"
+                        } else {
+                            "Search workspace"
+                        },
+                        &state.query,
+                    )
+                    .id(super::WORKSPACE_SEARCH_INPUT_ID.clone())
+                    .on_input(M::AgentSessionsQuery)
+                    // Filtering is live. Enter here must never reach the PTY.
+                    .on_submit(M::AgentSessionsSurface)
+                    .size(size),
                 );
             let project = state
                 .filter_project()
@@ -1813,6 +1923,32 @@ impl super::Frost {
             .padding([4, 5])
             .on_open(M::WorkspaceMenu(true))
             .on_close(M::WorkspaceMenu(false));
+            let codex = state.before_codex.is_some();
+            let codex_filter = tooltip(
+                button(
+                    row![
+                        crate::reference_icon::icon(
+                            crate::reference_icon::Icon::Terminal,
+                            crate::native_shell::header_accent(),
+                            size + 3.0,
+                        ),
+                        text("Codex CLI").size(size - 1.0),
+                    ]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([4, 6])
+                .style(crate::native_shell::control(codex, false))
+                .on_press(M::WorkspaceCodexCliOnly(!codex)),
+                text(if codex {
+                    "Restore the previous type and provider"
+                } else {
+                    "Show only Codex CLI conversations in this list"
+                })
+                .size(size),
+                tooltip::Position::Top,
+            )
+            .style(self.popup_style());
             let archive = pick_list(SessionArchiveFilter::ALL, Some(state.archive), |archive| {
                 M::WorkspaceMenuChoice(Box::new(M::AgentSessionsArchiveFilter(archive)))
             })
@@ -1823,6 +1959,7 @@ impl super::Frost {
             list = list.push(crate::widget_identity_scope::scope_key(
                 ("workspace-filters", state.menu_epoch),
                 row![
+                    codex_filter,
                     scope,
                     archive,
                     checkbox(state.pinned_only)
@@ -1887,8 +2024,13 @@ impl super::Frost {
                 list = list.push(text("Checking conversation…").size(size - 1.0));
             }
             let cli_rows = state.workspace_visible();
-            let api_rows = state.project_workspace_rows(&filter, &self.ai_chats.workspace.rows);
-            let projected_tasks = state.project_workspace_rows(&filter, &task_rows);
+            let api_rows = state.project_workspace_rows(
+                ConversationKind::Api,
+                &filter,
+                &self.ai_chats.workspace.rows,
+            );
+            let projected_tasks =
+                state.project_workspace_rows(ConversationKind::Task, &filter, &task_rows);
             if workspace_error.is_none() {
                 let task_count = projected_tasks
                     .iter()
@@ -3500,6 +3642,113 @@ mod tests {
         replacement.source = PathBuf::from("/another/profile/session.jsonl");
         state.replace_catalog(catalog(vec![replacement]));
         assert!(!state.workspace_reference_current(&reference));
+    }
+
+    #[test]
+    fn codex_sidebar_filters_the_catalog_and_history_without_arming_resume() {
+        use jterm_core::agent_workspace::{RuntimeState, WorkspaceQuery};
+        let mut state = library();
+        let mut other_project = session(SessionProvider::Codex, "outside", "Renderer");
+        other_project.cwd = "/tmp/projects".into();
+        state.replace_catalog(SessionCatalog {
+            sessions: vec![
+                session(SessionProvider::Codex, "shared", "Renderer"),
+                session(SessionProvider::Claude, "shared", "Renderer"),
+                session(SessionProvider::Codex, "idle", "Renderer"),
+                other_project,
+            ],
+            live_processes: vec![
+                live(SessionProvider::Codex, "shared", 1),
+                live(SessionProvider::Claude, "shared", 2),
+                live(SessionProvider::Codex, "outside", 3),
+            ],
+            ..Default::default()
+        });
+        state.project_selection = Some("/tmp/project".into());
+        state.set_query("Renderer".into());
+        state.set_provider(Some(SessionProvider::Claude));
+        state.set_workspace_activity(WorkspaceActivity::Running);
+        state.pending_confirm = state.selected.clone();
+        state.workspace_pending = true;
+        state.show_projects = true;
+        assert_eq!(state.workspace_visible(), [1]);
+        state.set_codex_cli_only(true);
+        state.set_codex_cli_only(true); // Reusing the palette command must not toggle off.
+        assert_eq!(state.workspace_visible(), [0]);
+        assert!(state.pending_confirm.is_none() && !state.workspace_pending);
+        assert!(!state.show_projects);
+        let history = WorkspaceQuery::parse(state.tools.query()).unwrap();
+        let (indexed, _) = workspace_catalog(1);
+        let mut row = indexed.workspace.rows.into_values().next().unwrap();
+        row.title = "Renderer".into();
+        row.runtime = RuntimeState::Attached;
+        assert!(history.matches(&row));
+        for kind in [ConversationKind::Api, ConversationKind::Task] {
+            row.kind = kind;
+            assert!(!history.matches(&row));
+        }
+        row.kind = ConversationKind::Cli;
+        row.provider = "Codex proxy".into();
+        assert!(!history.matches(&row));
+        state.set_workspace_activity(WorkspaceActivity::All);
+        assert_eq!(state.workspace_visible(), [0, 2]);
+        state.set_codex_cli_only(false);
+        assert_eq!(state.workspace_visible(), [1]);
+        assert!(!state.live_only);
+        assert_eq!(state.query, "Renderer");
+        assert_eq!(state.project_selection, Some("/tmp/project".into()));
+    }
+
+    #[test]
+    fn codex_sidebar_fast_path_agrees_with_qualified_workspace_search() {
+        let (mut state, index) = workspace_catalog(4);
+        for (i, session) in state.catalog.sessions.iter().enumerate() {
+            let row = state
+                .workspace
+                .rows
+                .get_mut(index.identity(session).unwrap())
+                .unwrap();
+            match i {
+                0 => row.kind = ConversationKind::Task,
+                1 => row.provider = "Other Codex".into(),
+                2 => row.provider = "coDEX".into(),
+                _ => row.pinned = true,
+            }
+        }
+        state.set_codex_cli_only(true);
+        let visible = |state: &SessionLibrary| {
+            state.workspace_visible_by(|session| state.workspace.rows.get(index.identity(session)?))
+        };
+        assert_eq!(visible(&state), [3, 2]);
+        state.pinned_only = true;
+        assert_eq!(visible(&state), [3]);
+        state.pinned_only = false;
+        state.set_query("title:provider".into());
+        assert_eq!(visible(&state), [3, 2]);
+        state.set_query("-provider:codex".into());
+        assert!(visible(&state).is_empty());
+    }
+
+    #[test]
+    fn codex_sidebar_yields_to_manual_type_provider_and_reset() {
+        let mut state = library();
+        state.set_workspace_scope(ConversationScope::Api);
+        state.set_codex_cli_only(true);
+        state.set_codex_cli_only(false);
+        assert_eq!(state.scope, ConversationScope::Api);
+        state.set_codex_cli_only(true);
+        state.set_workspace_scope(ConversationScope::Task);
+        assert!(state.before_codex.is_none() && state.provider.is_none());
+        assert_eq!(state.scope, ConversationScope::Task);
+        state.set_codex_cli_only(true);
+        state.set_provider(Some(SessionProvider::Claude));
+        assert!(state.before_codex.is_none());
+        assert_eq!(state.provider, Some(SessionProvider::Claude));
+        state.set_codex_cli_only(true);
+        state.clear_filters();
+        state.set_codex_cli_only(false);
+        assert!(!state.has_workspace_filters());
+        assert!(state.tools.query().is_empty());
     }
 
     #[test]

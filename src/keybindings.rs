@@ -138,6 +138,7 @@ pub enum Command {
     AiChatToggle,
     /// Open a coding-agent CLI in a new tab at the active pane cwd.
     AgentSessions,
+    ShowCodexCli,
     /// Show or hide the experimental Tasks dock (the palette's "Toggle Tasks
     /// Dashboard"). Ctrl+Alt+Shift+T by default, the chord anvil and forge use
     /// for their Tasks panel; with the dashboard disabled it explains how to
@@ -252,6 +253,7 @@ impl std::fmt::Display for Command {
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
             Command::AgentToggle => write!(f, "agent:toggle"),
             Command::AiChatToggle => write!(f, "ai_chat:toggle"),
+            Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
             Command::AgentSessions => write!(f, "agent:sessions"),
             Command::TaskToggle => write!(f, "task:toggle"),
             Command::AgentLaunchCodex => write!(f, "agent:launch:codex"),
@@ -355,6 +357,7 @@ impl std::str::FromStr for Command {
             "agent:toggle" => Ok(Command::AgentToggle),
             "ai_chat:toggle" => Ok(Command::AiChatToggle),
             "agent:sessions" => Ok(Command::AgentSessions),
+            "agent_workspace:codex" => Ok(Command::ShowCodexCli),
             "task:toggle" => Ok(Command::TaskToggle),
             "agent:launch:codex" => Ok(Command::AgentLaunchCodex),
             "agent:launch:claude" => Ok(Command::AgentLaunchClaude),
@@ -983,6 +986,10 @@ mod tests {
 
     #[test]
     fn test_command_parse() {
+        let cmd: Command = "agent_workspace:codex".parse().unwrap();
+        assert_eq!(cmd, Command::ShowCodexCli);
+        assert_eq!(cmd.to_string(), "agent_workspace:codex");
+
         let cmd: Command = "session:new".parse().unwrap();
         assert_eq!(cmd, Command::SessionNew);
 

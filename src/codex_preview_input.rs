@@ -138,8 +138,13 @@ impl Frost {
             return None;
         }
         let session = self.sessions.get(self.active)?;
-        let mut preview = Preview::begin(&session.preview_screen()?, session.child_pid, action)?;
         let grid = &session.terminal.vt.screen.grid;
+        // Reject Command Center keystrokes before flattening the grid.
+        // The path-view poll still examines the complete screen.
+        if !grid.row_slice(0)?.iter().any(|cell| cell.character == '×') {
+            return None;
+        }
+        let mut preview = Preview::begin(&session.preview_screen()?, session.child_pid, action)?;
         preview
             .capture(|row, col| {
                 let cell = grid.row_slice(row)?.get(col)?;
