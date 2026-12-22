@@ -458,6 +458,32 @@ impl Form {
         command.unavailable_reason(snapshot)
     }
 
+    fn file_shortcut(
+        &self,
+        event: &keyboard::Event,
+        snapshot: &Vim9Snapshot,
+    ) -> Option<Vim9SimpleQuery> {
+        let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(text),
+            modifiers,
+            repeat: false,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if self.kind != FormKind::QuickOpen
+            || *modifiers != keyboard::Modifiers::CTRL
+            || text.len() != 1
+        {
+            return None;
+        }
+        let action = vim9::Vim9FileAction::from_key(text.chars().next()?)?;
+        self.simple_rows
+            .get(self.selected)?
+            .file_action(action, snapshot)
+    }
+
     fn peek_command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
         self.simple_rows
             .get(self.selected)
@@ -475,6 +501,12 @@ impl Form {
             .ok_or("Choose a Simple result")?
             .command(snapshot)
     }
+}
+
+enum Submission {
+    Open,
+    Peek,
+    File(Vim9SimpleQuery),
 }
 
 // Bind both Quick Open rows and shortcuts to the source the user saw.
@@ -551,10 +583,13 @@ impl PaletteClick {
             .then(|| shortcut.command(form, snapshot)),
             Self::Simple(query) => (form.pressed_query.take().as_ref() == Some(&query)
                 && form.kind == FormKind::QuickOpen
-                && form
-                    .simple_rows
-                    .iter()
-                    .any(|shown| shown == &query || shown.peek(snapshot).as_ref() == Some(&query)))
+                && form.simple_rows.iter().any(|shown| {
+                    shown == &query
+                        || shown.peek(snapshot).as_ref() == Some(&query)
+                        || shown.file_actions(snapshot).into_iter().any(|action| {
+                            shown.file_action(action, snapshot).as_ref() == Some(&query)
+                        })
+                }))
             .then(|| query.command(snapshot)),
         }
     }
@@ -1562,7 +1597,7 @@ impl Ide {
             .as_ref()
             .is_some_and(|form| form.kind == FormKind::Search)
     }
-    fn submit(&mut self, peek: bool) {
+    fn submit(&mut self, submission: Submission) {
         let Some(mut form) = self.form.take() else {
             return;
         };
@@ -1570,7 +1605,7 @@ impl Ide {
         self.native_enter.lock().claim_pressed();
         self.invalidate_input();
         if form.kind == FormKind::QuickOpen
-            && (peek
+            && (!matches!(submission, Submission::Open)
                 || !form.simple_rows.is_empty()
                 || vim9::vim9_palette_query(&form.value).is_some())
         {
@@ -1579,10 +1614,10 @@ impl Ide {
                 .as_ref()
                 .map(Vim9Session::snapshot)
                 .unwrap_or_else(|| self.snapshot.clone());
-            let result = if peek {
-                form.peek_command(&self.snapshot)
-            } else {
-                form.quick_action_command(&self.snapshot)
+            let result = match submission {
+                Submission::File(query) => query.command(&self.snapshot),
+                Submission::Peek => form.peek_command(&self.snapshot),
+                Submission::Open => form.quick_action_command(&self.snapshot),
             }
             .map_err(str::to_owned)
             .and_then(|command| self.try_send(command));
@@ -2126,7 +2161,7 @@ impl Ide {
                     self.search_options.glob = bounded_input(value);
                 }
             }
-            Message::SubmitForm => self.submit(false),
+            Message::SubmitForm => self.submit(Submission::Open),
             Message::RefreshIndex => self.refresh_index(),
             Message::QuickOpenFile { path, query } => {
                 // Bind a pointer row to its displayed query as well as its path:
@@ -2274,6 +2309,18 @@ impl Ide {
         captured: bool,
         native_keyboard: Option<KeyboardMetadata>,
     ) -> Task<Message> {
+        // The focused text input may report a Ctrl chord as captured. Resolve
+        // a supported action in the same ordered stream as arrow navigation.
+        if let Some(query) = self
+            .form
+            .as_ref()
+            .and_then(|form| form.file_shortcut(&event, &self.snapshot))
+        {
+            if !self.native_enter.lock().ime_composing() {
+                self.submit(Submission::File(query));
+            }
+            return Task::none();
+        }
         if self
             .form
             .as_ref()
@@ -2370,7 +2417,11 @@ impl Ide {
                 // Keep keyboard selection and submission in the same event stream.
                 // A widget submit can overtake queued subscription navigation.
                 if !repeat && (modifiers.is_empty() || modifiers == keyboard::Modifiers::CTRL) {
-                    self.submit(modifiers.control());
+                    self.submit(if modifiers.control() {
+                        Submission::Peek
+                    } else {
+                        Submission::Open
+                    });
                 }
             }
             return Task::none();
@@ -3670,6 +3721,29 @@ impl Ide {
                 "Preview · Ctrl+Enter".into(),
             ));
         }
+        // Each button carries the observed item, including its opaque identity.
+        if let Some(item) = simple_query {
+            let mut context = row![].spacing(8);
+            let supported = item.file_actions(&self.snapshot);
+            for action in &supported {
+                if let Some(query) = item.file_action(*action, &self.snapshot) {
+                    context = context.push(simple_picker_button(
+                        &query,
+                        true,
+                        false,
+                        Length::Shrink,
+                        format!(
+                            "{} · Ctrl+{}",
+                            action.label(),
+                            action.key().to_ascii_uppercase()
+                        ),
+                    ));
+                }
+            }
+            if !supported.is_empty() {
+                dialog_body = dialog_body.push(context.wrap());
+            }
+        }
         actions = actions.push(button("Cancel").on_press(Message::CancelForm));
         if form.kind == FormKind::Search {
             actions = actions.push(
@@ -3729,6 +3803,31 @@ impl Ide {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_file_actions_reject_replaced_results() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected":true,"mode":"n","file":"/src/test.py","root":"/src",
+            "window":1001,"buffer":4,"line":1,"column":1,"changedtick":5,"line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek","simple_file_actions"],
+            "file_items":[{"label":"test_login","kind":"test","line":14,"column":1,
+                "fingerprint":"a".repeat(64),"actions":["run","debug"]}]
+        }))
+        .unwrap();
+        let rows = Vim9SimpleQuery::parse("[test", &state)
+            .unwrap()
+            .rows(&state, 9);
+        let action = rows[0]
+            .file_action(jterm_core::vim9::Vim9FileAction::Run, &state)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(action.command(&state).unwrap()).unwrap()["action"],
+            "workbench_file_action"
+        );
+        state.file_items = std::sync::Arc::from([]);
+        assert!(action.command(&state).is_err());
+    }
+
     #[test]
     fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
         let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
