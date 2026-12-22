@@ -9,11 +9,23 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
-With the v14 Vimrc bridge, press **Ctrl+Shift+P** in Normal mode, type
-`@main`, then press **Enter** or click the result. The document symbol
-picker opens in Vim with `main` already entered. Keep typing to narrow
-the results, or press **Esc** to dismiss the picker. Each prefix also
-works on its own.
+With Vimrc v15, press **Ctrl+Shift+P** in Normal mode. Type `%config` to
+switch to another open local buffer, or `=unused` to locate a diagnostic
+in the current file. Frost shows up to eight matches from Vim's current
+session. The first match is selected. Use **↑ ↓**, **PgUp PgDn** or the
+wheel over the list to select another result, then press **Enter**. You
+can also click a result. **Ctrl+O** takes you back through Vim's jump list.
+
+The final **Open picker** row passes the search to Vim. Use it to inspect
+more buffers or search problems in the whole workspace. A bare `%` or `=`
+or a query with no direct matches leaves just this row. If a target
+changes or disappears, its row stays in place and the jump is disabled.
+Edit the query or reopen Quick Open to refresh the list.
+
+Other prefixes open a Simple picker in Vim with the search already filled
+in. For example, type `@main` and press **Enter** to browse document
+symbols matching `main`. Keep typing to narrow the results, or press
+**Esc** to dismiss the picker. Each prefix also works on its own.
 
 | Example | Simple picker | Example | Simple picker |
 | --- | --- | --- | --- |

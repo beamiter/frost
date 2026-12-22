@@ -50,7 +50,9 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 
 按 Ctrl+Shift+P 后输入 `>` 可筛选编辑器命令，例如 `>vertical split`、`>format` 或 `>保存`。列表显示快捷键及暂不可用的原因，执行前会重新检查当前 Vim 状态；普通文件查询、`path:line:column` 和 `:line:column` 保持原用法。文件名以 `>` 开头时加 `./` 前缀。
 
-搭配 [Vimrc v14](https://github.com/beamiter/vimrc)，在普通模式按 Ctrl+Shift+P，输入 `@main` 并回车，即可在当前文件的符号列表里继续筛选 `main`。也可以用 `#Client` 查工作区符号，用 `!retry` 搜索项目文本，用 `./@main` 查找同名文件。全部十个前缀见 [Simple 工作台指南](docs/VIM9_IDE.md#simple-plugin-workbench)。
+搭配 [Vimrc v15](https://github.com/beamiter/vimrc)，在普通模式按 Ctrl+Shift+P，输入 `%config` 查找其他已打开的本地缓冲区，或输入 `=unused` 查看当前文件的诊断。Frost 最多列出八条匹配结果，用方向键、翻页键或滚轮选择后按回车跳转，也可以直接点击。按 Ctrl+O 返回原位置。最后一行会把查询带入完整的 Vim 面板，只输入 `%` 或 `=` 再按回车也可打开面板。
+
+输入 `@main` 并回车，可在当前文件的符号列表里继续筛选 `main`。也可以用 `#Client` 查工作区符号，用 `!retry` 搜索项目文本，用 `./@main` 查找同名文件。全部十个前缀见 [Simple 工作台指南](docs/VIM9_IDE.md#simple-plugin-workbench)。
 
 编辑区正文通过独立 GUI buffer 协议交给 iced 直接绘制：使用 Vim 的
 `guifg`、`guibg`、`guisp` 真彩色样式、粗体/斜体、下划线/波浪线和选区，
