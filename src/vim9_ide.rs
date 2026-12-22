@@ -52,7 +52,26 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
             "\n& quickfix · ' recent files · ? key bindings"
         ));
     }
+    if Vim9SimpleQuery::quickfix_results(snapshot) {
+        help.push_str("\nType &text to jump to a local quickfix match.");
+    }
+    if snapshot
+        .capabilities
+        .iter()
+        .any(|id| id.starts_with("simple_test_"))
+    {
+        help.push_str("\n>tests · run tests, view results or jump to failures");
+    }
     help
+}
+
+fn simple_result_scope(query: &str) -> &'static str {
+    match query.as_bytes().first() {
+        Some(b'%') => "Open buffers",
+        Some(b'&') => "Quickfix results",
+        Some(b'=') => "Problems in this file",
+        _ => "Quick Open",
+    }
 }
 
 fn quick_page_rows(height: f32) -> usize {
@@ -336,6 +355,7 @@ impl FormKind {
 struct Form {
     kind: FormKind,
     pressed_shortcut: Option<WorkbenchShortcut>,
+    command_source: Option<WorkbenchSource>,
     simple_rows: Vec<Vim9SimpleQuery>,
     simple_scroll: f32,
     pressed_query: Option<Vim9SimpleQuery>,
@@ -349,6 +369,7 @@ impl Form {
         Self {
             kind,
             pressed_shortcut: None,
+            command_source: None,
             simple_rows: Vec::new(),
             simple_scroll: 0.0,
             pressed_query: None,
@@ -372,6 +393,7 @@ impl Form {
             if self.value == value {
                 return;
             }
+            self.command_source = Some(WorkbenchShortcut::source(snapshot));
             self.simple_rows = Vim9SimpleQuery::parse(&value, snapshot)
                 .map(|query| query.rows(snapshot, SIMPLE_ROW_LIMIT))
                 .unwrap_or_default();
@@ -414,9 +436,22 @@ impl Form {
         }
     }
 
+    fn command_reason(
+        &self,
+        command: Vim9PaletteCommand,
+        snapshot: &Vim9Snapshot,
+    ) -> Option<&'static str> {
+        if matches!(command, Vim9PaletteCommand::Workbench(_))
+            && self.command_source != Some(WorkbenchShortcut::source(snapshot))
+        {
+            return Some("Vim source changed. Edit the query or reopen Quick Open.");
+        }
+        command.unavailable_reason(snapshot)
+    }
+
     fn quick_action_command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
         if self.simple_rows.is_empty() {
-            return quick_palette_command(&self.value, self.selected, None, snapshot);
+            return quick_palette_command(self, None, snapshot);
         }
         self.simple_rows
             .get(self.selected)
@@ -425,15 +460,18 @@ impl Form {
     }
 }
 
-// A delayed click must never retarget a different Vim window or cursor.
+// Bind both Quick Open rows and shortcuts to the source the user saw.
+// A delayed click or Enter must never run a different nearest test.
+type WorkbenchSource = (i64, i64, u64, u64, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WorkbenchShortcut {
     action: Vim9WorkbenchAction,
-    source: (i64, i64, u64, u64, u64),
+    source: WorkbenchSource,
 }
 
 impl WorkbenchShortcut {
-    fn source(snapshot: &Vim9Snapshot) -> (i64, i64, u64, u64, u64) {
+    fn source(snapshot: &Vim9Snapshot) -> WorkbenchSource {
         (
             snapshot.window,
             snapshot.buffer,
@@ -895,18 +933,20 @@ fn quick_open_command(
 /// Resolve against the current filter and editor state. Neither a stale row
 /// identity nor a previously available capability may acquire a new action.
 fn quick_palette_command(
-    value: &str,
-    selected: usize,
+    form: &Form,
     clicked: Option<Vim9PaletteCommand>,
     snapshot: &Vim9Snapshot,
 ) -> Result<Vim9Command, &'static str> {
-    let query = vim9::vim9_palette_query(value).ok_or("Type > to search editor commands")?;
+    let query = vim9::vim9_palette_query(&form.value).ok_or("Type > to search editor commands")?;
     let matches = vim9::vim9_palette_matches(query, usize::MAX);
     let command = match clicked {
         Some(command) => matches.into_iter().find(|candidate| *candidate == command),
-        None => matches.get(selected).copied(),
+        None => matches.get(form.selected).copied(),
     }
     .ok_or("Choose a matching editor command")?;
+    if let Some(reason) = form.command_reason(command, snapshot) {
+        return Err(reason);
+    }
     command.command(snapshot)
 }
 
@@ -917,7 +957,7 @@ fn quick_palette_click(
     snapshot: &Vim9Snapshot,
 ) -> Option<Result<Vim9Command, &'static str>> {
     (form.kind == FormKind::QuickOpen && form.value == query)
-        .then(|| quick_palette_command(&form.value, form.selected, Some(command), snapshot))
+        .then(|| quick_palette_command(form, Some(command), snapshot))
 }
 
 fn select_workbench_section(
@@ -3237,10 +3277,8 @@ impl Ide {
         let mut dialog_body = column![
             text(if command_mode {
                 "Commands"
-            } else if simple_results && form.value.starts_with('%') {
-                "Open buffers"
             } else if simple_results {
-                "Problems in this file"
+                simple_result_scope(&form.value)
             } else {
                 form.kind.label()
             }).size(20),
@@ -3454,7 +3492,7 @@ impl Ide {
             let rows = quick_page_rows(self.size.height);
             for index in quick_window(form.selected, palette_matches.len(), rows) {
                 let command = palette_matches[index];
-                let reason = command.unavailable_reason(&self.snapshot);
+                let reason = form.command_reason(command, &self.snapshot);
                 let mut heading = row![
                     text(command.title()).size(14),
                     Space::new().width(Length::Fill),
@@ -3585,7 +3623,7 @@ impl Ide {
                 (!quick
                     || if command_mode {
                         palette_matches.get(form.selected).is_some_and(|command| {
-                            command.unavailable_reason(&self.snapshot).is_none()
+                            form.command_reason(*command, &self.snapshot).is_none()
                         })
                     } else {
                         quick_valid && (current_buffer || !self.quick_matches.is_empty())
@@ -4117,22 +4155,27 @@ mod tests {
             mode: "n".into(),
             ..Default::default()
         };
+        let mut form = Form::new(FormKind::QuickOpen, String::new());
+        form.set_input(">vertical split".into(), &snapshot);
         assert!(matches!(
-            quick_palette_command(">vertical split", 0, None, &snapshot),
+            form.quick_action_command(&snapshot),
             Ok(Vim9Command::Split { vertical: true })
         ));
         // Filtering in the same event batch must replace the selected action,
         // even when Enter arrives before the new list has been painted.
-        assert!(quick_palette_command(">format", 0, None, &snapshot).is_err());
+        form.set_input(">format".into(), &snapshot);
+        assert!(form.quick_action_command(&snapshot).is_err());
         snapshot.capabilities.push("format".into());
         assert!(matches!(
-            quick_palette_command(">format", 0, None, &snapshot),
+            form.quick_action_command(&snapshot),
             Ok(Vim9Command::Format)
         ));
         snapshot.capabilities.clear();
-        assert!(quick_palette_command(">format", 0, None, &snapshot).is_err());
-        assert!(quick_palette_command(">:!touch /tmp/palette", 0, None, &snapshot).is_err());
-        assert!(quick_palette_command("main:42", 0, None, &snapshot).is_err());
+        assert!(form.quick_action_command(&snapshot).is_err());
+        for query in [">:!touch /tmp/palette", "main:42"] {
+            form.set_input(query.into(), &snapshot);
+            assert!(form.quick_action_command(&snapshot).is_err());
+        }
     }
 
     #[test]
@@ -4240,7 +4283,8 @@ mod tests {
         picker.set_input(format!("!{}", "界".repeat(MAX_QUICK_QUERY)), &source);
         assert!(!picker.simple_rows.is_empty());
         assert!(picker.quick_action_command(&source).is_err());
-        picker.set_input(">save".into(), &source);
+        // Recent Save All commands can change the first match for >save.
+        picker.set_input(">save current buffer".into(), &source);
         assert!(matches!(
             picker.quick_action_command(&source),
             Ok(Vim9Command::Save)
@@ -4285,6 +4329,94 @@ mod tests {
                 })
                 .into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quickfix_selection_stays_bound_to_the_displayed_list() {
+        let mut source = simple_results_source();
+        source.root = "/project".into();
+        source.capabilities.extend([
+            "simple_quick_query_v2".into(),
+            "simple_finder_quickfix".into(),
+        ]);
+        source.quickfix = jterm_core::vim9::Vim9Quickfix {
+            list_id: 9,
+            changedtick: 3,
+            count: 1,
+            index: 1,
+            items: vec![jterm_core::vim9::Vim9QuickfixItem {
+                index: 1,
+                file: "/project/other.rs".into(),
+                line: 12,
+                column: 3,
+                text: "failed assertion".into(),
+                kind: "E".into(),
+                fingerprint: "a".repeat(64),
+            }],
+            ..Default::default()
+        };
+        assert!(!simple_picker_help(&source).contains("&text"));
+        source.capabilities.push("simple_quickfix_results".into());
+        assert!(simple_picker_help(&source).contains("&text"));
+        let mut picker = Form::new(FormKind::QuickOpen, String::new());
+        picker.set_input("&failed".into(), &source);
+        assert_eq!(simple_result_scope(&picker.value), "Quickfix results");
+        assert_eq!(picker.simple_rows.len(), 2);
+        assert!(picker.simple_rows[0].is_direct());
+        assert!(!picker.simple_rows[1].is_direct());
+        assert!(matches!(
+            picker.quick_action_command(&source),
+            Ok(Vim9Command::WorkbenchPick { .. })
+        ));
+        let painted = picker.simple_rows.clone();
+        source.quickfix.changedtick += 1;
+        picker.set_input("&failed".into(), &source);
+        picker.pressed_query = Some(painted[0].clone());
+        assert!(PaletteClick::Simple(painted[0].clone())
+            .resolve(&mut picker, &source)
+            .unwrap()
+            .is_err());
+        assert_eq!(picker.simple_rows, painted);
+        assert!(picker.quick_action_command(&source).is_err());
+        picker.move_simple_selection(1);
+        assert!(matches!(
+            picker.quick_action_command(&source),
+            Ok(Vim9Command::WorkbenchQuery { .. })
+        ));
+    }
+
+    #[test]
+    fn tests_filter_dispatches_only_available_workbench_actions() {
+        let mut source = simple_results_source();
+        let mut picker = Form::new(FormKind::QuickOpen, String::new());
+        picker.set_input(">tests".into(), &source);
+        let commands = vim9::vim9_palette_matches("tests", usize::MAX);
+        assert_eq!(commands.len(), 7);
+        for (index, command) in commands.into_iter().enumerate() {
+            let Vim9PaletteCommand::Workbench(action) = command else {
+                panic!("unexpected test command");
+            };
+            assert!(action.capability().starts_with("simple_test_"));
+            picker.selected = index;
+            source.capabilities = vec!["simple_quick_query".into(), action.capability().into()];
+            assert!(simple_picker_help(&source).contains(">tests"));
+            let result = picker.quick_action_command(&source).unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["command"],
+                action.capability()
+            );
+            let mut moved = source.clone();
+            moved.line += 1;
+            picker.set_input(">tests".into(), &moved);
+            assert!(picker.command_reason(command, &moved).is_some());
+            assert!(picker.quick_action_command(&moved).is_err());
+            assert!(quick_palette_click(&picker, ">tests", command, &moved)
+                .unwrap()
+                .is_err());
+            source.capabilities.retain(|id| id != action.capability());
+            assert!(!simple_picker_help(&source).contains(">tests"));
+            assert!(picker.quick_action_command(&source).is_err());
         }
     }
 
@@ -4497,7 +4629,10 @@ mod tests {
             .iter()
             .map(|action| action.capability().into())
             .collect();
-        assert!(quick_palette_command(">", last, None, &source).is_ok());
+        let mut palette = Form::new(FormKind::QuickOpen, String::new());
+        palette.set_input(">".into(), &source);
+        palette.selected = last;
+        assert!(palette.quick_action_command(&source).is_ok());
     }
 
     #[test]
