@@ -62,6 +62,9 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
     {
         help.push_str("\n>tests · run tests, view results or jump to failures");
     }
+    if snapshot.workbench.debug_epoch != 0 {
+        help.push_str("\n>debug · breakpoints, Python, pytest, variables and stepping");
+    }
     if Vim9SimpleQuery::parse("[", snapshot).is_some() {
         help.push_str("\n[ file inspector · try [test login, [git or [error");
         help.push_str("\n>inspector · show or hide the file sidebar");
@@ -476,7 +479,7 @@ impl Form {
 
 // Bind both Quick Open rows and shortcuts to the source the user saw.
 // A delayed click or Enter must never run a different nearest test.
-type WorkbenchSource = (i64, i64, u64, u64, u64);
+type WorkbenchSource = (i64, i64, u64, u64, u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WorkbenchShortcut {
@@ -492,6 +495,7 @@ impl WorkbenchShortcut {
             snapshot.changedtick,
             snapshot.line,
             snapshot.column,
+            snapshot.workbench.debug_epoch,
         )
     }
 
@@ -4474,6 +4478,26 @@ mod tests {
     }
 
     #[test]
+    fn debug_menu_does_not_retarget_a_new_stop_on_the_same_source_line() {
+        let mut source = simple_results_source();
+        let mut picker = Form::new(FormKind::QuickOpen, String::new());
+        source.capabilities.push("simple_debug_next".into());
+        source.workbench.debug_epoch = 17;
+        assert!(simple_picker_help(&source).contains(">debug"));
+        picker.set_input(">debug next".into(), &source);
+        assert!(matches!(
+            picker.quick_action_command(&source),
+            Ok(Vim9Command::WorkbenchDebug {
+                debug_epoch: 17,
+                ..
+            })
+        ));
+        source.workbench.debug_epoch += 1;
+        picker.set_input(">debug next".into(), &source);
+        assert!(picker.quick_action_command(&source).is_err());
+    }
+
+    #[test]
     fn tests_filter_dispatches_only_available_workbench_actions() {
         let mut source = simple_results_source();
         let mut picker = Form::new(FormKind::QuickOpen, String::new());
@@ -4719,6 +4743,9 @@ mod tests {
             .iter()
             .map(|action| action.capability().into())
             .collect();
+        // Enabling the entire catalog also requires a live debugger stop.
+        source.workbench.debug_epoch = 1;
+        source.workbench.debug_phase = "paused".into();
         let mut palette = Form::new(FormKind::QuickOpen, String::new());
         palette.set_input(">".into(), &source);
         palette.selected = last;
