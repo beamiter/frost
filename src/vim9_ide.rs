@@ -41,6 +41,20 @@ const QUICK_VISIBLE_ROWS: usize = 8;
 // Eight native hits and an explicit route to the full Simple picker.
 const SIMPLE_ROW_LIMIT: usize = 9;
 
+fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
+    let mut help = String::from(concat!(
+        "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n",
+        "% buffers · ^ TODOs · , recent edits · ; task output · * related files"
+    ));
+    if Vim9SimpleQuery::extended(snapshot) {
+        help.push_str(concat!(
+            "\n] compare Git ref · $ commits · + search changed files",
+            "\n& quickfix · ' recent files · ? key bindings"
+        ));
+    }
+    help
+}
+
 fn quick_page_rows(height: f32) -> usize {
     (((height - 280.0).max(44.0) / 44.0) as usize).clamp(1, QUICK_VISIBLE_ROWS)
 }
@@ -99,6 +113,10 @@ fn render_stream(key: &RenderSubscription) -> impl iced::futures::Stream<Item = 
 /// Preserve the pre-existing no-IDE launch path. Once --ide is selected, reject
 /// extra options instead of quietly running a different command or project.
 fn target_from_args(args: &[OsString]) -> Result<Option<PathBuf>, String> {
+    // Leave --terminal's literal directory (including "--ide" after --) to its parser.
+    if args.first().is_some_and(|arg| arg == "--terminal") {
+        return Ok(None);
+    }
     if args.first().and_then(|s| s.to_str()) != Some("--ide") {
         if args.iter().any(|s| s == "--ide") {
             return Err("Use frost --ide [DIRECTORY|FILE], with --ide first".into());
@@ -3244,9 +3262,7 @@ impl Ide {
         dialog_body = dialog_body.push(field);
         if quick {
             if form.value.is_empty() && Vim9SimpleQuery::supported(&self.snapshot) {
-                dialog_body = dialog_body.push(text(
-                    "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n% buffers · ^ TODOs · , recent edits · ; task output · * related files"
-                ).size(12));
+                dialog_body = dialog_body.push(text(simple_picker_help(&self.snapshot)).size(12));
             }
             let context = self.snapshot.workbench.status_text();
             if !context.is_empty() {
@@ -3644,6 +3660,10 @@ mod tests {
     #[test]
     fn launch_contract_preserves_plain_terminal_and_literal_paths() {
         assert_eq!(target_from_args(&[]).unwrap(), None);
+        assert_eq!(
+            target_from_args(&args(&["--terminal", "--", "--ide"])).unwrap(),
+            None
+        );
         assert_eq!(
             target_from_args(&args(&["--ide"])).unwrap(),
             Some(PathBuf::from("."))
@@ -4168,6 +4188,16 @@ mod tests {
             ..Default::default()
         };
         let mut picker = Form::new(FormKind::QuickOpen, String::new());
+        let mut extended = source.clone();
+        extended.capabilities.push("simple_quick_query_v2".into());
+        assert!(!simple_picker_help(&source).contains("$ commits"));
+        assert!(simple_picker_help(&extended).contains("$ commits"));
+        picker.set_input("$fix".into(), &extended);
+        assert!(matches!(
+            picker.quick_action_command(&extended),
+            Ok(Vim9Command::WorkbenchQuery { .. })
+        ));
+        assert!(picker.quick_action_command(&source).is_err());
         picker.selected = 8;
         picker.set_input("@main".into(), &source);
         assert_eq!(picker.selected, 0);

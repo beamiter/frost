@@ -6220,7 +6220,8 @@ impl Session {
         // Make plain `vim` a native editor in user-owned interactive shells.
         // Validation/helper argv and explicit child environments keep their
         // original PATH, and the bridge itself always launches absolute Vim.
-        let native_vim_env = if config.vim9.auto_gui
+        let auto_gui = terminal_launch::Launch::current().auto_vim_gui(config.vim9.auto_gui);
+        let native_vim_env = if auto_gui
             && extra_env.is_empty()
             && command_argv.is_none_or(jterm_core::vim9::shell_argv_eligible)
         {
@@ -6231,7 +6232,7 @@ impl Session {
                     log::warn!("Native shell Vim integration unavailable: {error}");
                     Vec::new()
                 })
-        } else if !config.vim9.auto_gui {
+        } else if !auto_gui {
             // A terminal launched from another managed terminal may inherit
             // its shim/function; an explicit config opt-out must still win.
             vec![("JTERM_VIM9_AUTO_GUI".into(), "0".into())]
@@ -8428,9 +8429,15 @@ impl Frost {
 
         // Single-instance lock: a second instance starts fresh and never writes
         // the session snapshot, so it cannot clobber the first instance's history.
-        let instance_lock = session_persistence::try_acquire_instance_lock().map(Arc::new);
+        // A --terminal window must not prevent a later normal window from restoring.
+        let launch = terminal_launch::Launch::current();
+        let instance_lock = if launch.terminal_only() {
+            None
+        } else {
+            session_persistence::try_acquire_instance_lock().map(Arc::new)
+        };
         let is_first_instance = instance_lock.is_some();
-        if !is_first_instance {
+        if !is_first_instance && !launch.terminal_only() {
             eprintln!("[SessionPersistence] Another instance is running, starting fresh");
         }
 
@@ -11221,8 +11228,11 @@ impl Frost {
         is_first_instance: bool,
     ) -> RestoredState {
         let default = |id_start: usize| {
-            let spawned = Session::spawn(config, id_start, cols, rows, None).map(|mut session| {
-                if config.show_welcome_on_startup {
+            let cwd = terminal_launch::Launch::current()
+                .terminal_directory
+                .as_deref();
+            let spawned = Session::spawn(config, id_start, cols, rows, cwd).map(|mut session| {
+                if cwd.is_none() && config.show_welcome_on_startup {
                     session.entry = terminal_entry::Phase::Welcome;
                 }
                 session
@@ -39889,7 +39899,9 @@ impl Frost {
         if let Some(eva) = self.eva.as_ref() {
             subs.push(eva.subscription());
         }
-        subs.push(Subscription::run(shell_vim_events));
+        if !terminal_launch::Launch::current().terminal_only() {
+            subs.push(Subscription::run(shell_vim_events));
+        }
         for (id, editor) in &self.vim9_tabs {
             let id = *id;
             subs.push(

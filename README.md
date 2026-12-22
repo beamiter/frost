@@ -16,6 +16,8 @@ frost 是一个面向 Linux 的现代终端模拟器，使用 Rust、iced 和 wg
 
 ## 启动与输入
 
+运行 `frost --terminal` 在当前目录直接进入 Shell，也可用 `frost --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `frost --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
+
 打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。
 点击 **Use this shell** 可收起欢迎区，继续使用当前终端。**Connect over SSH**
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
@@ -57,7 +59,7 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 
 搭配 [Vimrc v15](https://github.com/beamiter/vimrc)，在普通模式按 Ctrl+Shift+P，输入 `%config` 查找其他已打开的本地缓冲区，或输入 `=unused` 查看当前文件的诊断。Frost 最多列出八条匹配结果，用方向键、翻页键或滚轮选择后按回车跳转，也可以直接点击。按 Ctrl+O 返回原位置。最后一行会把查询带入完整的 Vim 面板，只输入 `%` 或 `=` 再按回车也可打开面板。
 
-输入 `@main` 并回车，可在当前文件的符号列表里继续筛选 `main`。也可以用 `#Client` 查工作区符号，用 `!retry` 搜索项目文本，用 `./@main` 查找同名文件。全部十个前缀见 [Simple 工作台指南](docs/VIM9_IDE.md#simple-plugin-workbench)。
+输入 `@main` 并回车，可在当前文件的符号列表里继续筛选 `main`。也可以用 `#Client` 查工作区符号，用 `!retry` 搜索项目文本，用 `./@main` 查找同名文件。如果 Vimrc 支持扩展查询，输入 `]main` 对比分支，`$fix` 查提交，`+retry` 搜索改动文件。完整前缀表见 [Simple 工作台指南](docs/VIM9_IDE.md#simple-plugin-workbench)。
 
 编辑区正文通过独立 GUI buffer 协议交给 iced 直接绘制：使用 Vim 的
 `guifg`、`guibg`、`guisp` 真彩色样式、粗体/斜体、下划线/波浪线和选区，
