@@ -21,7 +21,7 @@ use jterm_core::pty_input::{self, PasteModes, PastePolicy, UnbracketedMultiline}
 use jterm_core::vim9::{
     self, parse_vim9_location as goto_position, ProjectEntry, Vim9Command, Vim9EntryRequest,
     Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9ProjectSnapshot, Vim9SearchCase,
-    Vim9SearchOptions, Vim9Session, Vim9Snapshot, Vim9WorkbenchAction,
+    Vim9SearchOptions, Vim9Session, Vim9SimpleQuery, Vim9Snapshot, Vim9WorkbenchAction,
 };
 
 use super::{config, native_enter, terminal, terminal_ime, terminal_view};
@@ -316,9 +316,47 @@ impl FormKind {
 struct Form {
     kind: FormKind,
     pressed_shortcut: Option<WorkbenchShortcut>,
+    simple_query: Option<Vim9SimpleQuery>,
+    pressed_query: Option<Vim9SimpleQuery>,
     value: String,
     selected: usize,
     error: Option<String>,
+}
+
+impl Form {
+    // Capture the source only on edits. An index refresh or a newer snapshot
+    // cannot retarget the row or silently switch it to a project file.
+    fn set_input(&mut self, value: String, snapshot: &Vim9Snapshot) {
+        self.pressed_shortcut = None;
+        self.pressed_query = None;
+        self.error = None;
+        self.selected = 0;
+        self.value = if self.kind == FormKind::QuickOpen {
+            // Keep one excess character to reject an oversized Simple paste
+            // instead of sending a shortened query.
+            let value = bounded_quick_query(value, MAX_QUICK_QUERY + 1);
+            // Iced can publish unchanged contents on Delete at the end.
+            // This must preserve the original binding, even after a reload.
+            if self.value == value {
+                return;
+            }
+            self.simple_query = Vim9SimpleQuery::parse(&value, snapshot);
+            if self.simple_query.is_some() {
+                value
+            } else {
+                bounded_quick_query(value, MAX_QUICK_QUERY)
+            }
+        } else {
+            bounded_input(value)
+        };
+    }
+
+    fn quick_action_command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
+        match &self.simple_query {
+            Some(query) => query.command(snapshot),
+            None => quick_palette_command(&self.value, self.selected, None, snapshot),
+        }
+    }
 }
 
 // A delayed click must never retarget a different Vim window or cursor.
@@ -373,6 +411,7 @@ pub(super) enum PaletteClick {
         query: String,
     },
     Shortcut(WorkbenchShortcut),
+    Simple(Vim9SimpleQuery),
 }
 
 impl PaletteClick {
@@ -388,8 +427,34 @@ impl PaletteClick {
                 && form.kind == FormKind::QuickOpen
                 && form.value.is_empty())
             .then(|| shortcut.command(form, snapshot)),
+            Self::Simple(query) => (form.pressed_query.take().as_ref() == Some(&query)
+                && form.kind == FormKind::QuickOpen
+                && form.simple_query.as_ref() == Some(&query))
+            .then(|| query.command(snapshot)),
         }
     }
+}
+
+// Iced may reuse the same widget when the query changes while the mouse
+// button is down. Bind both the result and its footer to the pressed row.
+fn simple_picker_button(
+    query: &Vim9SimpleQuery,
+    enabled: bool,
+    width: Length,
+    label: String,
+) -> Element<'static, Message> {
+    let body = container(text(label).size(14)).width(width).padding([5, 8]);
+    if !enabled {
+        return body.style(container::secondary).into();
+    }
+    mouse_area(body.style(container::primary))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_press(Message::QuickQueryPress(Some(query.clone())))
+        .on_exit(Message::QuickQueryPress(None))
+        .on_release(Message::QuickPaletteCommand(PaletteClick::Simple(
+            query.clone(),
+        )))
+        .into()
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +502,7 @@ pub(super) enum Message {
         query: String,
     },
     QuickShortcutPress(Option<WorkbenchShortcut>),
+    QuickQueryPress(Option<Vim9SimpleQuery>),
     QuickPaletteCommand(PaletteClick),
     QuickWorkbenchSection {
         query: String,
@@ -662,10 +728,10 @@ fn bounded_input(value: String) -> String {
     bounded_text(value, MAX_INPUT)
 }
 
-/// Quick Open shares the four-terminal character limit, independently of
-/// the byte budget used by command/search forms.
-fn bounded_quick_query(mut value: String) -> String {
-    if let Some((end, _)) = value.char_indices().nth(MAX_QUICK_QUERY) {
+/// Quick Open counts Unicode scalars independently of the byte budget used
+/// by command/search forms.
+fn bounded_quick_query(mut value: String, limit: usize) -> String {
+    if let Some((end, _)) = value.char_indices().nth(limit) {
         value.truncate(end);
     }
     value
@@ -795,10 +861,7 @@ fn select_workbench_section(
     {
         return false;
     }
-    form.pressed_shortcut = None;
-    form.value = query.to_owned();
-    form.selected = 0;
-    form.error = None;
+    form.set_input(query.to_owned(), snapshot);
     true
 }
 
@@ -1352,6 +1415,8 @@ impl Ide {
         self.form = Some(Form {
             kind,
             pressed_shortcut: None,
+            simple_query: None,
+            pressed_query: None,
             value,
             selected: 0,
             error: None,
@@ -1376,13 +1441,16 @@ impl Ide {
         // Ownership is physical, not a timer or an artificial Escape sequence.
         self.native_enter.lock().claim_pressed();
         self.invalidate_input();
-        if form.kind == FormKind::QuickOpen && vim9::vim9_palette_query(&form.value).is_some() {
+        if form.kind == FormKind::QuickOpen
+            && (form.simple_query.is_some() || vim9::vim9_palette_query(&form.value).is_some())
+        {
             self.snapshot = self
                 .editor
                 .as_ref()
                 .map(Vim9Session::snapshot)
                 .unwrap_or_else(|| self.snapshot.clone());
-            let result = quick_palette_command(&form.value, form.selected, None, &self.snapshot)
+            let result = form
+                .quick_action_command(&self.snapshot)
                 .map_err(str::to_owned)
                 .and_then(|command| self.try_send(command));
             if let Err(error) = result {
@@ -1487,7 +1555,7 @@ impl Ide {
         else {
             return;
         };
-        if vim9::vim9_palette_query(&form.value).is_some() {
+        if form.simple_query.is_some() || vim9::vim9_palette_query(&form.value).is_some() {
             self.quick_matches.clear();
             if !preserve_selection {
                 form.selected = 0;
@@ -1527,6 +1595,9 @@ impl Ide {
             .as_mut()
             .filter(|form| form.kind == FormKind::QuickOpen)
         {
+            if form.simple_query.is_some() {
+                return;
+            }
             if let Some(query) = vim9::vim9_palette_query(&form.value) {
                 let count = vim9::vim9_palette_matches(query, usize::MAX).len();
                 form.selected = moved_selection(form.selected, delta, count);
@@ -1879,14 +1950,7 @@ impl Ide {
             Message::ShowForm(kind) => return self.form(kind),
             Message::FormInput(value) => {
                 if let Some(form) = &mut self.form {
-                    form.pressed_shortcut = None;
-                    form.value = if form.kind == FormKind::QuickOpen {
-                        bounded_quick_query(value)
-                    } else {
-                        bounded_input(value)
-                    };
-                    form.error = None;
-                    form.selected = 0;
+                    form.set_input(value, &self.snapshot);
                 }
                 self.refresh_quick_matches(false);
             }
@@ -1931,6 +1995,7 @@ impl Ide {
                 if let Some(form) = self.form.as_ref().filter(|form| {
                     form.kind == FormKind::QuickOpen
                         && form.value == query
+                        && form.simple_query.is_none()
                         && vim9::vim9_palette_query(&form.value).is_none()
                 }) {
                     match quick_open_command(&self.project, &form.value, Some(&path)) {
@@ -1951,6 +2016,11 @@ impl Ide {
             Message::QuickShortcutPress(item) => {
                 if let Some(form) = &mut self.form {
                     form.pressed_shortcut = item;
+                }
+            }
+            Message::QuickQueryPress(item) => {
+                if let Some(form) = &mut self.form {
+                    form.pressed_query = item;
                 }
             }
             Message::QuickPaletteCommand(click) => {
@@ -3065,6 +3135,8 @@ impl Ide {
             .then(|| vim9::vim9_palette_query(&form.value))
             .flatten();
         let command_mode = palette_query.is_some();
+        let simple_query = form.simple_query.as_ref();
+        let simple_reason = simple_query.and_then(|query| query.unavailable_reason(&self.snapshot));
         // Match identities depend only on the query. Availability always uses
         // this render's snapshot, including changes while the picker is idle.
         let palette_matches = palette_query
@@ -3087,6 +3159,8 @@ impl Ide {
             text(if command_mode { "Commands" } else { form.kind.label() }).size(20),
             text(if command_mode {
                 "↑ / ↓ selects; Enter runs; Esc returns to Vim. Unavailable commands show their reason."
+            } else if simple_query.is_some() {
+                "Enter opens the Simple picker · Esc returns to Vim · ./ searches literal files"
             } else {
                 form.kind.help()
             }).size(13),
@@ -3098,6 +3172,11 @@ impl Ide {
         // loses focus after its first character.
         dialog_body = dialog_body.push(field);
         if quick {
+            if form.value.is_empty() && Vim9SimpleQuery::supported(&self.snapshot) {
+                dialog_body = dialog_body.push(text(
+                    "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n% buffers · ^ TODOs · , recent edits · ; task output · * related files"
+                ).size(12));
+            }
             let context = self.snapshot.workbench.status_text();
             if !context.is_empty() {
                 dialog_body = dialog_body.push(text(visible_label(&context)).size(12));
@@ -3166,8 +3245,8 @@ impl Ide {
                     .color(iced::Color::from_rgb8(226, 129, 114)),
             );
         }
-        let quick_query =
-            (quick && !command_mode).then(|| self.project.quick_open_query(&form.value));
+        let quick_query = (quick && !command_mode && simple_query.is_none())
+            .then(|| self.project.quick_open_query(&form.value));
         let current_buffer = quick_query
             .as_ref()
             .is_some_and(|query| query.as_ref().is_ok_and(|query| query.current_buffer));
@@ -3236,7 +3315,19 @@ impl Ide {
                         .size(12),
                 );
         }
-        if command_mode {
+        if let Some(query) = simple_query {
+            dialog_body = dialog_body.push(simple_picker_button(
+                query,
+                simple_reason.is_none(),
+                Length::Fill,
+                safe_label(&query.title(), None),
+            ));
+            if let Some(reason) =
+                simple_reason.filter(|reason| Some(*reason) != form.error.as_deref())
+            {
+                dialog_body = dialog_body.push(text(reason).size(12));
+            }
+        } else if command_mode {
             dialog_body = dialog_body.push(
                 text(format!(
                     "{} matching commands · remove > to find files",
@@ -3351,7 +3442,14 @@ impl Ide {
                 );
             }
         }
-        let mut actions = row![
+        let confirm = if let Some(query) = simple_query {
+            simple_picker_button(
+                query,
+                simple_reason.is_none(),
+                Length::Shrink,
+                "Open picker".into(),
+            )
+        } else {
             button(if command_mode {
                 "Run"
             } else if current_buffer {
@@ -3370,11 +3468,11 @@ impl Ide {
                     } else {
                         quick_valid && (current_buffer || !self.quick_matches.is_empty())
                     })
-                .then_some(Message::SubmitForm)
-            ),
-            button("Cancel").on_press(Message::CancelForm),
-        ]
-        .spacing(8);
+                .then_some(Message::SubmitForm),
+            )
+            .into()
+        };
+        let mut actions = row![confirm, button("Cancel").on_press(Message::CancelForm)].spacing(8);
         if form.kind == FormKind::Search {
             actions = actions.push(
                 button("Stop search").on_press_maybe(
@@ -3859,7 +3957,7 @@ mod tests {
             }
         }
         assert!(quick_window(0, 0, 8).is_empty());
-        let query = bounded_quick_query("界".repeat(MAX_QUICK_QUERY + 1));
+        let query = bounded_quick_query("界".repeat(MAX_QUICK_QUERY + 1), MAX_QUICK_QUERY);
         assert_eq!(query.chars().count(), MAX_QUICK_QUERY);
         assert_eq!(query, "界".repeat(MAX_QUICK_QUERY));
         let name = format!("{}文件.rs", "目录/".repeat(30));
@@ -3870,7 +3968,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let location = bounded_quick_query(format!("{name}:42:8"));
+        let location = bounded_quick_query(format!("{name}:42:8"), MAX_QUICK_QUERY);
         assert!(
             matches!(
                 quick_open_command(&project, &location, Some(&project.files[0].path)),
@@ -3919,6 +4017,8 @@ mod tests {
         let form = Form {
             kind: FormKind::QuickOpen,
             pressed_shortcut: None,
+            simple_query: None,
+            pressed_query: None,
             value: ">save all".into(),
             selected: 0,
             error: None,
@@ -3955,10 +4055,88 @@ mod tests {
     }
 
     #[test]
+    fn simple_picker_clicks_and_enter_share_the_original_query_and_source() {
+        let source = Vim9Snapshot {
+            connected: true,
+            mode: "n".into(),
+            buffer: 3,
+            window: 1001,
+            changedtick: 7,
+            line: 4,
+            column: 8,
+            capabilities: vec!["simple_quick_query".into()],
+            ..Default::default()
+        };
+        let mut picker = Form {
+            kind: FormKind::QuickOpen,
+            pressed_shortcut: None,
+            simple_query: None,
+            pressed_query: None,
+            value: String::new(),
+            selected: 8,
+            error: None,
+        };
+        picker.set_input("@main".into(), &source);
+        assert_eq!(picker.selected, 0);
+        let item = picker.simple_query.clone().unwrap();
+        assert_eq!(item.title(), "Document symbols · main");
+        for change in [
+            |s: &mut Vim9Snapshot| s.column += 1,
+            |s: &mut Vim9Snapshot| s.changedtick += 1,
+            |s: &mut Vim9Snapshot| s.capabilities.clear(),
+        ] {
+            let mut stale = source.clone();
+            change(&mut stale);
+            picker.set_input("@main".into(), &stale);
+            assert_eq!(picker.simple_query.as_ref(), Some(&item));
+            picker.pressed_query = Some(item.clone());
+            assert!(PaletteClick::Simple(item.clone())
+                .resolve(&mut picker, &stale)
+                .unwrap()
+                .is_err());
+            assert!(picker.quick_action_command(&stale).is_err());
+        }
+        picker.pressed_query = Some(item.clone());
+        picker.set_input(format!("!{}", "界".repeat(MAX_QUICK_QUERY - 1)), &source);
+        assert!(PaletteClick::Simple(item)
+            .resolve(&mut picker, &source)
+            .is_none());
+        let query = picker.simple_query.clone().unwrap();
+        picker.pressed_query = Some(query.clone());
+        for command in [
+            PaletteClick::Simple(query)
+                .resolve(&mut picker, &source)
+                .unwrap(),
+            picker.quick_action_command(&source),
+        ] {
+            assert_eq!(
+                serde_json::to_value(command.unwrap()).unwrap(),
+                serde_json::json!({"action":"workbench_query","query":picker.value,"window":1001,"buffer":3,"changedtick":7,"line":4,"column":8})
+            );
+        }
+        picker.set_input(format!("!{}", "界".repeat(MAX_QUICK_QUERY)), &source);
+        assert!(picker.simple_query.is_some());
+        assert!(picker.quick_action_command(&source).is_err());
+        picker.set_input(">save".into(), &source);
+        assert!(matches!(
+            picker.quick_action_command(&source),
+            Ok(Vim9Command::Save)
+        ));
+        for input in ["./@main", "main:42:8", ":12", "~/src/main.rs"] {
+            picker.set_input(input.into(), &source);
+            assert!(picker.simple_query.is_none());
+        }
+        picker.set_input("@main".into(), &Vim9Snapshot::default());
+        assert!(picker.simple_query.is_none());
+    }
+
+    #[test]
     fn workbench_shortcuts_require_the_painted_source_and_an_empty_picker() {
         let mut picker = Form {
             kind: FormKind::QuickOpen,
             pressed_shortcut: None,
+            simple_query: None,
+            pressed_query: None,
             value: String::new(),
             selected: 0,
             error: None,
@@ -4056,6 +4234,8 @@ mod tests {
         let mut form = Form {
             kind: FormKind::QuickOpen,
             pressed_shortcut: None,
+            simple_query: None,
+            pressed_query: None,
             value: ">save".into(),
             selected: 9,
             error: Some("old feedback".into()),
