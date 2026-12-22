@@ -62,6 +62,10 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
     {
         help.push_str("\n>tests · run tests, view results or jump to failures");
     }
+    if Vim9SimpleQuery::parse("[", snapshot).is_some() {
+        help.push_str("\n[ file inspector · try [test login, [git or [error");
+        help.push_str("\n>inspector · show or hide the file sidebar");
+    }
     help
 }
 
@@ -69,6 +73,8 @@ fn simple_result_scope(query: &str) -> &'static str {
     match query.as_bytes().first() {
         Some(b'%') => "Open buffers",
         Some(b'&') => "Quickfix results",
+        Some(b'[') => "File inspector",
+        Some(b'@') => "Document symbols",
         Some(b'=') => "Problems in this file",
         _ => "Quick Open",
     }
@@ -449,6 +455,14 @@ impl Form {
         command.unavailable_reason(snapshot)
     }
 
+    fn peek_command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
+        self.simple_rows
+            .get(self.selected)
+            .and_then(|item| item.peek(snapshot))
+            .ok_or("Select a current file item to preview.")?
+            .command(snapshot)
+    }
+
     fn quick_action_command(&self, snapshot: &Vim9Snapshot) -> Result<Vim9Command, &'static str> {
         if self.simple_rows.is_empty() {
             return quick_palette_command(self, None, snapshot);
@@ -533,7 +547,10 @@ impl PaletteClick {
             .then(|| shortcut.command(form, snapshot)),
             Self::Simple(query) => (form.pressed_query.take().as_ref() == Some(&query)
                 && form.kind == FormKind::QuickOpen
-                && form.simple_rows.contains(&query))
+                && form
+                    .simple_rows
+                    .iter()
+                    .any(|shown| shown == &query || shown.peek(snapshot).as_ref() == Some(&query)))
             .then(|| query.command(snapshot)),
         }
     }
@@ -1541,7 +1558,7 @@ impl Ide {
             .as_ref()
             .is_some_and(|form| form.kind == FormKind::Search)
     }
-    fn submit(&mut self) {
+    fn submit(&mut self, peek: bool) {
         let Some(mut form) = self.form.take() else {
             return;
         };
@@ -1549,17 +1566,22 @@ impl Ide {
         self.native_enter.lock().claim_pressed();
         self.invalidate_input();
         if form.kind == FormKind::QuickOpen
-            && (!form.simple_rows.is_empty() || vim9::vim9_palette_query(&form.value).is_some())
+            && (peek
+                || !form.simple_rows.is_empty()
+                || vim9::vim9_palette_query(&form.value).is_some())
         {
             self.snapshot = self
                 .editor
                 .as_ref()
                 .map(Vim9Session::snapshot)
                 .unwrap_or_else(|| self.snapshot.clone());
-            let result = form
-                .quick_action_command(&self.snapshot)
-                .map_err(str::to_owned)
-                .and_then(|command| self.try_send(command));
+            let result = if peek {
+                form.peek_command(&self.snapshot)
+            } else {
+                form.quick_action_command(&self.snapshot)
+            }
+            .map_err(str::to_owned)
+            .and_then(|command| self.try_send(command));
             if let Err(error) = result {
                 form.error = Some(error);
                 self.form = Some(form);
@@ -2100,7 +2122,7 @@ impl Ide {
                     self.search_options.glob = bounded_input(value);
                 }
             }
-            Message::SubmitForm => self.submit(),
+            Message::SubmitForm => self.submit(false),
             Message::RefreshIndex => self.refresh_index(),
             Message::QuickOpenFile { path, query } => {
                 // Bind a pointer row to its displayed query as well as its path:
@@ -2343,7 +2365,9 @@ impl Ide {
             {
                 // Keep keyboard selection and submission in the same event stream.
                 // A widget submit can overtake queued subscription navigation.
-                self.submit();
+                if !repeat && (modifiers.is_empty() || modifiers == keyboard::Modifiers::CTRL) {
+                    self.submit(modifiers.control());
+                }
             }
             return Task::none();
         }
@@ -3331,7 +3355,7 @@ impl Ide {
                 dialog_body = dialog_body.push(strip.wrap());
             }
             let sections = self.snapshot.workbench.sections();
-            if !sections.is_empty() {
+            if !sections.is_empty() && !form.value.starts_with(['[', '@']) {
                 let mut filters = row![].spacing(6);
                 let mut detail = None;
                 for section in sections {
@@ -3632,7 +3656,17 @@ impl Ide {
             )
             .into()
         };
-        let mut actions = row![confirm, button("Cancel").on_press(Message::CancelForm)].spacing(8);
+        let mut actions = row![confirm].spacing(8);
+        if let Some(preview) = simple_query.and_then(|item| item.peek(&self.snapshot)) {
+            actions = actions.push(simple_picker_button(
+                &preview,
+                true,
+                false,
+                Length::Shrink,
+                "Preview · Ctrl+Enter".into(),
+            ));
+        }
+        actions = actions.push(button("Cancel").on_press(Message::CancelForm));
         if form.kind == FormKind::Search {
             actions = actions.push(
                 button("Stop search").on_press_maybe(
@@ -3691,6 +3725,59 @@ impl Ide {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected": true, "mode":"n", "file":"/src/test.py", "root":"/src",
+            "window":1001, "buffer":4, "line":1, "column":2, "changedtick":5, "line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek"],
+            "file_items":[{"label":"test_login","detail":"test failed","kind":"test",
+                "line":14,"column":5,"fingerprint":"a".repeat(64)}]
+        }))
+        .unwrap();
+        let query = Vim9SimpleQuery::parse("[test", &state).unwrap();
+        let rows = query.rows(&state, 9);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].peek(&state).is_none());
+        let preview = rows[0].peek(&state).unwrap();
+        let mut form = Form::new(FormKind::QuickOpen, String::new());
+        form.set_input("[test".into(), &state);
+        assert_eq!(
+            serde_json::to_value(form.peek_command(&state).unwrap()).unwrap()["action"],
+            "workbench_peek"
+        );
+        form.pressed_query = Some(rows[0].clone());
+        assert!(PaletteClick::Simple(preview.clone())
+            .resolve(&mut form, &state)
+            .is_none());
+        form.pressed_query = Some(preview.clone());
+        let click = PaletteClick::Simple(preview.clone())
+            .resolve(&mut form, &state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(click).unwrap()["action"],
+            "workbench_peek"
+        );
+        form.set_input(">save".into(), &state);
+        assert!(form.peek_command(&state).is_err());
+        let wire = serde_json::to_value(preview.command(&state).unwrap()).unwrap();
+        assert_eq!(wire["action"], "workbench_peek");
+        assert_eq!(wire["file_item"]["fingerprint"], "a".repeat(64));
+        state.capabilities.retain(|id| id != "simple_file_peek");
+        assert!(preview.command(&state).is_err());
+        assert!(rows[0].peek(&state).is_none());
+        assert!(rows[0].command(&state).is_ok());
+    }
+
+    #[test]
+    fn file_inspector_scope_and_help_are_explicit() {
+        assert_eq!(simple_result_scope("[test login"), "File inspector");
+        assert_eq!(simple_result_scope("@login"), "Document symbols");
+        assert!(!simple_picker_help(&Vim9Snapshot::default()).contains("[ file inspector"));
+    }
+
     use super::*;
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -4392,7 +4479,10 @@ mod tests {
         let mut picker = Form::new(FormKind::QuickOpen, String::new());
         picker.set_input(">tests".into(), &source);
         let commands = vim9::vim9_palette_matches("tests", usize::MAX);
-        assert_eq!(commands.len(), 7);
+        let has_setup = Vim9WorkbenchAction::ALL
+            .iter()
+            .any(|action| action.capability() == "simple_test_setup");
+        assert_eq!(commands.len(), if has_setup { 8 } else { 7 });
         for (index, command) in commands.into_iter().enumerate() {
             let Vim9PaletteCommand::Workbench(action) = command else {
                 panic!("unexpected test command");
