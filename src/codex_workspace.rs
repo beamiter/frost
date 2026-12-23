@@ -1701,8 +1701,8 @@ impl Panel {
         // Only the first whole word can be a filter. A doubled @ searches
         // for the literal prefix, even when the following word is reserved.
         let needle = match first {
-            "@review" | "@draft" => rest.trim_start(),
-            "@@draft" | "@@review" => &query[1..],
+            "@review" | "@draft" | "@work" | "@both" => rest.trim_start(),
+            "@@draft" | "@@review" | "@@work" | "@@both" => &query[1..],
             _ => &query,
         };
         self.state
@@ -1712,6 +1712,8 @@ impl Panel {
                 let include = match first {
                     "@review" => self.has_review(&thread.id),
                     "@draft" => self.has_draft(&thread.id),
+                    "@work" => self.has_draft(&thread.id) || self.has_review(&thread.id),
+                    "@both" => self.has_draft(&thread.id) && self.has_review(&thread.id),
                     _ => true,
                 };
                 include
@@ -3312,11 +3314,17 @@ impl Frost {
                 let mut list = column![row![
                     text("最近的项目对话").size(14),
                     Space::new().width(Length::Fill),
-                    text_input("标题或 ID · @review · @draft", &p.history_filter)
-                        .on_input(|s| Message::Codex(Action::HistoryFilter(s)))
-                        .size(13)
-                        .width(Length::Fixed(220.0))
-                        .padding(6),
+                    iced::widget::tooltip(
+                        text_input("标题或 ID · @review · @draft", &p.history_filter)
+                            .on_input(|s| Message::Codex(Action::HistoryFilter(s)))
+                            .size(13)
+                            .width(Length::Fixed(220.0))
+                            .padding(6),
+                        text("@draft 草稿 · @review 审查 · @work 任一标记 · @both 两种标记")
+                            .size(12),
+                        iced::widget::tooltip::Position::Bottom,
+                    )
+                    .style(container::rounded_box),
                 ]
                 .align_y(Alignment::Center)]
                 .spacing(6);

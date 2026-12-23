@@ -4,6 +4,7 @@ use super::{control, Action, Message, Panel};
 mod memory;
 mod notes;
 mod review;
+mod timeline;
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input, Id};
 use iced::{Alignment, Element, Length, Task};
 use jterm_core::codex_ide::{Entry, Snapshot};
@@ -20,6 +21,7 @@ use std::{
 pub(super) const FILTER: Id = Id::new("codex-file-filter");
 pub(super) const LIST: Id = Id::new("codex-file-list");
 const LIMIT: usize = 128;
+const TIMELINE_PAGE_SIZE: usize = 24;
 const MAX_PICKS: usize = 32;
 const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
 
@@ -31,6 +33,7 @@ pub(crate) enum Scope {
     Pending,
     Notes,
     Picked,
+    Timeline,
 }
 
 #[derive(Debug, Clone)]
@@ -43,8 +46,18 @@ pub(crate) enum Batch {
     AppendNotes(Id),
     CopyChecklist,
     NextUnread,
+    MarkAndAdvance,
+    LocateTimeline(TimelineTarget),
+    TimelinePage(usize),
     ToggleCurrent,
     EndReview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimelineTarget {
+    question: u64,
+    path: Option<String>,
+    entry: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +212,7 @@ impl Reference {
 
     fn matches(&self, scope: Scope, query: &str, reviews: &Reviews, notes: &[Note]) -> bool {
         let included = match scope {
+            Scope::Timeline => false,
             Scope::Changes => self.change.is_some(),
             Scope::TurnChanges => self.turn_change,
             Scope::Pending => self.change.is_some() && !self.reviewed(reviews),
@@ -235,6 +249,11 @@ pub(super) struct Index {
     scope: Scope,
     batch: Id,
     items: Vec<Reference>,
+    timeline: timeline::Timeline,
+    timeline_page: usize,
+    // Keep the regular path filter intact while browsing older revisions.
+    other_query: String,
+    timeline_target: Option<(TimelineTarget, usize)>,
     limited: bool,
     editor: Option<notes::Editor>,
     review: Option<review::Current>,
@@ -256,6 +275,10 @@ impl Index {
             scope: Scope::All,
             batch: Id::unique(),
             items: vec![],
+            timeline: timeline::Timeline::default(),
+            timeline_page: 0,
+            other_query: String::new(),
+            timeline_target: None,
             limited: false,
             editor: None,
             review: None,
@@ -265,6 +288,9 @@ impl Index {
     }
 
     pub(super) fn set_query(&mut self, query: String) {
+        if self.scope == Scope::Timeline {
+            self.timeline_page = 0;
+        }
         self.query = query;
         self.retire_actions();
     }
@@ -338,10 +364,60 @@ impl Index {
                 }
             }
         }
+        if self.scope == Scope::Timeline {
+            self.rebuild_timeline(snapshot);
+        }
         self.refresh_review();
         for item in &mut self.items {
             if let Some(id) = selected.get(&item.path) {
                 item.selected = item.mentions.iter().position(|m| m.entry == *id);
+            }
+        }
+    }
+
+    // Only an open timeline needs the normalized question bodies. A panel
+    // with saved notes or a reading mark may also rebuild the file index.
+    fn rebuild_timeline(&mut self, snapshot: &Snapshot) {
+        let root = Path::new(&snapshot.root);
+        let indexed: std::collections::HashSet<_> =
+            self.items.iter().map(|f| f.path.as_str()).collect();
+        self.timeline = timeline::Timeline::collect(
+            snapshot.entries.iter().map(|e| timeline::Row {
+                id: e.id,
+                kind: &e.kind,
+                item_type: &e.item_type,
+                text: &e.text,
+                paths: &e.paths,
+            }),
+            |raw| {
+                let path = crate::file_preview::codex_project_reference(root, raw)?;
+                indexed.contains(path.as_str()).then_some(path)
+            },
+        );
+        if let Some((target, _)) = self.timeline_target.take() {
+            // Incoming changes may push a read-only target onto the next
+            // page. Keep reading and move the return link with the target.
+            let mut offset = 0;
+            for group in self.timeline.filter(&self.query) {
+                if group.question_id == target.question {
+                    let location = match &target.path {
+                        Some(path) => group
+                            .files
+                            .iter()
+                            .position(|row| *row == (path.as_str(), target.entry)),
+                        None => Some(
+                            (self.timeline_page * TIMELINE_PAGE_SIZE)
+                                .saturating_sub(offset)
+                                .min(group.matches - 1),
+                        ),
+                    };
+                    if let Some(at) = location {
+                        self.timeline_page = (offset + at) / TIMELINE_PAGE_SIZE;
+                        self.timeline_target = Some((target, group.number));
+                    }
+                    break;
+                }
+                offset += group.matches;
             }
         }
     }
@@ -438,16 +514,23 @@ impl Index {
                 false,
             )
         };
+        let scopes = row![
+            scope("全部", Scope::All),
+            scope("仅变更", Scope::Changes),
+            scope("本轮变更", Scope::TurnChanges),
+            scope("按提问", Scope::Timeline),
+            scope("待审查", Scope::Pending),
+            scope(&format!("批注 {notes}/{}", notes::MAX_NOTES), Scope::Notes),
+            scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+        if self.scope == Scope::Timeline {
+            return crate::widget_identity_scope::scope_key(self.batch.clone(), scopes.wrap());
+        }
         crate::widget_identity_scope::scope_key(
             (self.batch.clone(), panel.owner.clone(), can_append),
-            row![
-                scope("全部", Scope::All),
-                scope("仅变更", Scope::Changes),
-                scope("本轮变更", Scope::TurnChanges),
-                scope("待审查", Scope::Pending),
-                scope(&format!("批注 {notes}/{}", notes::MAX_NOTES), Scope::Notes),
-                scope(&format!("已选 {count}/{MAX_PICKS}"), Scope::Picked),
-                iced::widget::tooltip(
+            scopes.push(iced::widget::tooltip(
                     action(
                         format!("复制审查清单 · 全部 {changes} 项"),
                         Batch::CopyChecklist,
@@ -457,25 +540,170 @@ impl Index {
                     text("复制全部已索引变更路径、已阅标记和有效批注为 Markdown，不受筛选影响，不含差异正文。").size(12),
                     iced::widget::tooltip::Position::Top,
                 )
-                .style(container::rounded_box),
-                action(add_label, Batch::AddVisible, available > 0, false),
-                action("清空已选".into(), Batch::Clear, count > 0, false),
-                append("插入已选", false),
-                append("生成审查草稿", true),
-                (notes > 0).then(|| action(
+                .style(container::rounded_box))
+                .push(action(add_label, Batch::AddVisible, available > 0, false))
+                .push(action("清空已选".into(), Batch::Clear, count > 0, false))
+                .push(append("插入已选", false))
+                .push(append("生成审查草稿", true))
+                .push((notes > 0).then(|| action(
                     format!("汇总有效批注 ({valid})"),
                     Batch::AppendNotes(panel.owner.clone()),
                     valid > 0 && panel.can_append(),
                     false,
-                )),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center)
+                )))
             .wrap(),
         )
     }
 
+    fn timeline_number(&self, target: &TimelineTarget) -> Option<usize> {
+        self.timeline
+            .page(&self.query, self.timeline_page, TIMELINE_PAGE_SIZE)
+            .groups
+            .into_iter()
+            .find(|g| {
+                g.question_id == target.question
+                    && match &target.path {
+                        Some(path) => g.files.contains(&(path.as_str(), target.entry)),
+                        None => target.entry == target.question,
+                    }
+            })
+            .map(|g| g.number)
+    }
+
+    fn timeline_view<'a>(&'a self, panel: &'a Panel) -> Element<'a, Message> {
+        let page = self
+            .timeline
+            .page(&self.query, self.timeline_page, TIMELINE_PAGE_SIZE);
+        let limit = if self.limited {
+            "最近 128 个路径"
+        } else {
+            "已加载的变更"
+        };
+        let header = row![
+            text(format!(
+                "{} 问 · {} 项 · {limit}",
+                page.questions, page.locations
+            ))
+            .size(14)
+            .width(Length::Fill),
+            control("返回对话  Esc", Action::FilesClose(self.session.clone())),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let filter = text_input("筛选提问或项目路径…", &self.query)
+            .id(FILTER)
+            .size(13)
+            .padding(6)
+            .on_input(move |query| {
+                Message::Codex(Action::FilesFilter(self.session.clone(), query))
+            });
+        let mut rows = column![].spacing(8).padding([0, 10]).width(Length::Fill);
+        let pager = (page.pages > 1).then(|| {
+            let turn_page = |label: &'static str, target: Option<usize>| {
+                button(text(label).size(13))
+                    .padding([4, 6])
+                    .style(button::secondary)
+                    .on_press_maybe(target.map(|page| {
+                        Message::Codex(Action::FileBatch(
+                            self.batch.clone(),
+                            Batch::TimelinePage(page),
+                        ))
+                    }))
+            };
+            crate::widget_identity_scope::scope_key(
+                self.batch.clone(),
+                row![
+                    turn_page("上一页", page.index.checked_sub(1)),
+                    text(format!("{} / {}", page.index + 1, page.pages)).size(13),
+                    turn_page(
+                        "下一页",
+                        (page.index + 1 < page.pages).then_some(page.index + 1)
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+        });
+        if page.groups.is_empty() {
+            rows = rows.push(
+                text(if self.query.trim().is_empty() {
+                    "已加载的提问中暂无文件变更记录。"
+                } else {
+                    "没有匹配的提问或路径。"
+                })
+                .size(13),
+            );
+        }
+        for group in page.groups {
+            let count = if group.matches == group.total {
+                group.total.to_string()
+            } else {
+                format!("{} / {}", group.matches, group.total)
+            };
+            let question = Action::FileBatch(
+                self.batch.clone(),
+                Batch::LocateTimeline(TimelineTarget {
+                    question: group.question_id,
+                    path: None,
+                    entry: group.question_id,
+                }),
+            );
+            let mut card = column![
+                row![
+                    text(format!("第 {} 问 · {count} 个文件", group.number))
+                        .size(14)
+                        .width(Length::Fill),
+                    control("看提问", question).padding([4, 6]),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                container(text(group.preview).size(13).wrapping(text::Wrapping::None))
+                    .clip(true)
+                    .width(Length::Fill),
+            ]
+            .spacing(6);
+            for (path, entry) in group.files {
+                let target = TimelineTarget {
+                    question: group.question_id,
+                    path: Some(path.to_owned()),
+                    entry,
+                };
+                let locate = Action::FileBatch(self.batch.clone(), Batch::LocateTimeline(target));
+                card = card.push(
+                    row![
+                        text(path)
+                            .size(14)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                        control("定位变更", locate).padding([4, 6])
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            rows = rows.push(crate::widget_identity_scope::scope_key(
+                (self.batch.clone(), group.question_id),
+                container(card)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+            ));
+        }
+        column![
+            header,
+            self.toolbar(panel, &[], 0),
+            filter,
+            pager,
+            scrollable(rows).id(LIST).height(Length::Fill),
+        ]
+        .spacing(8)
+        .into()
+    }
+
     pub(super) fn view<'a>(&'a self, panel: &'a Panel, narrow: bool) -> Element<'a, Message> {
+        if self.scope == Scope::Timeline {
+            return self.timeline_view(panel);
+        }
         let mut rows = column![].spacing(5).padding([0, 10]).width(Length::Fill);
         let visible = self.visible(&panel.file_picks, &panel.file_reviews, &panel.file_notes);
         let detached = self.detached(&panel.file_notes);
@@ -675,7 +903,9 @@ impl Panel {
         fn keys(e: &Entry) -> (u64, &str, &str, &[String], Option<&Entry>) {
             // A change can complete or receive a new diff without a path
             // change. Ignore unrelated streamed prose and command output.
-            (e.id, &e.kind, &e.item_type, &e.paths, change_record(e))
+            let evidence =
+                change_record(e).or_else(|| super::FindScope::Questions.includes(e).then_some(e));
+            (e.id, &e.kind, &e.item_type, &e.paths, evidence)
         }
         if (self.files.is_none()
             && self.file_picks.is_empty()
@@ -712,7 +942,39 @@ impl Panel {
             return Task::none();
         };
         match batch {
-            Batch::NextUnread | Batch::ToggleCurrent | Batch::EndReview => {
+            Batch::TimelinePage(destination) => {
+                if files.scope != Scope::Timeline || files.reviewing() {
+                    return Task::none();
+                }
+                let page =
+                    files
+                        .timeline
+                        .page(&files.query, files.timeline_page, TIMELINE_PAGE_SIZE);
+                if page.index.abs_diff(destination) != 1 || destination >= page.pages {
+                    return Task::none();
+                }
+                files.timeline_page = destination;
+            }
+            Batch::LocateTimeline(target) => {
+                if files.scope != Scope::Timeline || files.reviewing() {
+                    return Task::none();
+                }
+                let Some(number) = files.timeline_number(&target) else {
+                    return Task::none();
+                };
+                let entry = target.entry;
+                files.timeline_target = Some((target, number));
+                files.session = Id::unique();
+                files.retire_actions();
+                self.reveal_entry(entry);
+                return Task::none();
+            }
+            _ if files.scope == Scope::Timeline
+                && !matches!(batch, Batch::Show(_) | Batch::EndReview) =>
+            {
+                return Task::none()
+            }
+            Batch::NextUnread | Batch::MarkAndAdvance | Batch::ToggleCurrent | Batch::EndReview => {
                 return self.review_step(batch);
             }
             Batch::Annotate(path) => {
@@ -725,6 +987,15 @@ impl Panel {
             }
             _ if files.reviewing() => return Task::none(),
             Batch::Show(scope) => {
+                if (scope == Scope::Timeline) != (files.scope == Scope::Timeline) {
+                    std::mem::swap(&mut files.query, &mut files.other_query);
+                    files.session = Id::unique();
+                    if scope == Scope::Timeline {
+                        files.rebuild_timeline(&self.state);
+                    } else {
+                        files.timeline = timeline::Timeline::default();
+                    }
+                }
                 if matches!(scope, Scope::Picked | Scope::Notes) {
                     // Always reveal all picked references from filtered results.
                     files.query.clear();
@@ -1200,6 +1471,186 @@ mod tests {
             p.apply_snapshot(Arc::new(s.clone()));
             assert!(p.file_picks.is_empty() && p.files.is_none());
         }
+    }
+
+    #[test]
+    fn timeline_preserves_picks_filters_and_current_review_across_historical_jumps() {
+        let mut s = fixture();
+        let mut first = s.entries[1].clone();
+        first.id = 101;
+        let mut second = first.clone();
+        second.id = 102;
+        second.paths = vec!["src/main.rs:4".into()];
+        s.entries
+            .splice(0..0, [entry(100, "user", "EARLY Fix"), first, second]);
+        let mut p = files_open(&s);
+        p.draft.active.input = text_editor::Content::with_text("保留");
+        p.files.as_mut().unwrap().set_query("main".into());
+        batch(&mut p, Batch::AddVisible);
+        let _ = p.file_action(&token(&p, 0), Command::ToggleReviewed);
+        assert!(p.files.as_ref().unwrap().timeline.filter("").is_empty());
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let files = p.files.as_mut().unwrap();
+        assert_eq!(files.query, "");
+        files.set_query("early".into());
+        let groups = files.timeline.filter(&files.query);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files, [("src/main.rs", 102), ("src/lib.rs", 101)]);
+        let locate = || {
+            Batch::LocateTimeline(TimelineTarget {
+                question: 100,
+                path: Some("src/main.rs".into()),
+                entry: 102,
+            })
+        };
+        let previous = files.batch.clone();
+        batch(&mut p, locate());
+        assert!(p.navigation.selected(102) && p.expanded.contains(&102));
+        batch(&mut p, Batch::MarkAndAdvance);
+        batch(&mut p, Batch::Annotate("src/main.rs".into()));
+        assert!(!p.files.as_ref().unwrap().editing());
+        let Action::FileBatch(id, Batch::EndReview) = p.escape_action() else {
+            panic!("Esc should return to the filtered timeline");
+        };
+        let _ = p.file_batch(&id, Batch::EndReview);
+        let _ = p.file_batch(&previous, locate());
+        assert!(!p.files.as_ref().unwrap().reviewing());
+        assert_eq!(p.files.as_ref().unwrap().query, "early");
+        batch(&mut p, Batch::Show(Scope::All));
+        assert_eq!(p.files.as_ref().unwrap().query, "main");
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let stale = p.files.as_ref().unwrap().batch.clone();
+        s.entries[0].text = "renamed".into();
+        p.apply_snapshot(Arc::new(s.clone()));
+        let _ = p.file_batch(&stale, locate());
+        batch(&mut p, locate());
+        assert!(!p.files.as_ref().unwrap().reviewing());
+        p.files.as_mut().unwrap().set_query("renamed".into());
+        batch(&mut p, locate());
+        assert!(p.files.as_ref().unwrap().reviewing());
+        s.entries.remove(2);
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(!p.files.as_ref().unwrap().reviewing());
+        assert_eq!(p.file_reviews.len(), 1);
+        assert_eq!(p.file_reviews["src/main.rs"].entry, 9);
+        assert_eq!(Pick::body(&p.file_picks, false), "- src/main.rs:22:3");
+        assert_eq!(p.draft.active.input.text(), "保留");
+        let old = p.files.as_ref().unwrap().batch.clone();
+        s.thread_id = Some("other".into());
+        p.apply_snapshot(Arc::new(s));
+        let _ = p.file_batch(&old, locate());
+        assert!(p.files.is_none() && p.navigation.anchor.is_none());
+    }
+
+    #[test]
+    fn timeline_pages_keep_clicks_on_visible_targets_and_reset_on_search() {
+        let mut state = fixture();
+        for n in 0..25 {
+            let mut item = state.entries[1].clone();
+            item.id = 50 + n;
+            item.paths = vec![format!("file-{n}.rs")];
+            state.entries.push(item);
+        }
+        let mut p = files_open(&state);
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        // A new path moves the final item on page one onto page two.
+        batch(
+            &mut p,
+            Batch::LocateTimeline(TimelineTarget {
+                question: 7,
+                entry: 51,
+                path: Some("file-1.rs".into()),
+            }),
+        );
+        let mut shifted = state.clone();
+        let mut item = state.entries[1].clone();
+        item.id = 75;
+        item.paths = vec!["new.rs".into()];
+        shifted.entries.push(item);
+        p.apply_snapshot(Arc::new(shifted));
+        assert!(p.files.as_ref().unwrap().reviewing() && p.navigation.selected(51));
+        assert_eq!(p.files.as_ref().unwrap().timeline_page, 1);
+        p.apply_snapshot(Arc::new(state));
+        batch(&mut p, Batch::EndReview);
+        assert_eq!(p.files.as_ref().unwrap().timeline_page, 0);
+        let first = p.files.as_ref().unwrap().batch.clone();
+        let locate = || {
+            Batch::LocateTimeline(TimelineTarget {
+                question: 7,
+                entry: 74,
+                path: Some("file-24.rs".into()),
+            })
+        };
+        batch(&mut p, Batch::TimelinePage(1));
+        let _ = p.file_batch(&first, locate());
+        batch(&mut p, locate());
+        assert!(!p.files.as_ref().unwrap().reviewing());
+        batch(
+            &mut p,
+            Batch::LocateTimeline(TimelineTarget {
+                question: 7,
+                entry: 7,
+                path: None,
+            }),
+        );
+        assert!(p.navigation.selected(7));
+        batch(&mut p, Batch::EndReview);
+        let files = p.files.as_mut().unwrap();
+        assert_eq!(files.timeline_page, 1);
+        files.set_query("file-24".into());
+        assert_eq!(files.timeline_page, 0);
+        batch(&mut p, locate());
+        assert!(p.navigation.selected(74) && p.expanded.contains(&74));
+    }
+
+    #[test]
+    fn compact_timeline_click_opens_a_single_historical_activity() {
+        use iced::advanced::{layout, widget::Tree, Layout, Shell};
+        use iced::{mouse, Event, Rectangle, Size};
+
+        let mut p = files_open(&fixture());
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let renderer = iced::Renderer::Secondary(crate::test_renderer::software_renderer());
+        let mut view = p.files.as_ref().unwrap().view(&p, true);
+        let mut tree = Tree::new(view.as_widget());
+        let bounds = Rectangle::with_size(Size::new(320.0, 430.0));
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let layout = Layout::new(&node);
+        let list = layout.children().last().unwrap().children().next().unwrap();
+        let card = list.children().next().unwrap().children().next().unwrap();
+        let target = card
+            .children()
+            .nth(2)
+            .unwrap()
+            .children()
+            .last()
+            .unwrap()
+            .bounds();
+        assert!(bounds.contains(target.center()));
+        let mut messages = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                layout,
+                mouse::Cursor::Available(target.center()),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
+        assert!(
+            matches!(&messages[..], [Message::Codex(Action::FileBatch(_, Batch::LocateTimeline(target)))]
+            if target.entry == 9 && target.question == 7 && target.path.as_deref() == Some("src/main.rs"))
+        );
     }
 
     #[test]

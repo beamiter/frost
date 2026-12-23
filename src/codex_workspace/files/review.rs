@@ -10,7 +10,7 @@ pub(super) struct Current {
 
 impl Index {
     pub(in crate::codex_workspace) fn reviewing(&self) -> bool {
-        self.review.is_some()
+        self.review.is_some() || self.timeline_target.is_some()
     }
 
     pub(super) fn refresh_review(&mut self) {
@@ -74,6 +74,30 @@ impl Index {
     }
 
     fn review_bar(&self, panel: &Panel) -> Option<Element<'static, Message>> {
+        if let Some((target, number)) = &self.timeline_target {
+            // A historical diff is not necessarily the reviewable version.
+            return Some(crate::widget_identity_scope::scope_key(
+                self.batch.clone(),
+                row![
+                    container(scrollable(
+                        text(format!(
+                            "第 {number} 问 · {}",
+                            target.path.as_deref().unwrap_or("提问原文")
+                        ))
+                        .size(14)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    ))
+                    .max_height(46)
+                    .width(Length::Fill),
+                    control(
+                        "返回时间线  Esc",
+                        Action::FileBatch(self.batch.clone(), Batch::EndReview)
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ));
+        }
         let current = self.review.as_ref()?;
         let unread = self
             .items
@@ -90,6 +114,13 @@ impl Index {
         let action = Action::FileBatch(self.batch.clone(), Batch::ToggleCurrent);
         let actions = row![
             text(format!("未阅 {unread}")).size(13),
+            (current.change.is_some()
+                && unread > 1
+                && !panel.file_reviews.contains_key(&current.path))
+            .then(|| control(
+                "已阅并下一项",
+                Action::FileBatch(self.batch.clone(), Batch::MarkAndAdvance)
+            )),
             control(label, action.clone())
                 .on_press_maybe(current.change.map(|_| Message::Codex(action))),
             current.change.map(|_| self.note_button(
@@ -128,7 +159,23 @@ impl Panel {
             return Task::none();
         };
         match command {
-            Batch::NextUnread => {
+            Batch::NextUnread | Batch::MarkAndAdvance => {
+                if matches!(command, Batch::MarkAndAdvance) {
+                    // file_batch already checked the snapshot and the exact
+                    // button token. A retired cursor must never mark a new diff.
+                    let Some(Current {
+                        path,
+                        change: Some(change),
+                    }) = &files.review
+                    else {
+                        return Task::none();
+                    };
+                    if self.file_reviews.contains_key(path) {
+                        return Task::none();
+                    }
+                    self.file_reviews.insert(path.clone(), *change);
+                    files.batch = Id::unique();
+                }
                 let Some((path, change)) = files.next_unread(&self.file_reviews) else {
                     return Task::none();
                 };
@@ -150,7 +197,9 @@ impl Panel {
                 change.toggle_review(&current.path, &mut self.file_reviews);
                 files.batch = Id::unique();
             }
-            Batch::EndReview if files.review.take().is_some() => {
+            Batch::EndReview if files.reviewing() => {
+                files.review = None;
+                files.timeline_target = None;
                 files.session = Id::unique();
                 files.retire_actions();
                 return operation::focus(FILTER);
@@ -180,6 +229,31 @@ mod tests {
 
     fn current(p: &Panel) -> &Current {
         index(p).review.as_ref().unwrap()
+    }
+
+    #[test]
+    fn mark_and_advance_cannot_mark_a_new_version_or_skip_an_unread_sibling() {
+        let mut state = fixture();
+        let mut p = files_open(&state);
+        batch(&mut p, Batch::NextUnread);
+        let stale = index(&p).batch.clone();
+        state.entries[1].details.push_str("updated");
+        p.apply_snapshot(Arc::new(state));
+        let _ = p.file_batch(&stale, Batch::MarkAndAdvance);
+        batch(&mut p, Batch::MarkAndAdvance);
+        assert!(p.file_reviews.is_empty());
+        batch(&mut p, Batch::NextUnread);
+        let first = index(&p).batch.clone();
+        batch(&mut p, Batch::MarkAndAdvance);
+        let _ = p.file_batch(&first, Batch::MarkAndAdvance);
+        assert_eq!(current(&p).path, "src/lib.rs");
+        assert!(p.navigation.selected(9) && p.expanded.contains(&9));
+        assert!(p.file_reviews.contains_key("src/main.rs"));
+        assert_eq!(p.file_reviews.len(), 1);
+        batch(&mut p, Batch::MarkAndAdvance);
+        assert_eq!(p.file_reviews.len(), 2);
+        assert_eq!(current(&p).path, "src/lib.rs");
+        assert!(index(&p).next_unread(&p.file_reviews).is_none());
     }
 
     #[test]
