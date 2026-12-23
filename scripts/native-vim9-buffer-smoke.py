@@ -524,41 +524,81 @@ def main():
         xdo("key", "ctrl+e")
         wait_for(lambda: state().get("pumvisible") == 0 and state().get("text") == ""
                  and not state().get("render", {}).get("completion"), "Ctrl-E restores pre-completion text", app)
-        # Vim 9.2 Insert PUM clicks end completion and place its ordinary
-        # text cursor underneath; they do not invent GUI candidate selection.
-        # Verified against real SGR mouse input and Vim's insexpand.c/edit.c.
+        # Hit the second visible candidate using the actual native pixels.
+        # Selection must leave Vim's insertion point and text untouched.
+        def menu_target(name, rows):
+            image = capture(name)
+            mask = None
+            for channel, value in zip(image.split(), pmenu_rgb):
+                part = channel.point([255 if v == value else 0 for v in range(256)])
+                mask = part if mask is None else ImageChops.multiply(mask, part)
+            bounds = mask.getbbox()
+            if bounds is None:
+                return None
+            return ((bounds[0] + bounds[2]) // 2,
+                    int(bounds[1] + (bounds[3] - bounds[1]) * 1.5 / rows))
+
+        def browsing(index, first):
+            snapshot = completion_open()
+            if not snapshot:
+                return False
+            menu = snapshot["render"]["completion"]
+            return (menu.get("menu_id", 0) > 0 and menu["first"] == first
+                    and snapshot["selected"] == index and snapshot["completion_line"] == ""
+                    and (snapshot["line"], snapshot["column"]) == (2, 1))
+
         xdo("key", "F8")
-        wait_for(completion_open, "native completion before raw mouse click", app)
-        menu_image = capture("completion-mouse-before")
-        mask = None
-        for channel, value in zip(menu_image.split(), pmenu_rgb):
-            part = channel.point([255 if v == value else 0 for v in range(256)])
-            mask = part if mask is None else ImageChops.multiply(mask, part)
-        menu_bounds = mask.getbbox()
-        assert menu_bounds is not None
-        menu_rows = fresh_state("complete completion geometry")["render"]["completion"]["view"]["rows"]
-        click_x = (menu_bounds[0] + menu_bounds[2]) // 2
-        click_y = int(menu_bounds[1] + (menu_bounds[3] - menu_bounds[1]) * 1.5 / menu_rows)
-        xdo("mousemove", "--window", window, click_x, click_y)
+        opened = wait_for(completion_open, "native completion before click", app)
+        rows = opened["render"]["completion"]["view"]["rows"]
+        assert rows == 3
+        target = wait_for(lambda: menu_target("completion-mouse-before", rows),
+                          "native completion painted before click", app)
+        xdo("mousemove", "--window", window, *target)
         xdo("click", "1")
-        wait_for(lambda: state().get("pumvisible") == 0 and state().get("completion_line") == ""
-                 and state().get("line") == 4 and not state().get("render", {}).get("completion"),
-                 "PUM click preserves real Vim cursor and cancellation semantics", app)
-        report["completion_mouse_compatibility"] = "passed"
-        # A truncated menu needs Vim's scrollbar, whose native protocol is
-        # deliberately unsupported. It must switch to the live PTY immediately.
+        wait_for(lambda: browsing(1, 0), "click selects beta without editing or moving the caret", app)
+        xdo("click", "5")
+        wait_for(lambda: browsing(2, 0), "menu wheel selects gamma without scrolling the buffer", app)
+        xdo("key", "ctrl+e")
+        wait_for(lambda: geometry_observation(lambda s: not s["pumvisible"] and s["completion_line"] == ""
+                                             and s["line"] == 2 and not s["render"].get("completion")),
+                 "cancel mouse selection without editing", app)
+        report["completion_mouse_selection_cancel"] = "passed"
+
+        # Two visible rows force a real scrollbar. After paging, the same
+        # screen row must accept the absolute third item, including its CJK label.
         command("set pumheight=2 | normal! 2G0")
         xdo("key", "i", "F8")
-        report["completion_scrollbar_fallback"] = wait_for(
-            lambda: state().get("render") if state().get("pumvisible") == 1
-            and not state().get("render", {}).get("supported", True)
-            and state().get("render", {}).get("reason") else None,
-            "completion scrollbar explicit fallback", app)
+        opened = wait_for(completion_open, "native scrolling completion", app)
+        menu = opened["render"]["completion"]
+        assert menu["scrollbar"] and menu["view"]["rows"] == 2 and menu["first"] == 0
+        target = wait_for(lambda: menu_target("completion-scrollbar", 2), "paged completion pixels", app)
+        xdo("mousemove", "--window", window, *target)
+        xdo("click", "1")
+        wait_for(lambda: browsing(1, 0), "click second row on first page", app)
+        xdo("click", "5")
+        wait_for(lambda: browsing(2, 1), "scroll to last candidate on second page", app)
+        wait_for(lambda: color_count("completion-paged-selection", selected_rgb) > 100,
+                 "native selected background after paging", app)
+        xdo("click", "--repeat", "2", "--delay", "85", "1")
+        wait_for(lambda: geometry_observation(lambda s: not s["pumvisible"] and s["line"] == 2
+                                             and s["completion_line"] == "gamma_native"
+                                             and not s["render"].get("completion")),
+                 "double-click accepts gamma from second page", app)
+        report["completion_scrollbar_accept"] = "passed"
+
+        # A custom match highlight still needs Vim's compatibility renderer.
+        command("call setline(2, '') | highlight PmenuMatch guifg=#f07080 gui=bold | normal! 2G0")
+        xdo("key", "i", "F8")
+        report["completion_custom_match_fallback"] = wait_for(
+            lambda: geometry_observation(lambda s: s["pumvisible"] == 1
+                                         and not s["render"].get("supported", True)
+                                         and s["render"].get("reason")),
+            "custom completion match highlight uses compatibility", app)["render"]
         wait_for(lambda: color_count("completion-fallback", pmenu_rgb) == 0,
                  "complex completion uses compatibility pixels", app)
         xdo("key", "ctrl+e")
-        wait_for(lambda: state().get("pumvisible") == 0, "scrollbar completion cancellation", app)
-        command("set pumheight=20")
+        wait_for(lambda: state().get("pumvisible") == 0, "custom completion cancellation", app)
+        command("hi! link PmenuMatch Pmenu | set pumheight=20")
         # Make a narrow active pane: the menu must paint above its separator
         # and the neighboring split, rather than inherit a buffer-window clip.
         command("vsplit | wincmd h | vertical resize 8 | normal! 2G0")
