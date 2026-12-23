@@ -2112,6 +2112,7 @@ impl Ide {
             }
             Message::NativeMouse(input) => match input {
                 crate::vim9_buffer::NativeInput::Compatibility(input) => return self.mouse(input),
+                crate::vim9_buffer::NativeInput::Completion(command) => self.send(command),
                 crate::vim9_buffer::NativeInput::Handled => {
                     self.invalidate_input();
                     self.flush_native_input();
@@ -2866,6 +2867,7 @@ impl Ide {
             self.config.vim9.smooth_scroll,
             Message::NativeWheel,
         )
+        .on_completion(Message::Command)
         .into()
     }
     fn files(&self) -> Element<'_, Message> {

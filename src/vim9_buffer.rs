@@ -26,6 +26,9 @@ use crate::terminal_view::{Metrics, MouseButton, MouseInput, TermWidget};
 
 #[path = "vim9_motion.rs"]
 mod motion;
+#[path = "vim9_pointer.rs"]
+mod pointer;
+use pointer::{Hit, MenuInput};
 
 #[derive(Debug, Clone)]
 pub(crate) struct NativeWheel {
@@ -45,11 +48,13 @@ pub(crate) struct NativeWheel {
 #[derive(Debug, Clone)]
 pub(crate) enum NativeInput {
     Compatibility(MouseInput),
+    Completion(Vim9Command),
     Handled,
 }
 
 #[derive(Clone, Debug)]
 struct PointerGesture {
+    drag: pointer::Drag,
     id: u64,
     metrics: Vim9RenderMetrics,
     view: Vim9RenderRect,
@@ -155,6 +160,8 @@ impl PresentedFrame {
 #[derive(Default)]
 pub(crate) struct ScrollState {
     navigation: motion::Navigation,
+    completion: pointer::Completion,
+    precision: pointer::Precision,
     cursor_blink: Vim9CursorBlink,
     pixels: BTreeMap<i64, Vim9PixelScroll>,
     pointer: Option<PointerGesture>,
@@ -172,7 +179,36 @@ pub(crate) struct ScrollState {
 impl ScrollState {
     pub(crate) fn clear(&mut self) {
         self.pixels.clear();
+        self.precision = pointer::Precision::default();
         self.pointer = None;
+    }
+
+    fn keyboard_handoff(&mut self) {
+        if let Some(image) = &self.presented {
+            let id = image.frame.window;
+            if self
+                .pixels
+                .get(&id)
+                .is_some_and(|scroll| scroll.request_id().is_none())
+            {
+                self.navigation.resume_keyboard(
+                    &image.frame,
+                    image.metrics,
+                    image.offsets.get(&id).copied().unwrap_or_default(),
+                    std::time::Instant::now(),
+                );
+            }
+        }
+        self.completion = pointer::Completion::default();
+    }
+
+    fn menu_hit(&self) -> Option<Hit> {
+        let image = self.presented.as_ref()?;
+        let point = self.position?;
+        if !image.clip.contains(point) {
+            return None;
+        }
+        Hit::at(&image.frame, image.metrics, point.x, point.y)
     }
 
     pub(crate) fn compatibility_mouse(&mut self, input: MouseInput) -> Option<MouseInput> {
@@ -190,7 +226,9 @@ impl ScrollState {
     ) -> Option<MouseInput> {
         self.clear();
         if let MouseInput::Press { button, .. } = input {
-            if protect_fractional && self.fractional_surface_at_pointer() {
+            if protect_fractional
+                && (self.fractional_surface_at_pointer() || self.menu_hit().is_some())
+            {
                 // The renderer can lose native ownership before its fallback
                 // image is drawn. Do not reinterpret that last moving image
                 // as stationary PTY cells in this intervening event batch.
@@ -257,7 +295,10 @@ impl ScrollState {
             entry.insert(scroll);
         }
         if let Some(scroll) = self.pixels.get_mut(&wheel.window) {
-            if wheel.discrete {
+            if self
+                .precision
+                .eased(wheel.window, wheel.discrete, std::time::Instant::now())
+            {
                 scroll.push_wheel(wheel.lines);
             } else {
                 scroll.push(wheel.lines);
@@ -273,6 +314,10 @@ impl ScrollState {
     /// even when the current source margins cannot expose any more pixels.
     pub(crate) fn needs_frame(&self) -> bool {
         self.animating()
+            || self
+                .pointer
+                .as_ref()
+                .is_some_and(|gesture| !gesture.released && gesture.drag.extending())
             || self
                 .pixels
                 .values()
@@ -319,6 +364,58 @@ impl ScrollState {
                 }
             }
         }
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.pending.is_none() && !p.released && p.drag.extending())
+        {
+            self.drag_to_pointer(frame, metrics, false);
+        }
+    }
+
+    fn drag_to_pointer(
+        &mut self,
+        frame: &Vim9RenderFrame,
+        metrics: Vim9RenderMetrics,
+        released: bool,
+    ) {
+        let Some(gesture) = self.pointer.as_mut() else {
+            return;
+        };
+        let mut target = None;
+        if let Some((image, point)) = self
+            .presented
+            .as_ref()
+            .zip(self.position)
+            .filter(|(image, _)| image.local_metrics == metrics)
+        {
+            let offset = image
+                .offsets
+                .get(&gesture.source.window)
+                .copied()
+                .unwrap_or_default();
+            target = gesture.drag.target(
+                &image.frame,
+                frame,
+                image.metrics,
+                offset,
+                gesture.last,
+                point.x,
+                point.y,
+                released,
+                std::time::Instant::now(),
+            );
+        } else {
+            gesture.drag = pointer::Drag::default();
+        }
+        if released {
+            gesture.last = target.unwrap_or(gesture.last);
+            gesture.latest = Some((gesture.last, Vim9PointerPhase::Release));
+            gesture.released = true;
+        } else if let Some(target) = target.filter(|target| *target != gesture.last) {
+            gesture.last = target;
+            gesture.latest = Some((target, Vim9PointerPhase::Drag));
+        }
     }
 
     pub(crate) fn offset(
@@ -331,7 +428,12 @@ impl ScrollState {
             return 0.0;
         }
         self.pixels.get(&window).map_or_else(
-            || self.navigation.offset(frame, window),
+            || {
+                self.pointer
+                    .as_ref()
+                    .and_then(|p| p.drag.offset(frame, window, metrics))
+                    .unwrap_or_else(|| self.navigation.offset(frame, window))
+            },
             |scroll| scroll.offset(frame, metrics),
         )
     }
@@ -559,8 +661,35 @@ impl ScrollState {
             self.cursor_blink.reset();
             self.navigation.interrupt();
         }
-        // Vim owns popup/completion screen-cell mouse semantics, including
-        // closing and selection. Never translate an overlay to source text.
+        // Use the page that was actually painted. A closed list, stale
+        // source, or its scrollbar still owns both halves of this click.
+        if let MouseInput::Press {
+            button: MouseButton::Left,
+            app_eligible: true,
+            ..
+        } = input
+        {
+            if let Some(hit) = self.menu_hit().filter(|_| modifiers.is_empty()) {
+                self.clear();
+                self.native_pressed = true;
+                let image = self.presented.as_ref().expect("painted completion");
+                let point = self.position.expect("pointer over completion");
+                if image.local_metrics == metrics && hit.current(frame) {
+                    if let MenuInput::Send(command) = self.completion.press(
+                        &image.frame,
+                        hit,
+                        point.x,
+                        point.y,
+                        std::time::Instant::now(),
+                    ) {
+                        return NativeInput::Completion(command);
+                    }
+                }
+                return NativeInput::Handled;
+            }
+            self.completion = pointer::Completion::default();
+        }
+        // Other popups, older bridges and modified input stay with Vim.
         if frame.has_overlays() {
             return self
                 .compatibility_mouse_with(input, false)
@@ -611,7 +740,14 @@ impl ScrollState {
                         for scroll in self.pixels.values_mut() {
                             scroll.stop_animation();
                         }
+                        let image = self.presented.as_ref().expect("painted anchor");
+                        let offset = image
+                            .offsets
+                            .get(&target.window)
+                            .copied()
+                            .unwrap_or_default();
                         self.pointer = Some(PointerGesture {
+                            drag: pointer::Drag::begin(&image.frame, target.window, offset),
                             id: self.next_gesture,
                             metrics,
                             view: self.presented_view(target.window).unwrap(),
@@ -635,19 +771,9 @@ impl ScrollState {
                 self.clear();
             }
             MouseInput::Drag { .. } if self.native_pressed => {
-                let target = unmodified
-                    .then(|| self.anchor_at(frame, metrics, false))
-                    .flatten();
-                if let (Some(gesture), Some(target)) = (self.pointer.as_mut(), target) {
-                    if target.window == gesture.source.window
-                        && target.buffer == gesture.source.buffer
-                        && target.changedtick == gesture.source.changedtick
-                        && target != gesture.last
-                    {
-                        gesture.last = target;
-                        gesture.latest = Some((target, Vim9PointerPhase::Drag));
-                    }
-                } else if !unmodified {
+                if unmodified {
+                    self.drag_to_pointer(frame, metrics, false);
+                } else {
                     self.pointer = None;
                 }
                 return NativeInput::Handled;
@@ -657,19 +783,7 @@ impl ScrollState {
                 ..
             } if self.native_pressed => {
                 self.native_pressed = false;
-                let target = self.anchor_at(frame, metrics, false);
-                if let Some(gesture) = self.pointer.as_mut() {
-                    let target = target
-                        .filter(|target| {
-                            target.window == gesture.source.window
-                                && target.buffer == gesture.source.buffer
-                                && target.changedtick == gesture.source.changedtick
-                        })
-                        .unwrap_or(gesture.last);
-                    gesture.last = target;
-                    gesture.latest = Some((target, Vim9PointerPhase::Release));
-                    gesture.released = true;
-                }
+                self.drag_to_pointer(frame, metrics, true);
                 return NativeInput::Handled;
             }
             _ => self.clear(),
@@ -1120,6 +1234,7 @@ pub(crate) struct NativeBuffer<'a, Message> {
     scroll: Option<&'a RefCell<ScrollState>>,
     modifiers: keyboard::Modifiers,
     on_scroll: Option<Box<dyn Fn(NativeWheel) -> Message + 'a>>,
+    on_completion: Option<Box<dyn Fn(Vim9Command) -> Message + 'a>>,
     smooth_scroll: bool,
 }
 
@@ -1142,8 +1257,14 @@ impl<'a, Message> NativeBuffer<'a, Message> {
             scroll: None,
             modifiers: keyboard::Modifiers::default(),
             on_scroll: None,
+            on_completion: None,
             smooth_scroll: true,
         }
+    }
+
+    pub(crate) fn on_completion(mut self, send: impl Fn(Vim9Command) -> Message + 'a) -> Self {
+        self.on_completion = Some(Box::new(send));
+        self
     }
 
     pub(crate) fn scroll(
@@ -1262,6 +1383,9 @@ where
             };
             if interrupts_scroll {
                 let mut state = state.borrow_mut();
+                if self.smooth_scroll && matches!(event, Event::Keyboard(_)) {
+                    state.keyboard_handoff();
+                }
                 state.clear();
                 state.cursor_blink.reset();
                 if !matches!(event, Event::Keyboard(_)) {
@@ -1285,6 +1409,37 @@ where
                     )
                     .caret();
                 self.input.set_native_ime_cursor(caret);
+            }
+        }
+        if let (Event::Mouse(mouse::Event::WheelScrolled { delta }), Some(state), Some(send)) =
+            (event, self.scroll, self.on_completion.as_ref())
+        {
+            // Consume even the smallest trackpad samples before the terminal
+            // adapter can accumulate them and scroll the source after close.
+            let mut state = state.borrow_mut();
+            if let Some(hit) = state
+                .menu_hit()
+                .filter(|_| self.focused && self.modifiers.is_empty())
+            {
+                let current = self.frame.is_some_and(|frame| hit.current(frame));
+                let image = Arc::clone(&state.presented.as_ref().expect("painted menu").frame);
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => -f64::from(*y),
+                    mouse::ScrollDelta::Pixels { y, .. } => {
+                        -f64::from(*y) / f64::from(self.metrics.cell_h)
+                    }
+                };
+                if current {
+                    if let MenuInput::Send(command) =
+                        state
+                            .completion
+                            .wheel(&image, hit, lines, std::time::Instant::now())
+                    {
+                        shell.publish(send(command));
+                    }
+                }
+                shell.capture_event();
+                return;
             }
         }
         if self.focused
@@ -1335,6 +1490,19 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if let (Some(frame), Some(point)) = (self.frame, cursor.position_over(layout.bounds())) {
+            if viewport.contains(point)
+                && Hit::at(
+                    frame,
+                    render_metrics(layout.bounds(), self.metrics),
+                    point.x,
+                    point.y,
+                )
+                .is_some_and(|hit| hit.selectable())
+            {
+                return mouse::Interaction::Pointer;
+            }
+        }
         self.input
             .mouse_interaction(tree, layout, cursor, viewport, renderer)
     }
@@ -2264,6 +2432,58 @@ mod tests {
     }
 
     #[test]
+    fn drag_tracks_original_split_including_edges_and_never_retargets_an_edit() {
+        let frame = direct_frame();
+        let m = geometry();
+        let id = 20;
+        let now = std::time::Instant::now();
+        let mut drag = pointer::Drag::begin(&frame, id, -5.0);
+        let view = Vim9Viewport::new(&frame, id, m, -5.0).unwrap();
+        let x = view.clip().x + 28.0;
+        let y = view.clip().y + 4.0;
+        let from = view.anchor_at(x, y).unwrap().position;
+        assert_eq!(drag.offset(&frame, id, m), Some(-5.0));
+        let left = drag
+            .target(&frame, &frame, m, -5.0, from, -30.0, y, false, now)
+            .unwrap();
+        assert_eq!(
+            (left.window, left.line, left.byte_column),
+            (id, from.line, 0)
+        );
+        let right = drag
+            .target(&frame, &frame, m, -5.0, left, 900.0, y, false, now)
+            .unwrap();
+        assert_eq!(
+            (right.window, right.line, right.byte_column),
+            (id, from.line, 4)
+        );
+        let beyond = view.clip().y + view.clip().height + 10.0;
+        let edge = drag
+            .target(&frame, &frame, m, 0.0, right, x, beyond, false, now)
+            .unwrap();
+        assert_eq!(edge.line, from.line + view.clip().height as u64 / 20);
+        assert!(drag.extending());
+        assert!(drag
+            .target(&frame, &frame, m, 0.0, edge, x, beyond, false, now)
+            .is_none());
+        assert_eq!(
+            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, now),
+            Some(edge)
+        );
+        assert!(!drag.extending());
+        let mut replacement: Vim9RenderFrame = frame.clone();
+        replacement
+            .windows
+            .iter_mut()
+            .find(|w| w.window == id)
+            .unwrap()
+            .changedtick += 1;
+        assert!(drag
+            .target(&frame, &replacement, m, 0.0, edge, x, y, false, now)
+            .is_none());
+    }
+
+    #[test]
     fn keyboard_caret_and_ime_use_the_same_display_sample() {
         let mut source = direct_frame();
         source.view = source.windows[1].view.clone();
@@ -2424,6 +2644,61 @@ mod tests {
         assert!(state.needs_frame());
         state.clear();
         assert!(!state.needs_frame());
+    }
+
+    #[test]
+    fn completion_commands_use_the_clicked_page_and_own_the_full_gesture() {
+        use jterm_core::vim9::Vim9CompletionAction;
+        let mut frame = direct_frame();
+        frame.mode = "ic".into();
+        frame.completion = Some(
+            serde_json::from_value(serde_json::json!({
+                "menu_id":8, "first":20, "scrollbar":true,
+                "view":{"row":1,"column":38,"rows":4,"columns":10}
+            }))
+            .unwrap(),
+        );
+        let mut state = ScrollState::default();
+        let m = geometry();
+        state.record_presentation(
+            &Arc::new(frame.clone()),
+            m,
+            m,
+            Rectangle::with_size(Size::new(640.0, 400.0)),
+        );
+        state.position = Some(Point::new(340.0, 55.0));
+        for (count, expected) in [
+            (1, Vim9CompletionAction::Select),
+            (2, Vim9CompletionAction::Accept),
+        ] {
+            let route = state.route_mouse(&frame, m, keyboard::Modifiers::empty(), press(count));
+            assert!(
+                matches!(route, NativeInput::Completion(Vim9Command::CompletionInput {
+                menu_id:8, index:21, motion
+            }) if motion == expected)
+            );
+            let release = MouseInput::Release {
+                col: 42,
+                row: 2,
+                button: MouseButton::Left,
+            };
+            assert!(matches!(
+                state.route_mouse(&frame, m, keyboard::Modifiers::empty(), release),
+                NativeInput::Handled
+            ));
+        }
+        state.position = Some(Point::new(380.0, 55.0));
+        assert!(matches!(
+            state.route_mouse(&frame, m, keyboard::Modifiers::empty(), press(1)),
+            NativeInput::Handled
+        ));
+        frame.completion = None;
+        state.position = Some(Point::new(340.0, 55.0));
+        assert!(matches!(
+            state.route_mouse(&frame, m, keyboard::Modifiers::empty(), press(1)),
+            NativeInput::Handled
+        ));
+        assert!(state.pointer_command().is_none());
     }
 
     #[test]
