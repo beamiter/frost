@@ -16,7 +16,7 @@ use iced::{
 use jterm_core::vim9::{
     Vim9BufferPosition, Vim9Command, Vim9CursorBlink, Vim9PixelRect, Vim9PixelScroll,
     Vim9PointerPhase, Vim9ProjectedRun, Vim9RenderFrame, Vim9RenderMetrics, Vim9RenderRect,
-    Vim9RenderRun, Vim9RenderStyle, Vim9Viewport,
+    Vim9RenderRun, Vim9RenderStyle, Vim9RenderWindow, Vim9Viewport,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -871,7 +871,26 @@ fn window_normal<'a>(
         .map_or(&frame.default_style, |run| &run.style)
 }
 
+// The release pin predates indent guides. With the sibling core its inherent
+// method wins over this fallback. Remove after the next core pin update.
+#[allow(dead_code)]
+trait IndentGuideCompat {
+    fn indent_guide_rects(
+        &self,
+        _metrics: Vim9RenderMetrics,
+        _offset_y: f32,
+        _scale: f32,
+    ) -> impl Iterator<Item = (Vim9PixelRect, u32)> + '_ {
+        std::iter::empty()
+    }
+}
+
+impl IndentGuideCompat for Vim9RenderWindow {}
+
 struct PaintView<'a> {
+    window: &'a Vim9RenderWindow,
+    metrics: Vim9RenderMetrics,
+    offset_y: f32,
     normal: &'a Vim9RenderStyle,
     clip: Rectangle,
     active: bool,
@@ -916,6 +935,9 @@ fn paint_views(
                 .intersection(&clip)
                 .filter(|r| r.area() > 0.0)?;
             Some(PaintView {
+                window,
+                metrics,
+                offset_y: offset,
                 normal: window_normal(frame, window),
                 clip: visible,
                 active: window.window == frame.window,
@@ -1654,6 +1676,15 @@ impl<Message> NativeBuffer<'_, Message> {
                 if backgrounds.needs_fill(projected.rect.y.to_bits() as usize, bg) {
                     renderer.fill_quad(quad(area), Background::Color(bg));
                 }
+            }
+            // Iced draws the caret and guides in logical pixels, within
+            // the same fixed split layer as the moving text and margins.
+            for (rect, color) in
+                prepared
+                    .window
+                    .indent_guide_rects(prepared.metrics, prepared.offset_y, 1.0)
+            {
+                renderer.fill_quad(quad(rectangle(rect)), Background::Color(rgb(color)));
             }
             for projected in &prepared.runs {
                 self.paint_ink(renderer, normal, projected, view, None);
@@ -3892,12 +3923,8 @@ mod tests {
             (0x223344, 0xaabbcc)
         );
         let background_only = PaintView {
-            normal: active.normal,
-            clip: active.clip,
-            active: true,
             runs: vec![active.runs[0]],
-            cursor: active.cursor,
-            raw_cursor: active.raw_cursor,
+            ..*active
         };
         assert_eq!(
             appearance.colors(
@@ -4186,29 +4213,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn virtual_text_repaints_without_a_source_edit_and_keeps_split_geometry() {
-        let mut frame = direct_frame();
-        frame.cursor.visible = false;
-        for window in &mut frame.windows {
-            window.cursor.visible = false;
-        }
-        let source = frame.runs.clone();
-        for (column, text, cells) in [(6, "参", 2), (8, "e\u{301}", 1)] {
-            frame.runs.push(jterm_core::vim9::Vim9RenderRun {
-                window: 10,
-                row: 1,
-                column,
-                text: text.into(),
-                cells,
-                style: Vim9RenderStyle {
-                    foreground: Some(0x19c3a7),
-                    background: Some(0x563412),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-        }
+    fn record_frame(frame: &Vim9RenderFrame, offset: impl Fn(i64) -> f32) -> CompletionRecorder {
         let mut terminal = crate::terminal::TerminalState::new(80, 20);
         let projection = terminal.get_projected_viewport(false);
         let theme = crate::Theme::default();
@@ -4235,14 +4240,67 @@ mod tests {
         let widget = NativeBuffer::new(input, None, metrics, Font::MONOSPACE, true, true);
         let editor = Rectangle::with_size(Size::new(640.0, 400.0));
         let geometry = render_metrics(editor, metrics);
-        let draw = |frame: &Vim9RenderFrame| {
-            let mut recorder = CompletionRecorder::default();
-            for prepared in paint_views(frame, geometry, editor, |_| 0.0) {
-                widget.paint_native_view(&mut recorder, frame, &prepared, false);
-            }
-            assert!(recorder.clips.is_empty());
-            recorder
-        };
+        let mut recorder = CompletionRecorder::default();
+        for prepared in paint_views(frame, geometry, editor, offset) {
+            widget.paint_native_view(&mut recorder, frame, &prepared, false);
+        }
+        assert!(recorder.clips.is_empty());
+        recorder
+    }
+
+    #[test]
+    fn indent_guides_follow_overscan_without_affecting_text_or_neighboring_splits() {
+        let mut frame = direct_frame();
+        let mut json = serde_json::to_value(&frame.windows[1]).unwrap();
+        json["indent_guides"] = serde_json::json!([
+            {"row": 17, "rows": 1, "column": 41, "color": 0x5097ab, "active": true}
+        ]);
+        frame.windows[1] = serde_json::from_value(json).unwrap();
+        if serde_json::to_value(&frame.windows[1])
+            .unwrap()
+            .get("indent_guides")
+            .is_none()
+        {
+            return; // Release pin without guide metadata.
+        }
+        let draw =
+            |f: &Vim9RenderFrame| record_frame(f, |window| if window == 20 { -6.25 } else { 0.0 });
+        let rendered = draw(&frame);
+        let baseline = draw(&direct_frame());
+        assert_eq!(rendered.text, baseline.text);
+        assert_eq!(rendered.quads.len(), baseline.quads.len() + 1);
+        let (quad, color, clip) = rendered.quads.last().unwrap();
+        assert_eq!(*color, Background::Color(rgb(0x5097ab)));
+        assert_eq!(clip.x, 40.0 * 8.0);
+        assert!(clip.contains(quad.bounds.center()));
+        assert_eq!(quad.bounds.height, 6.25);
+        assert_eq!(quad.bounds.y + quad.bounds.height, clip.y + clip.height);
+    }
+
+    #[test]
+    fn virtual_text_repaints_without_a_source_edit_and_keeps_split_geometry() {
+        let mut frame = direct_frame();
+        frame.cursor.visible = false;
+        for window in &mut frame.windows {
+            window.cursor.visible = false;
+        }
+        let source = frame.runs.clone();
+        for (column, text, cells) in [(6, "参", 2), (8, "e\u{301}", 1)] {
+            frame.runs.push(jterm_core::vim9::Vim9RenderRun {
+                window: 10,
+                row: 1,
+                column,
+                text: text.into(),
+                cells,
+                style: Vim9RenderStyle {
+                    foreground: Some(0x19c3a7),
+                    background: Some(0x563412),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let draw = |frame: &Vim9RenderFrame| record_frame(frame, |_| 0.0);
         let rendered = draw(&frame);
         let (_, position, color, clip) = rendered
             .text
