@@ -475,6 +475,7 @@ impl KittyGraphicsState {
         cell: (u16, u16),
         viewport: (usize, usize),
         col: usize,
+        allow_placement: bool,
     ) -> Option<jterm_engine::terminal::InlineMediaPlacement> {
         self.release_detached_media();
         self.media.decode_file(
@@ -482,7 +483,13 @@ impl KittyGraphicsState {
             cell,
             viewport,
             col,
-            jterm_core::inline_media::decode_extended,
+            // Continuation packets do not need a new placement. Route them
+            // while a pending text wrap prevents opening another image.
+            if allow_placement {
+                jterm_core::inline_media::decode_extended
+            } else {
+                |_, _| None
+            },
         )
     }
 

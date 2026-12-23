@@ -26,13 +26,21 @@ impl Drop for Lease {
         self.state.released.notify_one();
     }
 }
-struct Pixels {
-    pixels: Vec<u8>,
+struct Pixels<P> {
+    pixels: P,
     _lease: Lease,
 }
-impl AsRef<[u8]> for Pixels {
+impl<P: AsRef<[u8]>> AsRef<[u8]> for Pixels<P> {
     fn as_ref(&self) -> &[u8] {
-        &self.pixels
+        self.pixels.as_ref()
+    }
+}
+// Keep the decoder allocation alive directly. Bytes::from_owner requires
+// AsRef<[u8]>, whereas an Arc<Vec<u8>> implements AsRef<Vec<u8>>.
+struct SharedFrame(Arc<Vec<u8>>);
+impl AsRef<[u8]> for SharedFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 impl ImageBudget {
@@ -52,6 +60,17 @@ impl ImageBudget {
         width: u32,
         height: u32,
         allocate: impl FnOnce() -> Vec<u8>,
+    ) -> Option<Handle> {
+        self.handle_pixels(width, height, allocate)
+    }
+    pub fn handle_stream(&self, width: u32, height: u32, frame: Arc<Vec<u8>>) -> Option<Handle> {
+        self.handle_pixels(width, height, || SharedFrame(frame))
+    }
+    fn handle_pixels<P: AsRef<[u8]> + Send + 'static>(
+        &self,
+        width: u32,
+        height: u32,
+        allocate: impl FnOnce() -> P,
     ) -> Option<Handle> {
         let bytes = (width as usize)
             .checked_mul(height as usize)?
@@ -80,7 +99,7 @@ impl ImageBudget {
             bytes,
         };
         let pixels = allocate();
-        if pixels.len() != bytes {
+        if pixels.as_ref().len() != bytes {
             return None;
         }
         Some(Handle::from_rgba(
@@ -154,6 +173,25 @@ pub(crate) fn borrow_probe_command() -> Option<bool> {
 mod tests {
     use super::*;
     #[test]
+    fn streaming_bytes_alias_the_decoder_and_obey_the_handle_lease() {
+        let budget = ImageBudget::new(4);
+        let rgba = Arc::new(vec![10, 20, 30, 255]);
+        let handle = budget.handle_stream(1, 1, rgba.clone()).unwrap();
+        let copy = handle.clone();
+        drop(handle);
+        let Handle::Rgba { pixels, .. } = &copy else {
+            panic!()
+        };
+        assert_eq!(pixels.as_ptr(), rgba.as_ptr());
+        assert!(budget.handle_stream(1, 1, rgba.clone()).is_none());
+        assert_eq!(budget.stats(), (4, 4, 1));
+        drop(copy);
+        assert_eq!(Arc::strong_count(&rgba), 1);
+        assert!(budget.handle_stream(1, 1, Arc::new(vec![0])).is_none());
+        assert_eq!(budget.stats(), (0, 4, 1));
+    }
+
+    #[test]
     fn actual_iced_handle_clones_hold_charge_and_release_recovers_admission() {
         let budget = ImageBudget::new(8);
         assert_eq!(budget.frame_limit(256), 4);
@@ -207,6 +245,40 @@ mod tests {
         eprintln!(
             "JTC_RES003_LOADER {{\"same_pixel_pointer\":true,\"final_current\":0,\"peak\":{}}}",
             budget.stats().1
+        );
+    }
+
+    #[test]
+    #[ignore = "timing comparison, run explicitly without other load"]
+    fn stream_handle_construction_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let frame = Arc::new(vec![157; 640 * 360 * 4]);
+        let budget = ImageBudget::new(frame.len());
+        let mut owned = Vec::with_capacity(200);
+        let mut shared = Vec::with_capacity(200);
+        for i in 0..220 {
+            let start = Instant::now();
+            let old = budget
+                .handle_rgba(640, 360, || frame.as_slice().to_vec())
+                .unwrap();
+            let copy_time = start.elapsed();
+            drop(black_box(old));
+            let start = Instant::now();
+            let new = budget.handle_stream(640, 360, frame.clone()).unwrap();
+            let share_time = start.elapsed();
+            drop(black_box(new));
+            if i >= 20 {
+                owned.push(copy_time.as_nanos());
+                shared.push(share_time.as_nanos());
+            }
+        }
+        owned.sort_unstable();
+        shared.sort_unstable();
+        assert_eq!(budget.stats(), (0, frame.len(), 0));
+        eprintln!(
+            "Iced 640x360, 200 frame handles (median,p95) in ns, copy {:?}, shared {:?}",
+            (owned[99], owned[189]),
+            (shared[99], shared[189])
         );
     }
 }

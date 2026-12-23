@@ -4218,9 +4218,6 @@ impl TerminalState {
 
     fn display_inline_media(&mut self, file: &[u8]) -> Option<()> {
         let screen = &self.vt.screen;
-        if screen.pending_wrap {
-            return None;
-        }
         let col = screen.cursor_col;
         let viewport = (screen.grid.row_len(), screen.grid.rows());
         let width = self.viewport_pixel_width / viewport.0 as u32;
@@ -4229,9 +4226,9 @@ impl TerminalState {
             width.clamp(1, u16::MAX.into()) as u16,
             height.clamp(1, u16::MAX.into()) as u16,
         );
-        let media = self
-            .kitty_graphics
-            .decode_media(file, cell, viewport, col)?;
+        let media =
+            self.kitty_graphics
+                .decode_media(file, cell, viewport, col, !screen.pending_wrap)?;
         let rows = usize::from(media.rows);
         let cols = usize::from(media.cols);
         // Anchor after any bottom-margin scroll so the placement has the
@@ -18201,6 +18198,44 @@ mod tests {
             .is_none());
         terminal.process_input(b"X");
         assert_eq!(terminal.vt.screen.grid[3][5].character, 'X');
+    }
+
+    #[test]
+    fn inline_media_stream_progress_keeps_placement_and_pending_wrap() {
+        use base64::Engine;
+        use std::io::Read;
+        let packet = |sequence: u32, payload: &[u8]| {
+            let mut data = jterm_engine::terminal::STREAM_MAGIC.to_vec();
+            data.extend_from_slice(&1u64.to_be_bytes());
+            data.extend_from_slice(&sequence.to_be_bytes());
+            data.extend_from_slice(payload);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            format!("\x1b]1337;File=inline=1;size={}:{b64}\x07", data.len())
+        };
+        let mut terminal = TerminalState::new(16, 4);
+        terminal.process_input(packet(0, &[0, 8, 0, 8, 24, 0]).as_bytes());
+        let placements = terminal.kitty_graphics.get_placements();
+        assert_eq!(placements.len(), 1);
+        let id = placements[0].image_id;
+        let image = terminal.kitty_graphics.get_image(id).unwrap();
+        let playback = image.playback.as_ref().unwrap();
+        let mut stream = jterm_core::inline_media::take_stream_input(playback.raster()).unwrap();
+        terminal.process_input(b"\x1b[3;16HX");
+        assert!(terminal.vt.screen.pending_wrap);
+        for part in [packet(1, b"first"), packet(2, b"second"), packet(3, b"")] {
+            for fragment in part.as_bytes().chunks(5) {
+                terminal.process_input(fragment);
+            }
+        }
+        let mut read = Vec::new();
+        stream.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"firstsecond");
+        let placements = terminal.kitty_graphics.get_placements();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].image_id, id);
+        assert!(terminal.vt.screen.pending_wrap);
+        terminal.process_input(b"Y");
+        assert_eq!(terminal.vt.screen.grid[3][0].character, 'Y');
     }
 
     #[test]

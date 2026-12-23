@@ -74,6 +74,7 @@ mod kitty_graphics;
 #[path = "native_viewport.rs"]
 mod legacy_native_viewport;
 mod link;
+mod media_texture;
 mod native_companion;
 mod native_enter;
 mod native_font_probe;
@@ -26094,6 +26095,10 @@ impl Frost {
             .filter(|&index| index != self.active)
             .filter_map(|index| self.sessions.get(index));
         let mut remaining = self.kitty_image_budget.frame_limit(MAX_KITTY_HANDLE_BYTES);
+        enum Frame<'a> {
+            Borrowed(&'a [u8]),
+            Stream(Arc<Vec<u8>>),
+        }
         let mut live = std::collections::HashMap::new();
         for session in std::iter::once(active).chain(other_visible) {
             if held.contains(&session.id) {
@@ -26129,16 +26134,21 @@ impl Frost {
                         if !visible {
                             continue;
                         }
-                        let sample = playback.sample(now);
-                        if let Some(deadline) =
-                            sample.next_in.and_then(|delay| now.checked_add(delay))
+                        let (index, pixels, next) = if let Some(sample) =
+                            jterm_core::inline_media::sample_stream(playback.raster(), now, true)
                         {
+                            (sample.index, Frame::Stream(sample.rgba), sample.next_in)
+                        } else {
+                            let sample = playback.sample(now);
+                            (sample.index, Frame::Borrowed(sample.rgba), sample.next_in)
+                        };
+                        if let Some(deadline) = next.and_then(|delay| now.checked_add(delay)) {
                             self.media_due =
                                 Some(self.media_due.map_or(deadline, |due| due.min(deadline)));
                         }
-                        (sample.index, sample.rgba)
+                        (index, pixels)
                     } else {
-                        (0, image.data.as_slice())
+                        (0, Frame::Borrowed(image.data.as_slice()))
                     };
                     live.insert((session.id, image_id, crop), (image, frame, rgba));
                 }
@@ -26158,9 +26168,21 @@ impl Frost {
                 continue;
             }
             let (_, _, crop) = key;
-            let Some(handle) = self.kitty_image_budget.handle_rgba(crop.2, crop.3, || {
-                kitty_graphics::crop_frame(image, rgba, crop)
-            }) else {
+            let handle = match rgba {
+                // Anonymous media placements always span the entire input.
+                // A future cropped placement still observes the old crop rules.
+                Frame::Stream(data) if crop == (0, 0, image.width, image.height) => {
+                    self.kitty_image_budget.handle_stream(crop.2, crop.3, data)
+                }
+                other => self.kitty_image_budget.handle_rgba(crop.2, crop.3, || {
+                    let pixels = match &other {
+                        Frame::Borrowed(data) => *data,
+                        Frame::Stream(data) => data.as_slice(),
+                    };
+                    kitty_graphics::crop_frame(image, pixels, crop)
+                }),
+            };
+            let Some(handle) = handle else {
                 refused_sessions.insert(key.0);
                 continue;
             };
@@ -26288,6 +26310,10 @@ impl Frost {
                     rows,
                 )?;
                 Some(KittyRender {
+                    stream: img
+                        .playback
+                        .as_ref()
+                        .is_some_and(|p| p.raster().is_stream()),
                     handle: handle.clone(),
                     col: anchor.col,
                     row: anchor.row,

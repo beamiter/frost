@@ -1350,6 +1350,7 @@ dependencies = [
  "fuzzy-matcher",
  "iced",
  "iced_tiny_skia",
+ "iced_wgpu",
  "iced_winit",
  "image",
  "jterm_core",

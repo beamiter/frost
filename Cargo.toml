@@ -35,6 +35,8 @@ iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image", "
 cosmic-text = "=0.19.0"
 # Exact native boundary paired with the pinned local Iced shell patch.
 iced_winit = { version = "=0.14.0", default-features = false }
+# Custom video primitive on Iced's existing WGPU backend.
+iced_wgpu = { version = "=0.14.0", default-features = false }
 libc = "0.2"
 jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], path = "../jterm_core" }
 tokio = { version = "1", features = ["rt", "sync"] }

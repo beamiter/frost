@@ -313,6 +313,7 @@ pub enum MouseInput {
 /// placement (col/row origin, cell span) and source pixel dimensions.
 #[derive(Clone)]
 pub struct KittyRender {
+    pub stream: bool,
     pub handle: iced::advanced::image::Handle,
     pub col: usize,
     pub row: usize,
@@ -4646,6 +4647,7 @@ impl<Message> TermWidget<'_, Message> {
         override_view: Option<&crate::terminal::ProjectedViewport>,
     ) where
         Renderer: text::Renderer<Font = iced::Font>
+            + crate::media_texture::VideoRenderer
             + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
     {
         let grid = override_view.map(|v| v.row_view()).unwrap_or(self.grid);
@@ -5327,7 +5329,9 @@ impl<Message> TermWidget<'_, Message> {
                 continue;
             }
             let (image, rect) = im.raster(ox, self.row_y(bounds, im.row), Size::new(cw, ch));
-            renderer.draw_image(image, rect, clip);
+            if !im.stream || !renderer.draw_video(&im.handle, rect, clip) {
+                renderer.draw_image(image, rect, clip);
+            }
         }
 
         // Borders and outcome stripes remain above images so the command-card
@@ -6206,6 +6210,7 @@ impl<Message> TermWidget<'_, Message> {
 impl<Message, Renderer> Widget<Message, iced::Theme, Renderer> for TermWidget<'_, Message>
 where
     Renderer: text::Renderer<Font = iced::Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
 {
     fn tag(&self) -> tree::Tag {
@@ -7408,6 +7413,7 @@ impl<'a, Message, Renderer> From<TermWidget<'a, Message>>
     for Element<'a, Message, iced::Theme, Renderer>
 where
     Renderer: text::Renderer<Font = iced::Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>
         + 'a,
     Message: 'a,
@@ -7423,6 +7429,7 @@ fn kitty_sidebar_keeps_its_cell_span_and_snaps_after_display_scaling() {
     use iced::advanced::image::{FilterMethod, Handle};
 
     let placement = KittyRender {
+        stream: false,
         handle: Handle::from_rgba(300, 200, vec![0; 300 * 200 * 4]),
         col: 79,
         row: 14,
@@ -8210,6 +8217,7 @@ mod mode_gesture_tests {
         let projection = terminal.get_projected_viewport(false);
         let theme = Theme::default();
         let image = || KittyRender {
+            stream: false,
             handle: iced::advanced::image::Handle::from_rgba(1, 1, vec![255; 4]),
             col: 2,
             row: 1,

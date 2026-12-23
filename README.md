@@ -1005,7 +1005,16 @@ frost 优先使用配套 shell [`jsh`](https://github.com/beamiter/jsh)，找不
 
 OSC 1337 `File=inline=1` 支持 GIF、动态 WebP、APNG 和 VP8 WebM。安装 Linux FFmpeg 后还可播放 H.264/MP4 和 AV1/WebM 短片。单个文件最多 4 MiB，每个终端最多保留 32 MiB 的解码像素与音频。渲染器按可见帧更新，动画结束后停止定时刷新。启动前设置 `JTERM_MEDIA_AUDIO=1` 可启用 ffplay 音频。硬件解码不可用时自动切回软件解码，也可设置 `JTERM_MEDIA_HWACCEL=off` 强制使用软件解码。
 
+在 Frost 窗口内运行下方 `stream_media.py` 命令可播放长视频。发送端使用 FFmpeg 和 ffprobe，经由一系列有序 JTS 数据包复用同一个图像位置。接收端在后台解码，按播放时钟选择当前帧，跳过已经过期的画面。流离开可视区域后音频授权将超时。仅需视频可加 `--mute`。
+
+Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次，重复绘制同一帧无需再次上传。裁切后的画面与软件渲染沿用 Iced 标准图像路径。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
+
 ```bash
+python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
+python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm
+cargo test --locked --bin frost video_pipeline_reuses_a_slot -- --ignored
+cargo test --locked --bin frost stream_handle_construction_benchmark -- --ignored --nocapture
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu --stream 34
 printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu
