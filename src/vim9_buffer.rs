@@ -36,6 +36,7 @@ pub(crate) struct NativeWheel {
     /// Positive means down. Precision devices retain fractional lines.
     pub lines: f64,
     discrete: bool,
+    touchpad: bool,
     buffer: i64,
     changedtick: u64,
     view: Vim9RenderRect,
@@ -156,7 +157,8 @@ impl PresentedFrame {
 }
 
 /// One source-bound precision transaction per split. Paint, raw mouse hits and
-/// IME use the same viewport offset. No second momentum curve is synthesized.
+/// IME use the same viewport offset. Only an explicit Wayland finger stop
+/// can start kinetic scrolling.
 #[derive(Default)]
 pub(crate) struct ScrollState {
     navigation: motion::Navigation,
@@ -264,11 +266,34 @@ impl ScrollState {
         }
     }
 
+    /// Horizontal input stays available to other widgets, but renewed
+    /// contact must stop a vertical fling before another frame is sampled.
+    fn observe_touchpad(&mut self, delta: mouse::ScrollDelta) {
+        if cfg!(target_os = "linux")
+            && matches!(delta, mouse::ScrollDelta::Pixels { x, y }
+                if x.is_finite() && y.is_finite() && x.abs() > y.abs())
+        {
+            for scroll in self.pixels.values_mut() {
+                scroll.cancel_touchpad();
+            }
+        }
+    }
+
     pub(crate) fn wheel(
         &mut self,
         frame: &Vim9RenderFrame,
         metrics: Vim9RenderMetrics,
         wheel: NativeWheel,
+    ) {
+        self.wheel_at_time(frame, metrics, wheel, std::time::Instant::now());
+    }
+
+    fn wheel_at_time(
+        &mut self,
+        frame: &Vim9RenderFrame,
+        metrics: Vim9RenderMetrics,
+        wheel: NativeWheel,
+        now: std::time::Instant,
     ) {
         if self.pointer.is_some()
             || frame.has_overlays()
@@ -287,6 +312,21 @@ impl ScrollState {
         }) else {
             return;
         };
+        for (&id, scroll) in &mut self.pixels {
+            if id != wheel.window {
+                scroll.cancel_touchpad();
+            }
+        }
+        if wheel.lines == 0.0 {
+            // The vendored Wayland backend reserves zero pixel distance
+            // for vertical finger release. Never acquire another split here.
+            if wheel.touchpad {
+                if let Some(scroll) = self.pixels.get_mut(&wheel.window) {
+                    scroll.release_touchpad(now);
+                }
+            }
+            return;
+        }
         self.navigation.reset();
         if let std::collections::btree_map::Entry::Vacant(entry) = self.pixels.entry(wheel.window) {
             let Some(scroll) = Vim9PixelScroll::new(window, metrics) else {
@@ -295,11 +335,10 @@ impl ScrollState {
             entry.insert(scroll);
         }
         if let Some(scroll) = self.pixels.get_mut(&wheel.window) {
-            if self
-                .precision
-                .eased(wheel.window, wheel.discrete, std::time::Instant::now())
-            {
+            if self.precision.eased(wheel.window, wheel.discrete, now) {
                 scroll.push_wheel(wheel.lines);
+            } else if wheel.touchpad {
+                scroll.push_touchpad(wheel.lines, now);
             } else {
                 scroll.push(wheel.lines);
             }
@@ -427,13 +466,17 @@ impl ScrollState {
         if frame.has_overlays() {
             return 0.0;
         }
+        // The pointer owns the submitted image until Vim changes its first
+        // row. Reconciliation may already have sampled the next display tick.
+        if let Some(offset) = self
+            .pointer
+            .as_ref()
+            .and_then(|p| p.drag.offset(frame, window, metrics))
+        {
+            return offset;
+        }
         self.pixels.get(&window).map_or_else(
-            || {
-                self.pointer
-                    .as_ref()
-                    .and_then(|p| p.drag.offset(frame, window, metrics))
-                    .unwrap_or_else(|| self.navigation.offset(frame, window))
-            },
+            || self.navigation.offset(frame, window),
             |scroll| scroll.offset(frame, metrics),
         )
     }
@@ -826,16 +869,21 @@ fn wheel_at(
         .windows
         .iter()
         .find(|window| window.native_scroll && window.view.contains(row, column))?;
+    let touchpad = cfg!(target_os = "linux") && matches!(delta, mouse::ScrollDelta::Pixels { .. });
     let lines = match delta {
         mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 3.0,
-        mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y) / f64::from(geometry.line_height),
+        mouse::ScrollDelta::Pixels { x, y } if x.is_finite() && x.abs() <= y.abs() => {
+            -f64::from(y) / f64::from(geometry.line_height)
+        }
+        _ => return None,
     };
-    (lines.is_finite() && lines != 0.0).then_some(NativeWheel {
+    (lines.is_finite() && (lines != 0.0 || touchpad)).then_some(NativeWheel {
         window: window.window,
         lines,
         // X11 XI2 reports smooth touchpad axes as fractional Lines too.
         // Preserve those samples directly instead of adding notch easing.
         discrete: matches!(delta, mouse::ScrollDelta::Lines { y, .. } if y.fract() == 0.0),
+        touchpad,
         buffer: window.buffer,
         changedtick: window.changedtick,
         view: window.view.clone(),
@@ -1332,7 +1380,16 @@ where
                 Event::Window(iced::window::Event::Unfocused) => state
                     .borrow_mut()
                     .observe_modifiers(keyboard::Modifiers::empty()),
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    state.borrow_mut().observe_touchpad(*delta)
+                }
                 _ => {}
+            }
+            if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+                // Stop before the next ScrollFrame can advance the image.
+                for scroll in state.borrow_mut().pixels.values_mut() {
+                    scroll.stop_animation();
+                }
             }
             self.modifiers = state.borrow().event_modifiers();
             self.input.set_event_modifiers(
@@ -1467,10 +1524,9 @@ where
                         wheel_at(&presented.frame, presented.metrics, position, *delta)
                     });
                     if let Some(mut wheel) = wheel {
-                        // Precision input already carries the device's pixel
-                        // trajectory. The option only controls the extra
-                        // transition synthesized for discrete wheel notches.
+                        // Keep raw distances when either animation is off.
                         wheel.discrete &= self.smooth_scroll;
+                        wheel.touchpad &= self.smooth_scroll;
                         shell.publish(callback(wheel));
                         shell.capture_event();
                         return;
@@ -2274,6 +2330,52 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn wayland_release_starts_motion_only_in_the_sampled_split() {
+        let frame = direct_frame();
+        let metrics = geometry();
+        let mut state = ScrollState::default();
+        state.pixels.insert(
+            20,
+            Vim9PixelScroll::new(&frame.windows[1], metrics).unwrap(),
+        );
+        let sample = wheel(0.15);
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        for ms in [0, 10, 20] {
+            state.wheel_at_time(&frame, metrics, sample.clone(), at(ms));
+            assert!(!state.animating());
+        }
+        assert_eq!(state.offset(&frame, 20, metrics), -9.0);
+        state.wheel_at_time(&frame, metrics, wheel(0.0), at(21));
+        assert!(state.animating());
+        let mut sideways = ScrollState {
+            pixels: state.pixels.clone(),
+            ..Default::default()
+        };
+        sideways.observe_touchpad(mouse::ScrollDelta::Pixels { x: 1.0, y: -2.0 });
+        assert!(sideways.animating());
+        sideways.observe_touchpad(mouse::ScrollDelta::Pixels { x: 3.0, y: -0.5 });
+        assert!(!sideways.animating());
+        assert_eq!(sideways.offset(&frame, 20, metrics), -9.0);
+        let peer = wheel_at(
+            &frame,
+            metrics,
+            Point::new(23., 42.),
+            mouse::ScrollDelta::Pixels { x: 0.0, y: -1.25 },
+        )
+        .unwrap();
+        state.wheel_at_time(&frame, metrics, peer, at(22));
+        assert!(!state.animating());
+        assert_eq!(state.offset(&frame, 10, metrics), -1.25);
+        state.wheel_at_time(&frame, metrics, wheel(0.0), at(23));
+        assert!(!state.animating());
+        state.clear();
+        state.wheel_at_time(&frame, metrics, wheel(0.0), at(24));
+        assert!(state.pixels.is_empty());
+    }
+
+    #[test]
     fn precision_wheel_uses_hovered_split_and_rejects_non_buffer_pixels() {
         let frame = direct_frame();
         let geometry = Vim9RenderMetrics {
@@ -2466,8 +2568,16 @@ mod tests {
         assert!(drag
             .target(&frame, &frame, m, 0.0, edge, x, beyond, false, now)
             .is_none());
+        let delayed = now + std::time::Duration::from_millis(100);
+        assert!(drag
+            .target(&frame, &frame, m, 0.0, edge, x, beyond, false, delayed)
+            .is_none());
+        assert!(
+            drag.extending(),
+            "wait for the new margin without a second drag"
+        );
         assert_eq!(
-            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, now),
+            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, delayed),
             Some(edge)
         );
         assert!(!drag.extending());
@@ -2873,6 +2983,8 @@ mod tests {
             metrics,
             Rectangle::with_size(Size::new(640.0, 400.0)),
         );
+        // A queued frame tick can run after the last presentation.
+        state.pixels.get_mut(&20).unwrap().push(0.125);
         state.position = Some(Point::new(340.0, 35.0));
         assert!(matches!(
             state.route_mouse(&frame, metrics, keyboard::Modifiers::default(), press(1)),

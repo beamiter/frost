@@ -210,8 +210,7 @@ changing the active window. Discrete wheel notches request three lines;
 trackpad pixels move the displayed text immediately using the measured line
 height. The shared `Vim9PixelScroll` keeps one source-bound request in flight
 per split, rebases the remaining fraction from Vim's explicit acknowledgement,
-and clears accumulated movement at file edges. No second momentum animation is
-added to the operating system's event stream. Requests carry buffer generation
+and clears accumulated movement at file edges. Requests carry buffer generation
 and view identity, so a queued wheel cannot scroll a replacement buffer. The
 bridge frame and request completion are observed together to avoid retiring a
 valid gesture between its acknowledgement and response.
@@ -229,7 +228,15 @@ row limit, an acknowledgement preserves the position already shown and the
 remaining movement catches up on display frames. Pending acknowledgements also
 use the display frame clock, so high-refresh displays are not limited by the
 16 ms background snapshot poll. This frame loop stops after the request and
-remaining motion settle or are cancelled; it adds no second touchpad momentum.
+remaining motion settle or are cancelled.
+
+On Wayland a quick two-finger flick continues to glide after the compositor
+reports a vertical finger stop. Slow releases keep their exact fractional row.
+A new gesture, mouse press, edit, preedit or focus change stops the glide.
+Wheel notches, horizontal stops and unphased pixel streams never start it.
+The renderer uses logical pixels throughout, including at fractional scales.
+Set `smooth_scroll = false` under `[vim9]` to disable inertia, keyboard
+transitions and wheel easing while retaining direct trackpad movement.
 
 `Vim9Viewport` projects visible text, up to two supplied margin rows, the caret,
 source hits and the IME candidate rectangle through the same pixel transform.
@@ -250,9 +257,11 @@ and other popups keep Vim's compatible input path.
 After Vim confirms a short Normal-mode move, the block cursor glides to its
 new position in about 60 ms. Small keyboard scrolls take about 100 ms when
 Vim supplies the extra rows. Large jumps, split changes, edits and completion
-position the cursor immediately. Set `smooth_scroll = false` to disable
-keyboard and discrete wheel animations. Raw pixel and fractional-line
-gestures retain their precise offsets.
+position the cursor immediately. Crossing between Latin and wide CJK characters
+moves both edges of the block cursor together. The candidate window follows
+the active span of the shaped preedit, including after zoom or a monitor
+change. Wayland restores its rectangle when the input method re-enters the
+window.
 
 A plain primary click during a presented fractional scroll captures source
 UTF-8 bytes; its character drag and release stay in the same buffer generation.
@@ -269,7 +278,9 @@ A held drag on moving text stays in its original split. Dragging into the
 gutter or trailing space selects the nearest valid source endpoint. Beyond
 the top or bottom edge, the cursor can advance through one to four real
 margin rows at a time as Vim updates its view. Dragging farther increases
-the step. Missing rows, a release or an invalidated source stop extension.
+the step. When the next frame is late, the selection waits for a fresh margin
+without sending duplicate drags. Missing rows, release or an invalidated source
+stop extension.
 A multi-click that
 begins during a fractional native gesture does not promise Vim's complete
 word/line multi-click behavior; stationary multi-clicks remain Vim-owned.

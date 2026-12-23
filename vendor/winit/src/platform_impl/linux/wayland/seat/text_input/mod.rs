@@ -79,6 +79,7 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
                     text_input.commit_owner(true, || {
                         text_input.enable();
                         text_input.set_content_type_by_purpose(window.ime_purpose());
+                        window.restore_ime_cursor_area(text_input);
                     });
                     state.events_sink.push_window_event(WindowEvent::Ime(Ime::Enabled), window_id);
                 }
