@@ -65,6 +65,14 @@ filter, separate from the ordinary file list.
 Use **上一页** and **下一页** for more than 24 matches. A large group
 can span pages. **看提问** opens the full question.
 
+Choose **整组审查** to append a read-only review request to your draft.
+The button counts every indexed path in the question, including files hidden
+by the filter or on other pages. The request includes the question number
+and relative paths. The original prompt and diff stay in the transcript.
+The editor keeps your text, images, picks and review marks. An identical
+request or an addition exceeding 128 KiB leaves the draft unchanged.
+You decide when to send it.
+
 Choose **定位变更** beside a path to expand its last change under that
 question, even when Codex changed the file again later. **返回时间线** or
 **Esc** returns to the filtered groups. These historical jumps read no

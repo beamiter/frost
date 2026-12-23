@@ -48,6 +48,7 @@ pub(crate) enum Batch {
     NextUnread,
     MarkAndAdvance,
     LocateTimeline(TimelineTarget),
+    ReviewQuestion { question: u64, owner: Id },
     TimelinePage(usize),
     ToggleCurrent,
     EndReview,
@@ -648,12 +649,31 @@ impl Index {
                     entry: group.question_id,
                 }),
             );
+            let review = button(text(format!("整组审查 {}", group.total)).size(13))
+                .padding([4, 6])
+                .style(button::secondary)
+                .on_press_maybe(panel.can_append().then(|| {
+                    Message::Codex(Action::FileBatch(
+                        self.batch.clone(),
+                        Batch::ReviewQuestion {
+                            question: group.question_id,
+                            owner: panel.owner.clone(),
+                        },
+                    ))
+                }));
+            let review = iced::widget::tooltip(
+                review,
+                text("把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送").size(12),
+                iced::widget::tooltip::Position::Top,
+            )
+            .style(container::rounded_box);
             let mut card = column![
                 row![
                     text(format!("第 {} 问 · {count} 个文件", group.number))
                         .size(14)
                         .width(Length::Fill),
                     control("看提问", question).padding([4, 6]),
+                    review,
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -682,7 +702,12 @@ impl Index {
                 );
             }
             rows = rows.push(crate::widget_identity_scope::scope_key(
-                (self.batch.clone(), group.question_id),
+                (
+                    self.batch.clone(),
+                    group.question_id,
+                    panel.owner.clone(),
+                    panel.can_append(),
+                ),
                 container(card)
                     .padding([8, 10])
                     .width(Length::Fill)
@@ -954,6 +979,34 @@ impl Panel {
                     return Task::none();
                 }
                 files.timeline_page = destination;
+            }
+            Batch::ReviewQuestion { question, owner } => {
+                if files.scope != Scope::Timeline || files.reviewing() || owner != self.owner {
+                    return Task::none();
+                }
+                let page =
+                    files
+                        .timeline
+                        .page(&files.query, files.timeline_page, TIMELINE_PAGE_SIZE);
+                if !page.groups.iter().any(|g| g.question_id == question) {
+                    return Task::none();
+                }
+                let body =
+                    files
+                        .timeline
+                        .review_draft(question, REVIEW, &self.draft.active.input.text());
+                if !self.can_append() {
+                    return Task::none();
+                }
+                match body {
+                    Ok(text) if self.append_to_draft(&text, false) => {
+                        self.files = None;
+                        return operation::focus(self.owner.clone());
+                    }
+                    Err(reason) => self.error = Some(reason.into()),
+                    _ => {}
+                }
+                return Task::none();
             }
             Batch::LocateTimeline(target) => {
                 if files.scope != Scope::Timeline || files.reviewing() {
@@ -1471,6 +1524,52 @@ mod tests {
             p.apply_snapshot(Arc::new(s.clone()));
             assert!(p.file_picks.is_empty() && p.files.is_none());
         }
+    }
+
+    #[test]
+    fn review_question_appends_the_whole_group_without_touching_existing_work() {
+        let mut s = fixture();
+        s.entries[0].text = "private prompt".into();
+        let mut p = files_open(&s);
+        p.draft.active.input = text_editor::Content::with_text("保留");
+        batch(&mut p, Batch::AddVisible);
+        let picks = Pick::body(&p.file_picks, false);
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let command = |p: &Panel| Batch::ReviewQuestion {
+            question: 7,
+            owner: p.owner.clone(),
+        };
+        let stale = p.files.as_ref().unwrap().batch.clone();
+        p.files.as_mut().unwrap().set_query("main".into());
+        let _ = p.file_batch(&stale, command(&p));
+        batch(
+            &mut p,
+            Batch::ReviewQuestion {
+                question: 7,
+                owner: Id::unique(),
+            },
+        );
+        assert_eq!(p.draft.active.input.text(), "保留");
+        let append = command(&p);
+        batch(&mut p, append);
+        let draft = p.draft.active.input.text();
+        assert!(draft.starts_with("保留\n\n第 1 问 · 2 个变更文件"));
+        assert!(draft.contains("`src/lib.rs`") && draft.contains("`src/main.rs`"));
+        assert!(!draft.contains("private prompt") && !draft.contains("outside"));
+        assert_eq!(Pick::body(&p.file_picks, false), picks);
+        assert!(p.pending.is_none() && p.files.is_none() && p.file_reviews.is_empty());
+        let _ = p.open_files(&p.navigation.scope.clone());
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let again = command(&p);
+        batch(&mut p, again);
+        assert_eq!(p.draft.active.input.text(), draft);
+        assert!(p.error.as_deref().unwrap().contains("已有"));
+        let full = sized_draft(MAX_PROMPT_BYTES);
+        p.draft.active.input = text_editor::Content::with_text(&full);
+        let append = command(&p);
+        batch(&mut p, append);
+        assert!(p.error.as_deref().unwrap().contains("128 KiB"));
+        assert_eq!(p.draft.active.input.text(), full);
     }
 
     #[test]
