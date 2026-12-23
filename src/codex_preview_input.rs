@@ -1,5 +1,5 @@
 //! Keep the temporary path view and editor bound to the initiating PTY.
-use super::codex_preview::{self, Action, Feedback, Poll, Preview, Target};
+use super::codex_preview::{self, Action, Feedback, Poll, Preview, Queue, Resume, Target};
 use super::{
     projected_live_grid_cell, vim9_ide, Frost, Message, MouseButton, MouseInput, Session, Task,
     TerminalAttachment, ToastKind,
@@ -9,9 +9,22 @@ use jterm_core::vim9::Vim9EntryRequest;
 
 #[derive(Default)]
 pub(super) struct Input {
-    pending: Option<(TerminalAttachment, i32, Preview)>,
+    pending: Option<Pending>,
     press: Option<(usize, Action)>,
     sandbox_press: Option<(usize, usize, usize, String)>,
+}
+
+struct Pending {
+    ticket: TerminalAttachment,
+    group: i32,
+    preview: Preview,
+    queue: Queue,
+    stage: Stage,
+}
+
+enum Stage {
+    ReadingPath,
+    Restoring(Option<Target>),
 }
 
 pub(super) fn key_action(
@@ -94,18 +107,21 @@ impl Session {
                 .try_write_control_byte(b'p', |current| current == group)
     }
 
+    fn preview_context(&self) -> bool {
+        let term = &self.terminal;
+        !self.managed_remote
+            && !self.transcript_read_only()
+            && self.paste_order.is_empty()
+            && term.is_alt_buffer_active()
+            && term.codex_state.is_some()
+            && !term.is_cursor_visible()
+            && term.scroll_offset == 0
+            && term.preedit_text.is_empty()
+    }
+
     fn preview_screen(&self) -> Option<String> {
         let term = &self.terminal;
-        if self.managed_remote
-            || self.transcript_read_only()
-            || !self.paste_order.is_empty()
-            || !term.is_alt_buffer_active()
-            || term.codex_state.is_none()
-            || term.vt.sync_output.active
-            || term.is_cursor_visible()
-            || term.scroll_offset != 0
-            || !term.preedit_text.is_empty()
-        {
+        if !self.preview_context() || term.vt.sync_output.active {
             return None;
         }
         let grid = &term.vt.screen.grid;
@@ -138,6 +154,9 @@ impl Frost {
             return None;
         }
         let session = self.sessions.get(self.active)?;
+        if session.terminal.vt.sync_output.active {
+            return None;
+        }
         let grid = &session.terminal.vt.screen.grid;
         // Reject Command Center keystrokes before flattening the grid.
         // The path-view poll still examines the complete screen.
@@ -158,37 +177,92 @@ impl Frost {
     }
 
     pub(super) fn begin_preview_open(&mut self, action: Action) -> Option<Task<Message>> {
+        // The temporary path page has different hints. Keep subsequent
+        // shortcuts on the same attachment until the reader is visible.
+        if action.queueable() && self.focused && self.terminal_input_active() {
+            let session = self.sessions.get(self.active)?;
+            if let Some(pending) = self.preview_input.pending.as_mut() {
+                let valid = if !session.view_attachment.matches(&pending.ticket) {
+                    false
+                } else if session.terminal.vt.sync_output.active {
+                    // Never inspect a partial grid. Only an existing verified
+                    // transaction can hold keys until preview_output sees the
+                    // next complete, focused frame on this same local PTY.
+                    pending.preview.queueable()
+                        && !pending.preview.action_timed_out()
+                        && session.preview_context()
+                        && codex_preview::foreground_codex(session.child_pid) == Some(pending.group)
+                } else {
+                    session
+                        .preview_screen()
+                        .is_some_and(|text| pending.preview.can_enqueue(&text, session.child_pid))
+                };
+                if valid {
+                    if !pending.queue.push(action) {
+                        self.push_toast("Codex preview queue full. Try again.", ToastKind::Warning);
+                    }
+                    return Some(Task::none());
+                }
+            }
+        }
         let preview = self.preview_request(action)?;
-        let session = &mut self.sessions[self.active];
+        let session = &self.sessions[self.active];
         let ticket = session.view_attachment.input_ticket()?;
         let group = jterm_core::process::tty_foreground_pgid(session.master_fd)?;
-        if let Some(feedback) = session.codex_collection.local(&preview) {
+        self.cancel_preview_request();
+        Some(
+            self.run_preview(Pending {
+                ticket,
+                group,
+                preview,
+                queue: Queue::default(),
+                stage: Stage::ReadingPath,
+            })
+            .unwrap_or_else(Task::none),
+        )
+    }
+
+    // Local actions run in FIFO order. Publish just the final clipboard
+    // write from this frame, even if a later action only produced a notice.
+    fn run_preview(&mut self, mut pending: Pending) -> Option<Task<Message>> {
+        let mut clipboard = None;
+        loop {
+            let session = &mut self.sessions[self.active];
+            let Some(feedback) = session.codex_collection.local(&pending.preview) else {
+                if session.toggle_preview_path(pending.group) {
+                    self.preview_input.pending = Some(pending);
+                } else {
+                    self.push_toast(
+                        "Codex is busy. Try opening the file again.",
+                        ToastKind::Warning,
+                    );
+                }
+                break;
+            };
             let kind = ToastKind::CodexPreview(session.id);
-            self.cancel_preview_request();
-            return Some(match feedback {
+            match feedback {
                 Feedback::Notice(message) => {
                     self.push_toast_for(
                         message.replace('\n', "  |  "),
                         kind,
                         std::time::Duration::from_secs(8),
                     );
-                    Task::none()
                 }
                 Feedback::Copy { text, message } => {
                     self.push_toast(message, kind);
-                    iced::clipboard::write(text)
+                    clipboard = Some(text);
                 }
-            });
+            }
+            let Some(next) = pending
+                .queue
+                .pop()
+                .and_then(|action| self.preview_request(action))
+            else {
+                break;
+            };
+            pending.preview = next;
         }
-        if session.toggle_preview_path(group) {
-            self.preview_input.pending = Some((ticket, group, preview));
-        } else {
-            self.push_toast(
-                "Codex is busy. Try opening the file again.",
-                ToastKind::Warning,
-            );
-        }
-        Some(Task::none())
+        clipboard.map(iced::clipboard::write)
     }
 
     pub(super) fn sandbox_mouse(&mut self, id: usize, input: MouseInput) {
@@ -328,14 +402,13 @@ impl Frost {
             && (!self.focused
                 || !self.terminal_input_active()
                 || self.sessions.get(self.active).is_none_or(|session| {
-                    self.preview_input
-                        .pending
-                        .as_ref()
-                        .is_some_and(|(ticket, _, _)| !session.view_attachment.matches(ticket))
-                        || self
-                            .preview_input
-                            .press
-                            .is_some_and(|press| press.0 != session.id)
+                    self.preview_input.pending.as_ref().is_some_and(|pending| {
+                        pending.preview.expired()
+                            || !session.view_attachment.matches(&pending.ticket)
+                    }) || self
+                        .preview_input
+                        .press
+                        .is_some_and(|press| press.0 != session.id)
                 }))
         {
             self.preview_input = Input::default();
@@ -345,34 +418,57 @@ impl Frost {
     // Only check newly parsed output of the originating pane. No idle polling or
     // clipboard reads. Wait out split synchronized frames.
     pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
-        let (ticket, group, request) = self.preview_input.pending.as_ref()?;
-        let group = *group;
+        let pending = self.preview_input.pending.as_ref()?;
         let session = self.sessions.get(self.active)?;
         if session.terminal.vt.sync_output.active {
             return None;
         }
-        let result = if self.focused
-            && self.terminal_input_active()
-            && session.view_attachment.matches(ticket)
+        if !self.focused
+            || !self.terminal_input_active()
+            || !session.view_attachment.matches(&pending.ticket)
         {
-            session
-                .preview_screen()
-                .map(|screen| request.poll(&screen, session.child_pid))
-        } else {
-            None
-        };
-        if result == Some(Poll::Waiting) {
+            self.cancel_preview_request();
             return None;
         }
-        self.preview_input.pending = None;
-        let Poll::Restore(target) = result? else {
-            return None;
+        let mut pending = self.preview_input.pending.take()?;
+        let screen = session.preview_screen()?;
+        let target = match pending.stage {
+            Stage::ReadingPath => match pending.preview.poll(&screen, session.child_pid) {
+                Poll::Cancel => return None,
+                Poll::Waiting => {
+                    self.preview_input.pending = Some(pending);
+                    return None;
+                }
+                Poll::Restore(target) => {
+                    if !session.toggle_preview_path(pending.group) {
+                        return None;
+                    }
+                    if pending.preview.queueable() {
+                        pending.stage = Stage::Restoring(target);
+                        self.preview_input.pending = Some(pending);
+                        return None;
+                    }
+                    target
+                }
+            },
+            Stage::Restoring(ref mut target) => {
+                match pending.preview.restored(&screen, session.child_pid) {
+                    Resume::Waiting => {
+                        self.preview_input.pending = Some(pending);
+                        return None;
+                    }
+                    Resume::Cancel => return None,
+                    Resume::Ready => {
+                        let target = target.take();
+                        pending.stage = Stage::ReadingPath;
+                        target
+                    }
+                }
+            }
         };
         let session = &mut self.sessions[self.active];
         let id = session.id;
-        if !session.toggle_preview_path(group) {
-            return None;
-        }
+        let mut copy = None;
         match target {
             Some(Target::System(path)) => {
                 if let Err(error) = codex_preview::open_system(&path) {
@@ -386,7 +482,7 @@ impl Frost {
             }
             Some(Target::Copy { text, message }) => {
                 self.push_toast(message, ToastKind::CodexPreview(id));
-                return Some(iced::clipboard::write(text));
+                copy = Some(iced::clipboard::write(text));
             }
             Some(Target::Vim(path, start)) => {
                 let (editor, task) = vim9_ide::Ide::embedded(
@@ -411,7 +507,15 @@ impl Frost {
                 ToastKind::Warning,
             ),
         }
-        None
+        if let Some(next) = pending
+            .queue
+            .pop()
+            .and_then(|action| self.preview_request(action))
+        {
+            pending.preview = next;
+            return self.run_preview(pending).or(copy);
+        }
+        copy
     }
 }
 
