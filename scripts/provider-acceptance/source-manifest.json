@@ -1,7 +1,7 @@
 {
-  "production_manifest_sha256": "3cf54aaff5302e0f85214da91d22b67fe2ef1669772f8a09430812e5ed6a50d2",
+  "production_manifest_sha256": "da35ebc156fa5563150617d06ad25f1946703d224bdc39f06b863a4a79a4705a",
   "lockfiles": {
-    "Cargo.lock": "9fafa4af658976dc2c63cc3a83ffc9eaf14123e1d314a72f739312c719b4e925",
+    "Cargo.lock": "7fbf90631d7b9399dda8dfb30f5339add04934e0c8c4b0035b2d3e68474cb08d",
     "scripts/provider-acceptance/Cargo.lock": "18b540433b1f13eb51e7fc3ad07140886eb2b7868b78738ff02a3c5a0a3d521b",
     "scripts/provider-acceptance/smithay-tests.lock": "34ef355b65e38868f4ebd917bd7d6c3d7d7d0c74a415a006daf5ac8b8fe955a7"
   },
