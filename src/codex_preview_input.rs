@@ -27,6 +27,18 @@ enum Stage {
     Restoring(Option<Target>),
 }
 
+// Consecutive Add presses in one pending request all refer to the same
+// selection. Once captured, adding it again is idempotent. A clear, undo,
+// copy or any other action ends the run, even on the same frame.
+fn next_after_path(queue: &mut Queue, collected: bool) -> Option<Action> {
+    loop {
+        let action = queue.pop()?;
+        if !collected || action != Action::Add {
+            return Some(action);
+        }
+    }
+}
+
 pub(super) fn key_action(
     key: &Key,
     text: Option<&str>,
@@ -470,6 +482,7 @@ impl Frost {
         let session = &mut self.sessions[self.active];
         let id = session.id;
         let mut copy = None;
+        let collected = matches!(target, Some(Target::Collect(_)));
         match target {
             Some(Target::System(path)) => {
                 if let Err(error) = codex_preview::open_system(&path) {
@@ -508,9 +521,7 @@ impl Frost {
                 ToastKind::Warning,
             ),
         }
-        if let Some(next) = pending
-            .queue
-            .pop()
+        if let Some(next) = next_after_path(&mut pending.queue, collected)
             .and_then(|action| self.preview_request(action))
         {
             pending.preview = next;
@@ -523,6 +534,23 @@ impl Frost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_collapse_identical_adds_after_a_verified_capture() {
+        use Action::{Add, Bundle, Clear, Undo};
+        let mut queue = Queue::default();
+        for key in [Add, Add, Bundle, Add, Clear, Add, Add, Undo, Add] {
+            assert!(queue.push(key));
+        }
+        assert_eq!(next_after_path(&mut queue, true), Some(Bundle));
+        assert_eq!(queue.pop(), Some(Add));
+        assert_eq!(next_after_path(&mut queue, true), Some(Clear));
+        assert_eq!(queue.pop(), Some(Add));
+        assert_eq!(next_after_path(&mut queue, false), Some(Add));
+        assert_eq!(next_after_path(&mut queue, true), Some(Undo));
+        assert_eq!(queue.pop(), Some(Add));
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn collection_keys_reject_repeat_modifiers_and_mismatched_text() {
