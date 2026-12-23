@@ -51,6 +51,25 @@ When several loaded messages mention a file, use **上一处** and **下一处**
 
 **预览** opens the Files inspector and asks before reading. It uses the last explicit line and column in the selected message when available. Preview confirmation is tied to the selected Codex project and conversation. Frost checks every directory and the file itself for symbolic links on each read and reload. **插入路径** appends the project-relative path alone to the draft, preserving attachments.
 
+### Trace a file change back to a question
+
+Choose **按提问** in **会话文件** to group indexed file changes by confirmed
+question, newest question first. The numbers match **提问目录**, including
+after loading earlier history. Questions with no recorded changes and
+pending messages are omitted.
+
+Search by question or project-relative path, ignoring case. A match anywhere
+in a question displays its entire group. A path match shows the matching
+files and their count out of the group total. The timeline has its own
+filter, separate from the ordinary file list.
+Use **上一页** and **下一页** for more than 24 matches. A large group
+can span pages. **看提问** opens the full question.
+
+Choose **定位变更** beside a path to expand its last change under that
+question, even when Codex changed the file again later. **返回时间线** or
+**Esc** returns to the filtered groups. These historical jumps read no
+files and preserve your reading marks, notes, selections and draft.
+
 ### Track what you have reviewed
 
 Choose **看变更** to jump to the latest recorded change for a file and expand its details. This works even if a later reply links to the file or you picked a different mention. Opening the change leaves your reading marks and picks intact.
@@ -58,6 +77,10 @@ Choose **看变更** to jump to the latest recorded change for a file and expand
 Click **未阅** to mark a file as read. The header counts reviewed files across all indexed paths with change records, regardless of the filter. **待审查** shows the remaining paths across all loaded turns. Use **选中当前列表** to prepare a draft from that list. To put a file back, choose **仅变更** and click **已阅**.
 
 **下一未阅 · 全索引** jumps to the latest change for the first unread path across the entire index. The review bar names that path even when a single change covers multiple files. Click **下一未阅 · 全索引** again to advance in file-list order and wrap around. Moving to the next file leaves read marks unchanged. Use **标为已阅** or **撤销已阅** in the review bar to change the current file’s mark. If the source changes or disappears, the mark control is disabled until you navigate to a current change. **返回文件** or **Esc** returns to your filter and selected mentions. Your notes, picks and draft stay intact.
+
+Choose **已阅并下一项** to mark the current file and open the next unread
+change across the full index in one click. For the last unread file, use
+**标为已阅** to finish and stay on its change.
 
 Use **写批注** or **改批注** in the review bar to annotate the named path, including when the file list filter hides it. Saving, clearing or cancelling a note returns to the same review position. **Esc** cancels the editor first. Opening and saving notes leave read marks unchanged. If the current change is revised, use **下一未阅 · 全索引** to locate its new version before reopening the note.
 
@@ -69,15 +92,15 @@ Use **写批注** beside a changed file and **保存批注** to keep a note in t
 
 Holding **Esc** dismisses at most one layer. Release it before pressing again to leave another view. During input method composition, candidate **Esc**, **Backspace** and **Delete** do not cancel the note or remove committed text. A **Ctrl+Enter** used to confirm a candidate cannot submit the message.
 
-Choose **批注** to see all annotated files. In this view the filter matches the text of a note or its project-relative path, ignoring case. Other views search only paths. When a change is revised or drops out of the index, its note stays available as **待核对**. Review the new change and choose **按新版保存** before using that note again. If the change is unavailable, you can still copy or clear the note.
+Choose **批注** to see all annotated files. In this view the filter matches the text of a note or its project-relative path, ignoring case. Only **批注** searches note text. When a change is revised or drops out of the index, its note stays available as **待核对**. Review the new change and choose **按新版保存** before using that note again. If the change is unavailable, you can still copy or clear the note.
 
 **汇总有效批注** appends a question with all current notes and their project-relative paths in save order, even when a filter hides some of them. It skips notes awaiting review. It keeps your draft, images, saved notes and selected locations. If the combined draft would exceed 128 KiB, nothing is appended. Sending, opening files and approving changes remain separate actions.
 
 ### Filter conversation history
 
-Open **历史** and type `@review` to find conversations marked **[审查]**, or `@draft` for **[草稿]**. Add a space followed by a title fragment or thread ID to narrow the list, for example `@review orders`. Matching ignores case and surrounding whitespace. Only the first word can be a filter. Use `@@review` to search for the literal text `@review`. A word such as `@reviewed` is already a literal search.
+Open **历史** and type `@review` to find conversations marked **[审查]**, or `@draft` for **[草稿]**. Use `@work` to list conversations with either marker or `@both` to require both. Add a space followed by a title fragment or thread ID to narrow the list, for example `@review orders`. Matching ignores case and surrounding whitespace. Only the first word can be a filter. Use `@@review` to search for the literal text `@review`. A word such as `@reviewed` is already a literal search.
 
-Filtering checks only the displayed conversation markers, titles and IDs. It leaves the active conversation and drafts in place. Note and draft contents stay out of the search.
+Frost includes the open conversation when its visible markers match. Filtering checks only the displayed conversation markers, titles and IDs. It leaves the active conversation and drafts in place. Note and draft contents stay out of the search.
 
 A new conversation initially shows its thread ID. A pending or rejected first message never becomes its local search title. When the server confirms the first user message, Frost can use that message as the title. Refreshing history uses the names or previews supplied by the server.
 
