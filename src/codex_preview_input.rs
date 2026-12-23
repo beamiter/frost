@@ -13,6 +13,7 @@ use std::time::Duration;
 pub(super) struct Input {
     held: Option<(TerminalAttachment, Vec<Physical>)>,
     pending: Option<Pending>,
+    recent: Option<RecentPanel>,
     press: Option<(usize, Action)>,
     sandbox_press: Option<(usize, usize, usize, String)>,
 }
@@ -55,7 +56,42 @@ struct Pending {
     recheck: PathCheck,
 }
 
+// A completed local command can be followed by Clear during the next
+// synchronized redraw. Keep its panel identity only, never the excerpt,
+// clipboard text or input bytes. This can defer Clear but cannot execute it.
+struct RecentPanel {
+    ticket: TerminalAttachment,
+    group: i32,
+    projection: super::ProjectionCallbackIdentity,
+    panel: Preview,
+}
+
+impl RecentPanel {
+    fn same_projection(
+        captured: &super::ProjectionCallbackIdentity,
+        current: &super::ProjectedViewport,
+        resizing: bool,
+    ) -> bool {
+        !resizing
+            && current.view_revision() != 0
+            && current.unavailable().is_none()
+            && *captured == super::ProjectionCallbackIdentity::capture(current)
+    }
+
+    fn current(&self, session: &Session) -> bool {
+        !self.panel.action_timed_out()
+            && session.view_attachment.attached()
+            && session.view_attachment.matches(&self.ticket)
+            && Self::same_projection(
+                &self.projection,
+                &session.projection,
+                session.resize_repaint.is_some(),
+            )
+    }
+}
+
 enum Stage {
+    Clearing,
     Opening(super::ProjectionKey),
     ReadingPath,
     Restoring(Option<Target>),
@@ -245,6 +281,7 @@ impl Frost {
     }
 
     pub(super) fn begin_preview_open(&mut self, action: Action) -> Option<Task<Message>> {
+        let recent = self.preview_input.recent.take();
         // The temporary path page has different hints. Keep subsequent
         // shortcuts on the same attachment until the reader is visible.
         if action.queueable() && self.focused && self.terminal_input_active() {
@@ -269,6 +306,26 @@ impl Frost {
                     if !pending.queue.push(action) {
                         self.push_toast("Codex preview queue full. Try again.", ToastKind::Warning);
                     }
+                    return Some(Task::none());
+                }
+            } else if action == Action::Clear && session.terminal.vt.sync_output.active {
+                // Ordinary chat keys must stay on the normal route. Only a
+                // recent verified panel on the retained projection can wait.
+                let prior = recent?;
+                if prior.current(session)
+                    && session.preview_context()
+                    && codex_preview::foreground_codex(session.child_pid) == Some(prior.group)
+                    && jterm_core::process::tty_foreground_pgid(session.master_fd)
+                        == Some(prior.group)
+                {
+                    self.preview_input.pending = Some(Pending {
+                        ticket: prior.ticket,
+                        group: prior.group,
+                        preview: prior.panel,
+                        queue: Queue::default(),
+                        stage: Stage::Clearing,
+                        recheck: PathCheck::default(),
+                    });
                     return Some(Task::none());
                 }
             }
@@ -336,6 +393,16 @@ impl Frost {
             };
             pending.preview = next;
         }
+        // Local feedback has already consumed the preview body. No path
+        // read is active here, and no clipboard payload enters the marker.
+        self.preview_input.recent = Some(RecentPanel {
+            ticket: pending.ticket,
+            group: pending.group,
+            projection: super::ProjectionCallbackIdentity::capture(
+                &self.sessions[self.active].projection,
+            ),
+            panel: pending.preview,
+        });
         clipboard.map(iced::clipboard::write)
     }
 
@@ -469,9 +536,20 @@ impl Frost {
     pub(super) fn cancel_preview_request(&mut self) {
         self.preview_input.sandbox_press = None;
         self.preview_input.pending = None;
+        self.preview_input.recent = None;
     }
 
     pub(super) fn clear_stale_preview(&mut self) {
+        if self.preview_input.recent.as_ref().is_some_and(|recent| {
+            !self.focused
+                || !self.terminal_input_active()
+                || self
+                    .sessions
+                    .get(self.active)
+                    .is_none_or(|session| !recent.current(session))
+        }) {
+            self.preview_input.recent = None;
+        }
         if self.preview_input.held.as_ref().is_some_and(|(owner, _)| {
             !self.focused
                 || !self.terminal_input_active()
@@ -489,6 +567,10 @@ impl Frost {
                     self.preview_input.pending.as_ref().is_some_and(|pending| {
                         pending.preview.expired()
                             || !session.view_attachment.matches(&pending.ticket)
+                            || (matches!(pending.stage, Stage::Clearing)
+                                && (pending.preview.action_timed_out()
+                                    || session.resize_repaint.is_some()
+                                    || !session.preview_context()))
                     }) || self
                         .preview_input
                         .press
@@ -547,6 +629,16 @@ impl Frost {
         self.preview_output()
     }
 
+    // The synchronized-output watchdog can publish without a final PTY
+    // chunk. Wake only a Clear that was already waiting for that redraw.
+    pub(super) fn settle_preview_clear(&mut self) -> Option<Task<Message>> {
+        if matches!(self.preview_input.pending.as_ref()?.stage, Stage::Clearing) {
+            self.preview_output()
+        } else {
+            None
+        }
+    }
+
     // Check the originating pane on parsed output or a bounded recheck
     // after contention. Never interpret a partial synchronized frame.
     pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
@@ -565,6 +657,19 @@ impl Frost {
         let mut pending = self.preview_input.pending.take()?;
         let screen = session.preview_screen()?;
         let target = match pending.stage {
+            Stage::Clearing => {
+                if session.presentation_held()
+                    || jterm_core::process::tty_foreground_pgid(session.master_fd)
+                        != Some(pending.group)
+                    || pending.preview.restored(&screen, session.child_pid) != Resume::Ready
+                {
+                    return None;
+                }
+                // Rebuild from the complete live grid. Later copies stay
+                // behind this action in the existing per-request FIFO.
+                pending.preview = self.preview_request(Action::Clear)?;
+                return self.run_preview(pending, None);
+            }
             Stage::Opening(ref original) => {
                 if !self.active_projection_interaction_allowed()
                     || *original != session.projection.key()
@@ -667,6 +772,19 @@ impl Frost {
             pending.recheck = PathCheck::default();
             return self.run_preview(pending, copy);
         }
+        if collected {
+            // The Add preview can contain source fragments. Build a fresh
+            // header-only identity on the verified, restored panel instead.
+            let session = &self.sessions[self.active];
+            if let Some(panel) = Preview::begin(&screen, session.child_pid, Action::Check) {
+                self.preview_input.recent = Some(RecentPanel {
+                    ticket: pending.ticket,
+                    group: pending.group,
+                    projection: super::ProjectionCallbackIdentity::capture(&session.projection),
+                    panel,
+                });
+            }
+        }
         copy.map(iced::clipboard::write)
     }
 }
@@ -674,6 +792,33 @@ impl Frost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redraw_clear_requires_the_verified_projection_and_excludes_resize() {
+        use crate::{
+            ProjectionCallbackIdentity, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
+        let mut terminal = TerminalState::new(40, 10);
+        let policy = ProjectionPolicy::new();
+        let mut state = ProjectionViewState::default();
+        terminal.process_input(b"\x1b[?1049h\x1b[?25lverified");
+        let retained = terminal.get_projected_viewport_with_state(false, &policy, &mut state);
+        let prior = ProjectionCallbackIdentity::capture(&retained);
+        terminal.process_input(b"\x1b[?2026h\rpartial");
+        assert!(terminal.vt.sync_output.active);
+        assert!(RecentPanel::same_projection(&prior, &retained, false));
+        assert!(!RecentPanel::same_projection(&prior, &retained, true));
+        let mut replacement = prior.clone();
+        replacement.view_revision = replacement.view_revision.wrapping_add(1);
+        assert!(!RecentPanel::same_projection(
+            &replacement,
+            &retained,
+            false
+        ));
+        terminal.process_input(b"\rchanged\x1b[?2026l");
+        let updated = terminal.get_projected_viewport_with_state(false, &policy, &mut state);
+        assert!(!RecentPanel::same_projection(&prior, &updated, false));
+    }
 
     #[test]
     fn only_held_preview_keys_on_the_same_attachment_own_repeats() {

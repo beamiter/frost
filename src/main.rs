@@ -24856,6 +24856,9 @@ impl Frost {
                 for session in &mut self.sessions {
                     session.settle_presentation(now);
                 }
+                if let Some(task) = self.settle_preview_clear() {
+                    return task;
+                }
             }
             Message::HistoryReflowTick(_) => {
                 let pending = std::mem::take(&mut self.history_reflow_sessions);
