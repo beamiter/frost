@@ -114,14 +114,15 @@ impl Session {
             && self.paste_order.is_empty()
             && term.is_alt_buffer_active()
             && term.codex_state.is_some()
-            && !term.is_cursor_visible()
             && term.scroll_offset == 0
             && term.preedit_text.is_empty()
     }
 
     fn preview_screen(&self) -> Option<String> {
         let term = &self.terminal;
-        if !self.preview_context() || term.vt.sync_output.active {
+        // During synchronized output the cursor can be briefly visible.
+        // Only the complete frame can authorize a preview action.
+        if !self.preview_context() || term.vt.sync_output.active || term.is_cursor_visible() {
             return None;
         }
         let grid = &term.vt.screen.grid;
