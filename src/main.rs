@@ -4905,6 +4905,7 @@ enum Message {
     ExitAfterInputOverload,
     Eva(eva_companion::Event),
     InputDockHoldExpired(u64),
+    RecheckPreviewPath(std::sync::Arc<()>),
     ReferenceInspector(native_shell::InspectorTab),
     ReferenceInspectorToggle,
     FilePreviewLoaded(usize, u64, Result<file_preview::Preview, String>),
@@ -22305,6 +22306,7 @@ impl Frost {
             }
             Message::CapturedKeyRelease(id, physical) => {
                 if self.owner_window.is_none_or(|owner| owner == id) {
+                    self.preview_input.release_key(physical);
                     self.recent_tab_key.release(physical);
                     self.keyboard_reports.discard(physical);
                 }
@@ -22329,6 +22331,24 @@ impl Frost {
                 return self.update(Message::Key(event, native_keyboard));
             }
             Message::Key(event, native_keyboard) => {
+                match &event {
+                    keyboard::Event::KeyReleased { physical_key, .. }
+                    | keyboard::Event::KeyPressed {
+                        physical_key,
+                        repeat: false,
+                        ..
+                    } => {
+                        self.preview_input.release_key(*physical_key);
+                    }
+                    keyboard::Event::KeyPressed {
+                        physical_key,
+                        repeat: true,
+                        ..
+                    } if self.preview_input.owns_repeat(*physical_key) => {
+                        return Task::none();
+                    }
+                    _ => {}
+                }
                 for session in &mut self.sessions {
                     session.codex_wheel.cancel();
                 }
@@ -23166,6 +23186,11 @@ impl Frost {
                         codex_preview_input::key_action(&key, text.as_deref(), no_modifier, repeat)
                             .and_then(|action| self.begin_preview_open(action))
                     {
+                        if let Some(ticket) =
+                            self.sessions[self.active].view_attachment.input_ticket()
+                        {
+                            self.preview_input.claim_key(ticket, physical_key);
+                        }
                         return task;
                     }
                     self.cancel_preview_request();
@@ -23827,6 +23852,9 @@ impl Frost {
                 }
             }
             Message::NewSession => self.new_session(),
+            Message::RecheckPreviewPath(token) => {
+                return self.recheck_preview_path(token).unwrap_or_else(Task::none);
+            }
             Message::ExitAfterInputOverload => {}
             Message::WindowClose => return self.request_window_close(),
             // Window moves and resizes are compositor operations: we only get

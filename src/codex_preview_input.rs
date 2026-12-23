@@ -4,14 +4,46 @@ use super::{
     projected_live_grid_cell, vim9_ide, Frost, Message, MouseButton, MouseInput, Session, Task,
     TerminalAttachment, ToastKind,
 };
-use iced::keyboard::Key;
+use iced::keyboard::{key::Physical, Key};
 use jterm_core::vim9::Vim9EntryRequest;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Input {
+    held: Option<(TerminalAttachment, Vec<Physical>)>,
     pending: Option<Pending>,
     press: Option<(usize, Action)>,
     sandbox_press: Option<(usize, usize, usize, String)>,
+}
+
+impl Input {
+    pub(super) fn claim_key(&mut self, ticket: TerminalAttachment, key: Physical) {
+        if let Some((owner, keys)) = &mut self.held {
+            if *owner == ticket {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                return;
+            }
+        }
+        self.held = Some((ticket, vec![key]));
+    }
+
+    pub(super) fn release_key(&mut self, key: Physical) {
+        if let Some((_, keys)) = &mut self.held {
+            keys.retain(|held| *held != key);
+            if keys.is_empty() {
+                self.held = None;
+            }
+        }
+    }
+
+    pub(super) fn owns_repeat(&self, key: Physical) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(_, keys)| keys.contains(&key))
+    }
 }
 
 struct Pending {
@@ -20,22 +52,45 @@ struct Pending {
     preview: Preview,
     queue: Queue,
     stage: Stage,
+    recheck: PathCheck,
 }
 
 enum Stage {
+    Opening(super::ProjectionKey),
     ReadingPath,
     Restoring(Option<Target>),
 }
 
-// Consecutive Add presses in one pending request all refer to the same
-// selection. Once captured, adding it again is idempotent. A clear, undo,
-// copy or any other action ends the run, even on the same frame.
-fn next_after_path(queue: &mut Queue, collected: bool) -> Option<Action> {
-    loop {
-        let action = queue.pop()?;
-        if !collected || action != Action::Add {
-            return Some(action);
+// A failed nonblocking write can leave the path page open with no further
+// PTY output to wake us. Only schedule a recheck, never a deferred key.
+// A token belongs to one attempt on one pending attachment.
+#[derive(Default)]
+struct PathCheck {
+    attempts: u8,
+    wake: Option<Arc<()>>,
+}
+
+impl PathCheck {
+    fn arm(&mut self) -> Option<Arc<()>> {
+        if self.wake.is_some() || self.attempts >= 3 {
+            return None;
         }
+        self.attempts += 1;
+        let token = Arc::new(());
+        self.wake = Some(token.clone());
+        Some(token)
+    }
+
+    fn accept(&mut self, token: &Arc<()>) -> bool {
+        if self
+            .wake
+            .as_ref()
+            .is_some_and(|wake| Arc::ptr_eq(wake, token))
+        {
+            self.wake = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -224,33 +279,39 @@ impl Frost {
         let group = jterm_core::process::tty_foreground_pgid(session.master_fd)?;
         self.cancel_preview_request();
         Some(
-            self.run_preview(Pending {
-                ticket,
-                group,
-                preview,
-                queue: Queue::default(),
-                stage: Stage::ReadingPath,
-            })
+            self.run_preview(
+                Pending {
+                    ticket,
+                    group,
+                    preview,
+                    queue: Queue::default(),
+                    stage: Stage::ReadingPath,
+                    recheck: PathCheck::default(),
+                },
+                None,
+            )
             .unwrap_or_else(Task::none),
         )
     }
 
     // Local actions run in FIFO order. Publish just the final clipboard
     // write from this frame, even if a later action only produced a notice.
-    fn run_preview(&mut self, mut pending: Pending) -> Option<Task<Message>> {
-        let mut clipboard = None;
+    fn run_preview(
+        &mut self,
+        mut pending: Pending,
+        mut clipboard: Option<String>,
+    ) -> Option<Task<Message>> {
         loop {
             let session = &mut self.sessions[self.active];
             let Some(feedback) = session.codex_collection.local(&pending.preview) else {
-                if session.toggle_preview_path(pending.group) {
-                    self.preview_input.pending = Some(pending);
-                } else {
-                    self.push_toast(
-                        "Codex is busy. Try opening the file again.",
-                        ToastKind::Warning,
-                    );
-                }
-                break;
+                let retry = self.open_preview_path(pending);
+                return match (retry, clipboard) {
+                    (Some(task), Some(text)) => {
+                        Some(Task::batch([iced::clipboard::write(text), task]))
+                    }
+                    (task, None) => task,
+                    (None, Some(text)) => Some(iced::clipboard::write(text)),
+                };
             };
             let kind = ToastKind::CodexPreview(session.id);
             match feedback {
@@ -411,6 +472,16 @@ impl Frost {
     }
 
     pub(super) fn clear_stale_preview(&mut self) {
+        if self.preview_input.held.as_ref().is_some_and(|(owner, _)| {
+            !self.focused
+                || !self.terminal_input_active()
+                || self
+                    .sessions
+                    .get(self.active)
+                    .is_none_or(|session| !session.view_attachment.matches(owner))
+        }) {
+            self.preview_input.held = None;
+        }
         if (self.preview_input.pending.is_some() || self.preview_input.press.is_some())
             && (!self.focused
                 || !self.terminal_input_active()
@@ -428,12 +499,60 @@ impl Frost {
         }
     }
 
-    // Only check newly parsed output of the originating pane. No idle polling or
-    // clipboard reads. Wait out split synchronized frames.
+    fn schedule_path_check(&mut self, mut pending: Pending) -> Option<Task<Message>> {
+        let session = self.sessions.get(self.active)?;
+        if !pending.preview.queueable()
+            || jterm_core::process::tty_foreground_pgid(session.master_fd) != Some(pending.group)
+        {
+            return None;
+        }
+        let token = pending.recheck.arm()?;
+        self.preview_input.pending = Some(pending);
+        Some(Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                token
+            },
+            Message::RecheckPreviewPath,
+        ))
+    }
+
+    fn open_preview_path(&mut self, mut pending: Pending) -> Option<Task<Message>> {
+        let session = self.sessions.get(self.active)?;
+        if session.toggle_preview_path(pending.group) {
+            pending.stage = Stage::ReadingPath;
+            pending.recheck = PathCheck::default();
+            self.preview_input.pending = Some(pending);
+            return None;
+        }
+        // No byte was accepted. Refuse to follow a different input or any
+        // change to the original selection while waiting for the writer.
+        if session.chat_backlog().is_some_and(|q| q.is_empty()) && session.pty_is_alive() {
+            pending.stage = Stage::Opening(session.projection.key());
+            if let Some(task) = self.schedule_path_check(pending) {
+                return Some(task);
+            }
+        }
+        self.push_toast(
+            "Codex is busy. Try opening the file again.",
+            ToastKind::Warning,
+        );
+        None
+    }
+
+    pub(super) fn recheck_preview_path(&mut self, token: Arc<()>) -> Option<Task<Message>> {
+        if !self.preview_input.pending.as_mut()?.recheck.accept(&token) {
+            return None;
+        }
+        self.preview_output()
+    }
+
+    // Check the originating pane on parsed output or a bounded recheck
+    // after contention. Never interpret a partial synchronized frame.
     pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
         let pending = self.preview_input.pending.as_ref()?;
         let session = self.sessions.get(self.active)?;
-        if session.terminal.vt.sync_output.active {
+        if session.terminal.vt.sync_output.active || pending.recheck.wake.is_some() {
             return None;
         }
         if !self.focused
@@ -446,6 +565,15 @@ impl Frost {
         let mut pending = self.preview_input.pending.take()?;
         let screen = session.preview_screen()?;
         let target = match pending.stage {
+            Stage::Opening(ref original) => {
+                if !self.active_projection_interaction_allowed()
+                    || *original != session.projection.key()
+                    || pending.preview.restored(&screen, session.child_pid) != Resume::Ready
+                {
+                    return None;
+                }
+                return self.open_preview_path(pending);
+            }
             Stage::ReadingPath => match pending.preview.poll(&screen, session.child_pid) {
                 Poll::Cancel => return None,
                 Poll::Waiting => {
@@ -454,6 +582,15 @@ impl Frost {
                 }
                 Poll::Restore(target) => {
                     if !session.toggle_preview_path(pending.group) {
+                        // poll() verified the exact path page and foreground
+                        // owner. Do both checks again before every attempt.
+                        if let Some(task) = self.schedule_path_check(pending) {
+                            return Some(task);
+                        }
+                        self.push_toast(
+                            "Could not close the Codex path view. Press Esc to return.",
+                            ToastKind::Warning,
+                        );
                         return None;
                     }
                     if pending.preview.queueable() {
@@ -496,7 +633,7 @@ impl Frost {
             }
             Some(Target::Copy { text, message }) => {
                 self.push_toast(message, ToastKind::CodexPreview(id));
-                copy = Some(iced::clipboard::write(text));
+                copy = Some(text);
             }
             Some(Target::Vim(path, start)) => {
                 let (editor, task) = vim9_ide::Ide::embedded(
@@ -521,13 +658,16 @@ impl Frost {
                 ToastKind::Warning,
             ),
         }
-        if let Some(next) = next_after_path(&mut pending.queue, collected)
+        if let Some(next) = pending
+            .queue
+            .pop_after_capture(collected)
             .and_then(|action| self.preview_request(action))
         {
             pending.preview = next;
-            return self.run_preview(pending).or(copy);
+            pending.recheck = PathCheck::default();
+            return self.run_preview(pending, copy);
         }
-        copy
+        copy.map(iced::clipboard::write)
     }
 }
 
@@ -536,18 +676,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_held_preview_keys_on_the_same_attachment_own_repeats() {
+        use iced::keyboard::key::Code;
+        let mut input = Input::default();
+        let view = |generation| TerminalAttachment {
+            session: "codex".into(),
+            epoch: 7,
+            generation,
+        };
+        let undo = Physical::Code(Code::KeyU);
+        let add = Physical::Code(Code::KeyA);
+        assert!(!input.owns_repeat(undo));
+        input.claim_key(view(1), undo);
+        input.claim_key(view(1), add);
+        input.release_key(add);
+        assert!(input.owns_repeat(undo));
+        assert!(!input.owns_repeat(add));
+        input.claim_key(view(2), add);
+        assert!(!input.owns_repeat(undo));
+        input.release_key(add);
+        assert!(input.held.is_none());
+    }
+
+    #[test]
+    fn restore_wake_is_bounded_single_use_and_cannot_cross_requests() {
+        let mut check = PathCheck::default();
+        let old = PathCheck::default().arm().unwrap();
+        for _ in 0..3 {
+            let token = check.arm().unwrap();
+            assert!(check.arm().is_none());
+            assert!(!check.accept(&old));
+            assert!(check.accept(&token));
+            assert!(!check.accept(&token));
+        }
+        assert!(check.arm().is_none());
+    }
+
+    #[test]
     fn only_collapse_identical_adds_after_a_verified_capture() {
         use Action::{Add, Bundle, Clear, Undo};
         let mut queue = Queue::default();
         for key in [Add, Add, Bundle, Add, Clear, Add, Add, Undo, Add] {
             assert!(queue.push(key));
         }
-        assert_eq!(next_after_path(&mut queue, true), Some(Bundle));
+        assert_eq!(queue.pop_after_capture(true), Some(Bundle));
         assert_eq!(queue.pop(), Some(Add));
-        assert_eq!(next_after_path(&mut queue, true), Some(Clear));
+        assert_eq!(queue.pop_after_capture(true), Some(Clear));
         assert_eq!(queue.pop(), Some(Add));
-        assert_eq!(next_after_path(&mut queue, false), Some(Add));
-        assert_eq!(next_after_path(&mut queue, true), Some(Undo));
+        assert_eq!(queue.pop_after_capture(false), Some(Add));
+        assert_eq!(queue.pop_after_capture(true), Some(Undo));
         assert_eq!(queue.pop(), Some(Add));
         assert!(queue.is_empty());
     }
