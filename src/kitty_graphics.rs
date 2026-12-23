@@ -43,9 +43,10 @@ fn bound_protocol_message(message: &str) -> String {
         .collect()
 }
 
-/// Kitty 图像。`data` 始终是解码后的 RGBA8。
-#[derive(Debug, Clone)]
+/// Kitty images own RGBA8 in `data`. OSC images borrow a playback sample.
+#[derive(Clone)]
 pub struct KittyImage {
+    pub(crate) playback: Option<std::sync::Arc<jterm_core::inline_media::Playback>>,
     /// Monotonic content version used by the renderer cache. Re-transmitting an
     /// id must invalidate a same-sized GPU texture too.
     pub generation: u64,
@@ -54,6 +55,25 @@ pub struct KittyImage {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+// Keep existing Kitty replay snapshots stable. Debugging an animation
+// reports the playback metadata without formatting its individual frames.
+impl std::fmt::Debug for KittyImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut image = f.debug_struct("KittyImage");
+        image
+            .field("generation", &self.generation)
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height);
+        if let Some(playback) = &self.playback {
+            image.field("playback", playback);
+        } else {
+            image.field("data", &self.data);
+        }
+        image.finish()
+    }
 }
 
 /// 一次图像放置。
@@ -153,10 +173,15 @@ pub fn placement_crop(image: &KittyImage, placement: &KittyPlacement) -> Option<
 }
 
 /// 从图像的 RGBA 缓冲里复制出裁剪矩形。整图裁剪走克隆快路径。
+#[cfg(test)]
 pub fn crop_rgba(image: &KittyImage, crop: Crop) -> Vec<u8> {
+    crop_frame(image, &image.data, crop)
+}
+
+pub fn crop_frame(image: &KittyImage, data: &[u8], crop: Crop) -> Vec<u8> {
     let (x, y, width, height) = crop;
     if x == 0 && y == 0 && width == image.width && height == image.height {
-        return image.data.clone();
+        return data.to_vec();
     }
     let stride = image.width as usize * 4;
     let row_bytes = width as usize * 4;
@@ -164,8 +189,8 @@ pub fn crop_rgba(image: &KittyImage, crop: Crop) -> Vec<u8> {
     for row in 0..height as usize {
         let start = (y as usize + row) * stride + x as usize * 4;
         let end = start + row_bytes;
-        if end <= image.data.len() {
-            out.extend_from_slice(&image.data[start..end]);
+        if end <= data.len() {
+            out.extend_from_slice(&data[start..end]);
         }
     }
     out
@@ -385,6 +410,7 @@ type ImageKey = (u32, bool);
 
 /// Kitty 图像协议状态管理
 pub struct KittyGraphicsState {
+    media: jterm_engine::terminal::InlineMediaStore,
     images: HashMap<ImageKey, KittyImage>,
     placements: Vec<KittyPlacement>,
     assembler: Assembler,
@@ -408,6 +434,7 @@ impl KittyGraphicsState {
             images: HashMap::new(),
             placements: Vec::new(),
             assembler: Assembler::new(CAPS),
+            media: Default::default(),
             responses: Vec::new(),
             pending_placements: HashMap::new(),
             chunked_target: None,
@@ -416,6 +443,124 @@ impl KittyGraphicsState {
             total_bytes_processed: 0,
             total_image_memory: 0,
             access_order: std::collections::VecDeque::new(),
+        }
+    }
+
+    // Anonymous OSC images cannot be placed again. Drop the playback
+    // owner when its final placement retires, preserving any frame readers.
+    fn release_detached_media(&mut self) {
+        if self.media.retained_bytes() == 0 {
+            return;
+        }
+        let stale: Vec<_> = self
+            .images
+            .iter()
+            .filter(|((id, alternate), image)| {
+                image.playback.is_some()
+                    && !self
+                        .placements
+                        .iter()
+                        .any(|p| p.image_id == *id && p.is_on_screen(*alternate))
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        for (id, alternate) in stale {
+            self.remove_image(id, alternate);
+        }
+    }
+
+    pub(crate) fn decode_media(
+        &mut self,
+        file: &[u8],
+        cell: (u16, u16),
+        viewport: (usize, usize),
+        col: usize,
+    ) -> Option<jterm_engine::terminal::InlineMediaPlacement> {
+        self.release_detached_media();
+        self.media.decode_file(
+            file,
+            cell,
+            viewport,
+            col,
+            jterm_core::inline_media::decode_extended,
+        )
+    }
+
+    pub(crate) fn place_media(
+        &mut self,
+        media: jterm_engine::terminal::InlineMediaPlacement,
+        position: PlacementPosition<'_>,
+    ) {
+        let alternate = position.alternate_rows.is_some();
+        let image_id = self.free_media_id(alternate);
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.images.insert(
+            (image_id, alternate),
+            KittyImage {
+                generation,
+                format: Format::Rgba8,
+                width: media.raster.width(),
+                height: media.raster.height(),
+                data: Vec::new(),
+                playback: Some(std::sync::Arc::new(
+                    jterm_core::inline_media::Playback::new(media.raster),
+                )),
+            },
+        );
+        self.access_order.push_back((image_id, alternate));
+        self.add_placement(
+            image_id,
+            PlacementRequest {
+                placement_id: None,
+                col: position.col,
+                row: position.row,
+                buffer_row: position.buffer_row,
+                alternate_rows: position
+                    .alternate_rows
+                    .map(|rows| Box::from(&rows[..media.rows as usize])),
+                cols: media.cols.into(),
+                rows: media.rows.into(),
+                src_x: 0,
+                src_y: 0,
+                src_width: None,
+                src_height: None,
+                z: 0,
+            },
+        );
+        self.enforce_image_limits();
+    }
+
+    fn free_media_id(&self, alternate: bool) -> u32 {
+        (1..=u32::MAX)
+            .rev()
+            .find(|id| !self.images.contains_key(&(*id, alternate)))
+            .expect("bounded placement count leaves free storage ids")
+    }
+
+    // Anonymous OSC images must never be replaced by a client-chosen Kitty ID.
+    fn relocate_media(&mut self, id: u32, alternate: bool) {
+        let key = (id, alternate);
+        if !self
+            .images
+            .get(&key)
+            .is_some_and(|image| image.playback.is_some())
+        {
+            return;
+        }
+        let next = self.free_media_id(alternate);
+        if let Some(image) = self.images.remove(&key) {
+            self.images.insert((next, alternate), image);
+            for item in &mut self.access_order {
+                if *item == key {
+                    *item = (next, alternate);
+                }
+            }
+            for p in &mut self.placements {
+                if p.image_id == id && p.is_on_screen(alternate) {
+                    p.image_id = next;
+                }
+            }
         }
     }
 
@@ -613,6 +758,7 @@ impl KittyGraphicsState {
         // Re-transmitting an existing id replaces the old image: drop its
         // memory and its stale access-order entry so the counter doesn't
         // drift (and later underflow in enforce_image_limits).
+        self.relocate_media(image_id, alternate);
         self.remove_image(image_id, alternate);
         // A successful retransmission starts a new image lifecycle. Old
         // placements must not silently display unrelated replacement pixels.
@@ -628,6 +774,7 @@ impl KittyGraphicsState {
         self.images.insert(
             (image_id, alternate),
             KittyImage {
+                playback: None,
                 generation,
                 format,
                 width,
@@ -691,7 +838,7 @@ impl KittyGraphicsState {
             .ok_or_else(|| Failure::invalid("kitty a=p without an image id (i=)"))?;
         if self
             .get_image_on(image_id, position.alternate_rows.is_some())
-            .is_none()
+            .is_none_or(|image| image.playback.is_some())
         {
             return Err(Failure::missing(format!(
                 "kitty image {image_id} does not exist"
@@ -737,6 +884,7 @@ impl KittyGraphicsState {
         if self.placements.len() > MAX_KITTY_PLACEMENTS {
             let excess = self.placements.len() - MAX_KITTY_PLACEMENTS;
             self.placements.drain(0..excess);
+            self.release_detached_media();
         }
 
         // 按 z-order 排序
@@ -757,6 +905,13 @@ impl KittyGraphicsState {
 
     /// 处理删除操作 (a=d)
     fn handle_delete(&mut self, command: &Command<'_>, alternate: bool) -> Result<(), Failure> {
+        if command
+            .id
+            .and_then(|id| self.get_image_on(id, alternate))
+            .is_some_and(|image| image.playback.is_some())
+        {
+            return Ok(());
+        }
         if let Some(selector) = command.get("d") {
             // Explicit image deletion follows the Kitty lowercase/uppercase
             // distinction and never expands a placement-specific request to
@@ -911,17 +1066,22 @@ impl KittyGraphicsState {
     /// A clipped placement can't regain its original rows later. A transfer
     /// with a clipped first-chunk anchor may still finish storing its pixels.
     pub fn retain_alternate_anchors(&mut self, rows: &[RawRowId]) {
+        let before = self.placements.len();
         let retained = |anchor: Option<&[RawRowId]>| {
             anchor.is_none_or(|ids| alternate_anchor_row(rows, ids).is_some())
         };
         self.placements.retain(|p| retained(p.alternate_rows()));
         self.pending_placements
             .retain(|_, p| retained(p.alternate_rows.as_deref()));
+        if self.placements.len() != before {
+            self.release_detached_media();
+        }
     }
 
     // Frost can retain synchronized alternate text before the hidden primary
     // grid. The insertion moves primary live anchors without moving history.
     pub fn on_alternate_history_appended(&mut self, history: usize) {
+        let before = self.placements.len();
         self.placements.retain_mut(|placement| {
             if !placement.is_on_screen(false) {
                 return true;
@@ -932,6 +1092,9 @@ impl KittyGraphicsState {
             }
             placement.buffer_row.saturating_add(placement.rows as usize) <= history
         });
+        if self.placements.len() != before {
+            self.release_detached_media();
+        }
     }
 
     /// Select unique crop textures before allocating pixel copies.
@@ -1028,7 +1191,7 @@ impl KittyGraphicsState {
     pub fn restore_cleared_placements(
         &mut self,
         inserted_rows: usize,
-        placements: Vec<KittyPlacement>,
+        mut placements: Vec<KittyPlacement>,
         images: Vec<(u32, KittyImage)>,
     ) {
         if inserted_rows > 0 {
@@ -1043,9 +1206,29 @@ impl KittyGraphicsState {
                 request.buffer_row = request.buffer_row.saturating_add(inserted_rows);
             }
         }
-        for (image_id, image) in images {
+        // OSC images are anonymous. An active placement may already have
+        // reused a private id while the corresponding history was stashed.
+        // Remap the restored image without retargeting either placement.
+        let reserved: std::collections::HashSet<_> = images.iter().map(|(id, _)| *id).collect();
+        for (mut image_id, image) in images {
             if self.images.contains_key(&(image_id, false)) {
-                continue;
+                if image.playback.is_some() {
+                    let replacement = (1..=u32::MAX)
+                        .rev()
+                        .find(|id| {
+                            !reserved.contains(id) && !self.images.contains_key(&(*id, false))
+                        })
+                        .expect("bounded image count leaves free storage ids");
+                    for p in placements.iter_mut().filter(|p| p.image_id == image_id) {
+                        p.image_id = replacement;
+                    }
+                    image_id = replacement;
+                } else {
+                    self.relocate_media(image_id, false);
+                    if self.images.contains_key(&(image_id, false)) {
+                        continue;
+                    }
+                }
             }
             self.total_image_memory = self
                 .total_image_memory
@@ -1145,7 +1328,9 @@ impl KittyGraphicsState {
     }
 
     pub fn image_memory_mb(&self) -> u64 {
-        self.total_image_memory / 1_000_000
+        self.total_image_memory
+            .saturating_add(self.media.retained_bytes() as u64)
+            / 1_000_000
     }
 
     /// 丢弃所有在途分块传输与未取走的应答。

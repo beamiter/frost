@@ -310,10 +310,11 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
   libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxi-dev \
-  libxrandr-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev
+  libxrandr-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev \
+  fonts-noto-color-emoji ffmpeg
 ```
 
-然后构建：
+此版本从相邻的 `../jterm_core` 目录加载配套的引擎、协议和媒体库。将两个仓库放在同一目录后构建。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -997,6 +998,18 @@ frost 优先使用配套 shell [`jsh`](https://github.com/beamiter/jsh)，找不
 离线时保持静默。`jsh_update_check = "daily"`（默认）复用安装脚本自己的缓存
 （`~/.cache/jsh/update-check.json`），同机同时开着多个 jterm 也只产生一次网络请求；
 `"startup"` 每次启动都联网，`"never"` 关闭检查。
+
+## 彩色 Emoji 与内联播放
+
+默认构建按完整字素簇排版，使用系统的 **Noto Color Emoji** 显示彩色表情，包括字体已有的肤色、旗帜和 ZWJ 组合。设置 `FROST_NATIVE_GRAPHEME_PROFILE=off` 可切回旧版标量排版。
+
+OSC 1337 `File=inline=1` 支持 GIF、动态 WebP、APNG 和 VP8 WebM。安装 Linux FFmpeg 后还可播放 H.264/MP4 和 AV1/WebM 短片。单个文件最多 4 MiB，每个终端最多保留 32 MiB 的解码像素与音频。渲染器按可见帧更新，动画结束后停止定时刷新。启动前设置 `JTERM_MEDIA_AUDIO=1` 可启用 ffplay 音频。硬件解码不可用时自动切回软件解码，也可设置 `JTERM_MEDIA_HWACCEL=off` 强制使用软件解码。
+
+```bash
+printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu
+```
 
 ## Kitty 图像协议
 

@@ -5038,6 +5038,13 @@ impl<Message> TermWidget<'_, Message> {
                     fg = hovered_link_color();
                 }
 
+                let emoji =
+                    jterm_engine::native_graphemes::prefers_emoji_font(glyph, cluster, is_wide);
+                let mut scalar = [0; 4];
+                let cluster = match cluster {
+                    None if emoji => Some(&*glyph.encode_utf8(&mut scalar)),
+                    other => other,
+                };
                 if let Some(cluster) = cluster.filter(|_| printable) {
                     emit_run(
                         renderer,
@@ -5063,7 +5070,11 @@ impl<Message> TermWidget<'_, Message> {
                                 bounds: Size::new(cw * span, ch),
                                 size: Pixels(font_size),
                                 line_height: text::LineHeight::Absolute(Pixels(ch)),
-                                font: glyph_font,
+                                font: if emoji {
+                                    iced::Font::with_name("Noto Color Emoji")
+                                } else {
+                                    glyph_font
+                                },
                                 align_x: if is_wide {
                                     text::Alignment::Center
                                 } else {

@@ -1,2 +1,2 @@
-# Production builds resolve the exact jterm_core Git revision in Cargo.lock.
-# No implicit sibling checkout can override the reviewed dependency source.
+# Native media builds resolve jterm_core and its engine from ../jterm_core
+# through the Cargo.toml path dependencies. No global patch is required.
