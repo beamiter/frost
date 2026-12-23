@@ -871,22 +871,6 @@ fn window_normal<'a>(
         .map_or(&frame.default_style, |run| &run.style)
 }
 
-// The release pin predates indent guides. With the sibling core its inherent
-// method wins over this fallback. Remove after the next core pin update.
-#[allow(dead_code)]
-trait IndentGuideCompat {
-    fn indent_guide_rects(
-        &self,
-        _metrics: Vim9RenderMetrics,
-        _offset_y: f32,
-        _scale: f32,
-    ) -> impl Iterator<Item = (Vim9PixelRect, u32)> + '_ {
-        std::iter::empty()
-    }
-}
-
-impl IndentGuideCompat for Vim9RenderWindow {}
-
 struct PaintView<'a> {
     window: &'a Vim9RenderWindow,
     metrics: Vim9RenderMetrics,
@@ -4251,18 +4235,15 @@ mod tests {
     #[test]
     fn indent_guides_follow_overscan_without_affecting_text_or_neighboring_splits() {
         let mut frame = direct_frame();
-        let mut json = serde_json::to_value(&frame.windows[1]).unwrap();
-        json["indent_guides"] = serde_json::json!([
-            {"row": 17, "rows": 1, "column": 41, "color": 0x5097ab, "active": true}
-        ]);
-        frame.windows[1] = serde_json::from_value(json).unwrap();
-        if serde_json::to_value(&frame.windows[1])
-            .unwrap()
-            .get("indent_guides")
-            .is_none()
-        {
-            return; // Release pin without guide metadata.
-        }
+        frame.windows[1]
+            .indent_guides
+            .push(jterm_core::vim9::Vim9IndentGuide {
+                row: 17,
+                rows: 1,
+                column: 41,
+                color: 0x5097ab,
+                active: true,
+            });
         let draw =
             |f: &Vim9RenderFrame| record_frame(f, |window| if window == 20 { -6.25 } else { 0.0 });
         let rendered = draw(&frame);
