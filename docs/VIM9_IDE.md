@@ -231,8 +231,13 @@ offscreen text. Separators, status rows and peer splits stay fixed. The mouse
 uses an immutable snapshot of the frame and offsets actually drawn, including
 when a newer acknowledgement has arrived but has not yet been painted.
 Keyboard input, preedit, source/layout changes, zoom, focus loss and compatible
-rendering retire pending gestures. `smooth_scroll = false` disables the
-animation added to discrete wheel notches; raw pixel and fractional-line
+rendering retire pending gestures.
+
+After Vim confirms a short Normal-mode move, the block cursor glides to its
+new position in about 60 ms. Small keyboard scrolls take about 100 ms when
+Vim supplies the extra rows. Large jumps, split changes, edits and completion
+position the cursor immediately. Set `smooth_scroll = false` to disable
+keyboard and discrete wheel animations. Raw pixel and fractional-line
 gestures retain their precise offsets.
 
 A plain primary click during a presented fractional scroll captures source
@@ -269,7 +274,7 @@ one row while clicks in a folded split use Vim's own mouse handling.
 Soft-wrapped lines are native rows too (render protocol 9): continuation rows,
 `showbreak`/`breakindent` and `smoothscroll` partial lines keep Vim's exact
 layout, and scrolling moves one wrapped row at a time. Diff, blockwise
-selections over folds, virtual text on wrapped lines, complex/scrolling completion, conceal and
+selections over folds, virtual text on wrapped lines, unsupported completion styles, conceal and
 unsupported shaping temporarily use **Compatible view**, with the runtime's reason shown. Resize,
 disconnection and a terminal-local Shift selection also use the compatible
 path until a current supported frame is available. Old native frames are never
@@ -277,7 +282,10 @@ kept over a known unsupported state.
 
 Vim's logical display columns are retained for correct input positioning.
 Proportional text layout and arbitrary per-line heights are future work.
-Ordinary fully visible completion menus now use native GUI paint. Ctrl+wheel changes the IDE's font size without changing
+Native completion menus include scrolling lists. Vim selects the visible
+items, colors and scrollbar position. Frost draws rounded selection and
+scrollbar backgrounds while label text and mouse targets stay on Vim's grid.
+Ctrl+wheel changes the IDE's font size without changing
 other terminal processes, native form text sizes or saved configuration. If
 the configured font family is absent, the IDE resolves an installed monospace
 family before measuring and painting it. This keeps regular, bold and italic

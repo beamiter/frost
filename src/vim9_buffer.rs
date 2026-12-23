@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 use crate::terminal_view::{Metrics, MouseButton, MouseInput, TermWidget};
 
+#[path = "vim9_motion.rs"]
+mod motion;
+
 #[derive(Debug, Clone)]
 pub(crate) struct NativeWheel {
     pub window: i64,
@@ -64,6 +67,7 @@ struct PresentedFrame {
     metrics: Vim9RenderMetrics,
     local_metrics: Vim9RenderMetrics,
     offsets: BTreeMap<i64, f32>,
+    moving_caret: Option<Rectangle>,
     clip: Rectangle,
 }
 
@@ -135,6 +139,10 @@ impl PresentedFrame {
     }
 
     fn caret(&self) -> Option<Rectangle> {
+        if let Some(caret) = self.moving_caret {
+            let clip = rectangle(self.metrics.rect(&self.frame.view)?).intersection(&self.clip)?;
+            return caret.intersection(&clip);
+        }
         self.viewport(self.frame.window)?
             .cursor_rect()
             .map(rectangle)
@@ -146,6 +154,7 @@ impl PresentedFrame {
 /// IME use the same viewport offset. No second momentum curve is synthesized.
 #[derive(Default)]
 pub(crate) struct ScrollState {
+    navigation: motion::Navigation,
     cursor_blink: Vim9CursorBlink,
     pixels: BTreeMap<i64, Vim9PixelScroll>,
     pointer: Option<PointerGesture>,
@@ -169,6 +178,7 @@ impl ScrollState {
     pub(crate) fn compatibility_mouse(&mut self, input: MouseInput) -> Option<MouseInput> {
         if matches!(input, MouseInput::Press { .. }) {
             self.cursor_blink.reset();
+            self.navigation.interrupt();
         }
         self.compatibility_mouse_with(input, true)
     }
@@ -239,6 +249,7 @@ impl ScrollState {
         }) else {
             return;
         };
+        self.navigation.reset();
         if let std::collections::btree_map::Entry::Vacant(entry) = self.pixels.entry(wheel.window) {
             let Some(scroll) = Vim9PixelScroll::new(window, metrics) else {
                 return;
@@ -275,14 +286,11 @@ impl ScrollState {
         enabled: bool,
         pending: impl Fn(u64) -> bool,
     ) {
-        let Some(frame) = frame.filter(|f| f.supported && enabled) else {
+        let Some(frame) = frame.filter(|f| f.supported && enabled && !f.has_overlays()) else {
+            self.navigation.reset();
             self.clear();
             return;
         };
-        if frame.has_overlays() {
-            self.clear();
-            return;
-        }
         self.pixels.retain(|id, scroll| {
             frame
                 .windows
@@ -322,9 +330,10 @@ impl ScrollState {
         if frame.has_overlays() {
             return 0.0;
         }
-        self.pixels
-            .get(&window)
-            .map_or(0.0, |scroll| scroll.offset(frame, metrics))
+        self.pixels.get(&window).map_or_else(
+            || self.navigation.offset(frame, window),
+            |scroll| scroll.offset(frame, metrics),
+        )
     }
 
     pub(crate) fn scroll_commands(&self) -> Vec<(i64, Vim9Command)> {
@@ -463,6 +472,7 @@ impl ScrollState {
             metrics,
             local_metrics,
             offsets,
+            moving_caret: self.navigation.caret(frame).map(rectangle),
             clip,
         }
     }
@@ -547,6 +557,7 @@ impl ScrollState {
     ) -> NativeInput {
         if matches!(input, MouseInput::Press { .. }) {
             self.cursor_blink.reset();
+            self.navigation.interrupt();
         }
         // Vim owns popup/completion screen-cell mouse semantics, including
         // closing and selection. Never translate an overlay to source text.
@@ -771,6 +782,30 @@ fn quad(bounds: Rectangle) -> Quad {
     }
 }
 
+// The bridge appends one background cell per visible row for a scrolling
+// completion. Recognize only the complete right-hand strip. An ordinary
+// label ending in a blank must never be mistaken for the scrollbar.
+fn completion_layers<'a>(
+    bounds: &Vim9RenderRect,
+    runs: &'a [Vim9RenderRun],
+    completion: bool,
+) -> (&'a [Vim9RenderRun], &'a [Vim9RenderRun]) {
+    if !completion || bounds.rows == 0 || bounds.columns < 2 || runs.len() <= bounds.rows {
+        return (runs, &[]);
+    }
+    let (body, strip) = runs.split_at(runs.len() - bounds.rows);
+    if strip.iter().enumerate().all(|(i, run)| {
+        run.column == bounds.column + bounds.columns - 1
+            && run.row == bounds.row + i
+            && run.cells == 1
+            && run.text == " "
+    }) {
+        (body, strip)
+    } else {
+        (runs, &[])
+    }
+}
+
 /// Keep decoration outside Vim's content geometry and inside the editor.
 /// Completion adds an outline at its original rectangle, even when clipped;
 /// ordinary popup borders come from Vim's runs; tagged documentation cards
@@ -792,7 +827,7 @@ fn paint_overlay_surface<Renderer: renderer::Renderer>(
             renderer.fill_quad(
                 Quad {
                     border: iced::Border {
-                        radius: (if card { 6.0 + spread } else { 0.0 }).into(),
+                        radius: (if card || outline { 6.0 + spread } else { 0.0 }).into(),
                         ..Default::default()
                     },
                     ..quad(Rectangle {
@@ -820,7 +855,7 @@ fn paint_overlay_surface<Renderer: renderer::Renderer>(
                                 ..foreground
                             },
                             width: 1.0,
-                            radius: (if card { 6.0 } else { 0.0 }).into(),
+                            radius: 6.0.into(),
                         },
                         ..Quad::default()
                     },
@@ -1184,6 +1219,26 @@ where
                 self.modifiers.alt(),
                 self.modifiers.control(),
             );
+            if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+                let mut state = state.borrow_mut();
+                if let Some(frame) = self.frame {
+                    let enabled = self.smooth_scroll
+                        && self.focused
+                        && state.pixels.is_empty()
+                        && state.pointer.is_none()
+                        && !state.native_pressed;
+                    if state.navigation.sample(
+                        frame,
+                        render_metrics(layout.bounds(), self.metrics),
+                        *now,
+                        enabled,
+                    ) {
+                        shell.request_redraw();
+                    }
+                } else {
+                    state.navigation.reset();
+                }
+            }
             if state.borrow().animating() {
                 shell.request_redraw();
             }
@@ -1206,8 +1261,12 @@ where
                 _ => false,
             };
             if interrupts_scroll {
-                state.borrow_mut().clear();
-                state.borrow_mut().cursor_blink.reset();
+                let mut state = state.borrow_mut();
+                state.clear();
+                state.cursor_blink.reset();
+                if !matches!(event, Event::Keyboard(_)) {
+                    state.navigation.reset();
+                }
             }
             // Iced asks for IME geometry on RedrawRequested immediately
             // before drawing. Resolve from that same immutable projection;
@@ -1313,11 +1372,18 @@ where
         }
         let views = {
             let scroll = self.scroll.map(RefCell::borrow);
-            paint_views(frame, geometry, clip, |window| {
+            let mut views = paint_views(frame, geometry, clip, |window| {
                 scroll.as_ref().map_or(0.0, |state| {
                     state.offset(frame, window, local_metrics(self.metrics))
                 })
-            })
+            });
+            if let Some(cell) = scroll.as_ref().and_then(|s| s.navigation.caret(frame)) {
+                if let Some(active) = views.iter_mut().find(|v| v.active) {
+                    active.raw_cursor = Some(rectangle(cell));
+                    active.cursor = rectangle(cell).intersection(&active.clip);
+                }
+            }
+            views
         };
         if views.is_empty() {
             self.input
@@ -1582,6 +1648,7 @@ impl<Message> NativeBuffer<'_, Message> {
             return;
         };
         let (foreground, background, _) = colors(normal, &frame.default_style);
+        let (runs, strip) = completion_layers(bounds, runs, outline);
         paint_overlay_surface(
             renderer,
             view,
@@ -1593,7 +1660,7 @@ impl<Message> NativeBuffer<'_, Message> {
                 renderer.fill_quad(
                     Quad {
                         border: iced::Border {
-                            radius: (if card { 6.0 } else { 0.0 }).into(),
+                            radius: (if card || outline { 6.0 } else { 0.0 }).into(),
                             ..Default::default()
                         },
                         ..quad(view)
@@ -1618,15 +1685,54 @@ impl<Message> NativeBuffer<'_, Message> {
                 // Tagged providers reserve a padding cell on every edge.
                 // Default row fills must leave the rounded shell intact; actual
                 // highlighted backgrounds and all glyph coordinates stay Vim-owned.
+                let mut row_fill = None;
                 for projected in &runs {
-                    let (_, run_background, _) = colors(&projected.run.style, normal);
-                    if card && run_background == background {
+                    let run = projected.run;
+                    let (_, run_background, _) = colors(&run.style, normal);
+                    let mut fill = quad(rectangle(projected.rect));
+                    if outline
+                        && run.column == bounds.column
+                        && run.cells == bounds.columns
+                        && run.text.bytes().all(|b| b == b' ')
+                    {
+                        // Label runs repeat the same fill. Keep one rounded
+                        // background at the original Vim row and text origin.
+                        row_fill = Some((run.row, run_background));
+                        if run_background == background {
+                            continue;
+                        }
+                        let bar = if strip.is_empty() {
+                            0.0
+                        } else {
+                            metrics.cell_width
+                        };
+                        fill.bounds.x += 1.5;
+                        fill.bounds.y += 0.75;
+                        fill.bounds.width = (fill.bounds.width - 3.0 - bar).max(0.0);
+                        fill.bounds.height = (fill.bounds.height - 1.5).max(0.0);
+                        fill.border.radius = 4.0.into();
+                    } else if ((card || outline) && run_background == background)
+                        || row_fill == Some((run.row, run_background))
+                    {
                         continue;
                     }
-                    renderer.fill_quad(
-                        quad(rectangle(projected.rect)),
-                        Background::Color(run_background),
-                    );
+                    renderer.fill_quad(fill, Background::Color(run_background));
+                }
+                for segment in strip.chunk_by(|a, b| a.style == b.style) {
+                    let (_, color, _) = colors(&segment[0].style, normal);
+                    let width = (metrics.cell_width * 0.45)
+                        .clamp(2.0, 5.0)
+                        .min(metrics.cell_width);
+                    let mut bar = quad(Rectangle {
+                        x: view.x + view.width - (metrics.cell_width + width) * 0.5,
+                        y: view.y
+                            + (segment[0].row - bounds.row) as f32 * metrics.line_height
+                            + 1.0,
+                        width,
+                        height: (metrics.line_height * segment.len() as f32 - 2.0).max(0.0),
+                    });
+                    bar.border.radius = (width * 0.5).into();
+                    renderer.fill_quad(bar, Background::Color(color));
                 }
                 for projected in &runs {
                     self.paint_ink(renderer, normal, projected, clip, None);
@@ -2154,6 +2260,35 @@ mod tests {
         assert!(
             state.animating(),
             "remaining pixels must enable Iced's frame subscription"
+        );
+    }
+
+    #[test]
+    fn keyboard_caret_and_ime_use_the_same_display_sample() {
+        let mut source = direct_frame();
+        source.view = source.windows[1].view.clone();
+        let mut target = source.clone();
+        target.revision += 1;
+        target.cursor.column += 2;
+        target.windows[1].cursor = target.cursor.clone();
+        let target = Arc::new(target);
+        let mut state = ScrollState::default();
+        let m = geometry();
+        let start = std::time::Instant::now();
+        state.navigation.sample(&Arc::new(source), m, start, true);
+        state.navigation.sample(&target, m, start, true);
+        let half = start + std::time::Duration::from_millis(30);
+        assert!(state.navigation.sample(&target, m, half, true));
+        let clip = Rectangle::with_size(Size::new(640.0, 400.0));
+        let visible = state.projection(&target, m, m, clip);
+        let caret = visible.caret().unwrap();
+        assert_eq!(caret.x, 43.75 * m.cell_width);
+        assert_eq!(caret, rectangle(state.navigation.caret(&target).unwrap()));
+        state.navigation.reset();
+        assert_eq!(visible.caret(), Some(caret));
+        assert_eq!(
+            state.projection(&target, m, m, clip).caret().unwrap().x,
+            44.0 * m.cell_width
         );
     }
 
@@ -4228,6 +4363,7 @@ mod tests {
         for prepared in paint_views(frame, geometry, editor, offset) {
             widget.paint_native_view(&mut recorder, frame, &prepared, false);
         }
+        widget.paint_overlays(&mut recorder, frame, geometry, editor);
         assert!(recorder.clips.is_empty());
         recorder
     }
@@ -4428,6 +4564,7 @@ mod tests {
                 metrics: geometry,
                 local_metrics: geometry,
                 offsets: BTreeMap::new(),
+                moving_caret: None,
                 clip: editor,
             };
             assert_eq!(presented.caret(), Some(caret));
@@ -4588,6 +4725,56 @@ mod tests {
         let mut closed = CompletionRecorder::default();
         widget.paint_overlays(&mut closed, &frame, geometry, editor);
         assert!(closed.quads.is_empty() && closed.text.is_empty());
+    }
+
+    #[test]
+    fn completion_selection_and_scrollbar_preserve_label_grid() {
+        let menu: jterm_core::vim9::Vim9RenderCompletion =
+            serde_json::from_value(serde_json::json!({
+                "view":{"row":1,"column":2,"rows":3,"columns":8},
+                "default_style":{"foreground":0xfefefe,"background":0x101112},
+                "runs":[
+                    {"row":1,"column":2,"cells":8,"text":"        ","style":{"background":0x314159}},
+                    {"row":1,"column":3,"cells":2,"text":"界","style":{"background":0x314159}},
+                    {"row":2,"column":2,"cells":8,"text":"        "},
+                    {"row":3,"column":2,"cells":8,"text":"        "},
+                    {"row":1,"column":9,"cells":1,"text":" ","style":{"background":0x512334}},
+                    {"row":2,"column":9,"cells":1,"text":" ","style":{"background":0x512334}},
+                    {"row":3,"column":9,"cells":1,"text":" ","style":{"background":0x654321}}
+                ]
+            })).unwrap();
+        assert_eq!(completion_layers(&menu.view, &menu.runs, true).1.len(), 3);
+        assert!(completion_layers(&menu.view, &menu.runs[..6], true)
+            .1
+            .is_empty());
+        assert!(completion_layers(&menu.view, &menu.runs, false)
+            .1
+            .is_empty());
+
+        let mut frame = direct_frame();
+        frame.completion = Some(menu);
+        let recorder = record_frame(&frame, |_| 0.0);
+        let quads = |c| {
+            recorder
+                .quads
+                .iter()
+                .filter_map(|(quad, color, _)| {
+                    (*color == Background::Color(rgb(c))).then_some(*quad)
+                })
+                .collect::<Vec<_>>()
+        };
+        let bands = quads(0x314159);
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].border.radius.top_left, 4.0);
+        let thumb = quads(0x512334);
+        assert_eq!(thumb.len(), 1);
+        assert!(thumb[0].bounds.width < 8.0);
+        assert_eq!(thumb[0].bounds.height, 38.);
+        assert!(bands[0].bounds.x + bands[0].bounds.width < thumb[0].bounds.x);
+        assert!(recorder
+            .text
+            .iter()
+            .any(|(text, p, ..)| text == "界" && p.x == 24.0));
     }
 
     #[test]
