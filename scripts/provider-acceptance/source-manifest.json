@@ -1,7 +1,7 @@
 {
-  "production_manifest_sha256": "ff6f3d3cadc61ef47a9f8c431cb5069b4963fb65c7188c9d59aa24e8c27d6a3b",
+  "production_manifest_sha256": "88ace3b0245309db82745414e0117cd258127b08e717d2fcbd53993318f5683d",
   "lockfiles": {
-    "Cargo.lock": "7e1e728eb3c83d733a94068c2a8648b09946291c87b8d0f316f968c1a24c2f26",
+    "Cargo.lock": "00eaf22b489952649ba674028c509c709ef3266b3468e2a0e5479ed86b9ef29c",
     "scripts/provider-acceptance/Cargo.lock": "18b540433b1f13eb51e7fc3ad07140886eb2b7868b78738ff02a3c5a0a3d521b",
     "scripts/provider-acceptance/smithay-tests.lock": "34ef355b65e38868f4ebd917bd7d6c3d7d7d0c74a415a006daf5ac8b8fe955a7"
   },
@@ -712,7 +712,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs",
-      "sha256": "842ea0e853a3fef090ddf2ff6bc68f00c008f38db3b222468f8332451aa569b8"
+      "sha256": "ae0037e5b4aac48f342fa05069321e1d57d0541bbee361ce0f2f42809308fd11"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/pointer/relative_pointer.rs",
@@ -724,7 +724,7 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/text_input/mod.rs",
-      "sha256": "04a1809f47f6fad661e16b61c32be14e9b846c748805c57d9f86a8c81f97c599"
+      "sha256": "99ecbe0b112c9ac371dbae60fe9ed033f6008ad2b098ec802d9277cfd1765cad"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/seat/touch/mod.rs",
@@ -764,11 +764,11 @@
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/window/mod.rs",
-      "sha256": "7d8b068877c67eaf727a11c2d9effd20a6d7c5950c4148d204c2a1f8e63232c1"
+      "sha256": "2cfc79a9d3017ed79ef8e56bb81b64aa3fb74e2bec5d18e8e829876e71357f2b"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/wayland/window/state.rs",
-      "sha256": "9887e478ffad0f638ac94ecbcfe1d1ca4bf446cca58a61483f4ce53c668b22fb"
+      "sha256": "7514e8db005be658c40a3a2de22d65812ca884c6f18be68ccd39ad6021088f8c"
     },
     {
       "path": "vendor/winit/src/platform_impl/linux/x11/activation.rs",

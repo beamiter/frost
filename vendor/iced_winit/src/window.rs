@@ -12,14 +12,12 @@ use crate::core::renderer;
 use crate::core::text;
 use crate::core::theme;
 use crate::core::time::Instant;
-use crate::core::{
-    Color, InputMethod, Padding, Point, Rectangle, Size, Text, Vector,
-};
+use crate::core::{Color, InputMethod, Padding, Point, Rectangle, Size, Text};
 use crate::graphics::Compositor;
 use crate::program::{self, Program};
 use crate::runtime::window::raw_window_handle;
 
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::monitor::MonitorHandle;
 
 use std::collections::BTreeMap;
@@ -294,8 +292,7 @@ where
                 purpose,
                 preedit,
             } => {
-                self.enable_ime(cursor, purpose);
-
+                let mut anchor = cursor;
                 if let Some(preedit) = preedit {
                     if preedit.content.is_empty() {
                         self.preedit = None;
@@ -303,8 +300,9 @@ where
                         let mut overlay =
                             self.preedit.take().unwrap_or_else(Preedit::new);
 
-                        overlay.update(
+                        anchor = overlay.update(
                             cursor,
+                            self.state.logical_size(),
                             &preedit,
                             self.state.background_color(),
                             &self.renderer,
@@ -315,6 +313,7 @@ where
                 } else {
                     self.preedit = None;
                 }
+                self.enable_ime(anchor, purpose);
             }
         }
     }
@@ -358,10 +357,19 @@ where
             self.raw.set_ime_allowed(true);
         }
 
+        // Iced's viewport combines application zoom and monitor scale.
+        // Send physical units once, just like the inverse pointer mapping.
+        let scale = self.state.scale_factor();
+        let cursor = Rectangle {
+            x: cursor.x * scale,
+            y: cursor.y * scale,
+            width: (cursor.width * scale).max(1.0),
+            height: (cursor.height * scale).max(1.0),
+        };
         if self.ime_state != Some((cursor, purpose)) {
             self.raw.set_ime_cursor_area(
-                LogicalPosition::new(cursor.x, cursor.y),
-                LogicalSize::new(cursor.width, cursor.height),
+                PhysicalPosition::new(cursor.x, cursor.y),
+                PhysicalSize::new(cursor.width, cursor.height),
             );
             self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
 
@@ -409,6 +417,60 @@ where
     }
 }
 
+/// Return the overlay origin and OS candidate anchor in the same space.
+/// A long composition scrolls just enough to keep its active span visible.
+fn preedit_layout(
+    cursor: Rectangle,
+    viewport: Size,
+    size: Size,
+    offset: f32,
+) -> (Point, Rectangle) {
+    let right = (viewport.width - 1.0).max(0.0);
+    let x = cursor.x.min(viewport.width - size.width).max(0.0)
+        - (offset - right).max(0.0);
+    let y = (cursor.y + cursor.height - size.height)
+        .min(viewport.height - size.height)
+        .max(0.0);
+    let candidate = Rectangle {
+        x: (x + offset).clamp(0.0, right),
+        y,
+        width: 1.0,
+        height: size.height.min(viewport.height),
+    };
+    (Point::new(x, y), candidate)
+}
+
+/// A collapsed selection is drawn with a hair space. Some shapers skip
+/// that glyph entirely, so its left edge may need the prefix advance.
+fn preedit_caret_x(
+    range: Option<std::ops::Range<usize>>,
+    width: f32,
+    span: impl Fn(usize) -> Option<Rectangle>,
+) -> f32 {
+    match range {
+        Some(range) if range.is_empty() => {
+            if range.start == 0 {
+                return 0.0;
+            }
+            span(1)
+                .map(|rect| rect.x)
+                .or_else(|| span(0).map(|rect| rect.x + rect.width))
+                .unwrap_or(width)
+        }
+        Some(_) => span(1).map_or(width, |rect| rect.x + rect.width),
+        None => width,
+    }
+}
+
+fn preedit_range(
+    preedit: &input_method::Preedit,
+) -> Option<std::ops::Range<usize>> {
+    let range = preedit.selection.as_ref()?;
+    let start = range.start.min(range.end);
+    let end = range.start.max(range.end);
+    preedit.content.get(start..end).map(|_| start..end)
+}
+
 struct Preedit<Renderer>
 where
     Renderer: text::Renderer,
@@ -433,18 +495,20 @@ where
     fn update(
         &mut self,
         cursor: Rectangle,
+        viewport: Size,
         preedit: &input_method::Preedit,
         background: Color,
         renderer: &Renderer,
-    ) {
-        self.position = cursor.position() + Vector::new(0.0, cursor.height);
+    ) -> Rectangle {
+        use text::Paragraph as _;
 
         let background = Color {
             a: 1.0,
             ..background
         };
 
-        let spans = match &preedit.selection {
+        let selection = preedit_range(preedit);
+        let spans = match &selection {
             Some(selection) => {
                 vec![
                     text::Span::new(&preedit.content[..selection.start]),
@@ -460,15 +524,15 @@ where
             _ => vec![text::Span::new(&preedit.content)],
         };
 
-        if spans != self.spans.as_slice() {
-            use text::Paragraph as _;
-
+        let size = preedit.text_size.unwrap_or_else(|| renderer.default_size());
+        if spans != self.spans.as_slice()
+            || self.content.size() != size
+            || self.content.font() != renderer.default_font()
+        {
             self.content = Renderer::Paragraph::with_spans(Text {
                 content: &spans,
                 bounds: Size::INFINITE,
-                size: preedit
-                    .text_size
-                    .unwrap_or_else(|| renderer.default_size()),
+                size,
                 line_height: text::LineHeight::default(),
                 font: renderer.default_font(),
                 align_x: text::Alignment::Default,
@@ -481,6 +545,15 @@ where
             self.spans
                 .extend(spans.into_iter().map(text::Span::to_static));
         }
+
+        let offset =
+            preedit_caret_x(selection, self.content.min_width(), |index| {
+                self.content.span_bounds(index).last().copied()
+            });
+        let (origin, candidate) =
+            preedit_layout(cursor, viewport, self.content.min_bounds(), offset);
+        self.position = origin;
+        candidate
     }
 
     fn draw(
@@ -496,22 +569,11 @@ where
             return;
         }
 
-        let mut bounds = Rectangle::new(
-            self.position - Vector::new(0.0, self.content.min_height()),
-            self.content.min_bounds(),
-        );
-
-        bounds.x = bounds
-            .x
-            .max(viewport.x)
-            .min(viewport.x + viewport.width - bounds.width);
-
-        bounds.y = bounds
-            .y
-            .max(viewport.y)
-            .min(viewport.y + viewport.height - bounds.height);
-
-        renderer.with_layer(bounds, |renderer| {
+        let bounds = Rectangle::new(self.position, self.content.min_bounds());
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        renderer.with_layer(clip, |renderer| {
             let background = Color {
                 a: 1.0,
                 ..background
@@ -556,5 +618,52 @@ where
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod preedit_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_preedit_normalizes_reversed_and_ignores_invalid_bytes() {
+        let mut preedit = input_method::Preedit {
+            content: "你好a".into(),
+            selection: Some(std::ops::Range { start: 6, end: 3 }),
+            text_size: None,
+        };
+        assert_eq!(preedit_range(&preedit), Some(3..6));
+        preedit.selection = Some(1..3);
+        assert_eq!(preedit_range(&preedit), None);
+        preedit.selection = Some(0..8);
+        assert_eq!(preedit_range(&preedit), None);
+    }
+
+    #[test]
+    fn collapsed_caret_uses_the_prefix_if_the_hair_space_has_no_glyph() {
+        let prefix = Rectangle::with_size(Size::new(23.5, 21.));
+        let spans = |index| (index == 0).then_some(prefix);
+        assert_eq!(preedit_caret_x(Some(0..0), 48., spans), 0.0);
+        assert_eq!(preedit_caret_x(Some(3..3), 48., spans), 23.5);
+        assert_eq!(preedit_caret_x(None, 48., spans), 48.);
+    }
+
+    #[test]
+    fn candidate_tracks_shaped_span_even_in_an_oversized_preedit() {
+        let cursor =
+            Rectangle::new(Point::new(72.25, 22.5), Size::new(8.25, 20.0));
+        let viewport = Size::new(100.0, 44.0);
+        for offset in [5.0, 25.5, 110.25] {
+            let span =
+                Rectangle::new(Point::new(offset, 0.0), Size::new(1.5, 21.0));
+            let active = preedit_caret_x(Some(3..6), 120., |_| Some(span));
+            let (origin, anchor) =
+                preedit_layout(cursor, viewport, Size::new(120., 21.), active);
+            assert_eq!(origin.x + offset + span.width, anchor.x);
+            assert!(
+                anchor.x >= 0.0 && anchor.x + anchor.width <= viewport.width
+            );
+            assert_eq!(anchor.y + anchor.height, cursor.y + cursor.height);
+        }
     }
 }
