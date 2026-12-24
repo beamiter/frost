@@ -16,7 +16,7 @@
     },
     {
       "path": "scripts/native-desktop-smoke.py",
-      "sha256": "2d8005162028488c60a36656ff99646d5468314a7ceca3026155e1599d93ec01"
+      "sha256": "32265c4b4ea71272c28ab427770b88b347ca7d1162e35b68ed69fc213783b49b"
     },
     {
       "path": "scripts/native-provider-acceptance.py",
