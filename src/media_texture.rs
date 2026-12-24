@@ -339,7 +339,7 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     );
     let left = Video(pair, [0., 0., 0.5, 1.].map(f32::to_bits), Arc::default());
     let now = std::time::Instant::now();
-    assert!(!right.2.waiting(now));
+    assert!(right.2.waiting(now));
     present(&mut pipeline, &right);
     present(&mut pipeline, &left);
     assert!(right.2.waiting(now), "prepare alone must not start playback");

@@ -26134,21 +26134,15 @@ impl Frost {
                         if !visible {
                             continue;
                         }
-                        let (index, pixels, next) = if image
-                            .stream
-                            .as_ref()
-                            .is_some_and(|stream| stream.waiting(now))
-                        {
-                            // Index zero preserves the cached decoder placeholder. If
-                            // evicted, the raster holds an equivalent transparent frame.
-                            (
-                                0,
-                                Frame::Borrowed(playback.raster().rgba()),
-                                Some(std::time::Duration::from_millis(16)),
-                            )
-                        } else if let Some(sample) =
-                            jterm_core::inline_media::sample_stream(playback.raster(), now, true)
-                        {
+                        let (index, pixels, next) = if let Some(stream) = &image.stream {
+                            let sample = if stream.waiting(now) {
+                                jterm_core::inline_media::preroll_stream(playback.raster(), now)
+                            } else {
+                                jterm_core::inline_media::sample_stream(playback.raster(), now, true)
+                            };
+                            let Some(sample) = sample else {
+                                continue;
+                            };
                             (sample.index, Frame::Stream(sample.rgba), sample.next_in)
                         } else {
                             let sample = playback.sample(now);
@@ -26157,6 +26151,12 @@ impl Frost {
                         if let Some(deadline) = next.and_then(|delay| now.checked_add(delay)) {
                             self.media_due =
                                 Some(self.media_due.map_or(deadline, |due| due.min(deadline)));
+                        }
+                        // No placeholder handle: only drawing decoded pixels may
+                        // release this stream's clock. An empty, ended stream
+                        // has no deadline and needs no further repaint.
+                        if image.stream.is_some() && index == 0 {
+                            continue;
                         }
                         (index, pixels)
                     } else {
