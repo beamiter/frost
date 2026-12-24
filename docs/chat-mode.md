@@ -6,9 +6,10 @@ Select **Settings → Terminal → Chat**, or add:
 terminal_mode = "chat"
 ```
 
-The public presentations are **Block** and **Chat**. `terminal_mode = "chat"`
-selects Chat; Block is the default. Legacy `terminal_mode = "normal"` and
-`block_mode = false` configurations remain readable and resolve to Block.
+The public presentations are **Shell**, **Block**, **Unified**, and **Chat**.
+`terminal_mode = "chat"` selects Chat; Unified is the default when neither
+mode key is configured. Legacy `terminal_mode = "normal"` and explicit
+`block_mode` configurations remain readable and resolve to Block.
 Their original serialized values are preserved until the user explicitly picks
 another presentation. Saving Chat preserves `chat`.
 The setting applies to all sessions in the window, as the existing presentation

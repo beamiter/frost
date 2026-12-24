@@ -798,7 +798,7 @@ impl Default for Config {
             bottom_bar: default_bottom_bar(),
             click_moves_cursor: default_click_moves_cursor(),
             block_mode: default_block_mode(),
-            terminal_mode: None,
+            terminal_mode: Some(TerminalMode::Unified),
             active_tab_mode: None,
             block_compact: false,
             show_welcome_on_startup: true,
@@ -852,7 +852,15 @@ impl Config {
     /// Parse and normalize configuration from TOML. Keeping this as the single
     /// path ensures startup and live reload enforce identical bounds.
     pub fn from_toml(content: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str::<Config>(content).map(Self::normalized)
+        let mut config = toml::from_str::<Config>(content)?;
+        // Keep the old Block presentation for explicit legacy settings.
+        // A configuration with neither mode key uses the new-tab default.
+        if config.terminal_mode.is_none()
+            && !toml::from_str::<toml::Table>(content)?.contains_key("block_mode")
+        {
+            config.terminal_mode = Some(TerminalMode::Unified);
+        }
+        Ok(config.normalized())
     }
 
     pub(crate) fn normalized(mut self) -> Self {
@@ -2181,6 +2189,8 @@ mod tests {
             let old = Config::from_toml(&format!("block_mode = {legacy}\n")).unwrap();
             assert!(old.is_block_mode(), "legacy native mode migrates to Block");
             assert!(!old.is_chat_mode());
+            let old_saved = toml::to_string(&old).unwrap();
+            assert!(Config::from_toml(&old_saved).unwrap().is_block_mode());
             for (value, expected) in [
                 ("normal", TerminalMode::Block),
                 ("shell", TerminalMode::Shell),
@@ -2200,11 +2210,31 @@ mod tests {
                 assert_eq!(restored.block_mode, legacy);
             }
         }
-        assert!(Config::default().is_block_mode());
-        assert!(Config::default().terminal_mode.is_none());
-        assert!(!toml::to_string(&Config::default())
-            .unwrap()
-            .contains("terminal_mode"));
+        assert_eq!(
+            Config::default().effective_terminal_mode(),
+            TerminalMode::Unified
+        );
+        for input in ["", "font_size = 14.0\n", "# block_mode = false\n"] {
+            let config = Config::from_toml(input).unwrap();
+            assert_eq!(config.default_terminal_mode(), TerminalMode::Unified);
+            assert_eq!(
+                config.for_new_tab(None).effective_terminal_mode(),
+                TerminalMode::Unified
+            );
+            let saved = toml::to_string(&config).unwrap();
+            assert_eq!(
+                Config::from_toml(&saved)
+                    .unwrap()
+                    .effective_terminal_mode(),
+                TerminalMode::Unified
+            );
+            for mode in TerminalMode::PRESENTATIONS {
+                assert_eq!(
+                    config.for_new_tab(Some(mode)).effective_terminal_mode(),
+                    mode
+                );
+            }
+        }
         assert!(Config::from_toml("terminal_mode = \"unknown\"\n").is_err());
     }
 

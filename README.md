@@ -98,7 +98,7 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 
 命令面板提供 **New Shell tab**、**New Block tab**、**New Unified tab** 和 **New Chat tab**，按指定模式新建本地标签，并保留原标签和已保存的默认模式。可选快捷键命令为 `session:new_shell`、`session:new_block`、`session:new_unified`、`session:new_chat`，默认不分配按键。
 
-配置文件的 `terminal_mode` 可选 `shell`、`block`、`unified`、`chat`。
+配置文件的 `terminal_mode` 可选 `shell`、`block`、`unified`、`chat`。没有配置模式时默认 Unified；显式模式和旧 `block_mode` 配置保留原有行为。
 
 恢复会话时，每个标签及其分屏保留关闭前的模式。启动时指定 `frost --mode chat` 可为初始标签选择模式，
 支持与 `terminal_mode` 相同的四种名称。Ctrl+Shift+T 继续使用已保存的默认设置。
@@ -108,7 +108,7 @@ SimpleCC 的行内类型／参数提示在支持的 `nowrap` Normal、Insert、R
 
 在设置中选择 Chat，或配置 `terminal_mode = "chat"`。短命令在右侧胶囊中显示，输出保持左侧完整列宽，当前 shell 的原始输入区固定在底部；查看历史不会把草稿带走。可选 ASCII 伙伴使用已有的本地状态与动作设置。
 
-Chat 仍只有一个真实 PTY：补全、多行、粘贴、IME 与键盘输入不经过第二个编辑器。底部箭头仅在可验证的 shell 提示符发送一次原生 Enter。`sudo`、`read`、`cat` 等交互程序保留真实输入，`vim`/`top` 的备用屏幕占满原终端；没有可信边界时安全回到原始显示。显式 `terminal_mode` 优先于旧 `block_mode`，没有新配置时行为不变。按钮只在输入队列空闲且原生按键编码为单字节时即时发送；增强多字节协议下请使用原键盘，按钮不会降级编码或延迟重试。详见 [Chat 模式](docs/chat-mode.md)。
+Chat 仍只有一个真实 PTY：补全、多行、粘贴、IME 与键盘输入不经过第二个编辑器。底部箭头仅在可验证的 shell 提示符发送一次原生 Enter。`sudo`、`read`、`cat` 等交互程序保留真实输入，`vim`/`top` 的备用屏幕占满原终端；没有可信边界时安全回到原始显示。显式 `terminal_mode` 优先于旧 `block_mode`，两者均未设置时默认 Unified。按钮只在输入队列空闲且原生按键编码为单字节时即时发送；增强多字节协议下请使用原键盘，按钮不会降级编码或延迟重试。详见 [Chat 模式](docs/chat-mode.md)。
 
 ## Shared Eva（默认启用）
 

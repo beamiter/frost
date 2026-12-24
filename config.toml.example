@@ -12,7 +12,7 @@
 # Legacy local organism is only used with Shared Eva disabled.
 # ascii_organism_enabled = false
 # Default for new local tabs (Ctrl+Shift+T): shell, block, unified or chat.
-# terminal_mode = "block"
+# terminal_mode = "unified"  # default when neither mode key is set
 # The command palette can open a one-off Shell, Block, Unified or Chat tab.
 # Optional keybinding IDs: session:new_shell, session:new_block,
 # session:new_unified, session:new_chat (no default shortcuts).
