@@ -2238,9 +2238,7 @@ mod tests {
             );
             let saved = toml::to_string(&config).unwrap();
             assert_eq!(
-                Config::from_toml(&saved)
-                    .unwrap()
-                    .effective_terminal_mode(),
+                Config::from_toml(&saved).unwrap().effective_terminal_mode(),
                 TerminalMode::Unified
             );
             for mode in TerminalMode::PRESENTATIONS {
