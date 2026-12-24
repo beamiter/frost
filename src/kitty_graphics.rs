@@ -8,6 +8,10 @@
 //! 内存预算取 [`Caps::SCREEN`]（64 MiB 编码 / 64 MiB 解码 / 16384 像素边长 /
 //! 16 KiB 控制段 / 64 MiB 全部在途分块）。
 
+#[path = "stream_preroll.rs"]
+mod stream_preroll;
+pub(crate) use stream_preroll::StreamPreroll;
+
 use jterm_core::kitty_graphics as protocol;
 use jterm_core::kitty_graphics::{Action, Assembled, Assembler, Caps, Command, Format, Step};
 use jterm_engine::RawRowId;
@@ -46,6 +50,7 @@ fn bound_protocol_message(message: &str) -> String {
 /// Kitty images own RGBA8 in `data`. OSC images borrow a playback sample.
 #[derive(Clone)]
 pub struct KittyImage {
+    pub(crate) stream: Option<std::sync::Arc<StreamPreroll>>,
     pub(crate) playback: Option<std::sync::Arc<jterm_core::inline_media::Playback>>,
     /// Monotonic content version used by the renderer cache. Re-transmitting an
     /// id must invalidate a same-sized GPU texture too.
@@ -510,6 +515,7 @@ impl KittyGraphicsState {
                 width: media.raster.width(),
                 height: media.raster.height(),
                 data: Vec::new(),
+                stream: media.raster.is_stream().then(Default::default),
                 playback: Some(std::sync::Arc::new(
                     jterm_core::inline_media::Playback::new(media.raster),
                 )),
@@ -781,6 +787,7 @@ impl KittyGraphicsState {
         self.images.insert(
             (image_id, alternate),
             KittyImage {
+                stream: None,
                 playback: None,
                 generation,
                 format,

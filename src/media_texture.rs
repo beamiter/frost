@@ -1,5 +1,6 @@
 //! Direct stream textures for Iced's WGPU renderer. Scrolling changes the UV
 //! rectangle, not the frame uploaded to the GPU. Software uses the Iced handle.
+use crate::kitty_graphics::StreamPreroll;
 use iced::{
     advanced::{
         image::{Handle, Id},
@@ -10,9 +11,16 @@ use iced::{
     Rectangle,
 };
 use iced_wgpu::primitive::Renderer as _;
+use std::sync::Arc;
 
 pub(crate) trait VideoRenderer {
-    fn draw_video(&mut self, _image: &Handle, _bounds: Rectangle, _clip: Rectangle) -> bool {
+    fn draw_video(
+        &mut self,
+        _image: &Handle,
+        _bounds: Rectangle,
+        _clip: Rectangle,
+        _stream: &Arc<StreamPreroll>,
+    ) -> bool {
         false
     }
 }
@@ -21,7 +29,13 @@ pub(crate) trait VideoRenderer {
 impl VideoRenderer for crate::test_renderer::HeadlessRenderer {}
 
 impl VideoRenderer for iced::Renderer {
-    fn draw_video(&mut self, image: &Handle, bounds: Rectangle, clip: Rectangle) -> bool {
+    fn draw_video(
+        &mut self,
+        image: &Handle,
+        bounds: Rectangle,
+        clip: Rectangle,
+        stream: &Arc<StreamPreroll>,
+    ) -> bool {
         if !matches!(self, iced::Renderer::Primary(_)) || !matches!(image, Handle::Rgba { .. }) {
             return false;
         }
@@ -32,7 +46,7 @@ impl VideoRenderer for iced::Renderer {
         // Iced batches images and primitives separately. Isolate this draw so
         // it retains its correct position in the terminal's z-ordered list.
         self.with_layer(clip, |renderer| {
-            renderer.draw_primitive(visible, Video(image.clone(), uv));
+            renderer.draw_primitive(visible, Video(image.clone(), uv, Arc::clone(stream)));
         });
         true
     }
@@ -56,7 +70,7 @@ fn placement(bounds: Rectangle, clip: Rectangle) -> Option<(Rectangle, Uv)> {
 }
 
 #[derive(Debug)]
-struct Video(Handle, Uv);
+struct Video(Handle, Uv, Arc<StreamPreroll>);
 
 struct Resident {
     texture: wgpu::Texture,
@@ -235,6 +249,7 @@ impl Primitive for Video {
             pass.set_bind_group(0, &slot.binding, &[]);
             pass.set_vertex_buffer(0, pipeline.crops[&self.1].0.slice(..));
             pass.draw(0..3, 0..1);
+            self.2.drawn();
         }
         true
     }
@@ -274,14 +289,26 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
         video.prepare(pipeline, &device, &queue, &Rectangle::default(), &viewport);
     };
     let full = [0., 0., 1., 1.].map(f32::to_bits);
-    let red = Video(Handle::from_rgba(1, 1, vec![255, 0, 0, 255]), full);
-    let blue = Video(Handle::from_rgba(1, 1, vec![0, 0, 255, 255]), full);
+    let red = Video(
+        Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+        full,
+        Arc::default(),
+    );
+    let blue = Video(
+        Handle::from_rgba(1, 1, vec![0, 0, 255, 255]),
+        full,
+        Arc::default(),
+    );
     present(&mut pipeline, &red);
     let texture = pipeline.slots[0].texture.clone();
     present(&mut pipeline, &red);
     present(
         &mut pipeline,
-        &Video(red.0.clone(), [0., 0.5, 1., 0.5].map(f32::to_bits)),
+        &Video(
+            red.0.clone(),
+            [0., 0.5, 1., 0.5].map(f32::to_bits),
+            red.2.clone(),
+        ),
     );
     assert_eq!(pipeline.crops.len(), 2);
     assert_eq!(pipeline.slots.len(), 1);
@@ -305,10 +332,17 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     // Draw the right and left halves in reverse order from one upload. Read
     // actual GPU output to catch a stale binding, UV reversal or rescaling.
     let pair = Handle::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
-    let right = Video(pair.clone(), [0.5, 0., 0.5, 1.].map(f32::to_bits));
-    let left = Video(pair, [0., 0., 0.5, 1.].map(f32::to_bits));
+    let right = Video(
+        pair.clone(),
+        [0.5, 0., 0.5, 1.].map(f32::to_bits),
+        Arc::default(),
+    );
+    let left = Video(pair, [0., 0., 0.5, 1.].map(f32::to_bits), Arc::default());
+    let now = std::time::Instant::now();
+    assert!(!right.2.waiting(now));
     present(&mut pipeline, &right);
     present(&mut pipeline, &left);
+    assert!(right.2.waiting(now), "prepare alone must not start playback");
     assert_eq!(pipeline.slots.len(), 1);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("crop test"),
@@ -346,6 +380,7 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
             assert!(video.draw(&pipeline, &mut pass));
         }
     }
+    assert!(!right.2.waiting(now), "the first draw must release preroll");
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

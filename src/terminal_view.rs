@@ -313,7 +313,7 @@ pub enum MouseInput {
 /// placement (col/row origin, cell span) and source pixel dimensions.
 #[derive(Clone)]
 pub struct KittyRender {
-    pub stream: bool,
+    pub(crate) stream: Option<std::sync::Arc<crate::kitty_graphics::StreamPreroll>>,
     pub handle: iced::advanced::image::Handle,
     pub col: usize,
     pub row: usize,
@@ -5329,7 +5329,15 @@ impl<Message> TermWidget<'_, Message> {
                 continue;
             }
             let (image, rect) = im.raster(ox, self.row_y(bounds, im.row), Size::new(cw, ch));
-            if !im.stream || !renderer.draw_video(&im.handle, rect, clip) {
+            if let Some(stream) = &im.stream {
+                if renderer.draw_video(&im.handle, rect, clip, stream) {
+                    continue;
+                }
+                if rect.intersection(&clip).is_some() {
+                    renderer.draw_image(image, rect, clip);
+                    stream.drawn();
+                }
+            } else {
                 renderer.draw_image(image, rect, clip);
             }
         }
@@ -7429,7 +7437,7 @@ fn kitty_sidebar_keeps_its_cell_span_and_snaps_after_display_scaling() {
     use iced::advanced::image::{FilterMethod, Handle};
 
     let placement = KittyRender {
-        stream: false,
+        stream: None,
         handle: Handle::from_rgba(300, 200, vec![0; 300 * 200 * 4]),
         col: 79,
         row: 14,
@@ -8217,7 +8225,7 @@ mod mode_gesture_tests {
         let projection = terminal.get_projected_viewport(false);
         let theme = Theme::default();
         let image = || KittyRender {
-            stream: false,
+            stream: None,
             handle: iced::advanced::image::Handle::from_rgba(1, 1, vec![255; 4]),
             col: 2,
             row: 1,

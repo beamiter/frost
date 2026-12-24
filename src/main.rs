@@ -26134,7 +26134,19 @@ impl Frost {
                         if !visible {
                             continue;
                         }
-                        let (index, pixels, next) = if let Some(sample) =
+                        let (index, pixels, next) = if image
+                            .stream
+                            .as_ref()
+                            .is_some_and(|stream| stream.waiting(now))
+                        {
+                            // Index zero preserves the cached decoder placeholder. If
+                            // evicted, the raster holds an equivalent transparent frame.
+                            (
+                                0,
+                                Frame::Borrowed(playback.raster().rgba()),
+                                Some(std::time::Duration::from_millis(16)),
+                            )
+                        } else if let Some(sample) =
                             jterm_core::inline_media::sample_stream(playback.raster(), now, true)
                         {
                             (sample.index, Frame::Stream(sample.rgba), sample.next_in)
@@ -26310,10 +26322,7 @@ impl Frost {
                     rows,
                 )?;
                 Some(KittyRender {
-                    stream: img
-                        .playback
-                        .as_ref()
-                        .is_some_and(|p| p.raster().is_stream()),
+                    stream: img.stream.clone(),
                     handle: handle.clone(),
                     col: anchor.col,
                     row: anchor.row,
