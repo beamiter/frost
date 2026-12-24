@@ -164,9 +164,11 @@ jobs:
         run: |
           (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
           tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
+          sh scripts/prepare-native-alternate-probe.sh "$RUNNER_TEMP/tests/terminal-family/alternate"
+          python3 -B scripts/test-native-alternate-pager.py
       - name: Exercise X11 production input
         if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window_frost.py"
       - name: Verify X11 alternate screen and replies on a hidden Shell tab
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 3
@@ -183,7 +185,7 @@ jobs:
         env:
           FROST_SMOKE_WAYLAND_DEBUG: "1"
         if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.alternate_probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window_frost.py"
       - name: Exercise X11 restart and recovery
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python3 scripts/native-desktop-recovery.py --runner scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/frost-installed/bin/frost" --backend x11 --output native-smoke-artifacts/x11-recovery

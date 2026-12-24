@@ -70,6 +70,28 @@ assert module.Smoke.close_button(warning) is not None
 assert module.Smoke.close_button(rows('Closing Frost Work is still running Close anyway')) is None
 assert module.Smoke.close_button(rows('Eva disconnected Close anyway')) is None
 assert module.Smoke.close_button(warning + rows('Close anyway', line='2')) is None
+
+# Repeated observations can request the same parking spot. Require the
+# server's exact position every time, without waiting for a motion event.
+with tempfile.TemporaryDirectory() as directory:
+    smoke = module.Smoke(Path('/not-executed'), 'x11', Path(directory))
+    with patch.object(smoke, 'run') as move:
+        move.return_value = SimpleNamespace(stdout='X=1279\nY=450\nSCREEN=0\nWINDOW=543\n')
+        for _ in range(2):
+            smoke.park_x11_pointer(1279, 450)
+        assert move.call_count == 2
+        assert all(call.args[0] == ['xdotool', 'mousemove', '1279', '450',
+                                    'getmouselocation', '--shell'] for call in move.call_args_list)
+        for reply in ('X=1278\nY=450\n', 'X=1279\nY=449\n', 'X=1279\n'):
+            move.return_value = SimpleNamespace(stdout=reply)
+            try:
+                smoke.park_x11_pointer(1279, 450)
+            except RuntimeError as error:
+                assert 'missed parking position' in str(error)
+            else:
+                raise AssertionError('Unverified parking position accepted')
+    smoke.close()
+
 # Crop coordinates are mapped back onto the original compositor frame. The
 # observed dialog text is still mandatory; the crop is not click permission.
 with tempfile.TemporaryDirectory() as directory:
@@ -101,13 +123,22 @@ with tempfile.TemporaryDirectory() as directory:
         commands.append(command)
         return SimpleNamespace(stdout=tsv if command[0] == 'tesseract' else '')
     smoke.run = run
-    name, observed = smoke.observe_frame('standard')
-    assert commands[0][2:-1] == ['-colorspace', 'Gray', '-negate']
-    assert commands[1][1] == str(Path(directory) / (name + '.ocr.png'))
-    assert [observed[0][key] for key in ('left', 'top', 'width', 'height')] == ['101', '202', '40', '10']
-    assert (Path(directory) / (name + '.png')).read_bytes() == b'raw-frame'
-    assert json.loads((Path(directory) / (name + '.ocr-transform.json')).read_text())['scale'] == 1
-    assert module.Smoke.surface_state(observed) is None
+    for backend, transform in [
+        ('x11', ['-colorspace', 'Gray', '-level', '15%,85%', '-negate']),
+        ('wayland', ['-colorspace', 'Gray', '-negate']),
+    ]:
+        commands.clear()
+        smoke.backend = backend
+        assert smoke.full_frame_ocr_transform(scale=3) == [
+            '-colorspace', 'Gray', '-level', '20%,65%', '-negate']
+        name, observed = smoke.observe_frame('standard')
+        assert commands[0][2:-1] == transform
+        assert commands[1][1] == str(Path(directory) / (name + '.ocr.png'))
+        assert [observed[0][key] for key in ('left', 'top', 'width', 'height')] == ['101', '202', '40', '10']
+        assert (Path(directory) / (name + '.png')).read_bytes() == b'raw-frame'
+        assert json.loads((Path(directory) / (name + '.ocr-transform.json')).read_text()) == {
+            'raw_frame': name + '.png', 'scale': 1, 'algorithm': 'ImageMagick ' + ' '.join(transform)}
+        assert module.Smoke.surface_state(observed) is None
     smoke.close()
 
 print('Native visible-owner navigation and exact disconnected-close observation passed')

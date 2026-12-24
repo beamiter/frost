@@ -120,11 +120,18 @@ def stop(proc, control):
 
 def words(label):
     s.screenshot(label)
-    # Preserve the full source and exact tokens. Invert dark paper and scale
-    # both observations identically before mapping boxes back to client pixels.
+    # The wallpaper can merge the card border with the first output glyph.
+    # Normalize contrast on the OCR copy of both frames, preserving the full
+    # source, exact tokens and the same mapping back to client pixels.
+    raw = out / (label + '.png')
     processed = out / (label + '.ocr.png')
-    s.run(['convert', str(out / (label + '.png')), '-colorspace', 'Gray', '-negate',
-           '-filter', 'Lanczos', '-resize', '300%', str(processed)], capture_output=True)
+    command = ['convert', str(raw), *s.full_frame_ocr_transform(scale=3),
+               '-filter', 'Lanczos', '-resize', '300%', str(processed)]
+    (out / (label + '.ocr-transform.json')).write_text(json.dumps({
+        'original': raw.name, 'processed': processed.name, 'tsv': label + '.tsv',
+        'preprocessing': command, 'scale': 3, 'offset': [0, 0],
+    }, indent=2))
+    s.run(command, capture_output=True)
     tsv = s.run(['tesseract', str(processed), 'stdout', '--psm', '11', 'tsv'], text=True, capture_output=True).stdout
     (out / (label + '.tsv')).write_text(tsv)
     rows = [row for row in csv.DictReader(io.StringIO(tsv), delimiter='\t', quoting=csv.QUOTE_NONE) if row['text'].strip()]
@@ -220,7 +227,9 @@ try:
     assert s.command('widget-resumed') == identity
     # Selecting a real terminal word publishes PRIMARY; copying it publishes
     # CLIPBOARD. Independent wl-paste requests both while no UI input is sent.
-    s.text("printf 'FROSTPRIMARY\\n'")
+    # Separate the exact output line from the card borders. A thin border
+    # can otherwise be read as a trailing underscore on the same OCR line.
+    s.text("printf '\\nFROSTPRIMARY\\n\\n'")
     s.key('Return')
     time.sleep(0.5)
     found = exact_output_word(words('primary-output'), 'FROSTPRIMARY')

@@ -192,6 +192,15 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
         else:
             self.run(['grim', target])
 
+    def park_x11_pointer(self, x, y):
+        # --sync waits for movement even if the pointer is already parked.
+        # Query the actual position on the same X connection after the move.
+        reply = self.run(['xdotool', 'mousemove', str(x), str(y), 'getmouselocation', '--shell'],
+                         text=True, capture_output=True)
+        location = dict(line.split('=', 1) for line in reply.stdout.splitlines())
+        if (location.get('X'), location.get('Y')) != (str(x), str(y)):
+            raise RuntimeError(f'X11 pointer missed parking position {(x, y)}: {location}')
+
     def resize_terminal(self, identity, width, height):
         """Observe UI progress on the same PTY without overtaking queued input."""
         _, tty = identity.split(':', 1)
@@ -207,6 +216,20 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
             return time.monotonic()
         finally:
             os.close(fd)
+
+    def full_frame_ocr_transform(self, *, scale=1):
+        # Black Xvfb margins around the dark workspace can produce an empty
+        # OCR page. At 3x, wallpaper particles can read as punctuation beside
+        # terminal output on either backend. Keep a fixed range per pipeline,
+        # never selecting contrast based on the expected or detected words.
+        assert scale in (1, 3)
+        if scale == 3:
+            contrast = ['-level', '20%,65%']
+        elif self.backend == 'x11':
+            contrast = ['-level', '15%,85%']
+        else:
+            contrast = []
+        return ['-colorspace', 'Gray', *contrast, '-negate']
 
     def observe_frame(self, label, enhanced=False):
         # Screenshots and OCR are read-only observations, never app messages.
@@ -236,11 +259,12 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
             }, indent=2))
         else:
             source = self.out / (name + '.ocr.png')
-            self.run(['convert', str(self.out / (name + '.png')),
-                      '-colorspace', 'Gray', '-negate', str(source)], capture_output=True)
+            transform = self.full_frame_ocr_transform()
+            self.run(['convert', str(self.out / (name + '.png')), *transform, str(source)],
+                     capture_output=True)
             (self.out / (name + '.ocr-transform.json')).write_text(json.dumps({
                 'raw_frame': name + '.png', 'scale': 1,
-                'algorithm': 'ImageMagick -colorspace Gray -negate'
+                'algorithm': 'ImageMagick ' + ' '.join(transform)
             }, indent=2))
         tsv = self.run(['tesseract', str(source), 'stdout',
                         '--psm', '11', 'tsv'], text=True, capture_output=True).stdout
@@ -359,7 +383,7 @@ PS1='\[\e]133;A\a\]FROST_SMOKE> \[\e]133;B\a\]'
         # Previous cases may leave the cursor over this same dialog button.
         # Park it before observing text; never infer obscured button wording.
         if self.backend == 'x11':
-            self.run(['xdotool', 'mousemove', '--sync', '1279', '450'])
+            self.park_x11_pointer(1279, 450)
         else:
             proc = getattr(self, '_close_pointer', None)
             if proc is not None:

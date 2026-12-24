@@ -116,10 +116,11 @@ def png_extent(path):
     return struct.unpack('>II', data[16:24])
 
 
-def capture_ocr(png, run):
+def capture_ocr(png, smoke):
     """One fixed pipeline for every case; no phrase-specific image adaptation.
 
-    Dark 14px text is unreliable at native resolution. Invert to dark-on-light
+    A fixed contrast range suppresses dim wallpaper particles that otherwise
+    read as punctuation beside shell output. Invert to dark-on-light
     and enlarge threefold while retaining antialiasing. Binarization can merge
     small letter counters (Automatic) or nearby panel edges into the token.
     Never crop, rewrite tokens, or synthesize text.
@@ -127,13 +128,13 @@ def capture_ocr(png, run):
     require(png_extent(png) == SCREEN,
             'Unexpected desktop capture extent; refusing guessed pointer coordinates')
     processed = png.with_suffix('.ocr.png')
-    command = ['convert', str(png), '-colorspace', 'Gray', '-negate',
+    command = ['convert', str(png), *smoke.full_frame_ocr_transform(scale=OCR_SCALE),
                '-filter', 'Lanczos', '-resize', f'{OCR_SCALE * 100}%', str(processed)]
-    run(command, capture_output=True)
+    smoke.run(command, capture_output=True)
     require(png_extent(processed) == tuple(value * OCR_SCALE for value in SCREEN),
             'OCR preprocessing changed the expected coordinate transform')
-    tsv = run(['tesseract', str(processed), 'stdout', '--psm', '11', 'tsv'],
-              text=True, capture_output=True).stdout
+    tsv = smoke.run(['tesseract', str(processed), 'stdout', '--psm', '11', 'tsv'],
+                    text=True, capture_output=True).stdout
     tsv_path = png.with_suffix('.ocr.tsv')
     tsv_path.write_text(tsv)
     words = original_coordinates(parse_ocr(tsv))
@@ -531,7 +532,7 @@ class Case:
         """
         x, y = SCREEN[0] - 1, SCREEN[1] // 2
         if self.args.backend == 'x11':
-            self.smoke.run(['xdotool', 'mousemove', '--sync', str(x), str(y)])
+            self.smoke.park_x11_pointer(x, y)
         else:
             self.pointer.stdin.write(f'move {x} {y} {SCREEN[0]} {SCREEN[1]}\n'.encode())
             self.pointer.stdin.flush()
@@ -547,7 +548,7 @@ class Case:
             name = f'{label}-{self.counter:02d}'
             self.smoke.screenshot(name)
             png = self.out / (name + '.png')
-            words, transform = capture_ocr(png, self.smoke.run)
+            words, transform = capture_ocr(png, self.smoke)
             try:
                 evidence = banner_evidence(words, expected)
                 evidence['screenshot'] = name + '.png'
