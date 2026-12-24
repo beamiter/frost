@@ -26256,7 +26256,11 @@ impl Frost {
                             let sample = if stream.waiting(now) {
                                 jterm_core::inline_media::preroll_stream(playback.raster(), now)
                             } else {
-                                jterm_core::inline_media::sample_stream(playback.raster(), now, true)
+                                jterm_core::inline_media::sample_stream(
+                                    playback.raster(),
+                                    now,
+                                    true,
+                                )
                             };
                             let Some(sample) = sample else {
                                 continue;

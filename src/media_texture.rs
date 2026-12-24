@@ -342,7 +342,10 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     assert!(right.2.waiting(now));
     present(&mut pipeline, &right);
     present(&mut pipeline, &left);
-    assert!(right.2.waiting(now), "prepare alone must not start playback");
+    assert!(
+        right.2.waiting(now),
+        "prepare alone must not start playback"
+    );
     assert_eq!(pipeline.slots.len(), 1);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("crop test"),

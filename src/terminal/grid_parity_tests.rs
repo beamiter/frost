@@ -432,13 +432,15 @@ fn zero_and_small_grid_resizes_match_original() {
 
 #[test]
 fn zero_width_grid_keeps_original_iteration_contract() {
-    use std::panic::catch_unwind;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     for rows in [0, 1, 3] {
         let actual = tracked_grid(rows, 0);
         let original = OriginalGrid::new(rows, 0);
-        assert!(catch_unwind(|| actual.to_vec()).is_err());
+        // These calls borrow only cell storage, not the raster stream.
+        // Keep the panic contract scoped to these two read-only calls.
+        assert!(catch_unwind(AssertUnwindSafe(|| actual.to_vec())).is_err());
         assert!(catch_unwind(|| original.to_vec()).is_err());
-        assert!(catch_unwind(|| actual.iter()).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| actual.iter())).is_err());
         assert!(catch_unwind(|| original.iter()).is_err());
         assert_eq!(actual[0].to_vec(), original.get_row(0));
     }
