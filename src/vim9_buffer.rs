@@ -173,6 +173,7 @@ pub(crate) struct ScrollState {
     consumed_buttons: [bool; 3],
     next_gesture: u64,
     position: Option<Point>,
+    last_motion: Option<Point>,
     presented: Option<PresentedFrame>,
     event_modifiers: keyboard::Modifiers,
     model_modifiers: Option<keyboard::Modifiers>,
@@ -643,6 +644,33 @@ impl ScrollState {
     }
     pub(crate) fn event_modifiers(&self) -> keyboard::Modifiers {
         self.event_modifiers
+    }
+
+    // Iced gives every event in a batch the final cursor. CursorMoved already
+    // carries logical pixels. Buttons have no coordinates, so use the motion
+    // preceding each button for both the terminal widget and its Vim snapshot.
+    fn event_cursor(&mut self, event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
+        let resolved = match (event, cursor) {
+            (_, mouse::Cursor::Unavailable | mouse::Cursor::Levitating(_))
+            | (Event::Mouse(mouse::Event::CursorLeft | mouse::Event::CursorEntered), _)
+            | (
+                Event::Window(iced::window::Event::Unfocused | iced::window::Event::Rescaled(_)),
+                _,
+            ) => {
+                self.last_motion = None;
+                cursor
+            }
+            (Event::Mouse(mouse::Event::CursorMoved { position }), _) => {
+                self.last_motion = Some(*position);
+                mouse::Cursor::Available(*position)
+            }
+            (Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_)), _) => {
+                self.last_motion.map_or(cursor, mouse::Cursor::Available)
+            }
+            _ => cursor,
+        };
+        self.position = resolved.position();
+        resolved
     }
 
     pub(crate) fn capture_body_mouse(&self) -> BodyMouseSnapshot {
@@ -1370,6 +1398,9 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let cursor = self.scroll.map_or(cursor, |state| {
+            state.borrow_mut().event_cursor(event, cursor)
+        });
         if let Some(state) = self.scroll {
             match event {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers))
@@ -1430,7 +1461,6 @@ where
                     shell.request_redraw_at(now + delay);
                 }
             }
-            state.borrow_mut().position = cursor.position();
             let interrupts_scroll = match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { .. })
                 | Event::InputMethod(input_method::Event::Commit(_))
@@ -3004,6 +3034,105 @@ mod tests {
             -10.0,
             "native press must not snap its captured image"
         );
+    }
+
+    #[test]
+    fn batched_pointer_uses_motion_before_each_button_and_preserves_the_anchor() {
+        let frame = Arc::new(direct_frame());
+        let metrics = geometry();
+        let mut state = ScrollState::default();
+        state.wheel(&frame, metrics, wheel(0.5));
+        state.record_presentation(
+            &frame,
+            metrics,
+            metrics,
+            Rectangle::with_size(Size::new(640.0, 400.0)),
+        );
+        let start = Point::new(340.0, 35.0);
+        let end = Point::new(340.0, 55.0);
+        let after = Point::new(340.0, 75.0);
+        // Iced reports the post-release cursor even for the initial press.
+        // BodyMouse messages are consumed after the entire widget update.
+        let mut capture = |event, expected| {
+            let cursor = state.event_cursor(&Event::Mouse(event), mouse::Cursor::Available(after));
+            assert_eq!(cursor.position(), Some(expected));
+            let snapshot = state.capture_body_mouse();
+            assert_eq!(snapshot.position, Some(expected));
+            snapshot
+        };
+        capture(mouse::Event::CursorMoved { position: start }, start);
+        let down = capture(mouse::Event::ButtonPressed(mouse::Button::Left), start);
+        let moved = capture(mouse::Event::CursorMoved { position: end }, end);
+        let up = capture(mouse::Event::ButtonReleased(mouse::Button::Left), end);
+        capture(mouse::Event::CursorMoved { position: after }, after);
+        state.route_body_mouse(Some(&frame), metrics, press(1), down);
+        state.route_body_mouse(
+            Some(&frame),
+            metrics,
+            MouseInput::Drag {
+                col: 42,
+                row: 2,
+                count: 1,
+            },
+            moved,
+        );
+        state.route_body_mouse(
+            Some(&frame),
+            metrics,
+            MouseInput::Release {
+                col: 42,
+                row: 2,
+                button: MouseButton::Left,
+            },
+            up,
+        );
+        assert!(matches!(
+            state.pointer_command(),
+            Some(Vim9Command::Pointer {
+                line: 9,
+                phase: Vim9PointerPhase::Press,
+                ..
+            })
+        ));
+        state.pointer_submitted(51);
+        state.observe(Some(&frame), metrics, true, |_| false);
+        assert!(matches!(
+            state.pointer_command(),
+            Some(Vim9Command::Pointer {
+                line: 10,
+                phase: Vim9PointerPhase::Release,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn batched_pointer_preserves_wheel_and_respects_cursor_ownership() {
+        let mut state = ScrollState::default();
+        let point = Point::new(340.25, 35.5);
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: point });
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let cursor = mouse::Cursor::Available(Point::new(350.0, 75.0));
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 1.0 },
+        });
+        for reset in [
+            Event::Mouse(mouse::Event::CursorLeft),
+            Event::Window(iced::window::Event::Unfocused),
+            Event::Window(iced::window::Event::Rescaled(2.0)),
+        ] {
+            state.event_cursor(&moved, cursor);
+            assert_eq!(state.event_cursor(&wheel, cursor), cursor);
+            assert_eq!(state.event_cursor(&press, cursor).position(), Some(point));
+            state.event_cursor(&reset, cursor);
+            assert_eq!(state.event_cursor(&press, cursor), cursor);
+        }
+        for hidden in [mouse::Cursor::Unavailable, mouse::Cursor::Levitating(point)] {
+            state.event_cursor(&moved, cursor);
+            assert_eq!(state.event_cursor(&press, hidden), hidden);
+            assert_eq!(state.event_cursor(&moved, hidden), hidden);
+            assert_eq!(state.event_cursor(&press, cursor), cursor);
+        }
     }
 
     #[test]
