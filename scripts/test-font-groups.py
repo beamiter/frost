@@ -55,21 +55,35 @@ assert 'if !self.font_zoom_enabled()' in router
 field_start = config.index('    #[serde(default = "default_font_size")]')
 field_end = config.index('    #[serde(default = "default_font_family")]', field_start)
 fields = config[field_start:field_end]
+mode_start = config.index('    #[serde(default = "default_block_mode")]')
+mode_end = config.index('    pub active_tab_mode: Option<TerminalMode>,', mode_start)
+mode_end = config.index('\n', mode_end)
+fields += config[mode_start:mode_end] + '\n'
+mode_type_start = config.index('/// Display mode of a terminal tab.')
+mode_type_end = config.index('impl std::fmt::Display for TerminalMode', mode_type_start)
+mode_type = config[mode_type_start:mode_type_end]
 normalization = function(config, 'normalized').split('        self.line_spacing =', 1)[0] + '        self\n    }'
 defaults = re.search(r'            font_size: default_font_size\(\),\n            chrome_font_size: [^\n]+', config).group()
+defaults += '\n' + re.search(
+    r'            block_mode: default_block_mode\(\),\n'
+    r'            terminal_mode: [^\n]+\n'
+    r'            active_tab_mode: [^\n]+', config).group()
 code = 'extern crate self as iced;\npub use iced_core::*;\n'
 code += 'pub mod advanced { pub use iced_core::{clipboard, image, layout, mouse, overlay, renderer, widget, Clipboard, Layout, Shell, Widget}; }\n'
 # The per-pane routing test composes scopes in the production iced Row.
 code += 'pub mod widget { pub use iced_core::widget::*; pub use iced_widget::Row; }\n'
 for module in ['font_zoom', 'font_zoom_scope', 'ui_typography']:
     code += '#[path = ' + json.dumps(str(ROOT / 'src' / (module + '.rs'))) + '] mod ' + module + ';\n'
-code += 'mod config { use serde::{Serialize, Deserialize};\n#[derive(Debug, Serialize, Deserialize)]\npub struct Config {\n' + fields + '}\n'
+code += 'mod config { use serde::{Serialize, Deserialize};\n' + mode_type
+code += '#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct Config {\n' + fields + '}\n'
 code += 'impl Default for Config { fn default() -> Self { Self {\n' + defaults + '\n} } }\n'
 code += function(config, 'default_font_size') + '\n' + function(config, 'finite_clamp') + '\n'
-code += 'impl Config {\n' + '\n'.join(function(config, name) for name in ['from_toml', 'effective_chrome_font_size', 'set_content_font_size', 'clamp_font_size']) + '\n' + normalization + '\n}\n'
-code += '#[cfg(test)] mod tests {\n'
+code += function(config, 'default_block_mode') + '\n'
+code += 'impl Config {\n' + '\n'.join(function(config, name) for name in ['from_toml', 'effective_chrome_font_size', 'set_content_font_size', 'clamp_font_size', 'default_terminal_mode', 'for_new_tab', 'effective_terminal_mode', 'is_block_mode', 'is_chat_mode']) + '\n' + normalization + '\n}\n'
+code += '#[cfg(test)] mod tests {\nuse super::*;\n'
 for test in ['legacy_font_groups_split_before_first_edit_and_survive_reload',
-             'font_groups_clamp_independently_and_direct_legacy_setter_freezes_fallback']:
+             'font_groups_clamp_independently_and_direct_legacy_setter_freezes_fallback',
+             'chat_mode_is_explicit_preserves_legacy_and_round_trips']:
     code += '#[test]\n' + function(config, test) + '\n'
 code += '} }\n'
 with tempfile.TemporaryDirectory(prefix='frost-font-groups-') as directory:
