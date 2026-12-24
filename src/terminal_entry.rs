@@ -3,9 +3,12 @@
 //! A single canvas and clock serve all backgrounds. Only the foreground contains controls.
 use crate::welcome_scene::{self, Shape, WelcomeTheme};
 use crate::{glass_profile::FONT_SANS, keybindings::KeyBindings, Message};
+use iced::advanced::image::Handle;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, checkbox, column, container, row, stack, text, Space};
 use iced::{Alignment, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -36,11 +39,27 @@ const PANEL: Color = Color::from_rgb8(20, 31, 48);
 struct WelcomeCanvas {
     theme: WelcomeTheme,
     phase: f32,
-    scale: f32,
 }
 
-// Iced canvas only supports linear gradients. Approximate the smaller radial
-// glows and the original aura with concentric layers.
+// Cache a small, bilinearly filtered sprite for each color in the Aura palette.
+// Its alpha and radius vary every frame; neither requires another texture upload.
+fn aura_sprite([r, g, b]: [u8; 3]) -> Handle {
+    const SIDE: usize = 128;
+    let mut pixels = Vec::with_capacity(SIDE * SIDE * 4);
+    let unit = |i: usize| (i as f32 + 0.5) * (2.0 / SIDE as f32) - 1.0;
+    for y in 0..SIDE {
+        let dy = unit(y);
+        for x in 0..SIDE {
+            let dx = unit(x);
+            // Cubic falloff in squared distance has zero slope at both edges.
+            let alpha = (1.0 - dx * dx - dy * dy).max(0.0).powi(3);
+            pixels.extend_from_slice(&[r, g, b, (255.0 * alpha).round() as u8]);
+        }
+    }
+    Handle::from_rgba(SIDE as u32, SIDE as u32, pixels)
+}
+
+// Small seasonal lights sit between other vector details in the scene.
 fn draw_orb(frame: &mut Frame, center: Point, radius: f32, color: Color) {
     const LAYERS: usize = 9;
     for i in (1..=LAYERS).rev() {
@@ -92,11 +111,11 @@ fn paint_shape(frame: &mut Frame, shape: Shape) {
 }
 
 impl canvas::Program<Message> for WelcomeCanvas {
-    type State = ();
+    type State = RefCell<HashMap<[u8; 3], Handle>>;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -108,130 +127,30 @@ impl canvas::Program<Message> for WelcomeCanvas {
         if w <= 1.0 || h <= 1.0 {
             return vec![frame.into_geometry()];
         }
-        if self.theme != WelcomeTheme::Aura {
+        if self.theme == WelcomeTheme::Aura {
+            let mut sprites = state.borrow_mut();
+            welcome_scene::draw_aura(w, h, self.phase, |shape| match shape {
+                Shape::Glow([x, y], radius, [r, g, b, a]) => {
+                    let texture = sprites
+                        .entry([r, g, b])
+                        .or_insert_with_key(|rgb| aura_sprite(*rgb));
+                    frame.draw_image(
+                        Rectangle {
+                            x: x - radius,
+                            y: y - radius,
+                            width: radius * 2.0,
+                            height: radius * 2.0,
+                        },
+                        canvas::Image::new(texture.clone()).opacity(f32::from(a) / 255.0),
+                    );
+                }
+                other => paint_shape(&mut frame, other),
+            });
+        } else {
             welcome_scene::draw(self.theme, w, h, self.phase, |shape| {
                 paint_shape(&mut frame, shape)
             });
-            return vec![frame.into_geometry()];
         }
-        let cx = w * 0.5;
-        let cy = h * 0.48;
-        let span = (w.min(h) / 540.0).clamp(0.58, 1.4) * self.scale;
-        let p = self.phase;
-        let breath = 0.5 + 0.5 * (p * 0.85).sin();
-
-        // 1. Gemini Sapphire Blue orb
-        let orb1_x = cx + (-106.0 * (p * 0.62).cos() - 26.0) * span;
-        let orb1_y = cy + (-54.0 * (p * 0.48).sin() - 18.0) * span;
-        let orb1_r = (212.0 + 36.0 * (p * 0.72).sin()) * span;
-        draw_orb(
-            &mut frame,
-            Point::new(orb1_x, orb1_y),
-            orb1_r,
-            Color::from_rgba8(66, 133, 244, 0.24 + 0.10 * breath),
-        );
-
-        // 2. Nebula Violet / Amethyst orb
-        let orb2_x = cx + (112.0 * (p * 0.53 + 1.8).cos() + 22.0) * span;
-        let orb2_y = cy + (-38.0 * (p * 0.67 + 0.9).sin() - 8.0) * span;
-        let orb2_r = (206.0 + 34.0 * (p * 0.64 + 1.5).sin()) * span;
-        draw_orb(
-            &mut frame,
-            Point::new(orb2_x, orb2_y),
-            orb2_r,
-            Color::from_rgba8(155, 114, 203, 0.23 + 0.09 * (1.0 - breath)),
-        );
-
-        // 3. Warm Gemini Rose orb
-        let orb3_x = cx + (72.0 * (p * 0.46 + 3.4).sin()) * span;
-        let orb3_y = cy + (66.0 + 24.0 * (p * 0.74 + 2.2).cos()) * span;
-        let orb3_r = (174.0 + 28.0 * (p * 0.81 + 2.6).sin()) * span;
-        draw_orb(
-            &mut frame,
-            Point::new(orb3_x, orb3_y),
-            orb3_r,
-            Color::from_rgba8(217, 101, 112, 0.16 + 0.07 * breath),
-        );
-
-        // 4. Luminous Cyan central core bloom
-        let core_r = (158.0 + 30.0 * breath) * span;
-        draw_orb(
-            &mut frame,
-            Point::new(cx, cy - 22.0 * span),
-            core_r,
-            Color::from_rgba8(56, 189, 248, 0.15 + 0.09 * breath),
-        );
-
-        // 5. Sweeping iridescent Gemini breathing halo ring
-        let ring_r = (212.0 + 12.0 * breath) * span;
-        let segments = 64usize;
-        let base_angle = p * 0.38;
-        let palette = [
-            (66.0_f32, 133.0, 244.0),
-            (56.0, 189.0, 248.0),
-            (155.0, 114.0, 203.0),
-            (217.0, 101.0, 112.0),
-        ];
-        for i in 0..segments {
-            let f0 = i as f32 / segments as f32;
-            let f1 = (i + 1) as f32 / segments as f32;
-            let a0 = base_angle + f0 * std::f32::consts::TAU;
-            let a1 = base_angle + f1 * std::f32::consts::TAU;
-            let p0 = Point::new(cx + a0.cos() * ring_r, cy + a0.sin() * ring_r);
-            let p1 = Point::new(cx + a1.cos() * ring_r, cy + a1.sin() * ring_r);
-            let t = f0 * palette.len() as f32;
-            let idx = (t.floor() as usize) % palette.len();
-            let next = (idx + 1) % palette.len();
-            let frac = t - t.floor();
-            let r = (palette[idx].0 * (1.0 - frac) + palette[next].0 * frac) as u8;
-            let g = (palette[idx].1 * (1.0 - frac) + palette[next].1 * frac) as u8;
-            let b = (palette[idx].2 * (1.0 - frac) + palette[next].2 * frac) as u8;
-            let shimmer = 0.5 + 0.5 * (f0 * std::f32::consts::TAU * 2.0 + p * 1.1).sin();
-            let alpha = (0.08 + 0.16 * shimmer) * (0.75 + 0.25 * breath);
-            let seg = Path::line(p0, p1);
-            frame.stroke(
-                &seg,
-                Stroke::default()
-                    .with_width(1.6 * self.scale)
-                    .with_color(Color::from_rgba8(r, g, b, alpha)),
-            );
-        }
-
-        // 6. Delicate twinkling 4-point Gemini starlight sparkles
-        let sparkles = [
-            (
-                -242.0_f32,
-                -124.0_f32,
-                6.0_f32,
-                0.0_f32,
-                (168u8, 199u8, 250u8),
-            ),
-            (246.0, -108.0, 6.8, 1.7, (196, 181, 253)),
-            (-258.0, 88.0, 4.8, 3.1, (125, 211, 252)),
-            (252.0, 96.0, 5.4, 4.5, (245, 184, 194)),
-            (16.0, -182.0, 4.4, 2.3, (232, 240, 254)),
-        ];
-        for (dx, dy, size, offset, (r, g, b)) in sparkles {
-            let twinkle = 0.5 + 0.5 * (p * 1.55 + offset).sin();
-            let sx = cx + dx * span;
-            let sy = cy + dy * span;
-            let sr = size * span * (0.78 + 0.34 * twinkle);
-            let inner = sr * 0.24;
-            let alpha = 0.22 + 0.60 * twinkle;
-            let star = Path::new(|builder| {
-                builder.move_to(Point::new(sx, sy - sr));
-                builder.line_to(Point::new(sx + inner, sy - inner));
-                builder.line_to(Point::new(sx + sr, sy));
-                builder.line_to(Point::new(sx + inner, sy + inner));
-                builder.line_to(Point::new(sx, sy + sr));
-                builder.line_to(Point::new(sx - inner, sy + inner));
-                builder.line_to(Point::new(sx - sr, sy));
-                builder.line_to(Point::new(sx - inner, sy - inner));
-                builder.close();
-            });
-            frame.fill(&star, Color::from_rgba8(r, g, b, alpha));
-        }
-
         vec![frame.into_geometry()]
     }
 }
@@ -363,7 +282,11 @@ pub(crate) fn view(
         );
     }
 
-    let breath = 0.5 + 0.5 * (seconds * 0.85).sin();
+    let breath = if theme == WelcomeTheme::Aura {
+        welcome_scene::breath(seconds)
+    } else {
+        0.5 + 0.5 * (seconds * 0.85).sin()
+    };
     let accent = theme_accent(theme);
     let symbol = container(
         text(">_")
@@ -598,7 +521,6 @@ pub(crate) fn view(
     let backdrop = Canvas::new(WelcomeCanvas {
         theme,
         phase: seconds,
-        scale,
     })
     .width(Length::Fill)
     .height(Length::Fill);
@@ -624,6 +546,45 @@ pub(crate) fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aura_reuses_soft_glows_across_the_pulse() {
+        use iced::widget::canvas::Program;
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let state = Default::default();
+        let render = |phase| {
+            WelcomeCanvas {
+                theme: WelcomeTheme::Aura,
+                phase,
+            }
+            .draw(
+                &state,
+                &renderer,
+                &Theme::Dark,
+                Rectangle::with_size(iced::Size::new(900.0, 600.0)),
+                iced::mouse::Cursor::Unavailable,
+            );
+        };
+        render(0.0);
+        let first = state.borrow().clone();
+        assert!(!first.is_empty());
+        render(3.2);
+        assert_eq!(first, *state.borrow());
+        for handle in first.values() {
+            let Handle::Rgba { width, pixels, .. } = handle else {
+                panic!("Aura glows should be cached RGBA textures");
+            };
+            let side = *width as usize;
+            let alpha = |x: usize| pixels[4 * (side / 2 * side + x) + 3];
+            assert_eq!(alpha(0), 0);
+            assert_eq!(alpha(side / 2), 255);
+            assert!((1..=side / 2).all(|x| {
+                let prev = alpha(x - 1);
+                let next = alpha(x);
+                prev <= next && next - prev < 10
+            }));
+        }
+    }
 
     #[test]
     fn welcome_respects_pane_size_ui_zoom_and_explicit_collapse() {
