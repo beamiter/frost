@@ -270,14 +270,16 @@ class HeldProducerTest(unittest.TestCase):
                 ], stdin=slave, stdout=slave, stderr=subprocess.PIPE)
                 os.set_blocking(master, False)
 
-                def receipt(name):
+                def receipt(name, *, tail=None):
                     until = time.monotonic() + 4
                     while time.monotonic() < until:
                         try:
                             received.extend(os.read(master, 8192))
                         except BlockingIOError:
                             pass
-                        if (root / name).is_file():
+                        # A producer's flush receipt does not prove this reader has
+                        # drained the PTY. Keep the same deadline and exact suffix.
+                        if (root / name).is_file() and (tail is None or received.endswith(tail)):
                             return json.loads((root / name).read_text())
                         if process.poll() is not None:
                             self.fail('Fixture exited before staged receipt')
@@ -292,7 +294,7 @@ class HeldProducerTest(unittest.TestCase):
                     self.assertEqual((initial['pid'], initial['tty']), (first['pid'], first['tty']))
                     self.assertNotIn(DSR, received)
                     (root / 'append-held-rows').touch()
-                    append = receipt('held-append.json')
+                    append = receipt('held-append.json', tail=DSR)
                     self.assertEqual((append['first'], append['last']), (ROW_COUNT + 1, ROW_COUNT + APPEND_ROWS))
                     self.assertTrue(received.endswith(DSR))
                     self.assertFalse((root / 'held-ack.json').exists())
