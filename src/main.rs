@@ -5434,6 +5434,8 @@ enum Message {
     ChatInterrupt(chat_mode::ControlToken),
     SetBlockCompact(bool),
     SetShowWelcomeOnStartup(bool),
+    SetWorkspaceWallpaper(bool),
+    SetWelcomeTheme(welcome_scene::WelcomeTheme),
     WelcomeTick,
     SetShowRepoStrip(bool),
     SetBottomBar(bool),
@@ -8822,6 +8824,16 @@ impl Frost {
             sidebar::SIDEBAR_TREE_ROW_HEIGHT,
             8.0,
         )
+    }
+
+    fn set_welcome_theme(&mut self, theme: welcome_scene::WelcomeTheme) {
+        if self.config.welcome_theme != theme {
+            self.config.welcome_theme = theme;
+            // Start Christmas with the deer in view, including in static mode.
+            self.welcome_started = std::time::Instant::now();
+            self.welcome_seconds = terminal_entry::START_PHASE;
+            self.config_dirty = true;
+        }
     }
 
     fn set_config_panel_open(&mut self, open: bool) {
@@ -19922,14 +19934,9 @@ impl Frost {
                     Action::ToggleWelcomeOnStartup(enabled) => {
                         self.config.show_welcome_on_startup = enabled;
                     }
-                    Action::SetWelcomeTheme(theme) => {
-                        if self.config.welcome_theme == theme {
-                            return Task::none();
-                        }
-                        self.config.welcome_theme = theme;
-                        // Open Christmas with the deer already in view, even in static mode.
-                        self.welcome_started = std::time::Instant::now();
-                        self.welcome_seconds = terminal_entry::START_PHASE;
+                    Action::SetWelcomeTheme(theme) => self.set_welcome_theme(theme),
+                    Action::ToggleWorkspaceWallpaper(enabled) => {
+                        self.config.workspace_wallpaper = enabled;
                     }
                 }
                 self.config_dirty = true;
@@ -25033,6 +25040,11 @@ impl Frost {
                 self.config.show_welcome_on_startup = enabled;
                 self.config_dirty = true;
             }
+            Message::SetWorkspaceWallpaper(enabled) => {
+                self.config.workspace_wallpaper = enabled;
+                self.config_dirty = true;
+            }
+            Message::SetWelcomeTheme(theme) => self.set_welcome_theme(theme),
             Message::WelcomeTick => {
                 self.welcome_seconds =
                     terminal_entry::START_PHASE + self.welcome_started.elapsed().as_secs_f32();
@@ -31480,6 +31492,7 @@ impl Frost {
         .block_bookmark_markers(block_bookmark_markers)
         .links(links, sess.projection.view_revision())
         .dynamic_palette(sess.terminal.palette_overrides())
+        .wallpaper(self.uses_workspace_wallpaper(sess))
         .dynamic_defaults(
             sess.terminal.foreground_override(),
             sess.terminal.background_override(),
@@ -31519,6 +31532,11 @@ impl Frost {
             )
         });
         let surface = self.font_zoom_region(font_zoom::Group::Content, terminal);
+        let surface = if self.is_split() {
+            self.with_terminal_wallpaper(surface, sess)
+        } else {
+            surface
+        };
         if is_active
             && projection_available
             && !self.search.is_open
@@ -32816,6 +32834,11 @@ impl Frost {
         // translated native surface so prompt paint and IME share the same
         // origin as the PTY budget, including in Block presentation.
         let panes_body = self.reference_terminal_surface(panes_body);
+        let panes_body = if self.is_split() {
+            panes_body
+        } else {
+            self.with_terminal_wallpaper(panes_body, &self.sessions[self.active])
+        };
         // Reading status/navigation is part of the workspace header.
         let panes_body = terminal_panes_body(None, panes_body);
         let body = container(panes_body)
@@ -34224,6 +34247,31 @@ impl Frost {
                 .into(),
         );
 
+        let wallpaper_row = responsive_control_row(
+            compact,
+            self.effective_font_size(),
+            "Wallpaper",
+            pick_list(
+                welcome_scene::WelcomeTheme::ALL,
+                Some(self.config.welcome_theme),
+                Message::SetWelcomeTheme,
+            )
+            .style(self.popup_picker_style())
+            .menu_style(self.popup_menu_style())
+            .text_size(self.effective_font_size())
+            .into(),
+        );
+        let keep_background_row = responsive_control_row(
+            compact,
+            self.effective_font_size(),
+            "Workspace",
+            checkbox(self.config.workspace_wallpaper)
+                .label("Keep background behind terminal")
+                .text_size(self.effective_font_size())
+                .on_toggle(Message::SetWorkspaceWallpaper)
+                .into(),
+        );
+
         let show_welcome_row = responsive_control_row(
             compact,
             self.effective_font_size(),
@@ -34678,6 +34726,8 @@ impl Frost {
             new_tab_mode_row,
             block_compact_row,
             show_welcome_row,
+            wallpaper_row,
+            keep_background_row,
             theme_row,
             font_family_row,
             font_size,
@@ -40414,12 +40464,7 @@ impl Frost {
                     .map(|_| Message::ToastTick),
             );
         }
-        if self.focused
-            && !self.organism_motion_control.system_reduced()
-            && self.organism_motion_control.resolution().effective
-                != jterm_core::organism_motion::Motion::Static
-            && self.welcome_animation_visible()
-        {
+        if self.wallpaper_motion_enabled() && self.expanded_welcome_visible() {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(33))
                     .map(|_| Message::WelcomeTick),

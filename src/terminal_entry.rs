@@ -1,14 +1,14 @@
-//! Startup welcome overlay in the history clip. Keyboard and IME stay with the live shell.
-//!
-//! A single canvas and clock serve all backgrounds. Only the foreground contains controls.
+//! Welcome and workspace wallpapers. The history clip owns the welcome controls.
+//! Live terminals keep all keyboard, pointer and IME handling above their scenes.
 use crate::welcome_scene::{self, Shape, WelcomeTheme};
 use crate::{glass_profile::FONT_SANS, keybindings::KeyBindings, Message};
 use iced::advanced::image::Handle;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, checkbox, column, container, row, stack, text, Space};
 use iced::{Alignment, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -24,7 +24,14 @@ pub(crate) enum Action {
     Remote,
     New,
     ToggleWelcomeOnStartup(bool),
+    ToggleWorkspaceWallpaper(bool),
     SetWelcomeTheme(WelcomeTheme),
+}
+
+impl std::fmt::Display for WelcomeTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 pub(crate) const START_PHASE: f32 = 0.85;
@@ -110,6 +117,26 @@ fn paint_shape(frame: &mut Frame, shape: Shape) {
     }
 }
 
+fn paint_aura(frame: &mut Frame, sprites: &mut HashMap<[u8; 3], Handle>, shape: Shape) {
+    match shape {
+        Shape::Glow([x, y], radius, [r, g, b, a]) => {
+            let texture = sprites
+                .entry([r, g, b])
+                .or_insert_with_key(|rgb| aura_sprite(*rgb));
+            frame.draw_image(
+                Rectangle {
+                    x: x - radius,
+                    y: y - radius,
+                    width: radius * 2.0,
+                    height: radius * 2.0,
+                },
+                canvas::Image::new(texture.clone()).opacity(f32::from(a) / 255.0),
+            );
+        }
+        other => paint_shape(frame, other),
+    }
+}
+
 impl canvas::Program<Message> for WelcomeCanvas {
     type State = RefCell<HashMap<[u8; 3], Handle>>;
 
@@ -129,22 +156,8 @@ impl canvas::Program<Message> for WelcomeCanvas {
         }
         if self.theme == WelcomeTheme::Aura {
             let mut sprites = state.borrow_mut();
-            welcome_scene::draw_aura(w, h, self.phase, |shape| match shape {
-                Shape::Glow([x, y], radius, [r, g, b, a]) => {
-                    let texture = sprites
-                        .entry([r, g, b])
-                        .or_insert_with_key(|rgb| aura_sprite(*rgb));
-                    frame.draw_image(
-                        Rectangle {
-                            x: x - radius,
-                            y: y - radius,
-                            width: radius * 2.0,
-                            height: radius * 2.0,
-                        },
-                        canvas::Image::new(texture.clone()).opacity(f32::from(a) / 255.0),
-                    );
-                }
-                other => paint_shape(&mut frame, other),
+            welcome_scene::draw_aura(w, h, self.phase, |shape| {
+                paint_aura(&mut frame, &mut sprites, shape)
             });
         } else {
             welcome_scene::draw(self.theme, w, h, self.phase, |shape| {
@@ -153,6 +166,144 @@ impl canvas::Program<Message> for WelcomeCanvas {
         }
         vec![frame.into_geometry()]
     }
+}
+
+/// One non-interactive scene per visible terminal. Use Iced's local drawing
+/// clock so a snowflake never runs App::update, PTY sync or a layout rebuild.
+struct WorkspaceCanvas {
+    theme: WelcomeTheme,
+    paper: [u8; 3],
+    opacity: f32,
+    phase: f32,
+    animate: bool,
+}
+
+type WorkspaceKey = (WelcomeTheme, [u8; 3], f32, f32);
+
+#[derive(Default)]
+struct WorkspaceState {
+    key: Cell<Option<WorkspaceKey>>,
+    landscape: canvas::Cache,
+    moving: canvas::Cache,
+    sprites: RefCell<HashMap<[u8; 3], Handle>>,
+    last_frame: Option<Instant>,
+    elapsed: Cell<Duration>,
+}
+
+impl WorkspaceCanvas {
+    // Tint the scene toward the terminal paper below the grid so every
+    // foreground, selection and image retains its original color.
+    fn tint(&self, mut shape: Shape) -> Shape {
+        let color = match &mut shape {
+            Shape::Circle(_, _, color)
+            | Shape::Glow(_, _, color)
+            | Shape::Line(_, _, color)
+            | Shape::Triangle(_, color) => color,
+        };
+        let weight = if self.theme == WelcomeTheme::Aura {
+            0.38
+        } else {
+            0.22
+        };
+        for (channel, base) in color.iter_mut().zip(self.paper) {
+            let paper = f32::from(base);
+            *channel = (paper + (f32::from(*channel) - paper) * weight).round() as u8;
+        }
+        color[3] = (f32::from(color[3]) * self.opacity).round() as u8;
+        shape
+    }
+}
+
+impl canvas::Program<Message> for WorkspaceCanvas {
+    type State = WorkspaceState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        if !self.animate || bounds.width < 2. || bounds.height < 2. {
+            state.last_frame = None;
+            return None;
+        }
+        const FRAME: Duration = Duration::from_millis(50);
+        let last = state.last_frame.get_or_insert(*now);
+        let delta = now.saturating_duration_since(*last);
+        if delta >= FRAME {
+            // Do not jump through hidden time when the compositor resumes.
+            *state.elapsed.get_mut() += delta.min(Duration::from_millis(150));
+            *last = *now;
+            state.moving.clear();
+        }
+        Some(canvas::Action::request_redraw_at(*last + FRAME))
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let key = Some((self.theme, self.paper, self.opacity, self.phase));
+        let previous = state.key.replace(key);
+        if previous != key {
+            if previous.is_some_and(|(theme, ..)| theme != self.theme) {
+                state.elapsed.set(Duration::ZERO);
+            }
+            state.landscape.clear();
+            state.moving.clear();
+            state.sprites.borrow_mut().clear();
+        }
+        let (w, h) = (bounds.width, bounds.height);
+        let mut layers = Vec::with_capacity(2);
+        if self.theme != WelcomeTheme::Aura {
+            layers.push(state.landscape.draw(renderer, bounds.size(), |frame| {
+                welcome_scene::draw_background(self.theme, w, h, |shape| {
+                    paint_shape(frame, self.tint(shape));
+                });
+            }));
+        }
+        layers.push(state.moving.draw(renderer, bounds.size(), |frame| {
+            let seconds = self.phase + state.elapsed.get().as_secs_f32();
+            if self.theme == WelcomeTheme::Aura {
+                let mut sprites = state.sprites.borrow_mut();
+                welcome_scene::draw_workspace(self.theme, w, h, seconds, |shape| {
+                    paint_aura(frame, &mut sprites, self.tint(shape));
+                });
+            } else {
+                welcome_scene::draw_workspace_foreground(self.theme, w, h, seconds, |shape| {
+                    paint_shape(frame, self.tint(shape));
+                });
+            }
+        }));
+        layers
+    }
+}
+
+pub(crate) fn workspace(
+    theme: WelcomeTheme,
+    paper: [u8; 3],
+    opacity: f32,
+    phase: f32,
+    animate: bool,
+) -> Element<'static, Message> {
+    Canvas::new(WorkspaceCanvas {
+        theme,
+        paper,
+        opacity,
+        phase,
+        animate,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 fn surface(background: Color, outline: Color, radius: f32) -> container::Style {
@@ -248,6 +399,7 @@ pub(crate) fn view(
     scale: f32,
     keys: &KeyBindings,
     show_welcome_on_startup: bool,
+    workspace_wallpaper: bool,
     theme: WelcomeTheme,
     seconds: f32,
 ) -> Option<Element<'static, Message>> {
@@ -469,9 +621,9 @@ pub(crate) fn view(
             .push(hints);
     }
 
-    let startup_toggle = container(
-        checkbox(show_welcome_on_startup)
-            .label("Show welcome page on startup")
+    let toggle = |enabled, label: &'static str, action: fn(bool) -> Action| {
+        checkbox(enabled)
+            .label(label)
             .size(15.0 * scale)
             .spacing(7.0 * scale)
             .text_size(12.0 * scale)
@@ -479,9 +631,22 @@ pub(crate) fn view(
                 text_color: Some(MUTED),
                 ..checkbox::primary(theme, status)
             })
-            .on_toggle(move |checked| {
-                Message::TerminalEntry(id, Action::ToggleWelcomeOnStartup(checked))
-            }),
+            .on_toggle(move |checked| Message::TerminalEntry(id, action(checked)))
+    };
+    let startup_toggle = container(
+        row![
+            toggle(
+                show_welcome_on_startup,
+                "Show welcome on startup",
+                Action::ToggleWelcomeOnStartup
+            ),
+            toggle(
+                workspace_wallpaper,
+                "Keep background",
+                Action::ToggleWorkspaceWallpaper
+            ),
+        ]
+        .spacing(18.0 * scale),
     )
     .padding([5.0 * scale, 13.0 * scale])
     .style(|_| container::Style {
@@ -548,6 +713,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_uses_only_local_redraws_and_pauses_without_time_jumps() {
+        use iced::widget::canvas::Program;
+        use iced::{event, mouse, window};
+
+        let mut scene = WorkspaceCanvas {
+            theme: WelcomeTheme::Winter,
+            paper: [12, 22, 36],
+            opacity: 1.0,
+            phase: START_PHASE,
+            animate: true,
+        };
+        let mut state = WorkspaceState::default();
+        let bounds = Rectangle::with_size(iced::Size::new(900., 500.));
+        let cursor = mouse::Cursor::Unavailable;
+        let start = Instant::now();
+        let redraw = |ms| {
+            canvas::Event::Window(window::Event::RedrawRequested(
+                start + Duration::from_millis(ms),
+            ))
+        };
+        let (message, deadline, status) = scene
+            .update(&mut state, &redraw(0), bounds, cursor)
+            .unwrap()
+            .into_inner();
+        assert!(message.is_none());
+        assert_eq!(status, event::Status::Ignored);
+        assert_eq!(
+            deadline,
+            window::RedrawRequest::At(start + Duration::from_millis(50))
+        );
+        let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(scene.update(&mut state, &press, bounds, cursor).is_none());
+        scene.update(&mut state, &redraw(8), bounds, cursor);
+        assert_eq!(state.elapsed.get(), Duration::ZERO);
+        scene.update(&mut state, &redraw(60), bounds, cursor);
+        let paused = state.elapsed.get();
+        assert_eq!(paused, Duration::from_millis(60));
+        scene.animate = false;
+        assert!(scene
+            .update(&mut state, &redraw(160), bounds, cursor)
+            .is_none());
+        scene.animate = true;
+        scene.update(&mut state, &redraw(60_000), bounds, cursor);
+        assert_eq!(state.elapsed.get(), paused);
+    }
+
+    #[test]
+    fn workspace_supports_dark_and_light_paper_and_invalidates_on_theme_change() {
+        use iced::widget::canvas::Program;
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let state = WorkspaceState::default();
+        for paper in [[12, 22, 36], [245, 245, 245]] {
+            for theme in WelcomeTheme::ALL {
+                let scene = WorkspaceCanvas {
+                    theme,
+                    paper,
+                    opacity: 0.8,
+                    phase: START_PHASE,
+                    animate: false,
+                };
+                let Shape::Circle(_, _, rgba) =
+                    scene.tint(Shape::Circle([0., 0.], 1., [255, 0, 255, 255]))
+                else {
+                    unreachable!()
+                };
+                assert!(paper
+                    .iter()
+                    .zip(rgba)
+                    .all(|(base, channel)| base.abs_diff(channel) < 100));
+                assert_eq!(rgba[3], 204);
+                let layers = scene.draw(
+                    &state,
+                    &renderer,
+                    &Theme::Dark,
+                    Rectangle::with_size(iced::Size::new(860., 410.)),
+                    iced::mouse::Cursor::Unavailable,
+                );
+                let aura = theme == WelcomeTheme::Aura;
+                assert_eq!(layers.len(), if aura { 1 } else { 2 });
+                assert_eq!(state.sprites.borrow().is_empty(), !aura);
+            }
+        }
+    }
+
+    #[test]
     fn aura_reuses_soft_glows_across_the_pulse() {
         use iced::widget::canvas::Program;
         let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
@@ -608,6 +858,7 @@ mod tests {
                 height,
                 scale,
                 &KeyBindings::default(),
+                true,
                 true,
                 WelcomeTheme::Winter,
                 START_PHASE,

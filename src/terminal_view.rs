@@ -1147,6 +1147,7 @@ type MouseHandler<'a, Message> =
 /// renderer (quads for backgrounds/cursor, real text shaping for glyphs).
 pub struct TermWidget<'a, Message> {
     shared_shell: bool,
+    wallpaper: bool,
     canvas: crate::transcript_canvas::CanvasGeometry,
     canvas_position: Option<f64>,
     codex_wheel: Option<&'a crate::codex_wheel::Motion>,
@@ -1252,6 +1253,11 @@ impl<'a, Message> TermWidget<'a, Message> {
         self
     }
 
+    pub(crate) fn wallpaper(mut self, visible: bool) -> Self {
+        self.wallpaper = visible;
+        self
+    }
+
     /// Frozen annotation owner must be the same viewport as `grid`.
     pub(crate) fn native_projection(
         mut self,
@@ -1310,6 +1316,7 @@ impl<'a, Message> TermWidget<'a, Message> {
             on_canvas_scroll: None,
             on_canvas_pause: None,
             shared_shell: false,
+            wallpaper: false,
             mode_epoch: 0,
             terminal_mode: crate::config::TerminalMode::Normal,
             grid: grid.into(),
@@ -2774,7 +2781,7 @@ fn background_runs(
     theme: &Theme,
     palette: Option<&DynamicColorPalette>,
     default_fg: Color,
-    default_bg: Color,
+    solid_background: Option<Color>,
     mut paint: impl FnMut(usize, usize, Color),
 ) {
     use crate::terminal::Color as Ansi;
@@ -2800,7 +2807,9 @@ fn background_runs(
                 color => resolve_bg_with_palette(color, theme, palette),
             }
         };
-        if bg == default_bg {
+        // An explicit ANSI/RGB color equal to the palette background is
+        // still an opaque cell whenever the wallpaper is visible.
+        if Some(bg) == solid_background {
             continue;
         }
         let end = col + if cell.flags.wide() { 2 } else { 1 };
@@ -4498,7 +4507,7 @@ mod tests {
         let mut row = vec![TerminalCell::default(); 120];
         let red = Color::from_rgb8(240, 32, 0);
         let blue = Color::from_rgb8(20, 32, 200);
-        let runs = |row: &[TerminalCell], range| {
+        let runs = |row: &[TerminalCell], range, background| {
             let mut out = Vec::new();
             super::background_runs(
                 row,
@@ -4506,16 +4515,16 @@ mod tests {
                 &crate::theme::Theme::default(),
                 None,
                 red,
-                Color::BLACK,
+                background,
                 |a, b, color| out.push((a, b, color)),
             );
             out
         };
-        assert!(runs(&row, 0..120).is_empty());
+        assert!(runs(&row, 0..120, Some(Color::BLACK)).is_empty());
         for cell in &mut row {
             cell.background = Ansi::Rgb(240, 32, 0);
         }
-        assert_eq!(runs(&row, 0..120), [(0, 120, red)]);
+        assert_eq!(runs(&row, 0..120, Some(Color::BLACK)), [(0, 120, red)]);
         row[2].flags.set_wide(true);
         row[3].flags.set_wide_continuation(true);
         row[4].background = Ansi::Default;
@@ -4524,8 +4533,10 @@ mod tests {
         row[6].flags.set_inverse(true);
         row[7].background = Ansi::Rgb(20, 32, 200);
         row[9].background = Ansi::Rgb(0, 0, 0);
+        assert_eq!(runs(&row, 9..10, None), [(9, 10, Color::BLACK)]);
+        assert!(runs(&row, 4..5, None).is_empty());
         assert_eq!(
-            runs(&row, 1..11),
+            runs(&row, 1..11, Some(Color::BLACK)),
             [
                 (1, 4, red),
                 (5, 6, red),
@@ -4800,7 +4811,7 @@ impl<Message> TermWidget<'_, Message> {
                 self.theme,
                 self.dynamic_palette,
                 default_fg,
-                default_bg,
+                (!self.wallpaper).then_some(default_bg),
                 |left, right, color| {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
@@ -7153,7 +7164,7 @@ where
             // background, so repainting it here would stack two alpha layers
             // and defeat transparency; only a per-pane OSC 11
             // override still needs its own (equally translucent) fill.
-            if self.opacity >= 1.0 {
+            if self.opacity >= 1.0 && !self.wallpaper {
                 renderer.fill_quad(solid_quad(bounds), Background::Color(default_bg));
             } else if self.dynamic_bg.is_some() {
                 renderer.fill_quad(

@@ -2579,13 +2579,22 @@ impl Frost {
                 .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
     }
 
-    /// Do not keep a timer alive for the compact hint or hidden history.
-    pub(crate) fn welcome_animation_visible(&self) -> bool {
+    pub(crate) fn wallpaper_motion_enabled(&self) -> bool {
+        self.focused
+            && self.terminal_overlays_clear()
+            && !self.reference_eva_full_width()
+            && !self.organism_motion_control.system_reduced()
+            && self.organism_motion_control.resolution().effective
+                != jterm_core::organism_motion::Motion::Static
+    }
+
+    /// Keep the workspace scene out of the expanded welcome canvas, even while
+    /// a modal has paused the welcome clock.
+    pub(crate) fn expanded_welcome_visible(&self) -> bool {
         let Some(session) = self.sessions.get(self.active) else {
             return false;
         };
         if session.entry != terminal_entry::Phase::Welcome
-            || !self.terminal_overlays_clear()
             || self.is_split()
             || !self.config.is_card_mode()
             || self.vim9_tabs.contains_key(&session.id)
@@ -2612,6 +2621,39 @@ impl Frost {
                 session.entry,
                 self.chrome_font_size() / 14.0,
             )
+    }
+
+    pub(crate) fn uses_workspace_wallpaper(&self, session: &Session) -> bool {
+        self.config.workspace_wallpaper
+            && session.view_attachment.attached()
+            && !session.terminal.is_alt_buffer_active()
+            && session.terminal.background_override().is_none()
+            && !self.vim9_tabs.contains_key(&session.id)
+            && !self.image_presentation_blocked.contains(&session.id)
+            && !jterm_core::reference_conversation::fixture_enabled()
+            && !self.expanded_welcome_visible()
+    }
+
+    /// Wrap after the dock has partitioned input and history. A split has no
+    /// translated dock, so wrap each leaf instead, respecting per-pane TUI and
+    /// OSC 11 ownership. Keep the terminal at the same child index throughout.
+    pub(crate) fn with_terminal_wallpaper<'a>(
+        &self,
+        terminal: Element<'a, Message>,
+        session: &Session,
+    ) -> Element<'a, Message> {
+        let wallpaper = if self.uses_workspace_wallpaper(session) {
+            terminal_entry::workspace(
+                self.config.welcome_theme,
+                self.theme.terminal.background,
+                self.config.opacity,
+                self.welcome_seconds,
+                self.wallpaper_motion_enabled(),
+            )
+        } else {
+            Space::new().width(Length::Fill).height(Length::Fill).into()
+        };
+        stack![terminal].push_under(wallpaper).into()
     }
 
     pub(crate) fn reference_terminal_surface<'a>(
@@ -2712,6 +2754,7 @@ impl Frost {
                 self.chrome_font_size() / 14.0,
                 &self.keybindings,
                 self.config.show_welcome_on_startup,
+                self.config.workspace_wallpaper,
                 self.config.welcome_theme,
                 self.welcome_seconds,
             )
