@@ -2564,6 +2564,56 @@ impl Frost {
         )
     }
 
+    fn history_has_welcome(&self, session: &Session, dock: usize) -> bool {
+        !self.config.is_chat_mode()
+            && session.entry != terminal_entry::Phase::Dismissed
+            && session.view_attachment.attached()
+            && session.terminal.preedit_text.is_empty()
+            && session.terminal.command_zones.is_empty()
+            && session.terminal.agent_prompt_status().is_ready()
+            && session
+                .projection
+                .row_view()
+                .iter()
+                .take(dock)
+                .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
+    }
+
+    /// Do not keep a timer alive for the compact hint or hidden history.
+    pub(crate) fn welcome_animation_visible(&self) -> bool {
+        let Some(session) = self.sessions.get(self.active) else {
+            return false;
+        };
+        if session.entry != terminal_entry::Phase::Welcome
+            || !self.terminal_overlays_clear()
+            || self.is_split()
+            || !self.config.is_card_mode()
+            || self.vim9_tabs.contains_key(&session.id)
+            || jterm_core::reference_conversation::fixture_enabled()
+        {
+            return false;
+        }
+        let Some(dock) = session
+            .projection
+            .chat_rows()
+            .iter()
+            .position(|row| row.role == crate::chat_mode::ChatRole::Composer)
+        else {
+            return false;
+        };
+        if !self.history_has_welcome(session, dock) {
+            return false;
+        }
+        let budget = self.reference_native_budget();
+        budget.editor.is_some()
+            && terminal_entry::expanded(
+                budget.raw.width,
+                budget.raw.height,
+                session.entry,
+                self.chrome_font_size() / 14.0,
+            )
+    }
+
     pub(crate) fn reference_terminal_surface<'a>(
         &'a self,
         terminal: Element<'a, Message>,
@@ -2648,24 +2698,12 @@ impl Frost {
                 .saturating_sub(dock_metrics.visible_rows),
         );
         let dock_y = self.metrics.padding + visible_start as f32 * self.metrics.cell_h - margin;
-        let empty_history = !self.config.is_chat_mode()
-            && session.entry != terminal_entry::Phase::Dismissed
-            && session.view_attachment.attached()
-            && session.terminal.preedit_text.is_empty()
-            && session.terminal.command_zones.is_empty()
-            && session.terminal.agent_prompt_status().is_ready()
-            && session
-                .projection
-                .row_view()
-                .iter()
-                .take(dock)
-                .all(|row| row.iter().all(|cell| cell.character.is_whitespace()));
         let history = if jterm_core::reference_conversation::fixture_enabled() {
             Some(crate::reference_conversation::conversation_view(
                 &jterm_core::reference_conversation::acceptance_fixture(),
                 self.effective_font_size(),
             ))
-        } else if empty_history {
+        } else if self.history_has_welcome(session, dock) {
             terminal_entry::view(
                 session.id,
                 session.entry,
@@ -2674,7 +2712,8 @@ impl Frost {
                 self.chrome_font_size() / 14.0,
                 &self.keybindings,
                 self.config.show_welcome_on_startup,
-                self.welcome_aura_phase,
+                self.config.welcome_theme,
+                self.welcome_seconds,
             )
         } else {
             None

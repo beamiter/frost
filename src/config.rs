@@ -443,6 +443,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub show_welcome_on_startup: bool,
 
+    /// Background of the startup welcome page, independent of the terminal palette.
+    #[serde(default)]
+    pub welcome_theme: crate::welcome_scene::WelcomeTheme,
+
     /// Append each OSC 133 completed command to the family-shared JSONL
     /// history index (same keys and file format as anvil/forge), so the
     /// Ctrl+Shift+H picker can recall commands across restarts. Only the
@@ -798,6 +802,7 @@ impl Default for Config {
             active_tab_mode: None,
             block_compact: false,
             show_welcome_on_startup: true,
+            welcome_theme: crate::welcome_scene::WelcomeTheme::default(),
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
@@ -1380,6 +1385,23 @@ pub fn create_default_config() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn welcome_theme_defaults_and_round_trips_independently_of_startup_visibility() {
+        use crate::welcome_scene::WelcomeTheme;
+        let mut config = super::Config::from_toml("show_welcome_on_startup = false").unwrap();
+        assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
+        assert_eq!(super::Config::default().welcome_theme, WelcomeTheme::Winter);
+        let future = super::Config::from_toml("welcome_theme = 'unknown'").unwrap();
+        assert_eq!(future.welcome_theme, WelcomeTheme::Winter);
+        for theme in WelcomeTheme::ALL {
+            config.welcome_theme = theme;
+            let restored = super::Config::from_toml(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.welcome_theme, theme);
+            assert!(!restored.show_welcome_on_startup);
+            assert_eq!(restored.theme, config.theme);
+        }
+    }
+
     #[test]
     fn agent_workspace_enabled_defaults_on_and_round_trips_hidden_without_resizing() {
         let mut config = super::Config::from_toml("").unwrap();

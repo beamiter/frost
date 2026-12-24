@@ -135,6 +135,8 @@ mod underline;
 mod vim9_buffer;
 mod vim9_buffer_labels;
 mod vim9_ide;
+#[path = "../vendor/welcome_scene.rs"]
+mod welcome_scene;
 mod widget_identity_scope;
 mod workflow_focus;
 mod workflow_picker;
@@ -5432,7 +5434,7 @@ enum Message {
     ChatInterrupt(chat_mode::ControlToken),
     SetBlockCompact(bool),
     SetShowWelcomeOnStartup(bool),
-    WelcomeAuraTick,
+    WelcomeTick,
     SetShowRepoStrip(bool),
     SetBottomBar(bool),
     SetAsciiOrganism(bool),
@@ -8158,8 +8160,8 @@ struct Frost {
     /// 设置面板中待存储的 API key 明文；提交后立即清空，从不落入配置。
     ai_key_draft: String,
     config_dirty: bool,
-    welcome_aura_started: std::time::Instant,
-    welcome_aura_phase: f32,
+    welcome_started: std::time::Instant,
+    welcome_seconds: f32,
     config_save_retry: config_retry::ConfigSaveRetry,
     file_preview: file_preview::Panel,
     codex_ide: Option<codex_workspace::Panel>,
@@ -8569,8 +8571,8 @@ impl Frost {
             ai_temperature_draft,
             ai_key_draft: String::new(),
             config_dirty: false,
-            welcome_aura_started: std::time::Instant::now(),
-            welcome_aura_phase: 0.85,
+            welcome_started: std::time::Instant::now(),
+            welcome_seconds: terminal_entry::START_PHASE,
             config_save_retry: config_retry::ConfigSaveRetry::default(),
             file_preview: Default::default(),
             codex_ide: None,
@@ -19919,10 +19921,19 @@ impl Frost {
                     }
                     Action::ToggleWelcomeOnStartup(enabled) => {
                         self.config.show_welcome_on_startup = enabled;
-                        self.config_dirty = true;
-                        self.persist_live_config();
+                    }
+                    Action::SetWelcomeTheme(theme) => {
+                        if self.config.welcome_theme == theme {
+                            return Task::none();
+                        }
+                        self.config.welcome_theme = theme;
+                        // Open Christmas with the deer already in view, even in static mode.
+                        self.welcome_started = std::time::Instant::now();
+                        self.welcome_seconds = terminal_entry::START_PHASE;
                     }
                 }
+                self.config_dirty = true;
+                self.persist_live_config();
             }
             Message::ReferenceFocusTerminal => {
                 self.reference_tools_selection = None;
@@ -25022,8 +25033,9 @@ impl Frost {
                 self.config.show_welcome_on_startup = enabled;
                 self.config_dirty = true;
             }
-            Message::WelcomeAuraTick => {
-                self.welcome_aura_phase = 0.85 + self.welcome_aura_started.elapsed().as_secs_f32();
+            Message::WelcomeTick => {
+                self.welcome_seconds =
+                    terminal_entry::START_PHASE + self.welcome_started.elapsed().as_secs_f32();
             }
             Message::SetShowRepoStrip(show) => {
                 self.config.show_repo_strip = show;
@@ -40402,23 +40414,15 @@ impl Frost {
                     .map(|_| Message::ToastTick),
             );
         }
-        let welcome_aura_visible = self.focused
-            && !self.is_split()
-            && self.config.is_card_mode()
-            && !self.config.is_chat_mode()
+        if self.focused
+            && !self.organism_motion_control.system_reduced()
             && self.organism_motion_control.resolution().effective
                 != jterm_core::organism_motion::Motion::Static
-            && self.sessions.get(self.active).is_some_and(|session| {
-                session.entry == terminal_entry::Phase::Welcome
-                    && session.view_attachment.attached()
-                    && session.terminal.preedit_text.is_empty()
-                    && session.terminal.command_zones.is_empty()
-                    && !self.vim9_tabs.contains_key(&session.id)
-            });
-        if welcome_aura_visible {
+            && self.welcome_animation_visible()
+        {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(33))
-                    .map(|_| Message::WelcomeAuraTick),
+                    .map(|_| Message::WelcomeTick),
             );
         }
         Subscription::batch(subs)
