@@ -1,6 +1,6 @@
 //! Welcome and workspace wallpapers. The history clip owns the welcome controls.
 //! Live terminals keep all keyboard, pointer and IME handling above their scenes.
-use crate::welcome_scene::{self, Shape, WelcomeTheme};
+use crate::welcome_scene::{self, Scene, Shape, WelcomeTheme};
 use crate::{glass_profile::FONT_SANS, keybindings::KeyBindings, Message};
 use iced::advanced::image::Handle;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
@@ -26,6 +26,7 @@ pub(crate) enum Action {
     ToggleWelcomeOnStartup(bool),
     ToggleWorkspaceWallpaper(bool),
     SetWelcomeTheme(WelcomeTheme),
+    BrowseThemes(Option<WelcomeTheme>),
 }
 
 impl std::fmt::Display for WelcomeTheme {
@@ -34,7 +35,7 @@ impl std::fmt::Display for WelcomeTheme {
     }
 }
 
-pub(crate) const START_PHASE: f32 = 0.85;
+pub(crate) const START_PHASE: f64 = 0.85;
 
 const TEXT: Color = Color::from_rgb8(241, 245, 255);
 const MUTED: Color = Color::from_rgb8(168, 185, 210);
@@ -43,14 +44,10 @@ const VIOLET: Color = Color::from_rgb8(196, 181, 253);
 const BORDER: Color = Color::from_rgb8(43, 60, 85);
 const PANEL: Color = Color::from_rgb8(20, 31, 48);
 
-struct WelcomeCanvas {
-    theme: WelcomeTheme,
-    phase: f32,
-}
-
-// Cache a small, bilinearly filtered sprite for each color in the Aura palette.
-// Its alpha and radius vary every frame; neither requires another texture upload.
-fn aura_sprite([r, g, b]: [u8; 3]) -> Handle {
+// Reuse soft glows by color. Changing alpha and radius requires no upload.
+// Each canvas retains at most 16 × 128 × 128 × 4 bytes of sprite data.
+const MAX_SPRITES: usize = 16;
+fn glow_sprite([r, g, b]: [u8; 3]) -> Handle {
     const SIDE: usize = 128;
     let mut pixels = Vec::with_capacity(SIDE * SIDE * 4);
     let unit = |i: usize| (i as f32 + 0.5) * (2.0 / SIDE as f32) - 1.0;
@@ -79,7 +76,12 @@ fn draw_orb(frame: &mut Frame, center: Point, radius: f32, color: Color) {
     }
 }
 
-fn paint_shape(frame: &mut Frame, shape: Shape) {
+fn paint_shape(
+    frame: &mut Frame,
+    sprites: &mut HashMap<[u8; 3], Handle>,
+    theme: WelcomeTheme,
+    shape: Shape,
+) {
     let color = |[r, g, b, a]: [u8; 4]| Color::from_rgba8(r, g, b, f32::from(a) / 255.0);
     let point = |[x, y]: [f32; 2]| Point::new(x, y);
     match shape {
@@ -88,7 +90,9 @@ fn paint_shape(frame: &mut Frame, shape: Shape) {
         }
         // Blend the two sky lights toward the opposite upper corner to avoid
         // visible full-screen rings and overdraw.
-        Shape::Glow([x, y], radius, rgba) if radius >= frame.height() => {
+        Shape::Glow([x, y], radius, rgba)
+            if radius >= frame.height() && theme != WelcomeTheme::Aura =>
+        {
             let side = (frame.center().x - x).signum();
             let end = Point::new(x + side * radius * 0.65, y - radius * 0.65);
             let gradient = canvas::gradient::Linear::new(Point::new(x, y), end)
@@ -97,7 +101,52 @@ fn paint_shape(frame: &mut Frame, shape: Shape) {
                 .add_stop(1.0, color(rgba).scale_alpha(0.0));
             frame.fill_rectangle(Point::ORIGIN, frame.size(), gradient);
         }
+        Shape::Glow([x, y], radius, [r, g, b, a])
+            if theme == WelcomeTheme::Aura || radius >= frame.height() * 0.09 =>
+        {
+            if sprites.len() >= MAX_SPRITES && !sprites.contains_key(&[r, g, b]) {
+                return draw_orb(
+                    frame,
+                    Point::new(x, y),
+                    radius,
+                    Color::from_rgba8(r, g, b, f32::from(a) / 255.),
+                );
+            }
+            let texture = sprites
+                .entry([r, g, b])
+                .or_insert_with_key(|rgb| glow_sprite(*rgb));
+            frame.draw_image(
+                Rectangle {
+                    x: x - radius,
+                    y: y - radius,
+                    width: radius * 2.0,
+                    height: radius * 2.0,
+                },
+                canvas::Image::new(texture.clone()).opacity(f32::from(a) / 255.0),
+            );
+        }
         Shape::Glow(center, radius, rgba) => draw_orb(frame, point(center), radius, color(rgba)),
+        Shape::Quad([a, b, c, d], [top, bottom]) => {
+            let quad = Path::new(|path| {
+                path.move_to(point(a));
+                for corner in [b, c, d] {
+                    path.line_to(point(corner));
+                }
+                path.close();
+            });
+            let midpoint =
+                |[x, y]: [f32; 2], [u, v]: [f32; 2]| Point::new((x + u) / 2., (y + v) / 2.);
+            let start = midpoint(a, b);
+            let end = midpoint(c, d);
+            if top == bottom || start.distance(end) < 0.001 {
+                frame.fill(&quad, color(top));
+            } else {
+                let gradient = canvas::gradient::Linear::new(start, end)
+                    .add_stop(0., color(top))
+                    .add_stop(1., color(bottom));
+                frame.fill(&quad, gradient);
+            }
+        }
         Shape::Triangle([a, b, c], rgba) => {
             let triangle = Path::new(|path| {
                 path.move_to(point(a));
@@ -117,130 +166,166 @@ fn paint_shape(frame: &mut Frame, shape: Shape) {
     }
 }
 
-fn paint_aura(frame: &mut Frame, sprites: &mut HashMap<[u8; 3], Handle>, shape: Shape) {
-    match shape {
-        Shape::Glow([x, y], radius, [r, g, b, a]) => {
-            let texture = sprites
-                .entry([r, g, b])
-                .or_insert_with_key(|rgb| aura_sprite(*rgb));
-            frame.draw_image(
-                Rectangle {
-                    x: x - radius,
-                    y: y - radius,
-                    width: radius * 2.0,
-                    height: radius * 2.0,
-                },
-                canvas::Image::new(texture.clone()).opacity(f32::from(a) / 255.0),
-            );
+/// A welcome screen hands its current animation phase to the live terminal.
+/// Both the clock and the pulse on the welcome card run on local redraws, with
+/// no per-frame application messages, PTY work or layout passes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WallpaperClock {
+    welcome_millis: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    busy_until: Option<Instant>,
+}
+
+impl WallpaperClock {
+    pub(crate) fn busy(&mut self) {
+        self.busy_until = Some(Instant::now() + Duration::from_millis(320));
+    }
+
+    fn phase(&self) -> f64 {
+        START_PHASE
+            + self
+                .welcome_millis
+                .load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 1000.
+    }
+
+    pub(crate) fn playback(&self, active: bool, animate: bool) -> Playback {
+        Playback {
+            clock: self.clone(),
+            active,
+            animate: active && animate,
         }
-        other => paint_shape(frame, other),
     }
 }
 
-impl canvas::Program<Message> for WelcomeCanvas {
-    type State = RefCell<HashMap<[u8; 3], Handle>>;
-
-    fn draw(
-        &self,
-        state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        if w <= 1.0 || h <= 1.0 {
-            return vec![frame.into_geometry()];
-        }
-        if self.theme == WelcomeTheme::Aura {
-            let mut sprites = state.borrow_mut();
-            welcome_scene::draw_aura(w, h, self.phase, |shape| {
-                paint_aura(&mut frame, &mut sprites, shape)
-            });
-        } else {
-            welcome_scene::draw(self.theme, w, h, self.phase, |shape| {
-                paint_shape(&mut frame, shape)
-            });
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
-/// One non-interactive scene per visible terminal. Use Iced's local drawing
-/// clock so a snowflake never runs App::update, PTY sync or a layout rebuild.
-struct WorkspaceCanvas {
-    theme: WelcomeTheme,
-    paper: [u8; 3],
-    opacity: f32,
-    phase: f32,
+#[derive(Clone)]
+pub(crate) struct Playback {
+    clock: WallpaperClock,
+    active: bool,
     animate: bool,
 }
 
-type WorkspaceKey = (WelcomeTheme, [u8; 3], f32, f32);
+struct Wallpaper {
+    theme: WelcomeTheme,
+    paper: Option<([u8; 3], f32)>,
+    playback: Playback,
+}
+
+type SceneKey = (WelcomeTheme, u16, Option<([u8; 3], f32)>);
 
 #[derive(Default)]
-struct WorkspaceState {
-    key: Cell<Option<WorkspaceKey>>,
+struct WallpaperState {
+    key: Cell<Option<SceneKey>>,
     landscape: canvas::Cache,
     moving: canvas::Cache,
     sprites: RefCell<HashMap<[u8; 3], Handle>>,
     last_frame: Option<Instant>,
+    requested_frame: Option<Instant>,
+    slow_until: Option<Instant>,
     elapsed: Cell<Duration>,
+    pointer: Option<[f32; 2]>,
 }
 
-impl WorkspaceCanvas {
-    // Tint the scene toward the terminal paper below the grid so every
-    // foreground, selection and image retains its original color.
+impl Wallpaper {
+    // Tint geometry below the terminal grid. Never fade text, selections or
+    // images, and preserve the separate alpha of both ends of a gradient.
     fn tint(&self, mut shape: Shape) -> Shape {
-        let color = match &mut shape {
-            Shape::Circle(_, _, color)
-            | Shape::Glow(_, _, color)
-            | Shape::Line(_, _, color)
-            | Shape::Triangle(_, color) => color,
+        let Some((paper, opacity)) = self.paper else {
+            return shape;
         };
         let weight = if self.theme == WelcomeTheme::Aura {
             0.38
         } else {
             0.22
         };
-        for (channel, base) in color.iter_mut().zip(self.paper) {
-            let paper = f32::from(base);
-            *channel = (paper + (f32::from(*channel) - paper) * weight).round() as u8;
+        let tint = |color: &mut [u8; 4]| {
+            for (channel, base) in color.iter_mut().zip(paper) {
+                let base = f32::from(base);
+                *channel = (base + (f32::from(*channel) - base) * weight).round() as u8;
+            }
+            color[3] = (f32::from(color[3]) * opacity).round() as u8;
+        };
+        match &mut shape {
+            Shape::Circle(_, _, color)
+            | Shape::Glow(_, _, color)
+            | Shape::Line(_, _, color)
+            | Shape::Triangle(_, color) => tint(color),
+            Shape::Quad(_, colors) => colors.iter_mut().for_each(tint),
         }
-        color[3] = (f32::from(color[3]) * self.opacity).round() as u8;
         shape
     }
 }
 
-impl canvas::Program<Message> for WorkspaceCanvas {
-    type State = WorkspaceState;
+impl canvas::Program<Message> for Wallpaper {
+    type State = WallpaperState;
 
     fn update(
         &self,
         state: &mut Self::State,
         event: &canvas::Event,
         bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
+        cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         let canvas::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
             return None;
         };
-        if !self.animate || bounds.width < 2. || bounds.height < 2. {
+        let visible = self.playback.active && bounds.width >= 2. && bounds.height >= 2.;
+        if !visible || !self.playback.animate {
             state.last_frame = None;
-            return None;
+            state.requested_frame = None;
+            state.slow_until = None;
+            if state.pointer.take().is_some() {
+                state.moving.clear();
+            }
+            // Clock changes remain visible even in reduced motion mode.
+            return (visible && self.theme == WelcomeTheme::Daylight).then(|| {
+                let since_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                canvas::Action::request_redraw_at(
+                    *now + Duration::from_secs(60 - since_epoch.as_secs() % 60),
+                )
+            });
         }
-        const FRAME: Duration = Duration::from_millis(50);
         let last = state.last_frame.get_or_insert(*now);
         let delta = now.saturating_duration_since(*last);
-        if delta >= FRAME {
-            // Do not jump through hidden time when the compositor resumes.
-            *state.elapsed.get_mut() += delta.min(Duration::from_millis(150));
-            *last = *now;
+        const IDLE: Duration = Duration::from_millis(33);
+        const BUSY: Duration = Duration::from_millis(110);
+        // A late compositor frame backs off for a second. Our own slower
+        // schedule must not continually extend that cooldown.
+        let late = state.requested_frame.is_some_and(|due| *now > due + IDLE);
+        if late {
+            state.slow_until = Some(*now + Duration::from_secs(1));
+        }
+        let interval = if [state.slow_until, self.playback.clock.busy_until]
+            .into_iter()
+            .flatten()
+            .any(|until| *now < until)
+        {
+            BUSY
+        } else {
+            IDLE
+        };
+        // The terminal above this layer owns all clicks, scrolls and drags.
+        // Iced marks its cursor as levitating during the lower layer update.
+        let pointer = cursor.land().position_in(bounds).map(|p| [p.x, p.y]);
+        if pointer.is_none() && state.pointer.take().is_some() {
             state.moving.clear();
         }
-        Some(canvas::Action::request_redraw_at(*last + FRAME))
+        if late || delta >= interval || delta.is_zero() {
+            *state.elapsed.get_mut() += delta.min(Duration::from_millis(150));
+            *last = *now;
+            state.pointer = match (state.pointer, pointer) {
+                (Some([x, y]), Some([u, v])) => {
+                    let follow = 1. - (-delta.as_secs_f32() * 16.).exp();
+                    Some([x + (u - x) * follow, y + (v - y) * follow])
+                }
+                _ => pointer,
+            };
+            state.moving.clear();
+        }
+        let due = *last + interval;
+        state.requested_frame = Some(due);
+        Some(canvas::Action::request_redraw_at(due))
     }
 
     fn draw(
@@ -251,7 +336,9 @@ impl canvas::Program<Message> for WorkspaceCanvas {
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = Some((self.theme, self.paper, self.opacity, self.phase));
+        let working = self.paper.is_some();
+        let mut scene = Scene::new(self.theme, START_PHASE, working, state.pointer);
+        let key = Some((self.theme, scene.minute, self.paper));
         let previous = state.key.replace(key);
         if previous != key {
             if previous.is_some_and(|(theme, ..)| theme != self.theme) {
@@ -261,49 +348,65 @@ impl canvas::Program<Message> for WorkspaceCanvas {
             state.moving.clear();
             state.sprites.borrow_mut().clear();
         }
+        if working {
+            scene.seconds = self.playback.clock.phase() + state.elapsed.get().as_secs_f64();
+        } else {
+            self.playback.clock.welcome_millis.store(
+                state.elapsed.get().as_millis() as u32,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            scene.seconds = self.playback.clock.phase();
+        }
         let (w, h) = (bounds.width, bounds.height);
         let mut layers = Vec::with_capacity(2);
+        let mut sprites = state.sprites.borrow_mut();
+        let mut paint = |frame: &mut Frame, shape| {
+            paint_shape(frame, &mut sprites, self.theme, self.tint(shape))
+        };
         if self.theme != WelcomeTheme::Aura {
             layers.push(state.landscape.draw(renderer, bounds.size(), |frame| {
-                welcome_scene::draw_background(self.theme, w, h, |shape| {
-                    paint_shape(frame, self.tint(shape));
-                });
+                scene.background(w, h, |shape| paint(frame, shape));
             }));
         }
         layers.push(state.moving.draw(renderer, bounds.size(), |frame| {
-            let seconds = self.phase + state.elapsed.get().as_secs_f32();
-            if self.theme == WelcomeTheme::Aura {
-                let mut sprites = state.sprites.borrow_mut();
-                welcome_scene::draw_workspace(self.theme, w, h, seconds, |shape| {
-                    paint_aura(frame, &mut sprites, self.tint(shape));
-                });
-            } else {
-                welcome_scene::draw_workspace_foreground(self.theme, w, h, seconds, |shape| {
-                    paint_shape(frame, self.tint(shape));
-                });
-            }
+            scene.foreground(w, h, |shape| paint(frame, shape));
         }));
         layers
     }
+}
+
+// Only an upper stack layer gets a renderer clip. This keeps cached glow
+// images inside a split pane or thumbnail on both rendering backends.
+fn clipped_canvas(
+    program: impl canvas::Program<Message> + 'static,
+    width: Length,
+    height: Length,
+) -> Element<'static, Message> {
+    stack![
+        Space::new().width(width).height(height),
+        Canvas::new(program)
+            .width(Length::Fill)
+            .height(Length::Fill)
+    ]
+    .clip(true)
+    .into()
 }
 
 pub(crate) fn workspace(
     theme: WelcomeTheme,
     paper: [u8; 3],
     opacity: f32,
-    phase: f32,
-    animate: bool,
+    playback: Playback,
 ) -> Element<'static, Message> {
-    Canvas::new(WorkspaceCanvas {
-        theme,
-        paper,
-        opacity,
-        phase,
-        animate,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    clipped_canvas(
+        Wallpaper {
+            theme,
+            paper: Some((paper, opacity)),
+            playback,
+        },
+        Length::Fill,
+        Length::Fill,
+    )
 }
 
 fn surface(background: Color, outline: Color, radius: f32) -> container::Style {
@@ -318,7 +421,12 @@ fn surface(background: Color, outline: Color, radius: f32) -> container::Style {
     }
 }
 
-fn caption(value: &'static str, size: f32, color: Color, bold: bool) -> text::Text<'static> {
+fn caption(
+    value: impl iced::widget::text::IntoFragment<'static>,
+    size: f32,
+    color: Color,
+    bold: bool,
+) -> text::Text<'static> {
     text(value)
         .size(size)
         .color(color)
@@ -338,49 +446,249 @@ fn theme_accent(theme: WelcomeTheme) -> Color {
         WelcomeTheme::Aura => VIOLET,
         WelcomeTheme::Winter => Color::from_rgb8(175, 231, 255),
         WelcomeTheme::Christmas => Color::from_rgb8(255, 222, 156),
+        WelcomeTheme::Rain => Color::from_rgb8(164, 200, 255),
+        WelcomeTheme::Aurora => Color::from_rgb8(133, 246, 209),
+        WelcomeTheme::Sakura => Color::from_rgb8(255, 183, 212),
+        WelcomeTheme::Ocean => Color::from_rgb8(112, 224, 255),
+        WelcomeTheme::Meteors => Color::from_rgb8(207, 183, 255),
+        WelcomeTheme::Daylight => Color::from_rgb8(255, 200, 136),
     }
 }
 
-fn theme_picker(id: usize, current: WelcomeTheme, scale: f32) -> Element<'static, Message> {
-    let mut choices = row![].spacing(2.0 * scale);
-    for theme in WelcomeTheme::ALL {
-        let selected = theme == current;
-        let accent = theme_accent(theme);
-        let choice = button(caption(
-            theme.label(),
-            12.0 * scale,
-            if selected { accent } else { MUTED },
-            true,
-        ))
-        .padding([5.0 * scale, 12.0 * scale])
-        .on_press(Message::TerminalEntry(id, Action::SetWelcomeTheme(theme)))
+fn offset(theme: WelcomeTheme, step: isize) -> WelcomeTheme {
+    let all = WelcomeTheme::ALL;
+    let index = all.iter().position(|t| *t == theme).unwrap_or_default();
+    all[(index as isize + step).rem_euclid(all.len() as isize) as usize]
+}
+
+pub(crate) fn picker_key(
+    key: &iced::keyboard::Key,
+    modifiers: iced::keyboard::Modifiers,
+    repeat: bool,
+    current: WelcomeTheme,
+    focus: Option<WelcomeTheme>,
+) -> Option<Action> {
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    if matches!(key, Key::Named(Named::F6)) && modifiers == (Modifiers::CTRL | Modifiers::SHIFT) {
+        return Some(Action::BrowseThemes(if repeat {
+            focus
+        } else {
+            focus.is_none().then_some(current)
+        }));
+    }
+    let theme = focus?;
+    if modifiers != Modifiers::NONE {
+        return None;
+    }
+    match key {
+        Key::Named(Named::Escape) => Some(Action::BrowseThemes(None)),
+        Key::Named(Named::Enter) if !repeat => Some(Action::SetWelcomeTheme(theme)),
+        Key::Named(Named::ArrowLeft) => Some(Action::BrowseThemes(Some(offset(theme, -1)))),
+        Key::Named(Named::ArrowRight) => Some(Action::BrowseThemes(Some(offset(theme, 1)))),
+        Key::Named(Named::ArrowUp) => Some(Action::BrowseThemes(Some(offset(theme, -3)))),
+        Key::Named(Named::ArrowDown) => Some(Action::BrowseThemes(Some(offset(theme, 3)))),
+        _ => None,
+    }
+}
+
+/// Static thumbnails use the same artwork at the same logical size as a
+/// window. No additional animation clocks run when the chooser opens.
+struct Thumbnail(WelcomeTheme);
+
+impl canvas::Program<Message> for Thumbnail {
+    type State = (Cell<Option<(WelcomeTheme, u16)>>, canvas::Cache);
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let scene = Scene::new(self.0, START_PHASE, false, None);
+        let key = Some((self.0, scene.minute));
+        if state.0.replace(key) != key {
+            state.1.clear();
+        }
+        vec![state.1.draw(renderer, bounds.size(), |frame| {
+            let scale = bounds.height / 420.;
+            let mut sprites = HashMap::new();
+            scene.draw(bounds.width / scale, 420., |mut shape| {
+                // Scale geometry directly. Canvas transforms leave stroke widths
+                // in logical pixels on the software renderer.
+                let shrink = |point: &mut [f32; 2]| {
+                    point[0] *= scale;
+                    point[1] *= scale;
+                };
+                match &mut shape {
+                    Shape::Line(points, width, _) => {
+                        points.iter_mut().for_each(shrink);
+                        *width *= scale;
+                    }
+                    Shape::Circle(center, radius, _) | Shape::Glow(center, radius, _) => {
+                        shrink(center);
+                        *radius *= scale;
+                    }
+                    Shape::Triangle(points, _) => points.iter_mut().for_each(shrink),
+                    Shape::Quad(points, _) => points.iter_mut().for_each(shrink),
+                }
+                paint_shape(frame, &mut sprites, self.0, shape);
+            });
+        })]
+    }
+}
+
+fn theme_picker(
+    id: usize,
+    current: WelcomeTheme,
+    open: bool,
+    scale: f32,
+) -> Element<'static, Message> {
+    let accent = theme_accent(current);
+    let control = |label, width: f32, action, selected| {
+        button(
+            container(caption(
+                label,
+                if selected { 12. } else { 17. } * scale,
+                accent,
+                true,
+            ))
+            .center_x(width * scale)
+            .center_y(28. * scale),
+        )
+        .padding(0)
+        .on_press(Message::TerminalEntry(id, action))
         .style(move |_, status| {
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: if selected {
-                    Some(accent.scale_alpha(0.18).into())
-                } else if hover {
-                    Some(accent.scale_alpha(0.10).into())
-                } else {
-                    None
-                },
+                background: Some(
+                    accent
+                        .scale_alpha(if hover {
+                            0.23
+                        } else if selected {
+                            0.12
+                        } else {
+                            0.
+                        })
+                        .into(),
+                ),
                 border: Border {
-                    color: accent.scale_alpha(if selected { 0.5 } else { 0.0 }),
-                    width: 1.0,
-                    radius: (14.0 * scale).into(),
+                    radius: (14. * scale).into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }
-        });
-        choices = choices.push(choice);
-    }
+        })
+    };
+    let title = if open {
+        "Close   ×".to_owned()
+    } else {
+        format!("{}   ▾", current.label())
+    };
+    let choices = row![
+        control(
+            "‹".to_owned(),
+            40.,
+            Action::SetWelcomeTheme(offset(current, -1)),
+            false
+        ),
+        control(
+            title,
+            112.,
+            Action::BrowseThemes((!open).then_some(current)),
+            true
+        ),
+        control(
+            "›".to_owned(),
+            40.,
+            Action::SetWelcomeTheme(offset(current, 1)),
+            false
+        )
+    ];
     container(choices)
         .padding(3.0 * scale)
         .style(move |_| {
             surface(
-                Color::from_rgba8(12, 20, 36, 0.88),
-                Color::from_rgba8(168, 199, 250, 0.27),
+                Color::from_rgba8(12, 20, 36, 0.92),
+                accent.scale_alpha(0.35),
                 17.0 * scale,
+            )
+        })
+        .into()
+}
+
+fn gallery(
+    id: usize,
+    current: WelcomeTheme,
+    focus: WelcomeTheme,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Element<'static, Message> {
+    let w = ((width / scale - 72.) / 3.).min(180.) * scale;
+    let h = ((height / scale - 180.) / 3.).clamp(36., 90.) * scale;
+    let mut grid = column![].spacing(7. * scale).align_x(Alignment::Center);
+    for themes in WelcomeTheme::ALL.chunks(3) {
+        let mut line = row![].spacing(8. * scale);
+        for &theme in themes {
+            let active = theme == current;
+            let focused = theme == focus;
+            let accent = theme_accent(theme);
+            let preview = clipped_canvas(Thumbnail(theme), w.into(), h.into());
+            let mut label = row![caption(
+                theme.label(),
+                12. * scale,
+                if active || focused { accent } else { TEXT },
+                true
+            )]
+            .spacing(6. * scale);
+            if active {
+                label = label.push(caption("✓", 12. * scale, accent, true));
+            }
+            let tile = button(
+                column![preview, label]
+                    .spacing(3. * scale)
+                    .align_x(Alignment::Center),
+            )
+            .padding(4. * scale)
+            .on_press(Message::TerminalEntry(id, Action::SetWelcomeTheme(theme)))
+            .style(move |_, status| {
+                let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(
+                        if focused || hover {
+                            accent.scale_alpha(0.17)
+                        } else {
+                            PANEL
+                        }
+                        .into(),
+                    ),
+                    border: Border {
+                        color: accent.scale_alpha(if focused || hover {
+                            0.85
+                        } else if active {
+                            0.54
+                        } else {
+                            0.17
+                        }),
+                        width: if focused { 1.6 } else { 1.0 } * scale,
+                        radius: (7. * scale).into(),
+                    },
+                    ..Default::default()
+                }
+            });
+            line = line.push(tile);
+        }
+        grid = grid.push(line);
+    }
+    container(grid)
+        .padding(9. * scale)
+        .style(move |_| {
+            surface(
+                Color::from_rgba8(10, 18, 32, 0.96),
+                theme_accent(current).scale_alpha(0.35),
+                15. * scale,
             )
         })
         .into()
@@ -401,7 +709,8 @@ pub(crate) fn view(
     show_welcome_on_startup: bool,
     workspace_wallpaper: bool,
     theme: WelcomeTheme,
-    seconds: f32,
+    playback: Playback,
+    browse: Option<WelcomeTheme>,
 ) -> Option<Element<'static, Message>> {
     if phase == Phase::Dismissed || width < 244.0 * scale || height < 68.0 * scale {
         return None;
@@ -434,12 +743,15 @@ pub(crate) fn view(
         );
     }
 
-    let breath = if theme == WelcomeTheme::Aura {
-        welcome_scene::breath(seconds)
-    } else {
-        0.5 + 0.5 * (seconds * 0.85).sin()
+    let pulse = move |seconds: f64| {
+        if theme == WelcomeTheme::Aura {
+            welcome_scene::breath(seconds.rem_euclid(6.4) as f32)
+        } else {
+            0.5 + 0.5 * (seconds * 0.85).sin() as f32
+        }
     };
     let accent = theme_accent(theme);
+    let symbol_clock = playback.clock.clone();
     let symbol = container(
         text(">_")
             .font(Font::MONOSPACE)
@@ -456,12 +768,12 @@ pub(crate) fn view(
                 .into(),
         ),
         border: Border {
-            color: accent.scale_alpha(0.48 + 0.24 * breath),
+            color: accent.scale_alpha(0.48 + 0.24 * pulse(symbol_clock.phase())),
             width: 1.2,
             radius: (17.0 * scale).into(),
         },
         shadow: iced::Shadow {
-            color: Color::from_rgba8(66, 133, 244, 0.30 + 0.16 * breath),
+            color: accent.scale_alpha(0.24 + 0.16 * pulse(symbol_clock.phase())),
             offset: iced::Vector::new(0.0, 8.0),
             blur_radius: 32.0,
         },
@@ -660,6 +972,7 @@ pub(crate) fn view(
     });
     content = content.push(gap(16.0)).push(startup_toggle);
 
+    let card_clock = playback.clock.clone();
     let card = container(content)
         .padding([if short { 12.0 } else { 24.0 } * scale, 30.0 * scale])
         .style(move |_| container::Style {
@@ -671,7 +984,7 @@ pub(crate) fn view(
                     .into(),
             ),
             border: Border {
-                color: accent.scale_alpha(0.24 + 0.12 * breath),
+                color: accent.scale_alpha(0.24 + 0.12 * pulse(card_clock.phase())),
                 width: 1.0,
                 radius: (22.0 * scale).into(),
             },
@@ -683,21 +996,45 @@ pub(crate) fn view(
             ..Default::default()
         });
 
-    let backdrop = Canvas::new(WelcomeCanvas {
-        theme,
-        phase: seconds,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    // Reserve the lower edge of the canvas for snowbanks and the walking deer.
+    let backdrop = clipped_canvas(
+        Wallpaper {
+            theme,
+            paper: None,
+            playback,
+        },
+        Length::Fill,
+        Length::Fill,
+    );
+    let mut bar = row![].align_y(Alignment::Center);
+    let (body, bottom) = if let Some(focus) = browse {
+        let hint = if width >= 650. * scale {
+            "Wallpapers     ↑ ↓ ← →  Browse     Enter  Apply     Esc  Close"
+        } else {
+            "Wallpapers    ↑ ↓ ← →    Enter    Esc"
+        };
+        bar = bar.push(
+            container(caption(hint, 12. * scale, TEXT, true))
+                .padding([7. * scale, 12. * scale])
+                .style(move |_| {
+                    surface(
+                        Color::from_rgba8(12, 20, 36, 0.88),
+                        accent.scale_alpha(0.28),
+                        17. * scale,
+                    )
+                }),
+        );
+        (gallery(id, theme, focus, width, height, scale), 0.)
+    } else {
+        // Reserve the lower edge for snowbanks and the walking deer.
+        (card.into(), (76.0 * scale).min(height * 0.20))
+    };
     let foreground = column![
-        container(theme_picker(id, theme, scale))
-            .align_right(Length::Fill)
+        bar.push(Space::new().width(Length::Fill))
+            .push(theme_picker(id, theme, browse.is_some(), scale))
             .padding([10.0 * scale, 14.0 * scale]),
-        container(card)
+        container(body)
             .center(Length::Fill)
-            .padding(iced::Padding::default().bottom((76.0 * scale).min(height * 0.20))),
+            .padding(iced::Padding::default().bottom(bottom)),
     ];
     Some(
         container(stack![backdrop, foreground])
@@ -717,14 +1054,12 @@ mod tests {
         use iced::widget::canvas::Program;
         use iced::{event, mouse, window};
 
-        let mut scene = WorkspaceCanvas {
+        let mut scene = Wallpaper {
             theme: WelcomeTheme::Winter,
-            paper: [12, 22, 36],
-            opacity: 1.0,
-            phase: START_PHASE,
-            animate: true,
+            paper: Some(([12, 22, 36], 1.0)),
+            playback: WallpaperClock::default().playback(true, true),
         };
-        let mut state = WorkspaceState::default();
+        let mut state = WallpaperState::default();
         let bounds = Rectangle::with_size(iced::Size::new(900., 500.));
         let cursor = mouse::Cursor::Unavailable;
         let start = Instant::now();
@@ -741,7 +1076,7 @@ mod tests {
         assert_eq!(status, event::Status::Ignored);
         assert_eq!(
             deadline,
-            window::RedrawRequest::At(start + Duration::from_millis(50))
+            window::RedrawRequest::At(start + Duration::from_millis(33))
         );
         let press = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(scene.update(&mut state, &press, bounds, cursor).is_none());
@@ -750,28 +1085,154 @@ mod tests {
         scene.update(&mut state, &redraw(60), bounds, cursor);
         let paused = state.elapsed.get();
         assert_eq!(paused, Duration::from_millis(60));
-        scene.animate = false;
+        scene.playback.animate = false;
         assert!(scene
             .update(&mut state, &redraw(160), bounds, cursor)
             .is_none());
-        scene.animate = true;
+        scene.playback.animate = true;
         scene.update(&mut state, &redraw(60_000), bounds, cursor);
         assert_eq!(state.elapsed.get(), paused);
+    }
+
+    #[test]
+    fn wallpaper_slows_during_activity_and_recovers_from_late_frames() {
+        use iced::widget::canvas::Program;
+        use iced::{mouse, window};
+        let mut scene = Wallpaper {
+            theme: WelcomeTheme::Aurora,
+            paper: None,
+            playback: WallpaperClock::default().playback(true, true),
+        };
+        let mut state = WallpaperState::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        scene.playback.clock.busy_until = Some(at(220));
+        let mut tick = |ms| {
+            let event = canvas::Event::Window(window::Event::RedrawRequested(at(ms)));
+            let bounds = Rectangle::with_size(iced::Size::new(800., 400.));
+            let (message, due, status) = scene
+                .update(&mut state, &event, bounds, mouse::Cursor::Unavailable)
+                .unwrap()
+                .into_inner();
+            assert!(message.is_none());
+            assert_eq!(status, iced::event::Status::Ignored);
+            due
+        };
+        assert_eq!(tick(0), window::RedrawRequest::At(at(110)));
+        assert_eq!(tick(8), window::RedrawRequest::At(at(110)));
+        assert_eq!(tick(110), window::RedrawRequest::At(at(220)));
+        assert_eq!(tick(220), window::RedrawRequest::At(at(253)));
+        assert_eq!(tick(310), window::RedrawRequest::At(at(420)));
+        for ms in (420..=1300).step_by(110) {
+            assert_eq!(tick(ms), window::RedrawRequest::At(at(ms + 110)));
+        }
+        assert_eq!(tick(1410), window::RedrawRequest::At(at(1443)));
+    }
+
+    #[test]
+    fn cursor_is_pane_relative_and_hidden_or_static_scenes_do_not_track_it() {
+        use iced::widget::canvas::Program;
+        use iced::{mouse, window};
+        let mut scene = Wallpaper {
+            theme: WelcomeTheme::Daylight,
+            paper: Some(([22; 3], 1.)),
+            playback: WallpaperClock::default().playback(true, true),
+        };
+        let mut state = WallpaperState::default();
+        let start = Instant::now();
+        let redraw = |ms| {
+            canvas::Event::Window(window::Event::RedrawRequested(
+                start + Duration::from_millis(ms),
+            ))
+        };
+        let bounds = Rectangle::new(Point::new(200., 120.), iced::Size::new(800., 400.));
+        let cursor = mouse::Cursor::Levitating(Point::new(250., 200.));
+        scene.update(&mut state, &redraw(0), bounds, cursor);
+        assert_eq!(state.pointer, Some([50., 80.]));
+        scene.update(
+            &mut state,
+            &redraw(1),
+            bounds,
+            mouse::Cursor::Available(Point::ORIGIN),
+        );
+        assert!(state.pointer.is_none());
+        scene.update(&mut state, &redraw(33), bounds, cursor);
+        assert!(state.pointer.is_some());
+        scene.playback.animate = false;
+        let (_, request, _) = scene
+            .update(&mut state, &redraw(50), bounds, cursor)
+            .unwrap()
+            .into_inner();
+        assert!(state.pointer.is_none());
+        assert!(
+            matches!(request, window::RedrawRequest::At(due) if due > start && due <= start + Duration::from_secs(61))
+        );
+        scene.playback.active = false;
+        assert!(scene
+            .update(&mut state, &redraw(500), bounds, cursor)
+            .is_none());
+    }
+
+    #[test]
+    fn gallery_shortcuts_are_scoped_and_browsing_does_not_save() {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        use WelcomeTheme::*;
+        let key = |named, modifiers, focus| {
+            picker_key(&Key::Named(named), modifiers, false, Winter, focus)
+        };
+        let shortcut = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(
+            key(Named::F6, shortcut, None),
+            Some(Action::BrowseThemes(Some(Winter)))
+        );
+        assert_eq!(key(Named::F6, Modifiers::NONE, None), None);
+        assert_eq!(key(Named::ArrowDown, Modifiers::NONE, None), None);
+        assert_eq!(key(Named::ArrowDown, Modifiers::CTRL, Some(Winter)), None);
+        assert_eq!(
+            key(Named::ArrowDown, Modifiers::NONE, Some(Winter)),
+            Some(Action::BrowseThemes(Some(Aurora)))
+        );
+        assert_eq!(
+            key(Named::ArrowLeft, Modifiers::NONE, Some(Aura)),
+            Some(Action::BrowseThemes(Some(Daylight)))
+        );
+        assert_eq!(
+            key(Named::Enter, Modifiers::NONE, Some(Ocean)),
+            Some(Action::SetWelcomeTheme(Ocean))
+        );
+        assert_eq!(
+            key(Named::Escape, Modifiers::NONE, Some(Ocean)),
+            Some(Action::BrowseThemes(None))
+        );
+    }
+
+    #[test]
+    fn glow_palette_is_bounded_for_changing_colors() {
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let mut frame = Frame::new(&renderer, iced::Size::new(420., 260.));
+        let mut sprites = HashMap::new();
+        for r in 0..64u8 {
+            paint_shape(
+                &mut frame,
+                &mut sprites,
+                WelcomeTheme::Meteors,
+                Shape::Glow([100., 100.], 45., [r, 12, 56, 255]),
+            );
+        }
+        assert_eq!(sprites.len(), MAX_SPRITES);
     }
 
     #[test]
     fn workspace_supports_dark_and_light_paper_and_invalidates_on_theme_change() {
         use iced::widget::canvas::Program;
         let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
-        let state = WorkspaceState::default();
+        let state = WallpaperState::default();
         for paper in [[12, 22, 36], [245, 245, 245]] {
             for theme in WelcomeTheme::ALL {
-                let scene = WorkspaceCanvas {
+                let scene = Wallpaper {
                     theme,
-                    paper,
-                    opacity: 0.8,
-                    phase: START_PHASE,
-                    animate: false,
+                    paper: Some((paper, 0.8)),
+                    playback: WallpaperClock::default().playback(true, false),
                 };
                 let Shape::Circle(_, _, rgba) =
                     scene.tint(Shape::Circle([0., 0.], 1., [255, 0, 255, 255]))
@@ -792,7 +1253,7 @@ mod tests {
                 );
                 let aura = theme == WelcomeTheme::Aura;
                 assert_eq!(layers.len(), if aura { 1 } else { 2 });
-                assert_eq!(state.sprites.borrow().is_empty(), !aura);
+                assert!(state.sprites.borrow().len() <= MAX_SPRITES);
             }
         }
     }
@@ -801,11 +1262,14 @@ mod tests {
     fn aura_reuses_soft_glows_across_the_pulse() {
         use iced::widget::canvas::Program;
         let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
-        let state = Default::default();
+        let state = WallpaperState::default();
         let render = |phase| {
-            WelcomeCanvas {
+            state.elapsed.set(Duration::from_secs_f32(phase));
+            state.moving.clear();
+            Wallpaper {
                 theme: WelcomeTheme::Aura,
-                phase,
+                paper: None,
+                playback: WallpaperClock::default().playback(true, true),
             }
             .draw(
                 &state,
@@ -816,10 +1280,10 @@ mod tests {
             );
         };
         render(0.0);
-        let first = state.borrow().clone();
+        let first = state.sprites.borrow().clone();
         assert!(!first.is_empty());
         render(3.2);
-        assert_eq!(first, *state.borrow());
+        assert_eq!(first, *state.sprites.borrow());
         for handle in first.values() {
             let Handle::Rgba { width, pixels, .. } = handle else {
                 panic!("Aura glows should be cached RGBA textures");
@@ -851,50 +1315,70 @@ mod tests {
 
         let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
         for (width, height, scale) in [(500., 300., 1.), (1000., 600., 2.), (900., 620., 1.)] {
-            let mut panel = view(
-                42,
-                Phase::Welcome,
-                width,
-                height,
-                scale,
-                &KeyBindings::default(),
-                true,
-                true,
-                WelcomeTheme::Winter,
-                START_PHASE,
-            )
-            .unwrap();
-            let mut tree = Tree::new(panel.as_widget());
-            let size = Size::new(width, height);
-            let node = panel.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(size, size),
-            );
-            let mut messages = Vec::new();
-            let cursor = mouse::Cursor::Available(Point::new(width - 44. * scale, 25. * scale));
-            for event in [
-                mouse::Event::ButtonPressed(mouse::Button::Left),
-                mouse::Event::ButtonReleased(mouse::Button::Left),
-            ] {
-                panel.as_widget_mut().update(
-                    &mut tree,
-                    &Event::Mouse(event),
-                    Layout::new(&node),
-                    cursor,
-                    &renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut Shell::new(&mut messages),
-                    &Rectangle::with_size(size),
-                );
-            }
-            assert!(matches!(
-                &messages[..],
-                [Message::TerminalEntry(
+            let click = |focus, x, y| {
+                let mut panel = view(
                     42,
-                    Action::SetWelcomeTheme(WelcomeTheme::Christmas)
-                )]
-            ));
+                    Phase::Welcome,
+                    width,
+                    height,
+                    scale,
+                    &KeyBindings::default(),
+                    true,
+                    true,
+                    WelcomeTheme::Winter,
+                    WallpaperClock::default().playback(true, true),
+                    focus,
+                )
+                .unwrap();
+                let mut tree = Tree::new(panel.as_widget());
+                let size = Size::new(width, height);
+                let node = panel.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(size, size),
+                );
+                let mut messages = Vec::new();
+                let cursor = mouse::Cursor::Available(Point::new(x, y));
+                for event in [
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    mouse::Event::ButtonReleased(mouse::Button::Left),
+                ] {
+                    panel.as_widget_mut().update(
+                        &mut tree,
+                        &Event::Mouse(event),
+                        Layout::new(&node),
+                        cursor,
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                        &Rectangle::with_size(size),
+                    );
+                }
+                let [Message::TerminalEntry(42, action)] = messages.as_slice() else {
+                    panic!("unexpected messages for gallery click at {x}, {y}");
+                };
+                *action
+            };
+            assert_eq!(
+                click(None, width - 44. * scale, 25. * scale),
+                Action::SetWelcomeTheme(WelcomeTheme::Christmas)
+            );
+            assert_eq!(
+                click(None, width - 110. * scale, 25. * scale),
+                Action::BrowseThemes(Some(WelcomeTheme::Winter))
+            );
+            let gallery = Some(WelcomeTheme::Winter);
+            assert_eq!(
+                click(gallery, width * 0.5, height * 0.5 + 27. * scale),
+                Action::SetWelcomeTheme(WelcomeTheme::Aurora)
+            );
+            if width == 500. * scale {
+                for (i, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
+                    let x = (90. + 160. * (i % 3) as f32) * scale;
+                    let y = (94. + 74. * (i / 3) as f32) * scale;
+                    assert_eq!(click(gallery, x, y), Action::SetWelcomeTheme(theme));
+                }
+            }
         }
     }
 }

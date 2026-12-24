@@ -14,7 +14,9 @@
 # Default for new local tabs (Ctrl+Shift+T): shell, block, unified or chat.
 # terminal_mode = "unified"  # default when neither mode key is set
 # The startup page and all four terminal modes share this choice.
-# welcome_theme = "winter"  # aura | winter | christmas
+# Choose aura, winter, christmas, rain, aurora, sakura, ocean, meteors or daylight.
+# Daylight follows local time. Ctrl+Shift+F6 opens the welcome page gallery.
+# welcome_theme = "winter"
 # workspace_wallpaper = true  # false limits the background to the welcome page
 # The command palette can open a one-off Shell, Block, Unified or Chat tab.
 # Optional keybinding IDs: session:new_shell, session:new_block,

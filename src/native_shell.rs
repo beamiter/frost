@@ -2579,13 +2579,13 @@ impl Frost {
                 .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
     }
 
-    pub(crate) fn wallpaper_motion_enabled(&self) -> bool {
-        self.focused
-            && self.terminal_overlays_clear()
-            && !self.reference_eva_full_width()
-            && !self.organism_motion_control.system_reduced()
+    fn wallpaper_playback(&self) -> terminal_entry::Playback {
+        let active =
+            self.focused && self.terminal_overlays_clear() && !self.reference_eva_full_width();
+        let animate = !self.organism_motion_control.system_reduced()
             && self.organism_motion_control.resolution().effective
-                != jterm_core::organism_motion::Motion::Static
+                != jterm_core::organism_motion::Motion::Static;
+        self.wallpaper_clock.playback(active, animate)
     }
 
     /// Keep the workspace scene out of the expanded welcome canvas, even while
@@ -2647,8 +2647,7 @@ impl Frost {
                 self.config.welcome_theme,
                 self.theme.terminal.background,
                 self.config.opacity,
-                self.welcome_seconds,
-                self.wallpaper_motion_enabled(),
+                self.wallpaper_playback(),
             )
         } else {
             Space::new().width(Length::Fill).height(Length::Fill).into()
@@ -2756,7 +2755,10 @@ impl Frost {
                 self.config.show_welcome_on_startup,
                 self.config.workspace_wallpaper,
                 self.config.welcome_theme,
-                self.welcome_seconds,
+                self.wallpaper_playback(),
+                self.welcome_picker
+                    .filter(|(id, _)| *id == session.id)
+                    .map(|(_, theme)| theme),
             )
         } else {
             None

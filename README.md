@@ -23,9 +23,13 @@ frost 是一个面向 Linux 的现代终端模拟器，使用 Rust、iced 和 wg
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
-在欢迎页右上角或设置的 **Appearance & Terminal → Wallpaper** 中切换动态背景。默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒明暗交替一次。Frost 会记住选择，也可以在配置文件中设置 `welcome_theme = "winter"`、`"christmas"` 或 `"aura"`。
+在欢迎页右上角点主题名或按 **Ctrl+Shift+F6** 打开九宫格预览。用方向键浏览，按 **Enter** 应用，按 **Esc** 取消。也可以点主题名两侧的箭头快速切换，或在 **Appearance & Terminal → Wallpaper** 中选择。Frost 会记住选择。
 
-Block、Chat、Unified 和 Shell 默认沿用选中的背景，降低亮度和雪花密度，即使跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 可让壁纸只在欢迎页显示。终端配色、选区和程序指定的底色保持不变。进入备用屏幕的全屏程序会隐藏壁纸，窗口失焦、开启系统减少动态效果或选择静态模式时会暂停动画。
+默认的 **Winter** 会飘雪，**Christmas** 有走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可以选 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 飘落的樱花、**Ocean** 深海、**Meteors** 流星雨，或让 **Daylight** 随本机时间在昼夜之间变化。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
+
+Block、Chat、Unified 和 Shell 默认沿用选中的背景，即使跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 可让壁纸只在欢迎页显示。工作时背景会变淡，终端配色、选区和程序指定的底色保持不变。进入备用屏幕的全屏程序会隐藏壁纸。
+
+移动鼠标可以轻轻拨动雪花或带动光晕，移出窗格后恢复。输入、滚动、终端连续输出或渲染繁忙时会降低动画帧率，空闲后自动恢复。窗口失焦、开启系统减少动态效果或选择静态模式时会暂停动画。**Daylight** 在静态模式下仍会按分钟更新天空。
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。普通文件预览会等待双击判定，避免选词时打开侧栏。Ctrl 点击仍可直接操作。
 

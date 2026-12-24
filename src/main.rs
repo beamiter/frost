@@ -5436,7 +5436,6 @@ enum Message {
     SetShowWelcomeOnStartup(bool),
     SetWorkspaceWallpaper(bool),
     SetWelcomeTheme(welcome_scene::WelcomeTheme),
-    WelcomeTick,
     SetShowRepoStrip(bool),
     SetBottomBar(bool),
     SetAsciiOrganism(bool),
@@ -8162,8 +8161,8 @@ struct Frost {
     /// 设置面板中待存储的 API key 明文；提交后立即清空，从不落入配置。
     ai_key_draft: String,
     config_dirty: bool,
-    welcome_started: std::time::Instant,
-    welcome_seconds: f32,
+    wallpaper_clock: terminal_entry::WallpaperClock,
+    welcome_picker: Option<(usize, welcome_scene::WelcomeTheme)>,
     config_save_retry: config_retry::ConfigSaveRetry,
     file_preview: file_preview::Panel,
     codex_ide: Option<codex_workspace::Panel>,
@@ -8573,8 +8572,8 @@ impl Frost {
             ai_temperature_draft,
             ai_key_draft: String::new(),
             config_dirty: false,
-            welcome_started: std::time::Instant::now(),
-            welcome_seconds: terminal_entry::START_PHASE,
+            wallpaper_clock: terminal_entry::WallpaperClock::default(),
+            welcome_picker: None,
             config_save_retry: config_retry::ConfigSaveRetry::default(),
             file_preview: Default::default(),
             codex_ide: None,
@@ -8830,8 +8829,7 @@ impl Frost {
         if self.config.welcome_theme != theme {
             self.config.welcome_theme = theme;
             // Start Christmas with the deer in view, including in static mode.
-            self.welcome_started = std::time::Instant::now();
-            self.welcome_seconds = terminal_entry::START_PHASE;
+            self.wallpaper_clock = terminal_entry::WallpaperClock::default();
             self.config_dirty = true;
         }
     }
@@ -19478,6 +19476,33 @@ impl Frost {
         let visible_pty_output =
             matches!(&message, Message::PtyOutput(..)) && inactive_pty_title.is_none();
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
+        // Observe the existing owner route. The canvas never subscribes to or
+        // captures terminal keys, preedit, scroll gestures or PTY output.
+        if visible_pty_output
+            || key_paint
+            || matches!(
+                &message,
+                Message::Ime(_)
+                    | Message::Pasted(..)
+                    | Message::FontWheel(..)
+                    | Message::TranscriptScroll(..)
+                    | Message::ProjectedTranscriptScroll(..)
+                    | Message::MousePane(_, MouseInput::Wheel { .. }, _)
+                    | Message::ProjectedMousePane(_, _, _, MouseInput::Wheel { .. }, _)
+            )
+        {
+            self.wallpaper_clock.busy();
+        }
+        if self.welcome_picker.is_some()
+            && matches!(
+                &message,
+                Message::MousePane(_, MouseInput::Press { .. }, _)
+                    | Message::ProjectedMousePane(_, _, _, MouseInput::Press { .. }, _)
+                    | Message::Pasted(..)
+            )
+        {
+            self.welcome_picker = None;
+        }
         let config_before = matches!(&message, Message::ConfigTick)
             .then(|| self.config_tick_view())
             .flatten();
@@ -19491,6 +19516,13 @@ impl Frost {
         } else {
             (self.update_message(message), false)
         };
+        if self.welcome_picker.is_some_and(|(id, _)| {
+            self.sessions.get(self.active).is_none_or(|s| s.id != id)
+                || !self.expanded_welcome_visible()
+                || !self.terminal_overlays_clear()
+        }) {
+            self.welcome_picker = None;
+        }
         if self
             .task_panel
             .hosted_repair
@@ -19934,7 +19966,14 @@ impl Frost {
                     Action::ToggleWelcomeOnStartup(enabled) => {
                         self.config.show_welcome_on_startup = enabled;
                     }
-                    Action::SetWelcomeTheme(theme) => self.set_welcome_theme(theme),
+                    Action::BrowseThemes(focus) => {
+                        self.welcome_picker = focus.map(|theme| (id, theme));
+                        return Task::none();
+                    }
+                    Action::SetWelcomeTheme(theme) => {
+                        self.welcome_picker = None;
+                        self.set_welcome_theme(theme);
+                    }
                     Action::ToggleWorkspaceWallpaper(enabled) => {
                         self.config.workspace_wallpaper = enabled;
                     }
@@ -22496,7 +22535,9 @@ impl Frost {
                 // A confirming Enter must stay owned through dismissal. In
                 // particular, a held switcher Enter must not submit the newly
                 // selected tab's prompt. Find-only navigation is unchanged.
-                let recall_surface_open = self.agent_sessions.open
+                let picker_focus = self.welcome_picker.filter(|_| self.terminal_input_active());
+                let recall_surface_open = picker_focus.is_some()
+                    || self.agent_sessions.open
                     || self.tab_switcher.is_some()
                     || self.history_picker.is_some()
                     || self.palette.is_open
@@ -22513,6 +22554,32 @@ impl Frost {
                     .consume(&event, recall_surface_open)
                 {
                     return Task::none();
+                }
+                if let keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } = &event
+                {
+                    if let Some(action) = terminal_entry::picker_key(
+                        key,
+                        *modifiers,
+                        *repeat,
+                        self.config.welcome_theme,
+                        picker_focus.map(|(_, theme)| theme),
+                    ) {
+                        if self.terminal_input_active()
+                            && self.expanded_welcome_visible()
+                            && !self.native_enter_ownership.lock().ime_composing()
+                        {
+                            let id = self.sessions[self.active].id;
+                            return self.update(Message::TerminalEntry(id, action));
+                        }
+                    } else if !organism_modifier_only_key(key) {
+                        // Typing returns directly to the input dock.
+                        self.welcome_picker = None;
+                    }
                 }
                 if let Some(selected) = self.reference_tools_selection {
                     if let keyboard::Event::KeyPressed {
@@ -25045,10 +25112,6 @@ impl Frost {
                 self.config_dirty = true;
             }
             Message::SetWelcomeTheme(theme) => self.set_welcome_theme(theme),
-            Message::WelcomeTick => {
-                self.welcome_seconds =
-                    terminal_entry::START_PHASE + self.welcome_started.elapsed().as_secs_f32();
-            }
             Message::SetShowRepoStrip(show) => {
                 self.config.show_repo_strip = show;
                 // Keep the existing Context inspector settings gate
@@ -40462,12 +40525,6 @@ impl Frost {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(250))
                     .map(|_| Message::ToastTick),
-            );
-        }
-        if self.wallpaper_motion_enabled() && self.expanded_welcome_visible() {
-            subs.push(
-                iced::time::every(std::time::Duration::from_millis(33))
-                    .map(|_| Message::WelcomeTick),
             );
         }
         Subscription::batch(subs)
