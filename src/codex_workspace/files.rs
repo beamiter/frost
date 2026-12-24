@@ -317,7 +317,7 @@ impl Index {
     }
 
     fn rebuild(&mut self, snapshot: &Snapshot) {
-        self.batch = Id::unique();
+        let was_limited = self.limited;
         let root = Path::new(&snapshot.root);
         let selected: HashMap<_, _> = self
             .items
@@ -365,8 +365,18 @@ impl Index {
                 }
             }
         }
+        // A streaming diff changes the reading mark, but not the question's
+        // list of files. Keep pressed timeline buttons alive across such
+        // updates while still refreshing individual file tokens and reviews.
         if self.scope == Scope::Timeline {
+            let previous = std::mem::take(&mut self.timeline);
+            let reading = self.reviewing();
             self.rebuild_timeline(snapshot);
+            if reading || was_limited != self.limited || previous != self.timeline {
+                self.batch = Id::unique();
+            }
+        } else {
+            self.batch = Id::unique();
         }
         self.refresh_review();
         for item in &mut self.items {
@@ -1524,6 +1534,34 @@ mod tests {
             p.apply_snapshot(Arc::new(s.clone()));
             assert!(p.file_picks.is_empty() && p.files.is_none());
         }
+    }
+
+    #[test]
+    fn timeline_press_survives_streaming_diffs_but_not_new_locations() {
+        let mut s = fixture();
+        let mut p = files_open(&s);
+        let _ = p.file_action(&token(&p, 0), Command::ToggleReviewed);
+        assert_eq!(p.file_reviews.len(), 1);
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let pressed = p.files.as_ref().unwrap().batch.clone();
+        s.entries[1].details.push_str("+new line");
+        p.apply_snapshot(Arc::new(s.clone()));
+        assert!(p.file_reviews.is_empty());
+        assert_eq!(p.files.as_ref().unwrap().batch, pressed);
+
+        s.entries[1].id = 19;
+        p.apply_snapshot(Arc::new(s.clone()));
+        let after = p.files.as_ref().unwrap().batch.clone();
+        assert_ne!(after, pressed);
+        s.entries[1].paths.push("src/new.rs".into());
+        p.apply_snapshot(Arc::new(s));
+        assert_ne!(p.files.as_ref().unwrap().batch, after);
+        let command = Batch::ReviewQuestion {
+            question: 7,
+            owner: p.owner.clone(),
+        };
+        let _ = p.file_batch(&after, command);
+        assert!(p.draft.active.input.text().is_empty());
     }
 
     #[test]
