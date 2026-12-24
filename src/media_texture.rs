@@ -1,5 +1,5 @@
-//! Direct stream textures for Iced's WGPU renderer. A software or clipped
-//! placement keeps using the regular Iced handle (which shares decoder bytes).
+//! Direct stream textures for Iced's WGPU renderer. Scrolling changes the UV
+//! rectangle, not the frame uploaded to the GPU. Software uses the Iced handle.
 use iced::{
     advanced::{
         image::{Handle, Id},
@@ -22,27 +22,41 @@ impl VideoRenderer for crate::test_renderer::HeadlessRenderer {}
 
 impl VideoRenderer for iced::Renderer {
     fn draw_video(&mut self, image: &Handle, bounds: Rectangle, clip: Rectangle) -> bool {
-        // Keep the stock path when the video is partially scrolled away.
-        // Custom primitives require a viewport contained in the render target.
-        if !matches!(self, iced::Renderer::Primary(_))
-            || bounds.x < clip.x
-            || bounds.y < clip.y
-            || bounds.x + bounds.width > clip.x + clip.width
-            || bounds.y + bounds.height > clip.y + clip.height
-        {
+        if !matches!(self, iced::Renderer::Primary(_)) || !matches!(image, Handle::Rgba { .. }) {
             return false;
         }
+        let Some((visible, uv)) = placement(bounds, clip) else {
+            // Fully clipped placements need neither an atlas entry nor a primitive.
+            return true;
+        };
         // Iced batches images and primitives separately. Isolate this draw so
         // it retains its correct position in the terminal's z-ordered list.
         self.with_layer(clip, |renderer| {
-            renderer.draw_primitive(bounds, Video(image.clone()));
+            renderer.draw_primitive(visible, Video(image.clone(), uv));
         });
         true
     }
 }
 
+// The viewport must stay inside Iced's render target. Keep UVs in the source
+// placement's coordinate system, even with fractional DPI and negative origins.
+type Uv = [u32; 4];
+
+fn placement(bounds: Rectangle, clip: Rectangle) -> Option<(Rectangle, Uv)> {
+    let visible = bounds.intersection(&clip)?;
+    let uv = [
+        (visible.x - bounds.x) / bounds.width,
+        (visible.y - bounds.y) / bounds.height,
+        visible.width / bounds.width,
+        visible.height / bounds.height,
+    ];
+    uv.iter()
+        .all(|v| v.is_finite())
+        .then(|| (visible, uv.map(f32::to_bits)))
+}
+
 #[derive(Debug)]
-struct Video(Handle);
+struct Video(Handle, Uv);
 
 struct Resident {
     texture: wgpu::Texture,
@@ -59,6 +73,9 @@ struct VideoPipeline {
     // placements can share a frame. Cloned old snapshots keep their own slot
     // if drawn alongside the live stream.
     slots: Vec<Resident>,
+    // Immutable per-placement data. Two placements of the same video may be
+    // clipped differently, while the uploaded texture is shared.
+    crops: std::collections::HashMap<Uv, (wgpu::Buffer, bool)>,
 }
 
 impl Pipeline for VideoPipeline {
@@ -70,7 +87,11 @@ impl Pipeline for VideoPipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vertex"),
-                buffers: &[],
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                }],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -104,11 +125,13 @@ impl Pipeline for VideoPipeline {
             sampler,
             format,
             slots: Vec::new(),
+            crops: Default::default(),
         }
     }
 
     fn trim(&mut self) {
         self.slots.retain_mut(|slot| std::mem::take(&mut slot.used));
+        self.crops.retain(|_, (_, used)| std::mem::take(used));
     }
 }
 
@@ -132,6 +155,16 @@ impl Primitive for Video {
         else {
             return;
         };
+        let (_, used) = pipeline.crops.entry(self.1).or_insert_with(|| {
+            use wgpu::util::DeviceExt;
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("video placement UV"),
+                contents: self.1.map(u32::to_ne_bytes).as_flattened(),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            (buffer, false)
+        });
+        *used = true;
         if let Some(slot) = pipeline.slots.iter_mut().find(|slot| slot.id == *id) {
             slot.used = true;
             return;
@@ -200,10 +233,32 @@ impl Primitive for Video {
         if let Some(slot) = pipeline.slots.iter().find(|slot| slot.id == self.0.id()) {
             pass.set_pipeline(&pipeline.render);
             pass.set_bind_group(0, &slot.binding, &[]);
+            pass.set_vertex_buffer(0, pipeline.crops[&self.1].0.slice(..));
             pass.draw(0..3, 0..1);
         }
         true
     }
+}
+
+#[test]
+fn clipping_preserves_fractional_video_uvs() {
+    let bounds = Rectangle {
+        x: -10.5,
+        y: -15.25,
+        width: 42.,
+        height: 61.,
+    };
+    let clip = Rectangle {
+        x: 0.,
+        y: 0.,
+        width: 21.,
+        height: 61.,
+    };
+    let (visible, uv) = placement(bounds, clip).unwrap();
+    assert_eq!(visible.width, 21.);
+    assert_eq!(visible.height, 45.75);
+    assert_eq!(uv.map(f32::from_bits), [0.25, 0.25, 0.5, 0.75]);
+    assert!(placement(Rectangle { y: -62., ..bounds }, clip).is_none());
 }
 
 #[cfg(test)]
@@ -218,11 +273,17 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     let present = |pipeline: &mut VideoPipeline, video: &Video| {
         video.prepare(pipeline, &device, &queue, &Rectangle::default(), &viewport);
     };
-    let red = Video(Handle::from_rgba(1, 1, vec![255, 0, 0, 255]));
-    let blue = Video(Handle::from_rgba(1, 1, vec![0, 0, 255, 255]));
+    let full = [0., 0., 1., 1.].map(f32::to_bits);
+    let red = Video(Handle::from_rgba(1, 1, vec![255, 0, 0, 255]), full);
+    let blue = Video(Handle::from_rgba(1, 1, vec![0, 0, 255, 255]), full);
     present(&mut pipeline, &red);
     let texture = pipeline.slots[0].texture.clone();
     present(&mut pipeline, &red);
+    present(
+        &mut pipeline,
+        &Video(red.0.clone(), [0., 0.5, 1., 0.5].map(f32::to_bits)),
+    );
+    assert_eq!(pipeline.crops.len(), 2);
     assert_eq!(pipeline.slots.len(), 1);
     pipeline.trim();
     present(&mut pipeline, &blue);
@@ -239,6 +300,67 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     assert_eq!(pipeline.slots[0].id, red.0.id());
     pipeline.trim();
     assert!(pipeline.slots.is_empty());
-    queue.submit([]);
+    assert!(pipeline.crops.is_empty());
+
+    // Draw the right and left halves in reverse order from one upload. Read
+    // actual GPU output to catch a stale binding, UV reversal or rescaling.
+    let pair = Handle::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    let right = Video(pair.clone(), [0.5, 0., 0.5, 1.].map(f32::to_bits));
+    let left = Video(pair, [0., 0., 0.5, 1.].map(f32::to_bits));
+    present(&mut pipeline, &right);
+    present(&mut pipeline, &left);
+    assert_eq!(pipeline.slots.len(), 1);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("crop test"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 8,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..Default::default()
+        });
+        for (x, video) in [&right, &left].into_iter().enumerate() {
+            pass.set_viewport(x as f32, 0., 1., 1., 0., 1.);
+            assert!(video.draw(&pipeline, &mut pass));
+        }
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: Default::default(),
+        },
+        target.size(),
+    );
+    queue.submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(
+        &*readback.slice(..).get_mapped_range(),
+        &[0, 0, 255, 255, 255, 0, 0, 255]
+    );
 }
