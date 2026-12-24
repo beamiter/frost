@@ -1007,7 +1007,7 @@ OSC 1337 `File=inline=1` 支持 GIF、动态 WebP、APNG 和 VP8 WebM。安装 L
 
 在 Frost 窗口内运行下方 `stream_media.py` 命令可播放长视频。发送端使用 FFmpeg 和 ffprobe，经由一系列有序 JTS 数据包复用同一个图像位置。接收端在后台解码，按播放时钟选择当前帧，跳过已经过期的画面。流离开可视区域后音频授权将超时。仅需视频可加 `--mute`。
 
-Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次。滚动导致视频部分离开视口时，着色器按可见区域调整纹理坐标，同一帧的多次绘制共用一次上传。完全离开视口的画面跳过绘制。软件渲染沿用 Iced 标准图像路径。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
+Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次。滚动导致视频部分离开视口时，着色器按可见区域调整纹理坐标，同一帧的多次绘制共用一次上传。完全离开视口的画面跳过绘制。Tiny-Skia 软件渲染只交换不透明像素的红蓝通道，半透明像素保留原有的预乘处理。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
 
 ```bash
 python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
@@ -1016,6 +1016,7 @@ cargo test --locked --bin frost video_pipeline_reuses_a_slot -- --ignored
 cargo test --locked --bin frost clipping_preserves_fractional_video_uvs
 cargo test --locked --bin frost stream_handle_construction_benchmark -- --ignored --nocapture
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu --stream 34
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --compact --stream 34
 printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu
