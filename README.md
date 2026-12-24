@@ -324,10 +324,11 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
   libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxi-dev \
-  libxrandr-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev
+  libxrandr-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev \
+  fonts-noto-color-emoji ffmpeg
 ```
 
-然后构建：
+Cargo 从 `jterm_core` 的同一提交 `99921f853eb3413ff5f9c43ee6e07636b57326c1` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -1011,6 +1012,36 @@ frost 优先使用配套 shell [`jsh`](https://github.com/beamiter/jsh)，找不
 离线时保持静默。`jsh_update_check = "daily"`（默认）复用安装脚本自己的缓存
 （`~/.cache/jsh/update-check.json`），同机同时开着多个 jterm 也只产生一次网络请求；
 `"startup"` 每次启动都联网，`"never"` 关闭检查。
+
+## 彩色 Emoji 与内联播放
+
+默认构建按完整字素簇排版，使用系统的 **Noto Color Emoji** 显示彩色表情，包括字体已有的肤色、旗帜和 ZWJ 组合。设置 `FROST_NATIVE_GRAPHEME_PROFILE=off` 可切回旧版标量排版。
+
+OSC 1337 `File=inline=1` 支持 GIF、动态 WebP、APNG 和 VP8 WebM。安装 Linux FFmpeg 后还可播放 H.264/MP4 和 AV1/WebM 短片。单个文件最多 4 MiB，每个终端最多保留 32 MiB 的解码像素与音频。渲染器按可见帧更新，动画结束后停止定时刷新。启动前设置 `JTERM_MEDIA_AUDIO=1` 可启用 ffplay 音频。硬件解码不可用时自动切回软件解码，也可设置 `JTERM_MEDIA_HWACCEL=off` 强制使用软件解码。
+
+在 Frost 窗口内运行下方 `stream_media.py` 命令可播放长视频。发送端使用 FFmpeg 和 ffprobe，经由一系列有序 JTS 数据包复用同一个图像位置。接收端在后台解码，按播放时钟选择当前帧，跳过已经过期的画面。流离开可视区域后音频授权将超时。仅需视频可加 `--mute`。
+
+Frost 先在后台解码，取得第一帧后才将它交给渲染器。等待绘制期间，更新操作复用同一帧。通常，WGPU 记录第一帧的绘制指令或软件渲染器接收这一帧的绘制请求后，下一次采样才启动播放时钟和音频。这能减少冷启动时因编译着色器错过片头的情况。绘制指令只能说明渲染器已经处理了该位置，无法确认显示器已显示画面。
+
+每个流最多等待首次绘制 45 秒。若终端仍判定该位置可见，但渲染器因裁剪等原因没有绘制它，等待超时后也可启动时钟。这个上限不会延长缓冲或解码超时。压缩数据队列最多容纳 2 MiB，按 4 Mbps 连续写入且没有消费时约 4 秒就能填满。第一帧解码完成前若连续 10 秒没有进展，解码器会停止。
+
+Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次。滚动导致视频部分离开视口时，着色器按可见区域调整纹理坐标，同一帧的多次绘制共用一次上传。完全离开视口的画面跳过绘制。Tiny-Skia 软件渲染只交换不透明像素的红蓝通道，半透明像素保留原有的预乘处理。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
+
+```bash
+python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
+python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm
+cargo test --locked --bin frost video_pipeline_reuses_a_slot -- --ignored
+cargo test --locked --bin frost clipping_preserves_fractional_video_uvs
+cargo test --locked --bin frost stream_preroll
+cargo test --locked --bin frost stream_handle_construction_benchmark -- --ignored --nocapture
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --stream 34
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --stream 34 --av1
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu --stream 34
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --compact --stream 34
+printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --wgpu
+```
 
 ## Kitty 图像协议
 

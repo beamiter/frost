@@ -74,6 +74,7 @@ mod kitty_graphics;
 #[path = "native_viewport.rs"]
 mod legacy_native_viewport;
 mod link;
+mod media_texture;
 mod native_companion;
 mod native_enter;
 mod native_font_probe;
@@ -5466,6 +5467,7 @@ enum Message {
     ConfigSave,
     ConfigReset,
     ConfigTick,
+    InlineMediaTick(std::time::Instant),
     GitMetaReady {
         id: usize,
         fd: RawFd,
@@ -6157,14 +6159,15 @@ fn native_grapheme_layout(
     use terminal::NativeGraphemeLayout;
 
     match value {
-        None => Ok(None),
+        None => Ok(Some(NativeGraphemeLayout::ReversibleWrap)),
+        Some(value) if value == "off" => Ok(None),
         Some(value) if value == "stable-width-v1" => Ok(Some(NativeGraphemeLayout::StableWidth)),
         Some(value) if value == "in-row-growth-v1" => Ok(Some(NativeGraphemeLayout::InRowGrowth)),
         Some(value) if value == "in-row-retraction-v1" => Ok(Some(NativeGraphemeLayout::InRowRetraction)),
         Some(value) if value == "reversible-width-v1" => Ok(Some(NativeGraphemeLayout::ReversibleWidth)),
         Some(value) if value == "reversible-wrap-v1" => Ok(Some(NativeGraphemeLayout::ReversibleWrap)),
         Some(_) => anyhow::bail!(
-            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, in-row-retraction-v1, reversible-width-v1, reversible-wrap-v1, or an unset value"
+            "FROST_NATIVE_GRAPHEME_PROFILE requires stable-width-v1, in-row-growth-v1, in-row-retraction-v1, reversible-width-v1, reversible-wrap-v1, off, or an unset value"
         ),
     }
 }
@@ -6216,8 +6219,11 @@ impl Session {
                     "native grapheme model unavailable before PTY launch"
                 );
                 log::info!(
-                    "Frost experimental native grapheme profile {} enabled",
-                    profile.as_deref().unwrap_or_default().to_string_lossy()
+                    "Frost native grapheme profile {} enabled",
+                    profile
+                        .as_deref()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("reversible-wrap-v1"))
+                        .to_string_lossy()
                 );
             }
         }
@@ -8175,7 +8181,9 @@ struct Frost {
     /// source-crop rectangle). The generation invalidates same-sized
     /// retransmissions; the crop is part of the key because `x=`/`y=`/`w=`/`h=`
     /// let two placements show different sub-rectangles of one image.
-    kitty_handles: std::collections::HashMap<KittyHandleKey, (iced::advanced::image::Handle, u64)>,
+    kitty_handles:
+        std::collections::HashMap<KittyHandleKey, (iced::advanced::image::Handle, (u64, usize))>,
+    media_due: Option<std::time::Instant>,
     rendered_snapshots: std::collections::HashMap<usize, observer::Frame>,
     kitty_image_budget: image_budget::ImageBudget,
     #[cfg(feature = "image-budget-probe")]
@@ -8581,6 +8589,7 @@ impl Frost {
             links: Vec::new(),
             links_cache_key: None,
             kitty_handles: std::collections::HashMap::new(),
+            media_due: None,
             rendered_snapshots: std::collections::HashMap::new(),
             kitty_image_budget: image_budget::ImageBudget::new(image_budget::configured_limit(
                 512 * 1024 * 1024,
@@ -25428,6 +25437,13 @@ impl Frost {
                     }
                 }
             }
+            Message::InlineMediaTick(due) => {
+                // The common post-update path refreshes handles and arms
+                // budget retries. Ignore stale deadlines from a hidden pane.
+                if self.media_due != Some(due) {
+                    return Task::none();
+                }
+            }
             Message::ConfigTick => {
                 // Reconcile external writers before local auto-save so a dirty
                 // instance cannot erase a newer file without noticing it.
@@ -26110,6 +26126,8 @@ impl Frost {
     /// Cache crops for all visible panes under one pixel budget. Prioritize the
     /// focused pane when crops across the split exceed that budget.
     fn refresh_kitty_handles(&mut self) {
+        self.media_due = None;
+        let now = std::time::Instant::now();
         const MAX_KITTY_HANDLE_BYTES: usize = 256 * 1024 * 1024;
         #[cfg(feature = "image-budget-probe")]
         if image_budget::borrow_probe_command() == Some(false)
@@ -26195,6 +26213,10 @@ impl Frost {
             .filter(|&index| index != self.active)
             .filter_map(|index| self.sessions.get(index));
         let mut remaining = self.kitty_image_budget.frame_limit(MAX_KITTY_HANDLE_BYTES);
+        enum Frame<'a> {
+            Borrowed(&'a [u8]),
+            Stream(Arc<Vec<u8>>),
+        }
         let mut live = std::collections::HashMap::new();
         for session in std::iter::once(active).chain(other_visible) {
             if held.contains(&session.id) {
@@ -26207,7 +26229,58 @@ impl Frost {
             let alternate_rows = session.terminal.kitty_alternate_rows();
             for (image_id, crop) in graphics.render_crops(&mut remaining, alternate_rows) {
                 if let Some(image) = graphics.get_image_on(image_id, alternate_rows.is_some()) {
-                    live.insert((session.id, image_id, crop), image);
+                    let (frame, rgba) = if let Some(playback) = &image.playback {
+                        let visible = graphics
+                            .placements_on(alternate_rows.is_some())
+                            .filter(|p| p.image_id == image_id)
+                            .any(|p| {
+                                session
+                                    .terminal
+                                    .kitty_placement_row(p)
+                                    .and_then(|row| {
+                                        projected_kitty_anchor(
+                                            &session.terminal,
+                                            &session.projection,
+                                            row,
+                                            p.col as usize,
+                                            p.cols as usize,
+                                            p.rows as usize,
+                                        )
+                                    })
+                                    .is_some()
+                            });
+                        if !visible {
+                            continue;
+                        }
+                        let (index, pixels, next) = if let Some(stream) = &image.stream {
+                            let sample = if stream.waiting(now) {
+                                jterm_core::inline_media::preroll_stream(playback.raster(), now)
+                            } else {
+                                jterm_core::inline_media::sample_stream(playback.raster(), now, true)
+                            };
+                            let Some(sample) = sample else {
+                                continue;
+                            };
+                            (sample.index, Frame::Stream(sample.rgba), sample.next_in)
+                        } else {
+                            let sample = playback.sample(now);
+                            (sample.index, Frame::Borrowed(sample.rgba), sample.next_in)
+                        };
+                        if let Some(deadline) = next.and_then(|delay| now.checked_add(delay)) {
+                            self.media_due =
+                                Some(self.media_due.map_or(deadline, |due| due.min(deadline)));
+                        }
+                        // No placeholder handle: only drawing decoded pixels may
+                        // release this stream's clock. An empty, ended stream
+                        // has no deadline and needs no further repaint.
+                        if image.stream.is_some() && index == 0 {
+                            continue;
+                        }
+                        (index, pixels)
+                    } else {
+                        (0, Frame::Borrowed(image.data.as_slice()))
+                    };
+                    live.insert((session.id, image_id, crop), (image, frame, rgba));
                 }
             }
         }
@@ -26218,21 +26291,33 @@ impl Frost {
                 return true;
             }
             live.get(key)
-                .is_some_and(|image| image.generation == *generation)
+                .is_some_and(|(image, frame, _)| (image.generation, *frame) == *generation)
         });
-        for (key, image) in live {
+        for (key, (image, frame, rgba)) in live {
             if self.kitty_handles.contains_key(&key) {
                 continue;
             }
             let (_, _, crop) = key;
-            let Some(handle) = self
-                .kitty_image_budget
-                .handle_rgba(crop.2, crop.3, || kitty_graphics::crop_rgba(image, crop))
-            else {
+            let handle = match rgba {
+                // Anonymous media placements always span the entire input.
+                // A future cropped placement still observes the old crop rules.
+                Frame::Stream(data) if crop == (0, 0, image.width, image.height) => {
+                    self.kitty_image_budget.handle_stream(crop.2, crop.3, data)
+                }
+                other => self.kitty_image_budget.handle_rgba(crop.2, crop.3, || {
+                    let pixels = match &other {
+                        Frame::Borrowed(data) => *data,
+                        Frame::Stream(data) => data.as_slice(),
+                    };
+                    kitty_graphics::crop_frame(image, pixels, crop)
+                }),
+            };
+            let Some(handle) = handle else {
                 refused_sessions.insert(key.0);
                 continue;
             };
-            self.kitty_handles.insert(key, (handle, image.generation));
+            self.kitty_handles
+                .insert(key, (handle, (image.generation, frame)));
         }
         let existing: std::collections::HashSet<_> =
             self.sessions.iter().map(|session| session.id).collect();
@@ -26355,6 +26440,7 @@ impl Frost {
                     rows,
                 )?;
                 Some(KittyRender {
+                    stream: img.stream.clone(),
                     handle: handle.clone(),
                     col: anchor.col,
                     row: anchor.row,
@@ -40509,6 +40595,15 @@ impl Frost {
                 iced::futures::stream::once(async move {
                     tokio::time::sleep_until(due.into()).await;
                     Message::HistoryReflowTick(due)
+                })
+            }));
+        }
+        if let Some(due) = self.media_due {
+            subs.push(Subscription::run_with(due, |due| {
+                let due = *due;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(due.into()).await;
+                    Message::InlineMediaTick(due)
                 })
             }));
         }
@@ -55846,10 +55941,17 @@ mod layout_reference_recovery_tests {
 mod native_stable_startup_tests {
     use super::*;
     #[test]
-    fn feature_still_requires_exact_explicit_runtime_profile() {
+    fn feature_defaults_to_reversible_wrap_and_accepts_explicit_profiles() {
         use terminal::NativeGraphemeLayout;
 
-        assert_eq!(native_grapheme_layout(None).unwrap(), None);
+        assert_eq!(
+            native_grapheme_layout(None).unwrap(),
+            Some(NativeGraphemeLayout::ReversibleWrap)
+        );
+        assert_eq!(
+            native_grapheme_layout(Some(std::ffi::OsStr::new("off"))).unwrap(),
+            None
+        );
         for (profile, layout) in [
             ("stable-width-v1", NativeGraphemeLayout::StableWidth),
             ("in-row-growth-v1", NativeGraphemeLayout::InRowGrowth),

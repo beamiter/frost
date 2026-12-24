@@ -313,6 +313,7 @@ pub enum MouseInput {
 /// placement (col/row origin, cell span) and source pixel dimensions.
 #[derive(Clone)]
 pub struct KittyRender {
+    pub(crate) stream: Option<std::sync::Arc<crate::kitty_graphics::StreamPreroll>>,
     pub handle: iced::advanced::image::Handle,
     pub col: usize,
     pub row: usize,
@@ -4657,6 +4658,7 @@ impl<Message> TermWidget<'_, Message> {
         override_view: Option<&crate::terminal::ProjectedViewport>,
     ) where
         Renderer: text::Renderer<Font = iced::Font>
+            + crate::media_texture::VideoRenderer
             + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
     {
         let grid = override_view.map(|v| v.row_view()).unwrap_or(self.grid);
@@ -5049,6 +5051,13 @@ impl<Message> TermWidget<'_, Message> {
                     fg = hovered_link_color();
                 }
 
+                let emoji =
+                    jterm_engine::native_graphemes::prefers_emoji_font(glyph, cluster, is_wide);
+                let mut scalar = [0; 4];
+                let cluster = match cluster {
+                    None if emoji => Some(&*glyph.encode_utf8(&mut scalar)),
+                    other => other,
+                };
                 if let Some(cluster) = cluster.filter(|_| printable) {
                     emit_run(
                         renderer,
@@ -5074,7 +5083,11 @@ impl<Message> TermWidget<'_, Message> {
                                 bounds: Size::new(cw * span, ch),
                                 size: Pixels(font_size),
                                 line_height: text::LineHeight::Absolute(Pixels(ch)),
-                                font: glyph_font,
+                                font: if emoji {
+                                    iced::Font::with_name("Noto Color Emoji")
+                                } else {
+                                    glyph_font
+                                },
                                 align_x: if is_wide {
                                     text::Alignment::Center
                                 } else {
@@ -5327,7 +5340,17 @@ impl<Message> TermWidget<'_, Message> {
                 continue;
             }
             let (image, rect) = im.raster(ox, self.row_y(bounds, im.row), Size::new(cw, ch));
-            renderer.draw_image(image, rect, clip);
+            if let Some(stream) = &im.stream {
+                if renderer.draw_video(&im.handle, rect, clip, stream) {
+                    continue;
+                }
+                if rect.intersection(&clip).is_some() {
+                    renderer.draw_image(image, rect, clip);
+                    stream.drawn();
+                }
+            } else {
+                renderer.draw_image(image, rect, clip);
+            }
         }
 
         // Borders and outcome stripes remain above images so the command-card
@@ -6206,6 +6229,7 @@ impl<Message> TermWidget<'_, Message> {
 impl<Message, Renderer> Widget<Message, iced::Theme, Renderer> for TermWidget<'_, Message>
 where
     Renderer: text::Renderer<Font = iced::Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
 {
     fn tag(&self) -> tree::Tag {
@@ -7408,6 +7432,7 @@ impl<'a, Message, Renderer> From<TermWidget<'a, Message>>
     for Element<'a, Message, iced::Theme, Renderer>
 where
     Renderer: text::Renderer<Font = iced::Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>
         + 'a,
     Message: 'a,
@@ -7423,6 +7448,7 @@ fn kitty_sidebar_keeps_its_cell_span_and_snaps_after_display_scaling() {
     use iced::advanced::image::{FilterMethod, Handle};
 
     let placement = KittyRender {
+        stream: None,
         handle: Handle::from_rgba(300, 200, vec![0; 300 * 200 * 4]),
         col: 79,
         row: 14,
@@ -8210,6 +8236,7 @@ mod mode_gesture_tests {
         let projection = terminal.get_projected_viewport(false);
         let theme = Theme::default();
         let image = || KittyRender {
+            stream: None,
             handle: iced::advanced::image::Handle::from_rgba(1, 1, vec![255; 4]),
             col: 2,
             row: 1,

@@ -110,21 +110,10 @@ impl Cache {
                 return Err(raster::Error::Empty);
             }
 
-            let mut buffer =
-                vec![0u32; image.width() as usize * image.height() as usize];
-
-            for (i, pixel) in image.pixels().enumerate() {
-                let [r, g, b, a] = pixel.0;
-
-                buffer[i] = bytemuck::cast(
-                    tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
-                );
-            }
-
             let _ = entry.insert(Some(Entry {
                 width: image.width(),
                 height: image.height(),
-                pixels: buffer,
+                pixels: premultiplied_bgra(&image),
             }));
         }
 
@@ -157,4 +146,42 @@ struct Entry {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+}
+
+// Iced keeps the source in a shared byte slice, which may include trailing
+// bytes. Only convert pixels inside the validated image dimensions. Decoded
+// video is opaque and needs just a red/blue swap for the software surface.
+fn premultiplied_bgra(image: &graphics::image::Buffer) -> Vec<u32> {
+    let len = image.width() as usize * image.height() as usize * 4;
+    let rgba: &[[u8; 4]] = bytemuck::cast_slice(&image.as_raw()[..len]);
+    rgba.iter()
+        .map(|&[r, g, b, a]| {
+            if a == u8::MAX {
+                u32::from_ne_bytes([b, g, r, a])
+            } else {
+                bytemuck::cast(tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply())
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_pixels_preserve_every_alpha_and_ignore_trailing_bytes() {
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        for a in 0..=u8::MAX {
+            let [r, g, b] = [0x7d, a ^ 0x41, 0x15];
+            bytes.extend_from_slice(&[r, g, b, a]);
+            expected.push(bytemuck::cast::<_, u32>(
+                tiny_skia::ColorU8::from_rgba(b, g, r, a).premultiply(),
+            ));
+        }
+        bytes.extend_from_slice(&[0xff; 7]);
+        let image = graphics::image::Buffer::from_raw(16, 16, bytes.into()).unwrap();
+        assert_eq!(premultiplied_bgra(&image), expected);
+    }
 }

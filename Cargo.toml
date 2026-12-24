@@ -7,26 +7,26 @@ repository = "https://github.com/beamiter/frost"
 homepage = "https://github.com/beamiter/frost"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-# frost ships as a Linux application with a sibling shared core checkout.
+# Frost ships as a Linux application with a pinned shared core.
 publish = false
 keywords = ["terminal", "terminal-emulator", "iced", "gpu", "linux"]
 categories = ["command-line-utilities"]
 
 [features]
-default = ["eva-handoff-recovery"]
-# Experimental stable-width original-cluster model/copy/paint. Runtime opt-in also required.
+default = ["eva-handoff-recovery", "native-grapheme-stable"]
+# Original-cluster model, copy and paint. Set FROST_NATIVE_GRAPHEME_PROFILE=off for scalar mode.
 native-grapheme-stable = ["dep:unicode-segmentation", "dep:unicode-width"]
 # Explicit native QA probes and content-free image-budget diagnostics; off by default.
 image-budget-probe = []
 eva-handoff-recovery = []
 
 [dependencies]
-# Same locked Unicode tables as the model; opt-in selection provenance only.
+# Same locked Unicode tables as the model for selection provenance.
 unicode-segmentation = { version = "=1.13.3", optional = true }
 unicode-width = { version = "=0.2.3", optional = true }
 # The engine and core declare the same immutable release source.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image", "wgpu"] }
 # Direct handle on the shaper iced embeds (same locked version), used to
@@ -35,8 +35,10 @@ iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image", "
 cosmic-text = "=0.19.0"
 # Exact native boundary paired with the pinned local Iced shell patch.
 iced_winit = { version = "=0.14.0", default-features = false }
+# Custom video primitive on Iced's existing WGPU backend.
+iced_wgpu = { version = "=0.14.0", default-features = false }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 tokio = { version = "1", features = ["rt", "sync"] }
 anyhow = "1.0"
 log = "0.4"
@@ -100,7 +102,7 @@ unicode-normalization = "=0.1.26"
 zstd = "=0.14.3"
 sha2 = "=0.10.9"
 iced_tiny_skia = { version = "=0.14.1", features = ["geometry"] }
-jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 
 [patch."https://github.com/beamiter/jcompanion.git"]
 companion-protocol = { path = "vendor/companion-protocol" }

@@ -1362,6 +1362,7 @@ impl<'a, Message> NativeBuffer<'a, Message> {
 impl<Message, Renderer> Widget<Message, iced::Theme, Renderer> for NativeBuffer<'_, Message>
 where
     Renderer: text::Renderer<Font = Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
 {
     fn tag(&self) -> tree::Tag {
@@ -2119,6 +2120,7 @@ impl<'a, Message: 'a, Renderer> From<NativeBuffer<'a, Message>>
     for Element<'a, Message, iced::Theme, Renderer>
 where
     Renderer: text::Renderer<Font = Font>
+        + crate::media_texture::VideoRenderer
         + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>
         + 'a,
 {

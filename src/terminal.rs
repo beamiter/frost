@@ -3561,6 +3561,15 @@ impl TerminalState {
         let (cols, rows) = clamp_terminal_dimensions(cols, rows);
         let mut screen = ScreenState::new_frost_legacy(rows, cols);
         screen.enable_extended_rendition();
+        let mut parser = Parser::with_bounded_profile(
+            ParserLimits {
+                pending_bytes: MAX_PENDING_ESCAPE,
+                kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES,
+            },
+            ParserProfile::FrostLegacyV1,
+        )
+        .expect("fixed Frost parser limits are valid");
+        parser.enable_inline_media_packets();
         TerminalState {
             native_rich: None,
             native_rich_enabled: false,
@@ -3574,14 +3583,7 @@ impl TerminalState {
                 jterm_engine::native_terminal::NativeProfile::FrostLegacy,
                 screen,
                 ProtocolState::with_modes(Self::initial_protocol_modes()),
-                Parser::with_bounded_profile(
-                    ParserLimits {
-                        pending_bytes: MAX_PENDING_ESCAPE,
-                        kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES,
-                    },
-                    ParserProfile::FrostLegacyV1,
-                )
-                .expect("fixed Frost parser limits are valid"),
+                parser,
             ),
 
             scrollback: RetainedHistory::default(),
@@ -4214,6 +4216,51 @@ impl TerminalState {
         self.consumed_execution_ids.push_back(id.to_string());
     }
 
+    fn display_inline_media(&mut self, file: &[u8]) -> Option<()> {
+        let screen = &self.vt.screen;
+        let col = screen.cursor_col;
+        let viewport = (screen.grid.row_len(), screen.grid.rows());
+        let width = self.viewport_pixel_width / viewport.0 as u32;
+        let height = self.viewport_pixel_height / viewport.1 as u32;
+        let cell = (
+            width.clamp(1, u16::MAX.into()) as u16,
+            height.clamp(1, u16::MAX.into()) as u16,
+        );
+        let media =
+            self.kitty_graphics
+                .decode_media(file, cell, viewport, col, !screen.pending_wrap)?;
+        let rows = usize::from(media.rows);
+        let cols = usize::from(media.cols);
+        // Anchor after any bottom-margin scroll so the placement has the
+        // same lifetime and row identity as the text it accompanies.
+        if screen.cursor_row > screen.scroll_region_bottom {
+            if screen.cursor_row + rows > viewport.1 {
+                return None;
+            }
+        } else if rows
+            > screen.scroll_region_bottom + 1 - screen.cursor_row.min(screen.scroll_region_top)
+        {
+            return None;
+        }
+        for _ in 1..rows {
+            self.move_vertical(VerticalMotion::LineFeed);
+        }
+        let row = (self.vt.screen.cursor_row + 1).checked_sub(rows)?;
+        let screen = &self.vt.screen;
+        self.kitty_graphics.place_media(
+            media,
+            PlacementPosition {
+                col: col as u32,
+                row: row as u32,
+                buffer_row: self.scrollback.len().saturating_add(row),
+                alternate_rows: screen.use_alt_buffer.then(|| &screen.grid.row_ids()[row..]),
+            },
+        );
+        self.note_chat_native_takeover();
+        self.vt.screen.cursor_col = (col + cols).min(viewport.0 - 1);
+        Some(())
+    }
+
     fn handle_osc_payload(
         &mut self,
         payload: &[u8],
@@ -4222,6 +4269,10 @@ impl TerminalState {
     ) {
         use jterm_engine::osc::{NativeOsc, NativeOscProfile, OscPacket};
 
+        if let Some(file) = payload.strip_prefix(b"1337;File=") {
+            self.display_inline_media(file);
+            return;
+        }
         let Some(event) = OscPacket::decode(payload, bel_terminated).native_event(
             NativeOscProfile::Frost,
             &mut self.osc_reply_terminator,
@@ -18092,6 +18143,109 @@ mod tests {
 
         assert_eq!(terminal.vt.screen.grid[0][0].character, 'X');
         assert_eq!(terminal.vt.screen.grid[0][1].character, ' ');
+    }
+
+    #[test]
+    fn inline_media_split_osc_plays_gif_and_scrolls_at_the_bottom() {
+        use base64::Engine;
+        use std::time::{Duration, Instant};
+
+        let gif = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../jterm_core/crates/jterm_media/tests/data/colors.gif"
+        ));
+        let body = base64::engine::general_purpose::STANDARD.encode(gif);
+        let mut terminal = TerminalState::new(16, 4);
+        terminal.process_input(b"\x1b[4;2H");
+        let packet =
+            format!("\x1b]1337;File=inline=1;width=4;height=2;preserveAspectRatio=0:{body}\x1b\\");
+        for fragment in packet.as_bytes().chunks(7) {
+            terminal.process_input(fragment);
+        }
+        let placed = terminal.kitty_graphics.get_placements();
+        assert_eq!(placed.len(), 1);
+        let p = &placed[0];
+        assert_eq!((p.col, p.row, p.cols, p.rows), (1, 2, 4, 2));
+        let image = terminal.kitty_graphics.get_image(p.image_id).unwrap();
+        let playback = image.playback.as_ref().unwrap();
+        let now = Instant::now();
+        let first = playback.sample(now);
+        let second = playback.sample(now + Duration::from_millis(500));
+        assert_eq!((first.index, second.index), (0, 1));
+        assert!(first.rgba[0] > 200 && second.rgba[2] > 200);
+        assert_eq!(
+            (terminal.vt.screen.cursor_col, terminal.vt.screen.cursor_row),
+            (5, 3)
+        );
+        // The storage ID of an OSC placement is private. A later named
+        // Kitty upload must leave the placement pointing at its animation.
+        let id = p.image_id;
+        let kitty = format!("\x1b_Ga=t,f=32,s=1,v=1,i={id};AQIDBA==\x1b\\");
+        terminal.process_input(kitty.as_bytes());
+        let moved = terminal.kitty_graphics.get_placements()[0].image_id;
+        assert_ne!(moved, id);
+        assert!(terminal
+            .kitty_graphics
+            .get_image(moved)
+            .unwrap()
+            .playback
+            .is_some());
+        assert!(terminal
+            .kitty_graphics
+            .get_image(id)
+            .unwrap()
+            .playback
+            .is_none());
+        terminal.process_input(b"X");
+        assert_eq!(terminal.vt.screen.grid[3][5].character, 'X');
+    }
+
+    #[test]
+    fn inline_media_stream_progress_keeps_placement_and_pending_wrap() {
+        use base64::Engine;
+        use std::io::Read;
+        let packet = |sequence: u32, payload: &[u8]| {
+            let mut data = jterm_engine::terminal::STREAM_MAGIC.to_vec();
+            data.extend_from_slice(&1u64.to_be_bytes());
+            data.extend_from_slice(&sequence.to_be_bytes());
+            data.extend_from_slice(payload);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            format!("\x1b]1337;File=inline=1;size={}:{b64}\x07", data.len())
+        };
+        let mut terminal = TerminalState::new(16, 4);
+        terminal.process_input(packet(0, &[0, 8, 0, 8, 24, 0]).as_bytes());
+        let placements = terminal.kitty_graphics.get_placements();
+        assert_eq!(placements.len(), 1);
+        let id = placements[0].image_id;
+        let image = terminal.kitty_graphics.get_image(id).unwrap();
+        let playback = image.playback.as_ref().unwrap();
+        let mut stream = jterm_core::inline_media::take_stream_input(playback.raster()).unwrap();
+        terminal.process_input(b"\x1b[3;16HX");
+        assert!(terminal.vt.screen.pending_wrap);
+        for part in [packet(1, b"first"), packet(2, b"second"), packet(3, b"")] {
+            for fragment in part.as_bytes().chunks(5) {
+                terminal.process_input(fragment);
+            }
+        }
+        let mut read = Vec::new();
+        stream.read_to_end(&mut read).unwrap();
+        assert_eq!(read, b"firstsecond");
+        let placements = terminal.kitty_graphics.get_placements();
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].image_id, id);
+        assert!(terminal.vt.screen.pending_wrap);
+        terminal.process_input(b"Y");
+        assert_eq!(terminal.vt.screen.grid[3][0].character, 'Y');
+    }
+
+    #[test]
+    fn inline_media_rejects_downloads_and_corruption_without_cursor_or_grid_damage() {
+        let mut terminal = TerminalState::new(16, 4);
+        terminal
+            .process_input(b"\x1b]1337;File=inline=0:AA==\x07\x1b]1337;File=inline=1:bogus!\x07X");
+        assert_eq!(terminal.kitty_graphics.image_count(), 0);
+        assert_eq!(terminal.vt.screen.grid[0][0].character, 'X');
+        assert_eq!(terminal.vt.screen.cursor_col, 1);
     }
 
     #[test]
