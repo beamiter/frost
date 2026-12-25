@@ -866,7 +866,7 @@ impl PaletteState {
     pub(crate) fn result_count(&self) -> usize {
         self.quick_select
             .as_ref()
-            .map_or_else(|| self.filtered_indices.len(), |picker| picker.len())
+            .map_or(self.filtered_indices.len(), |picker| picker.len())
     }
 
     pub(crate) fn copy_at_row(&self, epoch: &std::sync::Arc<()>, id: usize) -> Option<String> {

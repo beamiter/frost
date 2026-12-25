@@ -39,7 +39,7 @@ fn last_actual_frame_owner_wakes_one_admission_waiter_without_polling() {
         Poll::Ready(())
     ));
     drop(waiting);
-    let mut idle = Box::pin(budget.wait_released());
+    let mut idle = std::pin::pin!(budget.wait_released());
     assert!(matches!(idle.as_mut().poll(&mut context), Poll::Pending));
     assert_eq!(counter.0.load(Ordering::SeqCst), 1);
     eprintln!(

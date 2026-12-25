@@ -673,7 +673,7 @@ mod tests {
         use std::task::{Context, Poll};
         let permit = iced::futures::executor::block_on(Arc::clone(&HISTORY_LOAD_GATE).lock_owned());
         let (picker, request) = HistoryPickerState::begin_load(41, None);
-        let mut load = Box::pin(load_snapshot_async("unused".into(), request));
+        let mut load = std::pin::pin!(load_snapshot_async("unused".into(), request));
         let mut context = Context::from_waker(iced::futures::task::noop_waker_ref());
         assert!(load.as_mut().poll(&mut context).is_pending());
         drop(picker);

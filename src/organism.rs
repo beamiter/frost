@@ -1400,8 +1400,8 @@ impl Organism {
                 || Cow::Borrowed(jterm_core::organism_daily::behavior_label(context.behavior)),
                 |feedback| Cow::Owned(feedback.status.clone()),
             ),
-            tone: Some(completion.map_or_else(
-                || match context.behavior {
+            tone: Some(completion.map_or(
+                match context.behavior {
                     Behavior::InspectError
                     | Behavior::SitNearError
                     | Behavior::GuardFailure
