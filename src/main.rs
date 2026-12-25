@@ -43113,6 +43113,100 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn cli_key_release_obeys_screen_ownership_even_with_unchanged_kitty_flags() {
+        use super::config::TerminalMode::Unified;
+        use super::keyboard_reports::{Press, Reports};
+        use iced::keyboard::key::{Code, Physical};
+        use iced::keyboard::{Key, Location, Modifiers};
+        use iced_winit::futures::event::KeyboardMetadata;
+
+        let mut session = relative_scroll_fixture();
+        session.set_presentation(Unified);
+        session.scroll_to_bottom();
+        // Both screens request the same reports. Returning to the primary
+        // screen still retires the alternate application's physical key.
+        session
+            .terminal
+            .process_batch(b"\x1b[=3u\x1b[?1049h\x1b[=3uCLI");
+        session.refresh();
+        let frame = session.key_paint_frame(Unified).unwrap();
+        assert!(frame.alternate);
+        assert!(session.terminal.inline_cli_owner_active());
+        let (flags, generation) = session.terminal.keyboard_report_state();
+        assert_eq!(flags, 3);
+
+        let key = Key::Character("d".into());
+        let physical = Physical::Code(Code::KeyD);
+        let metadata = KeyboardMetadata {
+            modifiers: Modifiers::NONE,
+            caps_lock: None,
+            num_lock: None,
+            composed: false,
+            keypad_press: false,
+        };
+        let press = |reports: &mut Reports, session: &mut super::Session| {
+            let event = Press {
+                key: &key,
+                modified_key: &key,
+                physical,
+                location: Location::Standard,
+                modifiers: metadata.modifiers,
+                text: Some("d"),
+                repeat: false,
+            };
+            let down = reports
+                .prepare(&session.terminal, event, Some(metadata))
+                .unwrap();
+            assert_eq!(down.bytes, b"d");
+            session.terminal.note_user_input(&down.bytes);
+            session.note_cli_keyboard_input(&down.bytes, true);
+            reports.admit(down, true);
+        };
+        let mut reports = Reports::default();
+        press(&mut reports, &mut session);
+        assert_eq!(session.key_paint_frame(Unified).as_ref(), Some(&frame));
+        // Preedit needs a local paint. It must not consume the matching
+        // wire release of the previously admitted plain character.
+        session.terminal.set_preedit("ni".into(), None);
+        assert!(session.key_paint_frame(Unified).is_none());
+        assert_eq!(
+            reports
+                .release(&session.terminal, physical, metadata)
+                .unwrap(),
+            b"\x1b[100;1:3u"
+        );
+        assert!(reports
+            .release(&session.terminal, physical, metadata)
+            .is_none());
+        session.terminal.clear_preedit();
+
+        press(&mut reports, &mut session);
+        session.terminal.process_batch(b"\x1b[?1049l");
+        assert!(
+            session.key_paint_frame(Unified).is_none(),
+            "unpublished switch"
+        );
+        session.refresh();
+        let primary = session.key_paint_frame(Unified).unwrap();
+        assert!(!primary.alternate && primary.inline_scope.is_some());
+        let (restored, current) = session.terminal.keyboard_report_state();
+        assert_eq!(restored, flags);
+        assert_ne!(current, generation);
+        assert!(reports
+            .release(&session.terminal, physical, metadata)
+            .is_none());
+        // The same physical key is immediately usable on the restored screen.
+        press(&mut reports, &mut session);
+        assert_eq!(
+            reports
+                .release(&session.terminal, physical, metadata)
+                .unwrap(),
+            b"\x1b[100;1:3u"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn inline_echo_frame_requires_the_live_published_cli_scope() {
         use super::config::TerminalMode::{Block, Chat, Shell, Unified};
 
