@@ -52,11 +52,16 @@ assert 'self.next_id =' not in source  # runtime IDs never reset/reuse
 # Keep this audited list explicit when a new attach-only view is introduced.
 allocators = (
     'new_session_at_with_mode', 'install_or_update_jsh', 'execute_tab_menu_action',
-    'split', 'connect_remote_profile', 'agent_launch_in_tab',
+    'split', 'connect_remote_profile', 'spawn_cli_tab',
     'task_open_terminal', 'open_owned_validation_terminal', 'task_start_validation',
 )
 for entry in ('new_session_at', 'new_session_with_mode'):
     assert item(source, 'fn ' + entry + '(').count('self.new_session_at_with_mode(') == 1, entry
+# Direct agent launches and prepared CLI launches share one allocator.
+# The Codex branch reaches it indirectly via open_cli_tab.
+for entry in ('agent_launch_in_tab', 'open_cli_tab'):
+    assert item(source, 'fn ' + entry + '(').count('self.spawn_cli_tab(') == 1, entry
+assert 'self.open_cli_tab(cli_tab::Cli::Codex)' in item(source, 'fn agent_launch_in_tab(')
 assert source.count('self.next_id += 1;') == len(allocators)
 for name in allocators:
     assert item(source, 'fn ' + name + '(').count('self.next_id += 1;') == 1, name
