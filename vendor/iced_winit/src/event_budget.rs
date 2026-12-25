@@ -71,7 +71,7 @@ pub(crate) fn window_event_bytes(event: &mut winit::event::WindowEvent) -> usize
                 Key::Character(s) => s.len(),
                 _ => 0,
             };
-            let mut bytes = key.saturating_add(event.text.as_ref().map_or(0, |s| s.len()));
+            let mut bytes = key.saturating_add(event.text.as_deref().map_or(0, str::len));
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;

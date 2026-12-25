@@ -32,7 +32,7 @@ pub fn register<S: Send + 'static>(
     presented: impl Fn(S) + Send + Sync + 'static,
 ) -> Registration {
     register_with_receipt(id, before_draw, capture, move |_, snapshot| {
-        presented(snapshot)
+        presented(snapshot);
     })
 }
 
@@ -58,7 +58,7 @@ pub fn register_with_receipt<S: Send + 'static>(
             before: Arc::new(before_draw),
             capture,
             lease: lease.clone(),
-            pending: Default::default(),
+            pending: BTreeMap::new(),
         },
     );
     Registration { id, lease }
