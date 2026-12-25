@@ -18149,7 +18149,7 @@ mod tests {
     fn inline_media_split_osc_plays_gif_and_scrolls_at_the_bottom() {
         use std::time::{Duration, Instant};
 
-        // Exact synthetic colors.gif from jterm_media at core 99921f8.
+        // Exact synthetic colors.gif from jterm_media at core 34ab04c.
         // Keep the wire payload independent of a sibling core checkout.
         let body = concat!(
             "R0lGODlhEAAQAPf/MQAA/v0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0AAP0A",
