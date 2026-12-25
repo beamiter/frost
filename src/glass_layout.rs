@@ -59,6 +59,12 @@ pub struct NativeBudget {
     pub composer: Rect,
 }
 
+/// A narrow full-screen program borrows the dock width for its PTY. The
+/// navigation drawer remains available independently of the dock preference.
+pub(crate) fn dock_navigation(width: f32, alternate: bool, requested: bool) -> bool {
+    requested && !(alternate && width < 960.0)
+}
+
 impl Layout {
     #[cfg(test)]
     pub fn for_size(width: f32, height: f32) -> Self {
@@ -394,6 +400,34 @@ pub fn chrome_control_height(font_size: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_alternate_screen_recovers_navigation_width_and_restores_the_dock() {
+        let layout = |width, alternate, requested| {
+            Layout::with_panels(
+                width,
+                615.0,
+                None,
+                None,
+                dock_navigation(width, alternate, requested),
+                true,
+            )
+        };
+        let main = layout(775.0, false, true);
+        let full = layout(775.0, true, true);
+        assert!(main.navigation.is_some());
+        assert!(full.navigation.is_none());
+        let content = |layout: Layout| layout.native_budget(0.0, 0.0, None).raw;
+        assert_eq!(content(full).width, 705.0);
+        assert_eq!(content(full).width - content(main).width, 278.0);
+        assert_eq!(content(full).height, content(main).height);
+        assert!(layout(959.0, true, true).navigation.is_none());
+        assert!(layout(960.0, true, true).navigation.is_some());
+        assert_eq!(layout(775.0, false, true), main);
+        for alternate in [true, false] {
+            assert!(layout(1100.0, alternate, false).navigation.is_none());
+        }
+    }
 
     #[test]
     fn larger_ui_text_grows_only_chrome_rows_and_keeps_native_input_disjoint() {

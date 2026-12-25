@@ -212,8 +212,58 @@ struct Wallpaper {
 
 type SceneKey = (WelcomeTheme, u16, Option<([u8; 3], f32)>);
 
+// On a slow surface replaying even the cached sky gradients and overlapping
+// ridges can hold up the next key. Flatten the *static* layer once. Keep
+// particles, the pointer, terminal cells and the welcome page live.
+fn raster_landscape(size: iced::Size, paint: impl FnOnce(&mut Frame)) -> Option<Handle> {
+    use iced_tiny_skia::core::Renderer as _;
+    use iced_tiny_skia::graphics::{geometry::Renderer as _, Viewport};
+
+    let (w, h) = (size.width.ceil() as u32, size.height.ceil() as u32);
+    // Bound both scratch space and retained bytes per pane. Never scale up
+    // a low-resolution rendition of an oversized scene.
+    if w == 0 || h == 0 || w > 2048 || h > 2048 || w * h > 2_097_152 {
+        return None;
+    }
+    let mut pixels = tiny_skia::Pixmap::new(w, h)?;
+    let mut mask = tiny_skia::Mask::new(w, h)?;
+    let bounds = Rectangle::with_size(iced::Size::new(w as f32, h as f32));
+    let viewport = Viewport::with_physical_size(iced::Size::new(w, h), 1.0);
+    let mut renderer =
+        Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT, 14.0.into()));
+    renderer.reset(bounds);
+    let mut frame = Frame::new(&renderer, size);
+    paint(&mut frame);
+    renderer.draw_geometry(frame.into_geometry());
+    let Renderer::Secondary(mut software) = renderer else {
+        return None;
+    };
+    software.draw(
+        &mut pixels.as_mut(),
+        &mut mask,
+        &viewport,
+        &[bounds],
+        Color::TRANSPARENT,
+    );
+    // Iced's Tiny Skia backend targets a BGRA surface. Undo both the
+    // channel swap and premultiplication for a straight RGBA image.
+    let mut bytes = pixels.take();
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        let a = u32::from(pixel[3]);
+        if a != 0 && a != 255 {
+            for c in &mut pixel[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(Handle::from_rgba(w, h, bytes))
+}
+
 #[derive(Default)]
 struct WallpaperState {
+    flattened: Cell<bool>,
+    last_size: Cell<Option<iced::Size>>,
     key: Cell<Option<SceneKey>>,
     landscape: canvas::Cache,
     moving: canvas::Cache,
@@ -364,8 +414,28 @@ impl canvas::Program<Message> for Wallpaper {
             paint_shape(frame, &mut sprites, self.theme, self.tint(shape))
         };
         if self.theme != WelcomeTheme::Aura {
+            // Latch for the life of this canvas to avoid alternating between
+            // vector and raster after the faster path catches up.
+            let stable_size = state.last_size.replace(Some(bounds.size())) == Some(bounds.size());
+            // Avoid a new bitmap and texture upload at every resize step.
+            if !stable_size {
+                state.flattened.set(false);
+            } else if working && state.slow_until.is_some() && !state.flattened.replace(true) {
+                state.landscape.clear();
+            }
             layers.push(state.landscape.draw(renderer, bounds.size(), |frame| {
-                scene.background(w, h, |shape| paint(frame, shape));
+                let mut draw =
+                    |target: &mut Frame| scene.background(w, h, |shape| paint(target, shape));
+                if working && state.flattened.get() {
+                    if let Some(image) = raster_landscape(bounds.size(), &mut draw) {
+                        frame.draw_image(
+                            Rectangle::with_size(bounds.size()),
+                            canvas::Image::new(image),
+                        );
+                        return;
+                    }
+                }
+                draw(frame);
             }));
         }
         layers.push(state.moving.draw(renderer, bounds.size(), |frame| {
@@ -392,21 +462,98 @@ fn clipped_canvas(
     .into()
 }
 
+// Canvas normally submits all geometry to one layer. Both renderers batch
+// images after triangles inside that layer, so a baked sky would cover the
+// snow. Clip each ordered pass separately. This background owns no input.
+mod workspace_canvas {
+    use super::*;
+    use iced::advanced::widget::{tree, Tree};
+    use iced::advanced::{layout, mouse, renderer, Clipboard, Layout, Shell, Widget};
+    use iced::widget::canvas::Program;
+    use iced::{Event, Size, Vector};
+    use iced_tiny_skia::core::Renderer as _;
+    use iced_tiny_skia::graphics::geometry::Renderer as _;
+
+    pub(super) struct Layers(pub(super) Wallpaper);
+
+    impl Widget<Message, Theme, Renderer> for Layers {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<Self>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(WallpaperState::default())
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::atomic(limits, Length::Fill, Length::Fill)
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            _: &Rectangle,
+        ) {
+            if let Some(action) =
+                self.0
+                    .update(tree.state.downcast_mut(), event, layout.bounds(), cursor)
+            {
+                let (_, redraw, _) = action.into_inner();
+                shell.request_redraw_at(redraw);
+            }
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            _: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            let bounds = layout.bounds();
+            let Some(clip) = bounds.intersection(viewport) else {
+                return;
+            };
+            if bounds.width < 1. || bounds.height < 1. {
+                return;
+            }
+            let offset = Vector::new(bounds.x, bounds.y);
+            for geometry in self
+                .0
+                .draw(tree.state.downcast_ref(), renderer, theme, bounds, cursor)
+            {
+                renderer.with_layer(clip, |renderer| {
+                    renderer.with_translation(offset, |renderer| renderer.draw_geometry(geometry));
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn workspace(
     theme: WelcomeTheme,
     paper: [u8; 3],
     opacity: f32,
     playback: Playback,
 ) -> Element<'static, Message> {
-    clipped_canvas(
-        Wallpaper {
-            theme,
-            paper: Some((paper, opacity)),
-            playback,
-        },
-        Length::Fill,
-        Length::Fill,
-    )
+    Element::new(workspace_canvas::Layers(Wallpaper {
+        theme,
+        paper: Some((paper, opacity)),
+        playback,
+    }))
 }
 
 fn surface(background: Color, outline: Color, radius: f32) -> container::Style {
@@ -1092,6 +1239,81 @@ mod tests {
         scene.playback.animate = true;
         scene.update(&mut state, &redraw(60_000), bounds, cursor);
         assert_eq!(state.elapsed.get(), paused);
+    }
+
+    #[test]
+    fn flattened_workspace_keeps_vector_particles_above_the_sky_and_inside_the_pane() {
+        use iced::advanced::{layout, renderer, widget::Tree, Layout};
+        use iced::mouse::Cursor;
+        use iced_tiny_skia::core::{renderer::Headless as _, Renderer as _};
+
+        let wallpaper = workspace(
+            WelcomeTheme::Winter,
+            [12, 22, 36],
+            1.0,
+            WallpaperClock::default().playback(true, true),
+        );
+        let widget = wallpaper.as_widget();
+        let mut tree = Tree::new(widget);
+        let state = tree.state.downcast_mut::<WallpaperState>();
+        let size = iced::Size::new(5., 3.);
+        let node = layout::Node::new(size).move_to(Point::new(1., 1.));
+        let viewport = Rectangle::with_size(iced::Size::new(5., 5.));
+        let mut renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        renderer.reset(Rectangle::with_size(iced::Size::new(7., 5.)));
+
+        // Keep the real winter raster, replacing only the moving snow with a fixed red marker.
+        state
+            .key
+            .set(Some((WelcomeTheme::Winter, 0, Some(([12, 22, 36], 1.0)))));
+        state.last_size.set(Some(size));
+        state.slow_until = Some(Instant::now());
+        let _ = state.moving.draw(&renderer, size, |frame| {
+            frame.fill_rectangle(
+                Point::new(1., 1.),
+                iced::Size::new(3., 1.),
+                Color::from_rgb8(255, 0, 0),
+            );
+        });
+
+        widget.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            Cursor::Unavailable,
+            &viewport,
+        );
+        assert!(tree.state.downcast_ref::<WallpaperState>().flattened.get());
+        let pixels = renderer.screenshot(iced::Size::new(7, 5), 1., Color::TRANSPARENT);
+        let pixel = |x: usize, y: usize| &pixels[(7 * y + x) * 4..][..4];
+        assert_eq!(pixel(3, 2), &[255, 0, 0, 255]);
+        assert_eq!(pixel(1, 1)[3], 255, "opaque sky");
+        assert_eq!(pixel(0, 2)[3], 0, "outside the pane");
+        assert_eq!(pixel(5, 2)[3], 0, "outside the viewport");
+    }
+
+    #[test]
+    fn cached_landscape_is_bounded_and_keeps_straight_alpha() {
+        use iced::advanced::image::Handle;
+        for size in [iced::Size::new(4096., 2048.), iced::Size::new(0., 15.)] {
+            assert!(raster_landscape(size, |_| unreachable!()).is_none());
+        }
+        let handle = raster_landscape(iced::Size::new(5., 3.), |frame| {
+            frame.fill_rectangle(
+                Point::ORIGIN,
+                frame.size(),
+                Color::from_rgba8(255, 0, 0, 0.5),
+            );
+        });
+        let Some(Handle::Rgba { pixels, .. }) = handle else {
+            panic!("expected a cached landscape");
+        };
+        assert_eq!(pixels.len(), 5 * 3 * 4);
+        assert!(pixels
+            .chunks_exact(4)
+            .all(|p| p[0] == 255 && p[1] == 0 && p[2] == 0 && (127..=128).contains(&p[3])));
     }
 
     #[test]

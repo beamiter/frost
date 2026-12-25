@@ -932,6 +932,9 @@ async fn run_instance<P>(
                         let now = Instant::now();
 
                         for (_id, window) in window_manager.iter_mut() {
+                            if window.pending_update.take_due(now) {
+                                window.raw.request_redraw();
+                            }
                             if window.terminal_output.as_mut().is_some_and(|output| output.take_due(now)) {
                                 window.raw.request_redraw();
                             }
@@ -1012,6 +1015,24 @@ async fn run_instance<P>(
                         let _ = window.refresh_output_monitor();
                         let physical_size = window.state.physical_size();
                         let mut logical_size = window.state.logical_size();
+
+                        // Avoid presenting the old grid before delivering its
+                        // resize. On expensive surfaces also let input and
+                        // already queued PTY output reach the normal update
+                        // path before spending a frame on stale text.
+                        let resizing = window.surface_version != window.state.surface_version();
+                        let slow = window.terminal_output.is_some();
+                        let waiting = (resizing || slow)
+                            && physical_size.width > 0 && physical_size.height > 0
+                            && !subscription::Event::input_overloaded()
+                            && (!messages.is_empty() || events.iter().any(|(target, event, _)| {
+                                *target == id && matches!(event,
+                                    core::Event::Window(window::Event::Resized(_))
+                                    | core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. }))
+                            }));
+                        if window.pending_update.defer(Instant::now(), waiting) {
+                            continue;
+                        }
 
                         if let Some(deadline) = window.surface_recovery.waiting_until(Instant::now()) {
                             window.request_redraw(window::RedrawRequest::At(deadline));
@@ -1635,6 +1656,13 @@ async fn run_instance<P>(
                                     if window.terminal_output.as_mut().is_none_or(|output| output.request(now)) {
                                         window.raw.request_redraw();
                                         redraw_deferred = false;
+                                    }
+                                }
+                            } else if !immediate_redraw && update_redraw == redraw_control::Intent::EchoOnly {
+                                let now = Instant::now();
+                                for (_, window) in window_manager.iter_mut() {
+                                    if let Some(output) = window.terminal_output.as_mut() {
+                                        output.prioritize_echo(now);
                                     }
                                 }
                             } else if !immediate_redraw

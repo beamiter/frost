@@ -49,6 +49,7 @@ pub enum PaletteAction {
     ToggleTasks,
     AgentSessions,
     ShowCodexCli,
+    ShowCodexIde,
     OpenSettings,
     QuickTabSwitch,
     OpenHelp,
@@ -94,6 +95,9 @@ pub enum PaletteAction {
     ClearScreen,
     InstallJsh,
     LaunchCodex,
+    LaunchAgy,
+    ResumeCodex,
+    ResumeAgy,
     LaunchClaude,
     LaunchOpenCode,
     LaunchKimi,
@@ -158,6 +162,36 @@ pub struct PaletteState {
 impl Default for PaletteState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// A short, explicit CLI query can put the provider before or after
+// the action. Avoid letting a word in a resume description outrank
+// the requested new session. All other queries keep their fuzzy order.
+fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
+    let lower = query.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = words.next().unwrap_or("");
+    let third = words.next();
+    if words.next().is_some() {
+        return None;
+    }
+    let (provider, action) = match (first, second, third) {
+        ("new" | "open" | "resume" | "continue", provider, None | Some("cli")) => (provider, first),
+        (provider, "cli", action) => (provider, action.unwrap_or("")),
+        (provider, action, None) => (provider, action),
+        _ => return None,
+    };
+    match (provider, action) {
+        ("codex", "" | "sidebar") => Some(PaletteAction::ShowCodexCli),
+        ("codex", "new" | "open") => Some(PaletteAction::LaunchCodex),
+        ("codex", "resume" | "--last") => Some(PaletteAction::ResumeCodex),
+        ("agy" | "antigravity", "" | "new" | "open") => Some(PaletteAction::LaunchAgy),
+        ("agy" | "antigravity", "resume" | "continue" | "--continue") => {
+            Some(PaletteAction::ResumeAgy)
+        }
+        _ => None,
     }
 }
 
@@ -397,6 +431,13 @@ impl PaletteState {
                 binding: Some("agent_workspace:codex"),
                 shortcut: "",
                 action: PaletteAction::ShowCodexCli,
+            },
+            PaletteItem {
+                name: "Show Codex IDE",
+                description: "Choose a local project or return to the open conversation",
+                binding: Some("codex_ide:show"),
+                shortcut: "",
+                action: PaletteAction::ShowCodexIde,
             },
             PaletteItem {
                 name: "Agent Sessions: Resume Codex / Claude",
@@ -728,11 +769,32 @@ impl PaletteState {
                 action: PaletteAction::InstallJsh,
             },
             PaletteItem {
-                name: "Open Codex in new tab",
-                description: "Launch the Codex CLI at the active pane working directory",
+                name: "Open Codex CLI in new tab",
+                description: "Start in the active local terminal directory without sending a prompt",
                 binding: Some("agent:launch:codex"),
                 shortcut: "",
                 action: PaletteAction::LaunchCodex,
+            },
+            PaletteItem {
+                name: "Open agy CLI in new tab",
+                description: "Start in the active local terminal directory without sending a prompt",
+                binding: Some("agent:launch:agy"),
+                shortcut: "",
+                action: PaletteAction::LaunchAgy,
+            },
+            PaletteItem {
+                name: "Resume Codex CLI in new tab",
+                description: "Continue the latest conversation with codex resume --last",
+                binding: Some("agent:resume:codex"),
+                shortcut: "",
+                action: PaletteAction::ResumeCodex,
+            },
+            PaletteItem {
+                name: "Resume agy CLI in new tab",
+                description: "Continue the latest Antigravity conversation with agy --continue",
+                binding: Some("agent:resume:agy"),
+                shortcut: "",
+                action: PaletteAction::ResumeAgy,
             },
             PaletteItem {
                 name: "Open Claude in new tab",
@@ -819,6 +881,17 @@ impl PaletteState {
     /// list next time the palette is opened. Caps at 16 entries; duplicate
     /// inserts are deduplicated to the front.
     pub fn record_use(&mut self, action: PaletteAction) {
+        // Keep CLI actions in the list without making an empty palette's
+        // default Enter action start a new process.
+        if matches!(
+            action,
+            PaletteAction::LaunchCodex
+                | PaletteAction::LaunchAgy
+                | PaletteAction::ResumeCodex
+                | PaletteAction::ResumeAgy
+        ) {
+            return;
+        }
         if self.mru.first() == Some(&action) {
             return;
         }
@@ -950,11 +1023,15 @@ impl PaletteState {
             self.filtered_indices.clear();
             return;
         }
+        let preferred = preferred_cli_action(&self.query);
         let mut scored: Vec<(i64, usize)> = self
             .haystacks
             .iter()
             .enumerate()
             .filter_map(|(i, haystack)| {
+                if preferred == Some(self.all[i].action) {
+                    return Some((i64::MAX, i));
+                }
                 self.matcher
                     .fuzzy_match(haystack, &self.query)
                     .map(|score| (score, i))
@@ -1060,15 +1137,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_tabs_never_become_the_default_on_reopen() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        palette.record_use(PaletteAction::Copy);
+        for action in [
+            PaletteAction::LaunchCodex,
+            PaletteAction::LaunchAgy,
+            PaletteAction::ResumeCodex,
+            PaletteAction::ResumeAgy,
+        ] {
+            palette.set_query("cli");
+            palette.record_use(action);
+            palette.close();
+            palette.open();
+            assert_eq!(palette.selected_action(), Some(PaletteAction::Copy));
+            assert_eq!(palette.mru, [PaletteAction::Copy]);
+            assert_eq!(
+                palette
+                    .filtered()
+                    .iter()
+                    .filter(|(_, item)| item.action == action)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn codex_sidebar_is_searchable_separately_from_launch() {
         let mut palette = PaletteState::new();
         palette.open();
-        for query in ["codex", "codex sidebar", "Codex CLI conversations"] {
+        for query in [
+            "codex",
+            "codex cli",
+            "codex sidebar",
+            "Codex CLI conversations",
+            "Show Codex CLI conversations",
+        ] {
             palette.set_query(query);
             assert_eq!(palette.selected_action(), Some(PaletteAction::ShowCodexCli));
         }
-        palette.set_query("Open Codex in new tab");
-        assert_eq!(palette.selected_action(), Some(PaletteAction::LaunchCodex));
+        for query in ["codex ide", "Show Codex IDE"] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(PaletteAction::ShowCodexIde));
+        }
+        for query in [
+            "open codex",
+            "Open Codex in new tab",
+            "open codex cli in new tab",
+        ] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.selected_action(),
+                Some(PaletteAction::LaunchCodex),
+                "{query}"
+            );
+        }
+        for (query, action) in [
+            ("new codex", PaletteAction::LaunchCodex),
+            ("codex new", PaletteAction::LaunchCodex),
+            ("new agy", PaletteAction::LaunchAgy),
+            ("antigravity", PaletteAction::LaunchAgy),
+            ("Open Antigravity CLI", PaletteAction::LaunchAgy),
+            ("agy resume", PaletteAction::ResumeAgy),
+            ("resume antigravity", PaletteAction::ResumeAgy),
+            ("agy --continue", PaletteAction::ResumeAgy),
+            ("codex resume", PaletteAction::ResumeCodex),
+            ("codex --last", PaletteAction::ResumeCodex),
+            ("codex cli resume", PaletteAction::ResumeCodex),
+            ("new tab", PaletteAction::NewTab),
+            ("resume agy", PaletteAction::ResumeAgy),
+            ("resume codex", PaletteAction::ResumeCodex),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(action), "{query}");
+        }
+        for query in ["agy", "open agy", "open agy cli", "Open agy CLI in new tab"] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.selected_action(),
+                Some(PaletteAction::LaunchAgy),
+                "{query}"
+            );
+        }
     }
 
     #[test]

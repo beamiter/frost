@@ -87,6 +87,7 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                pending_update: Default::default(),
                 terminal_output,
                 output_monitor,
                 preedit: None,
@@ -111,7 +112,8 @@ where
         self.entries
             .values()
             .flat_map(|window| {
-                [window.redraw_at, window.terminal_output.as_ref().and_then(|output| output.deadline)]
+                [window.redraw_at, window.pending_update.deadline(),
+                    window.terminal_output.as_ref().and_then(|output| output.deadline)]
                     .into_iter()
                     .flatten()
             })
@@ -194,6 +196,7 @@ where
     pub(crate) surface_recovery: crate::surface_recovery::Recovery,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    pub(crate) pending_update: crate::redraw_control::PendingUpdate,
     pub(crate) terminal_output: Option<crate::redraw_control::TerminalOutput>,
     pub(crate) output_monitor: crate::redraw_control::OutputMonitor,
     preedit: Option<Preedit<P::Renderer>>,

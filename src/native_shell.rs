@@ -408,6 +408,16 @@ impl Frost {
             .into()
     }
 
+    pub(crate) fn reference_navigation_docked(&self, requested: bool) -> bool {
+        let alternate = self.codex_ide.is_none()
+            && !self.ai_chats.is_open
+            && self.agent_sessions.workspace_task.is_none()
+            && self.sessions.get(self.active).is_some_and(|session| {
+                session.terminal.is_alt_buffer_active() && !self.vim9_tabs.contains_key(&session.id)
+            });
+        crate::glass_layout::dock_navigation(self.win_size.width, alternate, requested)
+    }
+
     pub(crate) fn reference_layout(&self) -> shell::Layout {
         let mut layout = self.reference_eva_dock().unwrap_or_else(|| {
             shell::Layout::with_panels(
@@ -415,7 +425,7 @@ impl Frost {
                 self.win_size.height,
                 self.config.sidebar_width,
                 self.config.inspector_width,
-                self.sidebar_open,
+                self.reference_navigation_docked(self.sidebar_open),
                 self.reference_inspector_open,
             )
             .with_chrome_font_size(self.chrome_font_size())
@@ -442,7 +452,7 @@ impl Frost {
             self.win_size.height,
             self.config.sidebar_width,
             Some(inspector_width),
-            self.sidebar_open,
+            self.reference_navigation_docked(self.sidebar_open),
             true,
         )
         .with_chrome_font_size(self.chrome_font_size());
@@ -2274,6 +2284,10 @@ impl Frost {
                 Message::AgentLaunch(provider),
             ));
         }
+        content = content.push(self.inspector_row(
+            "Open agy CLI",
+            Message::ReferenceCommand(keybindings::Command::AgentLaunchAgy),
+        ));
         content =
             content.push(self.inspector_row("Saved agent sessions", Message::AgentSessionsToggle));
         let existing: Element<'_, Message> =

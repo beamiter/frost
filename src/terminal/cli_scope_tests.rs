@@ -54,7 +54,11 @@ fn top(terminal: &mut TerminalState, chat: bool) -> Arc<ProjectedViewport> {
 
 #[test]
 fn cli_scope_top_and_copy_are_current_execution_only_in_block_chat_and_native() {
-    for command in ["codex resume fixed-id", "claude --resume fixed-id"] {
+    for command in [
+        "codex resume fixed-id",
+        "claude --resume fixed-id",
+        "agy --conversation fixed-id",
+    ] {
         for chat in [false, true] {
             let mut terminal = fixture(command);
             let view = top(&mut terminal, chat);

@@ -1,4 +1,5 @@
 mod agent_cli;
+mod cli_tab;
 mod image_budget;
 use crate::theme::ThemeExt as _;
 pub(crate) use jterm_core::char_width;
@@ -5704,6 +5705,18 @@ struct ConfigTickView {
     tab_labels: Vec<String>,
 }
 
+/// Published state of a PTY-owned input surface. Revision zero is excluded
+/// by the terminal's current-projection check.
+#[derive(Debug, PartialEq, Eq)]
+struct KeyPaintFrame {
+    session: usize,
+    revision: u64,
+    inline_scope: Option<(usize, Option<u64>)>,
+    alternate: bool,
+    cursor: (usize, usize),
+    cursor_visible: bool,
+}
+
 #[derive(PartialEq)]
 struct ConfigTickPane {
     id: usize,
@@ -5799,6 +5812,8 @@ struct Session {
     /// refreshed on the same cadence as `cwd_cache`. Empty/None when the
     /// shell itself is in the foreground so tab labels can hide it.
     fg_proc_cache: Option<String>,
+    /// Preserve only the display name and TUI state, never an agy prompt.
+    fg_immersive_cache: bool,
     /// Git metadata for `cwd_cache`, read by split headers and the terminal
     /// Context inspector. Probes run on demand via the shared Git worker.
     git_meta_cache: Option<jterm_core::git_meta::RepoMeta>,
@@ -6396,6 +6411,7 @@ impl Session {
             cursor_visible,
             cwd_cache: None,
             fg_proc_cache: None,
+            fg_immersive_cache: false,
             git_meta_cache: None,
             git_meta_pending: false,
             last_exit: None,
@@ -6529,6 +6545,10 @@ impl Session {
     /// Foreground process name on the PTY, or None when it's the shell itself
     /// (so the tab label doesn't redundantly show "bash" / "zsh" / "fish").
     fn fg_proc(&self) -> Option<String> {
+        self.foreground_job().map(|(_, name)| name)
+    }
+
+    fn foreground_job(&self) -> Option<(i32, String)> {
         let pgid = jterm_core::process::tty_foreground_pgid(self.master_fd)?;
         // Hide when the foreground process *is* the shell — that's the idle case.
         if pgid == self.child_pid {
@@ -6541,7 +6561,14 @@ impl Session {
         if SHELLS.contains(&comm.as_str()) {
             return None;
         }
-        crate::review_text::bound_foreground_process_name(comm)
+        Some((
+            pgid,
+            crate::review_text::bound_foreground_process_name(comm)?,
+        ))
+    }
+
+    fn foreground_surface((pgid, name): &(i32, String)) -> Option<immersive_command::Surface> {
+        immersive_command::foreground(name, || jterm_core::process::read_proc_cmdline(*pgid))
     }
 
     fn observed_ssh_command(&self) -> Option<jterm_core::process::ObservedSshCommand> {
@@ -6575,9 +6602,10 @@ impl Session {
         !self.terminal.is_alt_buffer_active()
             && (self.reading_agent()
                 || self
-                    .fg_proc()
-                    .as_deref()
-                    .is_some_and(immersive_command::reading_agent_command))
+                    .foreground_job()
+                    .as_ref()
+                    .and_then(Self::foreground_surface)
+                    .is_some_and(immersive_command::Surface::reads))
     }
 
     /// Relative local motion may survive content repaints, but never a changed
@@ -6947,6 +6975,78 @@ impl Session {
         self.terminal.scroll_to_bottom();
         self.projection_view_state.scroll_to_bottom();
         self.refresh();
+    }
+
+    /// A live PTY key has no local text to paint. On expensive surfaces the
+    /// renderer can share its frame with the echo within its normal budget.
+    /// Typed input that moves a reader or dismisses a selection paints now.
+    fn can_share_echo_paint(&self, mode: config::TerminalMode) -> bool {
+        (matches!(
+            mode,
+            config::TerminalMode::Shell
+                | config::TerminalMode::Block
+                | config::TerminalMode::Unified
+        ) || self.terminal.is_alt_buffer_active()
+            || self.terminal.inline_cli_owner_active())
+            && !self.presentation_held()
+            && self.projection.unavailable().is_none()
+            && self.projection.scroll_offset() == 0
+            && self.terminal.scroll_offset == 0
+            && (!self.transcript_canvas.enabled()
+                || (self.transcript_canvas.following() && !self.transcript_canvas.animating()))
+            && self.block_selection.is_empty()
+            && !self.terminal.has_text_selection()
+            && self.terminal.preedit_text.is_empty()
+            && self.paste_order.is_empty()
+    }
+
+    /// The PTY supplies the visible text. A scoped CLI can share this path
+    /// only while its published canvas is stationary at the live edge.
+    fn key_paint_frame(&self, mode: config::TerminalMode) -> Option<KeyPaintFrame> {
+        let alternate = self.terminal.is_alt_buffer_active();
+        let inline_scope = self.terminal.inline_text_scope();
+        if !alternate {
+            if mode != config::TerminalMode::Shell
+                || self.projection_block_mode
+                || self.terminal.is_mouse_enabled()
+                || !self.projection.chat_rows().is_empty()
+            {
+                return None;
+            }
+            if inline_scope.is_some() {
+                if !self.inline_text_surface()
+                    || !self.transcript_canvas.following()
+                    || self.transcript_canvas.position_rows() != 0.0
+                    || !self.projection.has_canvas_head()
+                    || self.projection.mode() != terminal::ProjectionMode::Transformed
+                {
+                    return None;
+                }
+            } else if self.transcript_canvas.enabled()
+                || self.projection.has_canvas_head()
+                || !self.projection.uses_identity_fast_path()
+            {
+                return None;
+            }
+        }
+        if self.managed_remote
+            || self.entry != terminal_entry::Phase::Dismissed
+            || !self.can_share_echo_paint(mode)
+            || (inline_scope.is_none() && !self.projection.is_identity())
+            || !self
+                .terminal
+                .projection_interaction_allowed(&self.projection)
+        {
+            return None;
+        }
+        Some(KeyPaintFrame {
+            session: self.id,
+            revision: self.projection.view_revision(),
+            inline_scope,
+            alternate,
+            cursor: self.cursor,
+            cursor_visible: self.cursor_visible,
+        })
     }
 
     /// Input follows the native cursor. A Chat reader keeps their separate
@@ -7965,14 +8065,12 @@ fn block_reading_bar_should_show(
     user_hidden: bool,
     alternate_screen: bool,
     running_command: Option<&str>,
-    foreground_process: Option<&str>,
+    foreground_immersive: bool,
 ) -> bool {
     block_mode
         && !user_hidden
         && !alternate_screen
-        && !running_command
-            .or(foreground_process)
-            .is_some_and(immersive_block_command)
+        && !running_command.map_or(foreground_immersive, immersive_block_command)
 }
 
 fn terminal_panes_body<'a, Message: 'a, Renderer: iced::advanced::Renderer + 'a>(
@@ -9303,7 +9401,7 @@ impl Frost {
             self.win_size.height,
             self.config.sidebar_width,
             self.config.inspector_width,
-            true,
+            self.reference_navigation_docked(true),
             self.reference_inspector_open,
         )
         .navigation
@@ -10192,6 +10290,12 @@ impl Frost {
     /// Keeping this in one place makes the toolbar, shortcut, and command
     /// palette behave identically.
     fn toggle_sidebar(&mut self) -> Task<Message> {
+        if self.reference_navigation_drawer_required() {
+            // The rail, shortcut and command palette share the same temporary overlay.
+            self.native_enter_ownership.lock().claim_held();
+            self.toggle_reference_navigation_drawer();
+            return Task::none();
+        }
         self.finish_sidebar_resize();
         self.task_panel.retire_panel_callbacks();
         self.task_panel.input_focused = false;
@@ -10917,10 +11021,8 @@ impl Frost {
             self.block_bar_user_hidden,
             session.is_some_and(|session| session.terminal.is_alt_buffer_active()),
             session.and_then(|session| session.terminal.running_command_text()),
-            session.and_then(|session| {
-                (!session.terminal.agent_prompt_status().is_ready())
-                    .then_some(session.fg_proc_cache.as_deref())
-                    .flatten()
+            session.is_some_and(|session| {
+                !session.terminal.agent_prompt_status().is_ready() && session.fg_immersive_cache
             }),
         )
     }
@@ -13570,11 +13672,25 @@ impl Frost {
             C::AiChatToggle => self.toggle_ai_chats(),
             C::AgentSessions => Task::done(Message::AgentSessionsToggle),
             C::ShowCodexCli => self.show_codex_cli_conversations(),
+            C::ShowCodexIde => self.show_codex_ide(),
             // Same path as the palette's Toggle Tasks Dashboard, including the
             // explanation toast while the dashboard is disabled.
             C::TaskToggle => Task::done(Message::TaskPanelToggle),
             C::AgentLaunchCodex => {
-                Task::done(Message::AgentLaunch(agent_task::AgentProvider::Codex))
+                self.open_cli_tab(cli_tab::Cli::Codex);
+                Task::none()
+            }
+            C::AgentLaunchAgy => {
+                self.open_cli_tab(cli_tab::Cli::Agy);
+                Task::none()
+            }
+            C::AgentResumeCodex => {
+                self.open_cli_tab(cli_tab::Cli::ResumeCodex);
+                Task::none()
+            }
+            C::AgentResumeAgy => {
+                self.open_cli_tab(cli_tab::Cli::ResumeAgy);
+                Task::none()
             }
             C::AgentLaunchClaude => {
                 Task::done(Message::AgentLaunch(agent_task::AgentProvider::Claude))
@@ -17563,6 +17679,10 @@ impl Frost {
         if matches!(
             action,
             PaletteAction::QuickSelect
+                | PaletteAction::LaunchCodex
+                | PaletteAction::LaunchAgy
+                | PaletteAction::ResumeCodex
+                | PaletteAction::ResumeAgy
                 | PaletteAction::BlockCompareSelected
                 | PaletteAction::BlockExportSelectedMarkdown
                 | PaletteAction::BlockExportSelectedJson
@@ -17605,8 +17725,22 @@ impl Frost {
             }
             PaletteAction::AgentSessions => Task::done(Message::AgentSessionsToggle),
             PaletteAction::ShowCodexCli => self.show_codex_cli_conversations(),
+            PaletteAction::ShowCodexIde => self.show_codex_ide(),
             PaletteAction::LaunchCodex => {
-                Task::done(Message::AgentLaunch(agent_task::AgentProvider::Codex))
+                self.open_cli_tab(cli_tab::Cli::Codex);
+                Task::none()
+            }
+            PaletteAction::LaunchAgy => {
+                self.open_cli_tab(cli_tab::Cli::Agy);
+                Task::none()
+            }
+            PaletteAction::ResumeCodex => {
+                self.open_cli_tab(cli_tab::Cli::ResumeCodex);
+                Task::none()
+            }
+            PaletteAction::ResumeAgy => {
+                self.open_cli_tab(cli_tab::Cli::ResumeAgy);
+                Task::none()
             }
             PaletteAction::LaunchClaude => {
                 Task::done(Message::AgentLaunch(agent_task::AgentProvider::Claude))
@@ -19428,6 +19562,36 @@ impl Frost {
         })
     }
 
+    /// Require the same pane owner, published viewport and cursor before and
+    /// after a key. Shell panes must also be free of gestures and reflow.
+    fn key_paint_frame(&self) -> Option<(u64, KeyPaintFrame)> {
+        let frame = self
+            .sessions
+            .get(self.active)?
+            .key_paint_frame(self.config.effective_terminal_mode())?;
+        if !self.focused
+            || !self.terminal_input_active()
+            || !self.observers.is_empty()
+            || self.welcome_picker.is_some()
+            || self.legacy_organism_may_paint()
+            || self.sessions.iter().any(|s| s.codex_wheel.has_deadline())
+            || (!frame.alternate
+                && (self.is_split()
+                    || self.active_history_reflow_pending()
+                    || self.terminal_mouse_gestures.iter().any(Option::is_some)
+                    || self.dragging_tab.is_some()
+                    || self.pane_drag.is_some()
+                    || self.dragging_divider.is_some()
+                    || self.sidebar_resize.is_some()
+                    || self.agent.is_open
+                    || self.correction_card_visible()
+                    || self.ai_suggestion_visible()))
+        {
+            return None;
+        }
+        Some((self.terminal_interaction_epoch, frame))
+    }
+
     fn update_owner(&mut self, message: Message) -> Task<Message> {
         if iced::advanced::subscription::Event::input_overloaded() {
             // The latch was set synchronously by admission. Reject even a
@@ -19512,6 +19676,7 @@ impl Frost {
         let visible_pty_output =
             matches!(&message, Message::PtyOutput(..)) && inactive_pty_view.is_none();
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
+        let frame_before = key_paint.then(|| self.key_paint_frame()).flatten();
         // Observe the existing owner route. The canvas never subscribes to or
         // captures terminal keys, preedit, scroll gestures or PTY output.
         if visible_pty_output
@@ -19586,6 +19751,11 @@ impl Frost {
             .get(self.active)
             .filter(|session| !session.transcript_read_only())
             .map(|session| (session.id, session.master_fd));
+        // Returning to the primary screen can restore the dock without a
+        // window resize. A later TUI must not inherit an old open drawer.
+        if self.reference_navigation_drawer {
+            self.reconcile_reference_navigation_drawer();
+        }
         // One deduplicated budget sync covers early-return reducers too.
         let layout_changed = geometry_allowed
             && geometry_owner.is_some()
@@ -19680,12 +19850,13 @@ impl Frost {
             iced_winit::redraw_control::terminal_output();
         }
         if key_paint {
-            iced_winit::redraw_control::apply_echo_hint(
+            iced_winit::redraw_control::apply_echo_paint(
                 !eva_needs_redraw
                     && !layout_changed
                     && !motion_changed
                     && self.input_dock_hold == previous_input_dock
                     && task.units() == 0,
+                frame_before.is_some_and(|before| self.key_paint_frame() == Some(before)),
             );
         }
         task
@@ -20035,16 +20206,7 @@ impl Frost {
                 return self.open_command_palette();
             }
             Message::SidebarResize(side, action) => self.resize_sidebar(side, action),
-            Message::ReferenceNavigationToggle => {
-                if self.reference_navigation_drawer_required() {
-                    // View presentation only: no task retirement, Hidden-mode
-                    // change, provider action, or persistent width write.
-                    self.native_enter_ownership.lock().claim_held();
-                    self.toggle_reference_navigation_drawer();
-                } else {
-                    return self.toggle_sidebar();
-                }
-            }
+            Message::ReferenceNavigationToggle => return self.toggle_sidebar(),
             Message::ReferenceNavigationClose => {
                 self.native_enter_ownership.lock().claim_held();
                 self.reference_navigation_drawer = false;
@@ -22745,8 +22907,9 @@ impl Frost {
                                         .paste_order
                                         .record_release(key, *physical_key, &bytes);
                                     session.write_pty(&bytes);
-                                } else if self.config.is_block_mode()
-                                    && matches!(key, keyboard::Key::Character(_))
+                                } else if matches!(key, keyboard::Key::Character(_))
+                                    && session
+                                        .can_share_echo_paint(self.config.effective_terminal_mode())
                                 {
                                     iced_winit::redraw_control::note_echo_key(false);
                                 }
@@ -23339,12 +23502,15 @@ impl Frost {
                             // in the log.
                             dead_input = true;
                         } else {
-                            let live_echo = self.config.supports_command_navigation()
-                                && sess.projection.scroll_offset() == 0
-                                && sess.block_selection.is_empty()
-                                && !sess.terminal.has_text_selection()
-                                && sess.terminal.preedit_text.is_empty()
-                                && !sess.terminal.inline_cli_owner_active();
+                            let mode = self.config.effective_terminal_mode();
+                            let plain_echo = no_modifier
+                                && matches!(key, keyboard::Key::Character(_))
+                                && matches!(prepared.bytes.as_slice(), [byte]
+                                    if byte.is_ascii_graphic() || *byte == b' ')
+                                && sess.can_share_echo_paint(mode);
+                            let live_cli = (plain_echo && sess.reading_agent())
+                                .then(|| sess.key_paint_frame(mode))
+                                .flatten();
                             // Typing into the shell dismisses the block selection
                             // (any PTY-bound key, not Escape specifically).
                             if !sess.terminal.inline_cli_owner_active() {
@@ -23352,13 +23518,7 @@ impl Frost {
                                 sess.scroll_after_input();
                             }
                             let accepted = sess.write_pty(&prepared.bytes);
-                            if accepted
-                                && live_echo
-                                && no_modifier
-                                && matches!(key, keyboard::Key::Character(_))
-                                && matches!(prepared.bytes.as_slice(), [byte]
-                                    if byte.is_ascii_graphic() || *byte == b' ')
-                            {
+                            if accepted && plain_echo {
                                 iced_winit::redraw_control::note_echo_key(true);
                             }
                             sess.note_cli_keyboard_input(&prepared.bytes, accepted);
@@ -23384,7 +23544,15 @@ impl Frost {
                             {
                                 self.organism.accepted_input();
                             }
-                            sess.refresh();
+                            // A PTY write can release a scroll anchor or settle a
+                            // deferred purge. Recheck the published frame after
+                            // admission before skipping the transcript rescan.
+                            if !accepted
+                                || !live_cli
+                                    .is_some_and(|frame| sess.key_paint_frame(mode) == Some(frame))
+                            {
+                                sess.refresh();
+                            }
                         }
                     }
                     if dead_input {
@@ -25521,7 +25689,12 @@ impl Frost {
                     if git_disabled {
                         sess.git_meta_cache = None;
                     }
-                    sess.fg_proc_cache = sess.fg_proc();
+                    let foreground = sess.foreground_job();
+                    sess.fg_immersive_cache = foreground
+                        .as_ref()
+                        .and_then(Session::foreground_surface)
+                        .is_some();
+                    sess.fg_proc_cache = foreground.map(|(_, name)| name);
                     if git_targets.contains(&index) {
                         tasks.extend(sess.queue_git_meta());
                     }
@@ -36664,8 +36837,47 @@ impl Frost {
         }
     }
 
+    fn show_codex_ide(&mut self) -> Task<Message> {
+        // The activity bar toggles. A repeated palette command must not close a draft.
+        if self.codex_ide.is_some() {
+            Task::none()
+        } else {
+            self.codex_action(codex_workspace::Action::Open)
+        }
+    }
+
+    fn open_cli_tab(&mut self, cli: cli_tab::Cli) {
+        // The palette can be opened over a full-screen IDE, chat or task.
+        // Its saved session id alone does not make that terminal visible.
+        if !self.terminal_input_active() || self.reference_eva_full_width() {
+            self.push_toast(
+                "Return to a local terminal before opening a CLI tab.",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let child = self
+            .sessions
+            .get(self.active)
+            .filter(|s| {
+                self.tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tab| !tab.private_title)
+                    && !s.managed_remote
+                    && !s.transcript_read_only()
+            })
+            .map(|s| s.child_pid);
+        match cli.prepare(child) {
+            Ok(launch) => self.spawn_cli_tab(launch.label, launch.argv, Some(&launch.cwd)),
+            Err(reason) => self.push_toast(reason, ToastKind::Warning),
+        }
+    }
+
     /// Open a coding-agent CLI in a fresh tab at the active pane cwd.
     fn agent_launch_in_tab(&mut self, provider: agent_task::AgentProvider) {
+        if provider == agent_task::AgentProvider::Codex {
+            return self.open_cli_tab(cli_tab::Cli::Codex);
+        }
         let executable = match provider.ensure_executable_available() {
             Ok(path) => path,
             Err(error) => {
@@ -36684,13 +36896,17 @@ impl Frost {
             return;
         };
         let cwd = self.sessions.get(self.active).and_then(|s| s.cwd());
+        self.spawn_cli_tab(provider.display_name(), vec![argv0], cwd.as_deref());
+    }
+
+    fn spawn_cli_tab(&mut self, label: &str, argv: Vec<String>, cwd: Option<&str>) {
         match Session::spawn_argv(
             &self.config,
             self.next_id,
             self.cols,
             self.rows,
-            cwd.as_deref(),
-            Some(&[argv0]),
+            cwd,
+            Some(&argv),
         ) {
             Ok(session) => {
                 self.session_diagnostic = None;
@@ -36706,7 +36922,7 @@ impl Frost {
                 self.push_toast(
                     format!(
                         "Opened {} in a new tab",
-                        crate::review_text::bound_provider_label(provider.display_name())
+                        crate::review_text::bound_provider_label(label)
                     ),
                     ToastKind::Success,
                 );
@@ -42786,6 +43002,156 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn echo_paint_only_follows_live_shell_and_native_cli_input() {
+        use super::config::TerminalMode::{Block, Chat, Shell, Unified};
+
+        let mut session = relative_scroll_fixture();
+        assert!(!session.can_share_echo_paint(Shell));
+        session.scroll_to_bottom();
+        assert!(session.terminal.inline_cli_owner_active());
+        for mode in [Shell, Block, Chat, Unified] {
+            assert!(session.can_share_echo_paint(mode));
+        }
+        session.terminal.set_preedit("ni".into(), None);
+        assert!(!session.can_share_echo_paint(Shell));
+        session.terminal.clear_preedit();
+        session.terminal.process_batch(b"\x1b]133;D;0\x07");
+        session.refresh();
+        assert!(!session.terminal.inline_cli_owner_active());
+        assert!(session.can_share_echo_paint(Shell));
+        assert!(session.can_share_echo_paint(Block));
+        assert!(!session.can_share_echo_paint(Chat));
+        assert!(session.can_share_echo_paint(Unified));
+        // Unified shares Block's bounded wait for echo, but its semantic
+        // chrome still needs a frame even when the PTY doesn't echo.
+        assert!(session.key_paint_frame(Unified).is_none());
+
+        session.terminal.process_batch(b"\x1b[?1049hREADY");
+        session.refresh();
+        assert!(session.can_share_echo_paint(Chat));
+        let revision = session.projection.view_revision();
+        let cursor = (session.cursor, session.cursor_visible);
+        assert_ne!(revision, 0);
+        assert!(session
+            .terminal
+            .projection_interaction_allowed(&session.projection));
+        session.scroll_after_input();
+        session.terminal.note_user_input(b"x");
+        session.refresh();
+        assert_eq!(session.projection.view_revision(), revision);
+        assert_eq!((session.cursor, session.cursor_visible), cursor);
+        session.terminal.process_batch(b"\x1b[?2026h");
+        assert!(!session.can_share_echo_paint(Shell));
+        session.terminal.process_batch(b"x\x1b[?2026l");
+        assert!(!session
+            .terminal
+            .projection_interaction_allowed(&session.projection));
+        session.refresh();
+        assert_ne!(session.projection.view_revision(), revision);
+        assert!(session.can_share_echo_paint(Shell));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_echo_frame_requires_the_live_published_cli_scope() {
+        use super::config::TerminalMode::{Block, Chat, Shell, Unified};
+
+        let mut session = relative_scroll_fixture();
+        session.set_presentation(Shell);
+        session.set_scroll_offset(20);
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.scroll_to_bottom();
+        let frame = session.key_paint_frame(Shell).unwrap();
+        assert!(frame.inline_scope.is_some());
+        for mode in [Block, Chat, Unified] {
+            assert!(session.key_paint_frame(mode).is_none());
+        }
+        session.managed_remote = true;
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.managed_remote = false;
+        session.resize_repaint = Some(super::ResizeRepaint::new(std::time::Instant::now()));
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.resize_repaint = None;
+        for byte in b"abc" {
+            session.terminal.note_user_input(&[*byte]);
+            session.note_cli_keyboard_input(&[*byte], true);
+            assert_eq!(session.key_paint_frame(Shell).as_ref(), Some(&frame));
+        }
+        session.terminal.set_preedit("ni".into(), None);
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.terminal.clear_preedit();
+        session.terminal.process_batch(b"abc");
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.refresh();
+        assert_ne!(
+            session.key_paint_frame(Shell).unwrap().revision,
+            frame.revision
+        );
+        session.terminal.process_batch(b"\x1b[?2026h");
+        assert!(session.key_paint_frame(Shell).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stable_shell_key_frame_tracks_current_cells_and_cursor_only() {
+        use super::config::TerminalMode::{Block, Chat, Shell, Unified};
+
+        let mut session = relative_scroll_fixture();
+        session.set_presentation(Shell);
+        session.scroll_to_bottom();
+        session.terminal.process_batch(b"\x1b]133;D;0\x07");
+        session.scroll_to_bottom();
+        let frame = session.key_paint_frame(Shell).unwrap();
+        assert!(!frame.alternate);
+        for mode in [Block, Chat, Unified] {
+            assert!(session.key_paint_frame(mode).is_none());
+        }
+
+        // The PTY can withhold a password or deliver multiple characters in
+        // one later echo. Until it does, no guessed characters appear.
+        for byte in b"abc" {
+            session.scroll_after_input();
+            session.terminal.note_user_input(&[*byte]);
+            session.refresh();
+            assert_eq!(session.key_paint_frame(Shell).as_ref(), Some(&frame));
+        }
+        session.cursor_visible = !session.cursor_visible;
+        assert_ne!(session.key_paint_frame(Shell).as_ref(), Some(&frame));
+        session.cursor_visible = !session.cursor_visible;
+        session.cursor.1 += 1;
+        assert_ne!(session.key_paint_frame(Shell).as_ref(), Some(&frame));
+        session.refresh();
+        session.terminal.process_batch(b"abc");
+        assert!(session.key_paint_frame(Shell).is_none(), "stale projection");
+        session.refresh();
+        let echo = session.key_paint_frame(Shell).unwrap();
+        assert_ne!(echo.revision, frame.revision);
+        session.terminal.start_selection_in_projection(
+            &session.projection,
+            (0, 0),
+            super::terminal::SelectionMode::Normal,
+        );
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.terminal.clear_text_selection();
+        session.terminal.set_preedit("ni".into(), None);
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.terminal.clear_preedit();
+        session.managed_remote = true;
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.managed_remote = false;
+        session.entry = super::terminal_entry::Phase::Welcome;
+        assert!(session.key_paint_frame(Shell).is_none());
+        session.entry = super::terminal_entry::Phase::Dismissed;
+        session.terminal.process_batch(b"\x1b[?1000h");
+        session.refresh();
+        assert!(session.key_paint_frame(Shell).is_none(), "mouse reporting");
+        session.terminal.process_batch(b"\x1b[?1000l\x1b[?1049h");
+        session.refresh();
+        assert!(session.key_paint_frame(Shell).unwrap().alternate);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn inline_cli_resize_publishes_only_the_settled_replay() {
         let mut session = relative_scroll_fixture();
         session.scroll_to_bottom();
@@ -43828,9 +44194,12 @@ expect(b'.')
             "vim", "nvim", "codex", "claude", "gemini", "opencode", "htop", "tmux",
         ] {
             assert!(tui(executable), "missing TUI: {executable}");
-            assert!(!visible(true, false, false, Some(executable), None));
-            assert!(!visible(true, false, false, None, Some(executable)));
+            assert!(!visible(true, false, false, Some(executable), false));
+            assert!(!visible(true, false, false, None, tui(executable)));
         }
+        // A precise OSC 133 command wins over an older process observation.
+        assert!(visible(true, false, false, Some("agy --print task"), true));
+        assert!(!visible(true, false, false, Some("agy --continue"), false));
         assert!(tui("/usr/bin/vim README.md"));
         assert!(tui("npx @openai/codex"));
         assert!(tui("pnpm dlx codex"));
@@ -43842,27 +44211,15 @@ expect(b'.')
         assert!(!tui("gemini --prompt hello"));
         assert!(!tui("vim --version"));
         assert!(tui("codex --no-alt-screen"));
-        assert!(visible(
-            true,
-            false,
-            false,
-            Some("codex exec --json"),
-            Some("codex")
-        ));
-        assert!(visible(
-            true,
-            false,
-            false,
-            Some("cargo test"),
-            Some("codex")
-        ));
-        assert!(visible(true, false, false, Some("cargo test"), None));
-        assert!(visible(true, false, false, None, None));
-        assert!(!visible(true, false, true, None, None));
-        assert!(!visible(true, true, false, None, None));
-        assert!(!visible(false, false, false, None, None));
+        assert!(visible(true, false, false, Some("codex exec --json"), true));
+        assert!(visible(true, false, false, Some("cargo test"), true));
+        assert!(visible(true, false, false, Some("cargo test"), false));
+        assert!(visible(true, false, false, None, false));
+        assert!(!visible(true, false, true, None, false));
+        assert!(!visible(true, true, false, None, false));
+        assert!(!visible(false, false, false, None, false));
         // Returning from the TUI restores the bar without resetting user intent.
-        assert!(visible(true, false, false, None, None));
+        assert!(visible(true, false, false, None, false));
     }
 
     #[test]

@@ -14,6 +14,7 @@ thread_local! {
 pub(crate) enum Intent {
     Unchanged,
     EchoRelease,
+    EchoOnly,
     AwaitEcho,
     TerminalOutput,
     Immediate,
@@ -45,8 +46,24 @@ pub fn note_echo_key(pressed: bool) {
 
 /// Apply the key hint only after the application has checked other UI work.
 pub fn apply_echo_hint(eligible: bool) {
+    apply_echo_paint(eligible, false);
+}
+
+/// A confirmed unchanged frame needs no speculative paint on a key or its
+/// release. The next PTY output still gets interactive scheduling priority.
+pub fn apply_echo_paint(eligible: bool, unchanged_frame: bool) {
     if let Some(hint) = KEY_PAINT_HINT.get() {
-        INTENT.set(if eligible { hint } else { Intent::Immediate });
+        INTENT.set(match (eligible, unchanged_frame, hint) {
+            (false, _, _) => {
+                // The outer WindowKey update must not undo a nested Key
+                // update's decision to show a local change immediately.
+                KEY_PAINT_HINT.set(None);
+                Intent::Immediate
+            }
+            (true, true, Intent::AwaitEcho) => Intent::EchoOnly,
+            (true, true, Intent::EchoRelease) => Intent::Unchanged,
+            _ => hint,
+        });
     }
 }
 
@@ -73,6 +90,76 @@ pub(crate) fn measure<T>(update: impl FnOnce() -> T) -> (T, Intent, bool) {
 const OUTPUT_INTERVAL: Duration = Duration::from_micros(33_333);
 const BURST_THRESHOLD: u8 = 3;
 const ECHO_WAIT: Duration = Duration::from_millis(4);
+
+// X11 delivers redraws before AboutToWait, which is where queued widget
+// events and program messages are applied. Give the update the first chance
+// to request a fresh frame. A quiet subscription or a continuing drag must
+// not lose the original redraw or move its deadline forward.
+#[derive(Default)]
+pub(crate) enum PendingUpdate {
+    #[default]
+    Idle,
+    Waiting(Instant),
+    Ready,
+}
+
+impl PendingUpdate {
+    pub(crate) fn defer(&mut self, now: Instant, pending: bool) -> bool {
+        if pending {
+            match self {
+                Self::Idle => {
+                    *self = Self::Waiting(now + ECHO_WAIT);
+                    return true;
+                }
+                Self::Waiting(due) if now < *due => return true,
+                _ => {}
+            }
+        }
+        *self = Self::Idle;
+        false
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Waiting(due) => Some(*due),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|due| now >= due) {
+            *self = Self::Ready;
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn pending_update_wakes_early_when_the_fresh_frame_arrives() {
+    let mut gate = PendingUpdate::default();
+    let now = Instant::now();
+    assert!(!gate.defer(now, false));
+    assert!(gate.defer(now, true));
+    assert!(!gate.defer(now, false));
+    assert_eq!(gate.deadline(), None);
+    assert!(!gate.take_due(now + ECHO_WAIT));
+}
+
+#[test]
+fn continuous_input_cannot_postpone_a_deferred_redraw() {
+    let mut gate = PendingUpdate::default();
+    let now = Instant::now();
+    assert!(gate.defer(now, true));
+    assert!(gate.defer(now + ECHO_WAIT / 2, true));
+    assert_eq!(gate.deadline(), Some(now + ECHO_WAIT));
+    assert!(!gate.take_due(now));
+    assert!(gate.take_due(now + ECHO_WAIT));
+    assert!(!gate.take_due(now + ECHO_WAIT));
+    assert!(!gate.defer(now + ECHO_WAIT, true));
+    assert!(gate.defer(now + ECHO_WAIT, true));
+    assert!(!gate.defer(now + ECHO_WAIT * 2, true));
+}
 
 /// Eligibility proof and deferred sampling of the selected Xwayland output.
 pub(crate) struct OutputMonitor {
@@ -231,13 +318,22 @@ impl TerminalOutput {
         }
     }
 
+    fn spacing_deadline(&self, now: Instant) -> Option<Instant> {
+        self.last_present
+            .map(|presented| presented + self.present_spacing)
+            .filter(|due| now < *due)
+    }
+
     pub(crate) fn request(&mut self, now: Instant) -> bool {
-        if std::mem::take(&mut self.waiting_for_echo) && self.present_spacing.is_zero() {
-            // Show interactive feedback even in the middle of a busy stream.
-            self.deadline = None;
+        let spacing_deadline = self.spacing_deadline(now);
+        if self.waiting_for_echo {
+            // A key interrupts output throttling, never FIFO ordering. Keep
+            // its priority through every fragment up to the eligible frame.
+            self.deadline = spacing_deadline;
+            self.waiting_for_echo = spacing_deadline.is_some();
             self.last_output = None;
             self.consecutive = 0;
-            return true;
+            return self.deadline.is_none();
         }
         let follows_output = self
             .last_output
@@ -252,10 +348,6 @@ impl TerminalOutput {
             .last_draw
             .map(|draw| draw + self.burst_interval)
             .filter(|due| self.consecutive >= BURST_THRESHOLD && now < *due);
-        let spacing_deadline = self
-            .last_present
-            .map(|presented| presented + self.present_spacing)
-            .filter(|due| now < *due);
         self.deadline = burst_deadline.max(spacing_deadline);
         self.deadline.is_none()
     }
@@ -281,12 +373,21 @@ impl TerminalOutput {
     }
 
     pub(crate) fn wait_for_echo(&mut self, now: Instant) {
-        if self.present_spacing.is_zero() {
-            let due = now + ECHO_WAIT;
-            self.deadline = Some(self.deadline.map_or(due, |pending| pending.min(due)));
-            self.waiting_for_echo = true;
-        } else if self.deadline.is_none() {
-            self.deadline = Some(now + ECHO_WAIT);
+        let due = now + ECHO_WAIT;
+        self.deadline = Some(self.deadline.map_or(due, |pending| pending.min(due)));
+        if self.terminal_pending {
+            self.deadline = self.deadline.max(self.spacing_deadline(now));
+        }
+        self.waiting_for_echo = true;
+    }
+
+    pub(crate) fn prioritize_echo(&mut self, now: Instant) {
+        if self.deadline.is_some() {
+            // Do not lose a previous update's paint if this key never echoes.
+            self.wait_for_echo(now);
+        } else {
+            // No local content changed. A draw or the next output clears
+            // this bit, including after an application that disables echo.
             self.waiting_for_echo = true;
         }
     }
@@ -300,10 +401,7 @@ impl TerminalOutput {
     }
 
     pub(crate) fn wait_for_terminal_order(&mut self, now: Instant) -> bool {
-        let due = self
-            .last_present
-            .map(|presented| presented + self.present_spacing)
-            .filter(|due| self.terminal_pending && now < *due);
+        let due = self.spacing_deadline(now).filter(|_| self.terminal_pending);
         if let Some(due) = due {
             self.deadline = self.deadline.max(Some(due));
             true
@@ -501,6 +599,31 @@ mod tests {
     }
 
     #[test]
+    fn echo_interrupts_a_fifo_burst_but_respects_the_last_successful_present() {
+        let now = Instant::now();
+        let mut output = TerminalOutput::new(TEST_SPACING);
+        output.begin_draw(now);
+        let presented = now + Duration::from_millis(2);
+        output.presented(presented);
+        output.mark_terminal_change();
+        for _ in 0..BURST_THRESHOLD {
+            assert!(!output.request(presented));
+        }
+        assert_eq!(output.deadline, Some(now + OUTPUT_INTERVAL));
+        output.wait_for_echo(presented + Duration::from_millis(1));
+        assert!(!output.request(presented + Duration::from_millis(2)));
+        let due = presented + TEST_SPACING;
+        assert_eq!(output.deadline, Some(due));
+        // More fragments of the same redraw cannot postpone this key.
+        for _ in 0..BURST_THRESHOLD {
+            assert!(!output.request(presented + Duration::from_millis(3)));
+        }
+        assert!(!output.take_due(due - Duration::from_micros(1)));
+        assert!(output.take_due(due));
+        assert!(!output.take_due(due));
+    }
+
+    #[test]
     fn eligible_monitor_rate_changes_keep_terminal_ordering_state() {
         let mut monitor = OutputMonitor::new(true);
         let mut output = None;
@@ -627,6 +750,97 @@ mod tests {
             apply_echo_hint(false);
         });
         assert_eq!(intent, Intent::Immediate);
+    }
+
+    #[test]
+    fn stable_pty_key_needs_neither_an_empty_frame_nor_a_release_paint() {
+        let hint = |pressed, eligible, stable| {
+            measure(|| {
+                note_echo_key(pressed);
+                apply_echo_paint(eligible, stable);
+            })
+            .1
+        };
+        assert_eq!(hint(true, true, true), Intent::EchoOnly);
+        assert_eq!(hint(false, true, true), Intent::Unchanged);
+        assert_eq!(hint(true, true, false), Intent::AwaitEcho);
+        assert_eq!(hint(false, true, false), Intent::EchoRelease);
+        for pressed in [true, false] {
+            assert_eq!(hint(pressed, false, true), Intent::Immediate);
+        }
+        let (_, nested, _) = measure(|| {
+            note_echo_key(true);
+            apply_echo_paint(false, true);
+            apply_echo_paint(true, true);
+        });
+        assert_eq!(nested, Intent::Immediate);
+        assert_eq!(
+            measure(|| apply_echo_paint(true, true)).1,
+            Intent::Immediate
+        );
+        assert_eq!(
+            Intent::EchoOnly.max(Intent::TerminalOutput),
+            Intent::TerminalOutput
+        );
+        assert_eq!(Intent::EchoOnly.max(Intent::Immediate), Intent::Immediate);
+
+        let start = Instant::now();
+        let mut output = TerminalOutput::new(Duration::ZERO);
+        output.begin_draw(start);
+        output.prioritize_echo(start);
+        // No speculative wake for a TUI that intentionally does not echo.
+        assert_eq!(output.deadline, None);
+        assert!(!output.take_due(start + 2 * ECHO_WAIT));
+        assert!(output.request(start + 3 * ECHO_WAIT));
+        assert!(!output.waiting_for_echo());
+    }
+
+    #[test]
+    fn stable_shell_paints_the_echo_even_if_key_release_is_in_another_batch() {
+        let start = Instant::now();
+        for release_first in [false, true] {
+            let mut output = TerminalOutput::new(Duration::ZERO);
+            let intent = |pressed| {
+                measure(|| {
+                    note_echo_key(pressed);
+                    apply_echo_paint(true, true);
+                })
+                .1
+            };
+            assert_eq!(intent(true), Intent::EchoOnly);
+            output.prioritize_echo(start);
+            if release_first {
+                assert_eq!(intent(false), Intent::Unchanged);
+            }
+            let echo = start + 2 * ECHO_WAIT;
+            assert!(!output.take_due(echo));
+            output.mark_terminal_change();
+            assert!(output.request(echo));
+            assert!(!output.wait_for_terminal_order(echo));
+            output.begin_draw(echo);
+            output.presented(echo);
+            if !release_first {
+                assert_eq!(intent(false), Intent::Unchanged);
+            }
+            assert_eq!(output.deadline, None);
+            assert!(!output.waiting_for_echo());
+        }
+    }
+
+    #[test]
+    fn a_silent_fullscreen_key_preserves_pending_output_and_does_not_extend_its_deadline() {
+        let start = Instant::now();
+        let mut output = TerminalOutput::new(Duration::ZERO);
+        output.begin_draw(start);
+        for _ in 0..BURST_THRESHOLD {
+            let _ = output.request(start);
+        }
+        assert_eq!(output.deadline, Some(start + OUTPUT_INTERVAL));
+        output.prioritize_echo(start);
+        output.prioritize_echo(start + ECHO_WAIT / 2);
+        assert_eq!(output.deadline, Some(start + ECHO_WAIT));
+        assert!(output.take_due(start + ECHO_WAIT));
+        assert!(!output.take_due(start + OUTPUT_INTERVAL));
     }
 
     #[test]

@@ -41,6 +41,13 @@ Use **查找对话** or **Ctrl+F** to search the loaded messages, activity detai
 
 Choose **全部** for all messages, **提问** for confirmed prompts, **回复** for replies and plans, **操作** for activities, or **变更** to search only recorded file changes and their diff previews. Changing the scope keeps the current match when possible and otherwise selects the first match. Reopening search starts with **全部**.
 
+Enter `#3` to step through the third question, its replies and activities,
+one match per nonempty message. Enter `#3 src/main.rs` to search only that
+turn for a path. Use `#last` or `#last failed` to follow the most recent
+confirmed question. You can combine either selector with a search scope.
+The numbers follow the loaded questions and may change when older history
+loads. Use `##3` or `##last` to search for the literal text.
+
 Click **定位原文** or press **Alt+Enter** in the search field to read the selected message in context. This closes search, pauses automatic scrolling and opens the selected activity if needed. Other activities retain their previous state. A pending prompt cannot be a jump target. Use **Esc** instead to return to your original position.
 
 ## Files mentioned in a conversation
@@ -64,6 +71,14 @@ files and their count out of the group total. The timeline has its own
 filter, separate from the ordinary file list.
 Use **上一页** and **下一页** for more than 24 matches. A large group
 can span pages. **看提问** opens the full question.
+
+Enter `#3` to see only question 3. Enter `#3 src/` to filter that question
+by path, even when the prompt mentions `src/`. Numbers follow the loaded
+question list and may change when you load older history. Use `##3` to
+search for the literal text `#3`.
+
+When a filter hides some files, choose **审查匹配** to draft a read-only
+review of the matching paths in that question across all pages.
 
 Choose **整组审查** to append a read-only review request to your draft.
 The button counts every indexed path in the question, including files hidden

@@ -41,14 +41,21 @@ pub(crate) enum Batch {
     Show(Scope),
     AddVisible,
     Clear,
-    Append { owner: Id, review: bool },
+    Append {
+        owner: Id,
+        review: bool,
+    },
     Annotate(String),
     AppendNotes(Id),
     CopyChecklist,
     NextUnread,
     MarkAndAdvance,
     LocateTimeline(TimelineTarget),
-    ReviewQuestion { question: u64, owner: Id },
+    ReviewQuestion {
+        question: u64,
+        owner: Id,
+        matches_only: bool,
+    },
     TimelinePage(usize),
     ToggleCurrent,
     EndReview,
@@ -601,7 +608,7 @@ impl Index {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        let filter = text_input("筛选提问或项目路径…", &self.query)
+        let filter = text_input("提问、路径或 #3 src/…", &self.query)
             .id(FILTER)
             .size(13)
             .padding(6)
@@ -659,39 +666,58 @@ impl Index {
                     entry: group.question_id,
                 }),
             );
-            let review = button(text(format!("整组审查 {}", group.total)).size(13))
-                .padding([4, 6])
-                .style(button::secondary)
-                .on_press_maybe(panel.can_append().then(|| {
-                    Message::Codex(Action::FileBatch(
-                        self.batch.clone(),
-                        Batch::ReviewQuestion {
-                            question: group.question_id,
-                            owner: panel.owner.clone(),
-                        },
-                    ))
-                }));
-            let review = iced::widget::tooltip(
-                review,
-                text("把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送").size(12),
-                iced::widget::tooltip::Position::Top,
-            )
-            .style(container::rounded_box);
-            let mut card = column![
-                row![
-                    text(format!("第 {} 问 · {count} 个文件", group.number))
-                        .size(14)
-                        .width(Length::Fill),
-                    control("看提问", question).padding([4, 6]),
-                    review,
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+            let review = |matches_only: bool| {
+                let (label, hint) = if matches_only {
+                    (
+                        format!("审查匹配 {}", group.matches),
+                        "只把本问匹配的文件加入只读审查草稿，跨页汇总，不发送",
+                    )
+                } else {
+                    (
+                        format!("整组审查 {}", group.total),
+                        "把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送",
+                    )
+                };
+                let button = button(text(label).size(13))
+                    .padding([4, 6])
+                    .style(button::secondary)
+                    .on_press_maybe(panel.can_append().then(|| {
+                        Message::Codex(Action::FileBatch(
+                            self.batch.clone(),
+                            Batch::ReviewQuestion {
+                                question: group.question_id,
+                                owner: panel.owner.clone(),
+                                matches_only,
+                            },
+                        ))
+                    }));
+                iced::widget::tooltip(
+                    button,
+                    text(hint).size(12),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .style(container::rounded_box)
+            };
+            let heading = row![
+                text(format!("第 {} 问 · {count} 个文件", group.number))
+                    .size(14)
+                    .width(Length::Fill),
+                control("看提问", question).padding([4, 6]),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            // A compact panel has room for two actions per line.
+            let mut card = if group.matches < group.total {
+                column![heading, row![review(false), review(true)].spacing(6)]
+            } else {
+                column![heading.push(review(false))]
+            }
+            .spacing(6)
+            .push(
                 container(text(group.preview).size(13).wrapping(text::Wrapping::None))
                     .clip(true)
                     .width(Length::Fill),
-            ]
-            .spacing(6);
+            );
             for (path, entry) in group.files {
                 let target = TimelineTarget {
                     question: group.question_id,
@@ -990,7 +1016,11 @@ impl Panel {
                 }
                 files.timeline_page = destination;
             }
-            Batch::ReviewQuestion { question, owner } => {
+            Batch::ReviewQuestion {
+                question,
+                owner,
+                matches_only,
+            } => {
                 if files.scope != Scope::Timeline || files.reviewing() || owner != self.owner {
                     return Task::none();
                 }
@@ -1001,10 +1031,12 @@ impl Panel {
                 if !page.groups.iter().any(|g| g.question_id == question) {
                     return Task::none();
                 }
-                let body =
-                    files
-                        .timeline
-                        .review_draft(question, REVIEW, &self.draft.active.input.text());
+                let body = files.timeline.review_draft(
+                    question,
+                    matches_only.then_some(files.query.as_str()),
+                    REVIEW,
+                    &self.draft.active.input.text(),
+                );
                 if !self.can_append() {
                     return Task::none();
                 }
@@ -1559,6 +1591,7 @@ mod tests {
         let command = Batch::ReviewQuestion {
             question: 7,
             owner: p.owner.clone(),
+            matches_only: false,
         };
         let _ = p.file_batch(&after, command);
         assert!(p.draft.active.input.text().is_empty());
@@ -1576,6 +1609,7 @@ mod tests {
         let command = |p: &Panel| Batch::ReviewQuestion {
             question: 7,
             owner: p.owner.clone(),
+            matches_only: false,
         };
         let stale = p.files.as_ref().unwrap().batch.clone();
         p.files.as_mut().unwrap().set_query("main".into());
@@ -1585,6 +1619,7 @@ mod tests {
             Batch::ReviewQuestion {
                 question: 7,
                 owner: Id::unique(),
+                matches_only: false,
             },
         );
         assert_eq!(p.draft.active.input.text(), "保留");
@@ -1608,6 +1643,29 @@ mod tests {
         batch(&mut p, append);
         assert!(p.error.as_deref().unwrap().contains("128 KiB"));
         assert_eq!(p.draft.active.input.text(), full);
+    }
+
+    #[test]
+    fn review_matches_only_appends_files_from_the_current_filter() {
+        let mut p = files_open(&fixture());
+        batch(&mut p, Batch::Show(Scope::Timeline));
+        let command = Batch::ReviewQuestion {
+            question: 7,
+            owner: p.owner.clone(),
+            matches_only: true,
+        };
+        let files = p.files.as_mut().unwrap();
+        files.set_query("#1 main".into());
+        let stale = files.batch.clone();
+        files.set_query("#1 lib".into());
+        let _ = p.file_batch(&stale, command.clone());
+        assert!(p.draft.is_empty());
+        batch(&mut p, command);
+        assert_eq!(
+            p.draft.active.input.text(),
+            format!("第 1 问 · 1 个变更文件\n\n{REVIEW}\n\n- `src/lib.rs`")
+        );
+        assert!(p.pending.is_none() && p.files.is_none());
     }
 
     #[test]

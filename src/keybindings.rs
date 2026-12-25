@@ -139,12 +139,17 @@ pub enum Command {
     /// Open a coding-agent CLI in a new tab at the active pane cwd.
     AgentSessions,
     ShowCodexCli,
+    /// Reveal the native Codex IDE without changing or closing the project.
+    ShowCodexIde,
     /// Show or hide the experimental Tasks dock (the palette's "Toggle Tasks
     /// Dashboard"). Ctrl+Alt+Shift+T by default, the chord anvil and forge use
     /// for their Tasks panel; with the dashboard disabled it explains how to
     /// enable it instead.
     TaskToggle,
     AgentLaunchCodex,
+    AgentResumeCodex,
+    AgentLaunchAgy,
+    AgentResumeAgy,
     AgentLaunchClaude,
     AgentLaunchOpenCode,
     AgentLaunchKimi,
@@ -254,9 +259,13 @@ impl std::fmt::Display for Command {
             Command::AgentToggle => write!(f, "agent:toggle"),
             Command::AiChatToggle => write!(f, "ai_chat:toggle"),
             Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
+            Command::ShowCodexIde => write!(f, "codex_ide:show"),
             Command::AgentSessions => write!(f, "agent:sessions"),
             Command::TaskToggle => write!(f, "task:toggle"),
             Command::AgentLaunchCodex => write!(f, "agent:launch:codex"),
+            Command::AgentResumeCodex => write!(f, "agent:resume:codex"),
+            Command::AgentLaunchAgy => write!(f, "agent:launch:agy"),
+            Command::AgentResumeAgy => write!(f, "agent:resume:agy"),
             Command::AgentLaunchClaude => write!(f, "agent:launch:claude"),
             Command::AgentLaunchOpenCode => write!(f, "agent:launch:opencode"),
             Command::AgentLaunchKimi => write!(f, "agent:launch:kimi"),
@@ -358,8 +367,12 @@ impl std::str::FromStr for Command {
             "ai_chat:toggle" => Ok(Command::AiChatToggle),
             "agent:sessions" => Ok(Command::AgentSessions),
             "agent_workspace:codex" => Ok(Command::ShowCodexCli),
+            "codex_ide:show" => Ok(Command::ShowCodexIde),
             "task:toggle" => Ok(Command::TaskToggle),
             "agent:launch:codex" => Ok(Command::AgentLaunchCodex),
+            "agent:resume:codex" => Ok(Command::AgentResumeCodex),
+            "agent:launch:agy" => Ok(Command::AgentLaunchAgy),
+            "agent:resume:agy" => Ok(Command::AgentResumeAgy),
             "agent:launch:claude" => Ok(Command::AgentLaunchClaude),
             "agent:launch:opencode" => Ok(Command::AgentLaunchOpenCode),
             "agent:launch:kimi" => Ok(Command::AgentLaunchKimi),
@@ -989,6 +1002,9 @@ mod tests {
         let cmd: Command = "agent_workspace:codex".parse().unwrap();
         assert_eq!(cmd, Command::ShowCodexCli);
         assert_eq!(cmd.to_string(), "agent_workspace:codex");
+        let cmd: Command = "codex_ide:show".parse().unwrap();
+        assert_eq!(cmd, Command::ShowCodexIde);
+        assert_eq!(cmd.to_string(), "codex_ide:show");
 
         let cmd: Command = "session:new".parse().unwrap();
         assert_eq!(cmd, Command::SessionNew);
@@ -1582,7 +1598,15 @@ mod tests {
         assert_eq!(Command::SessionLast.to_string(), "session:last");
         assert_eq!(Command::PaneFocusLeft.to_string(), "pane:focus_left");
         assert_eq!(Command::PaneResizeDown.to_string(), "pane:resize_down");
+        for action in [Command::AgentResumeCodex, Command::AgentResumeAgy] {
+            assert_eq!(action.to_string().parse::<Command>().unwrap(), action);
+        }
         assert_eq!(Command::AgentLaunchCodex.to_string(), "agent:launch:codex");
+        assert_eq!(Command::AgentLaunchAgy.to_string(), "agent:launch:agy");
+        assert_eq!(
+            "agent:launch:agy".parse::<Command>().unwrap(),
+            Command::AgentLaunchAgy
+        );
         assert_eq!(
             Command::AgentLaunchClaude.to_string(),
             "agent:launch:claude"

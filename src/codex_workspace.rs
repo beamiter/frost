@@ -3,7 +3,9 @@
 mod files;
 mod focus;
 mod steering;
+mod turn_find;
 mod unconfirmed;
+use turn_find::Turn;
 
 use crate::preview_syntax::{
     parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
@@ -307,15 +309,8 @@ struct ConversationSearch {
 
 impl ConversationSearch {
     fn set_query(&mut self, query: String, entries: &[Entry]) {
-        let needle = query.trim();
-        self.pattern = (!needle.is_empty())
-            .then(|| {
-                regex::RegexBuilder::new(&regex::escape(needle))
-                    .case_insensitive(true)
-                    .build()
-                    .ok()
-            })
-            .flatten();
+        let (turn, needle) = Turn::parse(&query);
+        self.pattern = turn.pattern(needle);
         self.query = query;
         self.hits.clear();
         self.selected = 0;
@@ -342,10 +337,13 @@ impl ConversationSearch {
     fn refresh_with_fallback(&mut self, entries: &[Entry], fallback: usize) {
         let Some(pattern) = &self.pattern else { return };
         let old = self.current();
+        let (turn, _) = Turn::parse(&self.query);
+        let bounds = turn.bounds(entries, |e| FindScope::Questions.includes(e));
         self.hits.clear();
         self.hits.extend(
-            entries
+            entries[bounds]
                 .iter()
+                .filter(|e| turn == Turn::All || e.id != 0)
                 .filter(|e| self.scope.includes(e))
                 .filter(|e| Self::fields(e).any(|field| pattern.is_match(field)))
                 .map(|e| e.id),
@@ -410,7 +408,7 @@ impl ConversationSearch {
         let field = crate::find_focus::input(
             SEARCH_INPUT,
             &self.query,
-            text_input("查找已加载的消息、操作和路径…", &self.query)
+            text_input("查找消息 · #3 或 #last 路径", &self.query)
                 .size(14)
                 .padding(7)
                 .on_input(move |q| Message::Codex(Action::FindText(owner.clone(), q)))
@@ -2386,6 +2384,11 @@ impl Frost {
                 let root = self
                     .sessions
                     .get(self.active)
+                    .filter(|_| {
+                        self.tabs
+                            .get(self.active_tab)
+                            .is_some_and(|tab| !tab.private_title)
+                    })
                     .filter(|s| s.allows_plain_file_preview() && s.observed_ssh_command().is_none())
                     .and_then(|s| s.cwd_cache.clone().or_else(|| s.cwd()))
                     .unwrap_or_default();
@@ -4680,6 +4683,37 @@ mod tests {
         assert_eq!(search.current(), None);
         search.set_query("  ".into(), &entries);
         assert!(search.pattern.is_none() && search.hits.is_empty());
+    }
+
+    #[test]
+    fn turn_search_follows_confirmed_questions_and_retires_old_reveal_tokens() {
+        let mut entries = vec![
+            entry(90, "assistant", "src/a.rs"),
+            entry(18, "user", "first"),
+            entry(19, "assistant", "src/a.rs"),
+            entry(2, "user", "second"),
+            entry(3, "assistant", "src/a.rs"),
+            entry(0, "user", "src/a.rs"),
+        ];
+        let mut search = ConversationSearch::default();
+        search.set_query("#2 SRC/A.RS".into(), &entries);
+        assert_eq!(search.hits, [3]);
+        let stale = search.reveal.clone();
+        entries.insert(0, entry(99, "user", "older"));
+        search.refresh(&entries);
+        assert_eq!(search.hits, [19]);
+        assert_ne!(search.reveal, stale);
+        search.set_query("#last".into(), &entries);
+        assert_eq!(search.hits, [2, 3]);
+        search.set_scope(FindScope::Replies, &entries);
+        assert_eq!(search.hits, [3]);
+        entries.push(entry(7, "user", "latest"));
+        entries.push(entry(8, "assistant", ""));
+        search.refresh(&entries);
+        assert!(search.hits.is_empty());
+        entries[8].text = "streaming".into();
+        search.refresh(&entries);
+        assert_eq!(search.hits, [8]);
     }
 
     #[test]
