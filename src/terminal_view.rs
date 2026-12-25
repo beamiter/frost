@@ -4725,6 +4725,36 @@ impl<Message> TermWidget<'_, Message> {
         // image. Explicit cell backgrounds therefore keep exact terminal
         // semantics, while default cells reveal the light theme-relative tint.
         for segment in &card_segments {
+            if self.terminal_mode == crate::config::TerminalMode::Unified {
+                let top_y = self.row_y(bounds, segment.start_row);
+                let bottom_y = self.row_y(bounds, segment.end_row) + ch;
+                let row_bounds = Rectangle {
+                    x: ox.min(bounds.x + bounds.width),
+                    y: top_y,
+                    width: (scrollbar_track_left - 4.0 - ox).max(0.0),
+                    height: (bottom_y - top_y).max(0.0),
+                };
+                if row_bounds.width <= 0.0 || row_bounds.height <= 0.0 {
+                    continue;
+                }
+                let stripe = segment.stripe.unwrap_or(block_accent);
+                let hovered = hovered_card == Some(segment.group);
+                let fill = if segment.selection_active {
+                    alpha(block_accent, 0.14 * self.opacity)
+                } else if segment.selected {
+                    alpha(block_accent, 0.08 * self.opacity)
+                } else if segment.kind == BlockCardKind::Failed {
+                    alpha(stripe, 0.08 * self.opacity)
+                } else if hovered && segment.kind != BlockCardKind::Active {
+                    alpha(default_fg, 0.045 * self.opacity)
+                } else {
+                    Color::TRANSPARENT
+                };
+                if fill.a > 0.0 {
+                    renderer.fill_quad(solid_quad(row_bounds), Background::Color(fill));
+                }
+                continue;
+            }
             let geometry = self.card_geometry(bounds, *segment);
             if geometry.body.width <= 0.0 || geometry.body.height <= 0.0 {
                 continue;
@@ -5253,9 +5283,41 @@ impl<Message> TermWidget<'_, Message> {
                     content.push_str("  Preview: ");
                     content.push_str(&block.output_preview);
                 }
-                let text_left = ox + cw;
+                let text_left = ox + cw * 0.75;
                 let text_right = scrollbar_track_left - 8.0;
                 if let Some(label_clip) = summary_label_clip(clip, text_left, text_right) {
+                    let summary_hovered = cursor
+                        .position_over(self.canvas_content_bounds(bounds))
+                        .is_some_and(|position| self.cell_at(position, bounds).1 == row_idx);
+                    let pill_x = (ox + cw * 0.35).min(text_right);
+                    let est_w = (content.chars().count() as f32 * cw + cw * 0.9)
+                        .min((text_right - pill_x).max(0.0));
+                    if est_w > 4.0 && ch > 4.0 {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle {
+                                    x: pill_x,
+                                    y: y + 1.0,
+                                    width: est_w,
+                                    height: (ch - 2.0).max(2.0),
+                                },
+                                border: Border {
+                                    color: alpha(
+                                        block_accent,
+                                        if summary_hovered { 0.68 } else { 0.38 },
+                                    ),
+                                    width: 1.0,
+                                    radius: 4.0.into(),
+                                },
+                                shadow: Shadow::default(),
+                                snap: true,
+                            },
+                            Background::Color(alpha(
+                                block_accent,
+                                if summary_hovered { 0.22 } else { 0.11 },
+                            )),
+                        );
+                    }
                     renderer.fill_text(
                         Text {
                             content,
@@ -5270,7 +5332,7 @@ impl<Message> TermWidget<'_, Message> {
                         },
                         Point::new(text_left, y + ch / 2.0),
                         Color {
-                            a: 0.82,
+                            a: if summary_hovered { 0.98 } else { 0.86 },
                             ..default_fg
                         },
                         label_clip,
@@ -5357,6 +5419,108 @@ impl<Message> TermWidget<'_, Message> {
         // state cannot disappear under a terminal graphic. They are still
         // batched per visible card, not repeated for every row.
         for segment in &card_segments {
+            if self.terminal_mode == crate::config::TerminalMode::Unified {
+                let top_y = self.row_y(bounds, segment.start_row);
+                let bottom_y = self.row_y(bounds, segment.end_row) + ch;
+                let row_w = (scrollbar_track_left - 4.0 - ox).max(0.0);
+                let row_h = (bottom_y - top_y).max(0.0);
+                if row_w <= 0.0 || row_h <= 0.0 {
+                    continue;
+                }
+                let stripe = segment.stripe.unwrap_or(block_accent);
+                let hovered = hovered_card == Some(segment.group);
+                let rail_color = if segment.selection_active || segment.selected {
+                    block_accent
+                } else {
+                    stripe
+                };
+                let rail_w = if segment.selection_active {
+                    3.5
+                } else if segment.selected || segment.kind == BlockCardKind::Active {
+                    3.0
+                } else {
+                    2.5
+                };
+                let rail_alpha = if segment.selection_active || segment.kind == BlockCardKind::Active
+                {
+                    1.0
+                } else if segment.selected || segment.kind == BlockCardKind::Failed {
+                    0.9
+                } else if hovered {
+                    0.82
+                } else {
+                    0.66
+                };
+                let rail_x = (ox - rail_w - 2.0).max(bounds.x + 1.0);
+                let rail_rect = Rectangle {
+                    x: rail_x,
+                    y: top_y + 1.0,
+                    width: rail_w.min((ox - rail_x).max(0.0)),
+                    height: (row_h - 2.0).max(1.0),
+                };
+                if rail_rect.width > 0.0 {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: rail_rect,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 1.5.into(),
+                            },
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        Background::Color(alpha(rail_color, rail_alpha)),
+                    );
+                }
+                if segment.selection_active && segment.kind == BlockCardKind::Failed {
+                    let err_x = (rail_rect.x + rail_rect.width).min(ox);
+                    if ox > err_x {
+                        renderer.fill_quad(
+                            solid_quad(Rectangle {
+                                x: err_x,
+                                y: top_y + 1.0,
+                                width: 1.5_f32.min(ox - err_x),
+                                height: (row_h - 2.0).max(1.0),
+                            }),
+                            Background::Color(alpha(stripe, 0.92)),
+                        );
+                    }
+                }
+                if segment.real_top && segment.start_row > 0 {
+                    let divider = if segment.selection_active {
+                        alpha(block_accent, 0.56)
+                    } else if segment.selected {
+                        alpha(block_accent, 0.38)
+                    } else if segment.kind == BlockCardKind::Failed {
+                        alpha(stripe, 0.36)
+                    } else {
+                        alpha(default_fg, 0.14)
+                    };
+                    renderer.fill_quad(
+                        solid_quad(Rectangle {
+                            x: ox,
+                            y: top_y,
+                            width: row_w,
+                            height: 1.0,
+                        }),
+                        Background::Color(divider),
+                    );
+                }
+                if segment.selection_active || segment.selected {
+                    let edge_alpha = if segment.selection_active { 0.48 } else { 0.28 };
+                    renderer.fill_quad(
+                        solid_quad(Rectangle {
+                            x: ox,
+                            y: (bottom_y - 1.0).max(top_y),
+                            width: row_w,
+                            height: 1.0,
+                        }),
+                        Background::Color(alpha(block_accent, edge_alpha)),
+                    );
+                }
+                continue;
+            }
             let geometry = self.card_geometry(bounds, *segment);
             if geometry.body.width <= 0.0 || geometry.body.height <= 0.0 {
                 continue;

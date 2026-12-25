@@ -104,7 +104,7 @@ impl Frost {
     pub(crate) fn block_review_sources_current(&self, review: &BlockReview) -> bool {
         self.sessions.get(self.active).is_some_and(|session| {
             if session.id != review.session_id
-                || !self.config.is_block_mode()
+                || !self.config.supports_command_navigation()
                 || session.terminal.is_alt_buffer_active()
                 || review.ids.is_empty()
                 || review.ids.len() > block_export::MAX_SELECTED_BLOCKS

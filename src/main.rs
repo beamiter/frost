@@ -23312,7 +23312,7 @@ impl Frost {
                             // in the log.
                             dead_input = true;
                         } else {
-                            let live_echo = self.config.is_block_mode()
+                            let live_echo = self.config.supports_command_navigation()
                                 && sess.projection.scroll_offset() == 0
                                 && sess.block_selection.is_empty()
                                 && !sess.terminal.has_text_selection()
@@ -28602,7 +28602,7 @@ impl Frost {
                     .size(self.effective_font_size()),
             )
             .padding(6)
-            .style(container::rounded_box),
+            .style(self.popup_style()),
             tooltip::Position::Bottom,
         );
         // The query stays fixed even when a short window scrolls the controls,
@@ -28911,7 +28911,7 @@ impl Frost {
                     bookmark_button,
                     container(text(bookmark_help).size(self.effective_font_size()))
                         .padding(6)
-                        .style(container::rounded_box),
+                        .style(self.popup_style()),
                     tooltip::Position::Left,
                 );
                 let accent = self.c_accent();
@@ -29141,12 +29141,23 @@ impl Frost {
                     .and_then(|zone| zone.command.as_deref())
                     .map(|command| (id, command))
             });
+        let selected_count = sess.block_selection.len();
         let status_label = context.map_or(status_label, |(_, command)| {
-            let limit = if compact { 8 } else { 16 };
+            let limit = if compact { 8 } else { 14 };
             let clean = crate::review_text::bound_toast_text(command.to_owned());
             let mut label: String = clean.chars().take(limit).collect();
             if clean.chars().count() > limit {
                 label.push('…');
+            }
+            if !compact {
+                if selected_count > 0 {
+                    label.push_str(&format!(" · {selected_count} sel"));
+                }
+                if unseen > 0 {
+                    label.push_str(&format!(" · {unseen} new"));
+                }
+            } else if unseen > 0 {
+                label.push_str(&format!(" · {unseen}"));
             }
             label
         });
@@ -29762,6 +29773,8 @@ impl Frost {
             "Read-only snapshot. Copy/export actions remain available from the block menu."
         };
         let panel_size = block_review_panel_size(self.win_size);
+        let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
+        let pill_text = self.c_text();
         let title = row![
             text("◫").size(self.effective_font_size()).color(accent),
             text(&review.title).size(self.effective_font_size()),
@@ -29773,7 +29786,7 @@ impl Frost {
                     if review.ids.len() == 1 { "" } else { "s" }
                 ))
                 .size((self.effective_font_size() - 1.0).max(9.0))
-                .color(Color::from_rgb8(184, 210, 255)),
+                .color(pill_text),
             )
             .padding([2, 8])
             .style(move |_| container::Style {
@@ -29815,7 +29828,7 @@ impl Frost {
             .width(Length::Fill)
             .padding([10, 12])
             .style(move |_| container::Style {
-                background: Some(Color::from_rgb8(9, 14, 24).into()),
+                background: Some(preview_bg.into()),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
@@ -30103,6 +30116,7 @@ impl Frost {
             };
 
             let border_color = self.c_border();
+            let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
             let preview_box = container(
                 self.popup_text(preview)
                     .font(iced::Font::MONOSPACE)
@@ -30112,7 +30126,7 @@ impl Frost {
             .width(Length::Fill)
             .padding([5, 8])
             .style(move |_| container::Style {
-                background: Some(Color::from_rgb8(9, 14, 24).into()),
+                background: Some(preview_bg.into()),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
@@ -30128,7 +30142,6 @@ impl Frost {
                         ..Default::default()
                     });
             body = body
-                .push(row_btn("Open block details", BlockMenuAction::Details))
                 .push(
                     row![
                         self.popup_text(format!("Command Block #{}", zone.id)),
@@ -30143,7 +30156,8 @@ impl Frost {
                         .wrapping(text::Wrapping::Word)
                         .color(self.c_text_dim()),
                 )
-                .push(menu_divider);
+                .push(menu_divider)
+                .push(row_btn("Open block details", BlockMenuAction::Details));
             if let Some(retention) = retention {
                 body = body.push(self.popup_text(retention).style(text::warning));
             }
@@ -30666,7 +30680,7 @@ impl Frost {
     /// edge rather than wandering down the screen as output streams. The fit
     /// test stays per-frame: the chip must never be painted over real text.
     fn running_badge_target(&self, sess: &Session) -> Option<(usize, String, u64)> {
-        if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+        if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
             return None;
         }
         let terminal = &sess.terminal;
@@ -30707,7 +30721,7 @@ impl Frost {
         &self,
         sess: &Session,
     ) -> (Vec<terminal_view::BlockPaintRow>, Vec<f32>, Vec<f32>) {
-        if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+        if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
         let projection_key = sess.projection.key();
@@ -30802,7 +30816,7 @@ impl Frost {
     fn build_block_paint_rows(&self, sess: &Session) -> Vec<terminal_view::BlockPaintRow> {
         use block_mode::BlockOutcome;
 
-        if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+        if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
             return Vec::new();
         }
         let rows = sess.projection.row_view().len();
@@ -31062,7 +31076,7 @@ impl Frost {
                 block_mode::badge_fits(cells.iter().map(Self::block_badge_cell_char), needed)
             };
             let with_actions = badges.iter().find(|badge| {
-                self.config.is_block_mode()
+                self.config.supports_command_navigation()
                     && fits(badge.chars().count() + inset + terminal_view::BLOCK_ACTION_CELLS)
             });
             if let Some(badge) = with_actions {
@@ -31138,7 +31152,7 @@ impl Frost {
     /// same red as the Failed stripe. The 256-zone cap keeps this scan
     /// trivial. Called only on a [`Self::block_chrome`] cache miss.
     fn block_marker_fractions(&self, sess: &Session) -> Vec<f32> {
-        if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+        if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
             return Vec::new();
         }
         let terminal = &sess.terminal;
@@ -31161,7 +31175,7 @@ impl Frost {
     /// Bookmark-notch scrollbar fractions for bookmarked zones. Called only
     /// on a [`Self::block_chrome`] cache miss.
     fn block_bookmark_marker_fractions(&self, sess: &Session) -> Vec<f32> {
-        if !self.config.is_block_mode() || sess.terminal.is_alt_buffer_active() {
+        if !self.config.supports_command_navigation() || sess.terminal.is_alt_buffer_active() {
             return Vec::new();
         }
         // Resolve through the exact plan so gaps and collapsed output cannot
@@ -33314,23 +33328,26 @@ impl Frost {
             .spacing(6)
             .align_y(iced::Alignment::Center);
         if !status.is_empty() {
+            let err = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[1]);
+            let warn = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
+            let pill_text = self.c_text();
             let (pill_bg, pill_border, pill_fg) = if has_error {
                 (
-                    Color::from_rgba8(220, 82, 82, 0.22),
-                    Color::from_rgba8(245, 118, 118, 0.48),
-                    Color::from_rgb8(252, 148, 148),
+                    Color { a: 0.20, ..err },
+                    Color { a: 0.52, ..err },
+                    pill_text,
                 )
             } else if can_navigate {
                 (
-                    Color { a: 0.20, ..accent },
+                    Color { a: 0.18, ..accent },
                     Color { a: 0.45, ..accent },
-                    Color::from_rgb8(192, 214, 255),
+                    pill_text,
                 )
             } else {
                 (
-                    Color::from_rgba8(245, 188, 108, 0.16),
-                    Color::from_rgba8(245, 188, 108, 0.42),
-                    Color::from_rgb8(245, 198, 118),
+                    Color { a: 0.16, ..warn },
+                    Color { a: 0.44, ..warn },
+                    pill_text,
                 )
             };
             let status = text(status)
@@ -34394,7 +34411,7 @@ impl Frost {
             self.effective_font_size(),
             "Block spacing",
             checkbox(self.config.block_compact)
-                .label("Compact Block Spacing")
+                .label("Compact Block Spacing (Block & Chat)")
                 .text_size(self.effective_font_size())
                 .on_toggle(Message::SetBlockCompact)
                 .into(),
@@ -40570,7 +40587,7 @@ impl Frost {
             } else {
                 60
             }))
-        } else if !self.config.is_block_mode() {
+        } else if !self.config.supports_command_navigation() {
             None
         } else if self.is_split() && self.pane_zoomed() {
             pane_running_badge_interval(self.active)
@@ -55410,6 +55427,61 @@ expect(b'.')
         assert!(gate.contains("self.config.supports_command_navigation()"));
         assert!(gate.contains("!session.terminal.is_alt_buffer_active()"));
         assert!(gate.contains("!session.terminal.is_command_running()"));
+    }
+
+    #[test]
+    fn unified_mode_enables_chrome_markers_review_and_theme_safe_modals() {
+        let unified_config = config::Config {
+            terminal_mode: Some(config::TerminalMode::Unified),
+            ..config::Config::default()
+        };
+        assert!(unified_config.supports_command_navigation());
+        assert!(!unified_config.is_block_mode());
+        assert!(!unified_config.is_card_mode());
+        let target = block_menu_keyboard_target(
+            unified_config.supports_command_navigation(),
+            "",
+            Some(7),
+            true,
+        );
+        assert_eq!(target, Some(7));
+
+        let main_src = include_str!("main.rs");
+        for fn_head in [
+            "    fn running_badge_target(",
+            "    fn block_chrome(",
+            "    fn build_block_paint_rows(",
+            "    fn block_marker_fractions(",
+            "    fn block_bookmark_marker_fractions(",
+        ] {
+            let body = main_src
+                .split_once(fn_head)
+                .unwrap_or_else(|| panic!("missing {fn_head}"))
+                .1;
+            let snippet = &body[..body.len().min(320)];
+            assert!(
+                snippet.contains("self.config.supports_command_navigation()"),
+                "{fn_head} must enable Unified mode via supports_command_navigation()"
+            );
+        }
+        let compare_src = include_str!("block_compare.rs");
+        let review_gate = compare_src
+            .split_once("pub(crate) fn block_review_sources_current(")
+            .unwrap()
+            .1;
+        assert!(review_gate[..review_gate.len().min(320)]
+            .contains("self.config.supports_command_navigation()"));
+        for fn_head in ["    fn block_review_view(", "    fn block_menu_view("] {
+            let body = main_src
+                .split_once(fn_head)
+                .unwrap_or_else(|| panic!("missing {fn_head}"))
+                .1;
+            let snippet = &body[..body.len().min(6000)];
+            assert!(
+                snippet.contains("Theme::rgb_to_color32(self.theme.terminal.background)"),
+                "{fn_head} must derive preview well background from the active theme"
+            );
+        }
     }
 }
 
