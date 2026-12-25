@@ -1550,9 +1550,9 @@ fn vim_redraw_route(
     }
 }
 
-/// Vim can scroll its editing region while the pointer rests on the last line.
-/// Only an already paired drag/release follows screen coordinates across row
-/// changes. New presses and wheels still require the original row identities.
+/// Vim can scroll its editing region between reports of the same wheel burst
+/// or while the pointer rests at a drag boundary. Both use live screen
+/// coordinates. New presses still require the original row identities.
 fn vim_grid_repaint(
     captured: &ProjectionCallbackIdentity,
     current: &terminal::ProjectionKey,
@@ -1568,16 +1568,18 @@ fn vim_grid_repaint(
         && {
             let mut repainted = old.clone();
             repainted.source.grid = current.source.grid;
-            if paired_left
-                && matches!(
-                    input,
-                    MouseInput::Drag { .. }
-                        | MouseInput::Release {
-                            button: MouseButton::Left,
-                            ..
-                        }
-                )
-            {
+            let follows_screen = match input {
+                // Keep a held button alive for IgnoreWheel. vim_redraw_route
+                // never forwards modified or ineligible wheels.
+                MouseInput::Wheel { .. } => {
+                    paired_left || redraw_mouse_cell(input, false).is_some()
+                }
+                MouseInput::Drag { .. } | MouseInput::Release { .. } => {
+                    redraw_mouse_cell(input, paired_left).is_some()
+                }
+                _ => false,
+            };
+            if follows_screen {
                 repainted.source.row_identity = current.source.row_identity;
             }
             repainted == *current
@@ -49053,7 +49055,9 @@ expect(b'.')
     }
 
     #[test]
-    fn vim_mouse_redraw_keeps_only_paired_drag_and_release_across_region_scroll() {
+    fn vim_mouse_redraw_keeps_app_wheels_and_paired_drags_across_region_scroll() {
+        use super::{vim_grid_repaint, vim_redraw_route, RedrawMouse};
+
         let mut terminal = TerminalState::new(24, 8);
         terminal.process_batch(b"shell\r\n\x1b[?1049h\x1b[?1006;1002h\x1b[6;1Hbefore");
         let before = terminal.get_projected_viewport(true);
@@ -49093,19 +49097,46 @@ expect(b'.')
                 col: 4,
                 button: MouseButton::Middle,
             },
-            MouseInput::Wheel {
-                row: 5,
-                col: 4,
-                up: true,
-                alt: false,
-                ctrl: false,
-                shift: false,
-                lines: 1,
-                app_eligible: true,
-                alternate_generation: None,
-            },
         ] {
             assert!(!super::vim_grid_repaint(&captured, &current, input, true));
+        }
+        let wheel = |up, alt, ctrl, shift, app_eligible, alternate_generation| MouseInput::Wheel {
+            row: 5,
+            col: 4,
+            up,
+            alt,
+            ctrl,
+            shift,
+            lines: 1,
+            app_eligible,
+            alternate_generation,
+        };
+        let plain = keyboard::Modifiers::empty();
+        for up in [true, false] {
+            let input = wheel(up, false, false, false, true, None);
+            assert!(vim_grid_repaint(&captured, &current, input, false));
+            assert!(!vim_grid_repaint(&captured, &history, input, false));
+            assert!(!vim_grid_repaint(&captured, &resized, input, false));
+            assert_eq!(vim_redraw_route(input, false, plain), RedrawMouse::Forward);
+            assert_eq!(
+                vim_redraw_route(input, false, keyboard::Modifiers::SHIFT),
+                RedrawMouse::Reject
+            );
+        }
+        for input in [
+            wheel(true, true, false, false, true, None),
+            wheel(true, false, true, false, true, None),
+            wheel(true, false, false, true, true, None),
+            wheel(true, false, false, false, false, None),
+            wheel(true, false, false, false, true, Some(7)),
+        ] {
+            assert!(!vim_grid_repaint(&captured, &current, input, false));
+            assert_eq!(vim_redraw_route(input, false, plain), RedrawMouse::Reject);
+            assert!(vim_grid_repaint(&captured, &current, input, true));
+            assert_eq!(
+                vim_redraw_route(input, true, plain),
+                RedrawMouse::IgnoreWheel
+            );
         }
     }
 
