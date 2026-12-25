@@ -136,16 +136,10 @@ pub(super) fn key_action(
     no_modifier: bool,
     repeat: bool,
 ) -> Option<Action> {
-    if !no_modifier || repeat {
-        return None;
-    }
-    if matches!(key, Key::Named(iced::keyboard::key::Named::Enter)) {
-        return matches!(text, None | Some("\r" | "\n")).then_some(Action::Enter);
-    }
     let Key::Character(value) = key else {
         return None;
     };
-    if value.len() != 1 || text.is_some_and(|s| s != value.as_str()) {
+    if !no_modifier || repeat || value.len() != 1 || text.is_some_and(|s| s != value.as_str()) {
         return None;
     }
     Action::key(value.chars().next()?)
@@ -279,11 +273,10 @@ impl Frost {
         let grid = &session.terminal.vt.screen.grid;
         // Reject Command Center keystrokes before flattening the grid.
         // The path-view poll still examines the complete screen.
-        let marker = if action == Action::Enter { '+' } else { '×' };
         if !grid
             .row_slice(0)?
             .iter()
-            .any(|cell| cell.character == marker)
+            .any(|cell| cell.character == '×' || (action == Action::Edit && cell.character == '+'))
         {
             return None;
         }
