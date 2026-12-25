@@ -1456,16 +1456,117 @@ fn clear_stale_hidden_match_diagnostic(error: &mut Option<String>) {
 struct ProjectionCallbackIdentity {
     key: terminal::ProjectionKey,
     view_revision: u64,
-    wheel_authority: Option<(u64, u64, jterm_protocol::terminal::Attachment)>,
+    alternate_mouse: Option<AlternateMouseAuthority>,
 }
 impl ProjectionCallbackIdentity {
     fn capture(view: &ProjectedViewport) -> Self {
         Self {
             key: view.key(),
             view_revision: view.view_revision(),
-            wheel_authority: None,
+            alternate_mouse: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AlternateMouseAuthority {
+    focus: u64,
+    interaction: u64,
+    attachment: jterm_protocol::terminal::Attachment,
+    foreground: Option<i32>,
+}
+
+impl AlternateMouseAuthority {
+    fn owns_vim(&self, job: Option<(i32, String)>) -> bool {
+        job.is_some_and(|(pgid, name)| {
+            self.foreground == Some(pgid)
+                && matches!(
+                    name.as_str(),
+                    "vim" | "vim.basic" | "vim.nox" | "vim.gtk3" | "vim.tiny"
+                )
+        })
+    }
+}
+
+/// Only an application-owned left press (never a link, card or host selection),
+/// its paired drag/release, or an ordinary wheel has raw fullscreen semantics.
+fn redraw_mouse_cell(input: MouseInput, paired_left: bool) -> Option<(usize, usize)> {
+    match input {
+        MouseInput::Wheel {
+            row,
+            col,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            app_eligible: true,
+            alternate_generation: None,
+            ..
+        }
+        | MouseInput::Press {
+            row,
+            col,
+            button: MouseButton::Left,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            finalized: false,
+            app_eligible: true,
+            block: None,
+            block_zone_id: None,
+            link: false,
+            ..
+        } => Some((row, col)),
+        MouseInput::Drag { row, col, .. }
+        | MouseInput::Release {
+            row,
+            col,
+            button: MouseButton::Left,
+        } if paired_left => Some((row, col)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RedrawMouse {
+    Reject,
+    IgnoreWheel,
+    Forward,
+}
+
+// Once redraw_mouse_cell verifies an app-owned press, changing modifiers
+// must not strand that button. handle_mouse encodes the current modifiers.
+fn vim_redraw_route(
+    input: MouseInput,
+    paired_left: bool,
+    modifiers: keyboard::Modifiers,
+) -> RedrawMouse {
+    let eligible = redraw_mouse_cell(input, paired_left).is_some();
+    match input {
+        MouseInput::Drag { .. } | MouseInput::Release { .. } if eligible => RedrawMouse::Forward,
+        _ if eligible && modifiers.is_empty() => RedrawMouse::Forward,
+        // A modified wheel cannot cancel Vim's already accepted press.
+        MouseInput::Wheel { .. } if paired_left => RedrawMouse::IgnoreWheel,
+        _ => RedrawMouse::Reject,
+    }
+}
+
+/// Vim repaints the cursor line and selection while the gesture is in flight.
+/// Permit a grid paint only. Even the underlying raw row identities must match.
+fn vim_grid_repaint(
+    captured: &ProjectionCallbackIdentity,
+    current: &terminal::ProjectionKey,
+) -> bool {
+    let old = &captured.key;
+    captured.view_revision != 0
+        && old.mode == terminal::ProjectionMode::Bypass
+        && old.source.alternate_screen
+        && old.scroll_offset == 0
+        && old.source.grid != current.source.grid
+        && {
+            let mut repainted = old.clone();
+            repainted.source.grid = current.source.grid;
+            repainted == *current
+        }
 }
 
 fn projection_callback_targets_active(owner: usize, active_owner: Option<usize>) -> bool {
@@ -5813,6 +5914,7 @@ struct Session {
     codex_collection: codex_preview::Collection,
     codex_wheel: codex_wheel::Motion,
     wheel_focus_epoch: u64,
+    left_mouse_authority: Option<AlternateMouseAuthority>,
     wheel_focused: bool,
     shell_identity: companion_host::shell_identity::ShellIdentity,
     master_fd: RawFd,
@@ -6410,6 +6512,7 @@ impl Session {
             codex_collection: Default::default(),
             codex_wheel: Default::default(),
             wheel_focus_epoch: 0,
+            left_mouse_authority: None,
             wheel_focused: false,
             codex_reader: codex_workspace::Reader::new(
                 command_argv
@@ -16455,6 +16558,82 @@ impl Frost {
         iced::clipboard::write_primary(text)
     }
 
+    // Called only after checking the widget's mouse generation and physical
+    // dimensions. Never bypass click/selection validation on the primary grid.
+    fn redrawn_mouse(
+        &self,
+        index: usize,
+        captured: &ProjectionCallbackIdentity,
+        identity: pixel_mouse::CallbackIdentity,
+        input: MouseInput,
+    ) -> RedrawMouse {
+        let session = &self.sessions[index];
+        let Some(owner) = captured.alternate_mouse.as_ref() else {
+            return RedrawMouse::Reject;
+        };
+        let paired_left = session.left_mouse_authority.as_ref() == Some(owner)
+            && self.terminal_mouse_gestures[MouseButton::Left.slot()].is_some_and(|held| {
+                held.button == MouseButton::Left
+                    && held.session_id == session.id
+                    && held.callback_identity == Some(identity)
+                    && held.report_to_app
+                    && !held.consumed
+                    && held.last_cell().is_some()
+            });
+        let eligible = redraw_mouse_cell(input, paired_left);
+        let (row, col) = match (eligible, input) {
+            (Some(cell), _) => cell,
+            (None, MouseInput::Wheel { row, col, .. }) if paired_left => (row, col),
+            _ => return RedrawMouse::Reject,
+        };
+        let current = session.projection.key();
+        let geometry = |key: &terminal::ProjectionKey| codex_wheel_input::Geometry {
+            rows: key.rows,
+            cols: key.cols,
+            alternate: key.source.alternate_screen,
+            raw: key.mode != terminal::ProjectionMode::Transformed,
+            scroll_offset: key.scroll_offset,
+        };
+        if !codex_wheel_input::can_forward(
+            geometry(&captured.key),
+            geometry(&current),
+            owner.focus == session.wheel_focus_epoch
+                && owner.interaction == self.terminal_interaction_epoch
+                && session.view_attachment.matches(&owner.attachment)
+                && session.wheel_focused,
+            self.focused
+                && index == self.active
+                && self.terminal_mouse_active()
+                && self.terminal_input_active()
+                && session.view_attachment.attached()
+                && !session.managed_remote
+                && !session.transcript_read_only()
+                && !session.presentation_held()
+                && session.terminal.is_alt_buffer_active()
+                && session.terminal.application_owns_pointer()
+                && projected_live_grid_cell(&session.terminal, &session.projection, row, col)
+                    .is_some(),
+        ) {
+            return RedrawMouse::Reject;
+        }
+        if eligible.is_some()
+            && matches!(input, MouseInput::Wheel { .. })
+            && codex_preview::foreground_codex(session.child_pid).is_some()
+        {
+            return RedrawMouse::Forward;
+        }
+        if session.terminal.pixel_mouse_mode()
+            || !identity
+                .size
+                .is_some_and(|(cols, rows, _, _)| (cols, rows) == (current.cols, current.rows))
+            || !vim_grid_repaint(captured, &current)
+            || !owner.owns_vim(session.foreground_job())
+        {
+            return RedrawMouse::Reject;
+        }
+        vim_redraw_route(input, paired_left, self.modifiers)
+    }
+
     fn handle_pixel_motion(
         &mut self,
         session_id: usize,
@@ -23808,67 +23987,26 @@ impl Frost {
                     );
                     return Task::none();
                 }
-                if projection_callback_is_current(&session.terminal, &session.projection, &key) {
-                    return self.update_message(Message::MousePane(session_id, input, coordinates));
-                }
-                let fresh_wheel = if let MouseInput::Wheel {
-                    row,
-                    col,
-                    alt: false,
-                    ctrl: false,
-                    shift: false,
-                    app_eligible: true,
-                    alternate_generation: None,
-                    ..
-                } = input
-                {
-                    let current = session.projection.key();
-                    let authority =
-                        key.wheel_authority
-                            .as_ref()
-                            .is_some_and(|(focus, epoch, ticket)| {
-                                *focus == session.wheel_focus_epoch
-                                    && *epoch == self.terminal_interaction_epoch
-                                    && session.view_attachment.matches(ticket)
-                                    && session.wheel_focused
-                            });
-                    let geometry = |key: &terminal::ProjectionKey| codex_wheel_input::Geometry {
-                        rows: key.rows,
-                        cols: key.cols,
-                        alternate: key.source.alternate_screen,
-                        raw: key.mode != terminal::ProjectionMode::Transformed,
-                        scroll_offset: key.scroll_offset,
-                    };
-                    codex_wheel_input::can_forward(
-                        geometry(&key.key),
-                        geometry(&current),
-                        authority,
-                        self.focused
-                            && index == self.active
-                            && self.terminal_mouse_active()
-                            && self.terminal_input_active()
-                            && session.view_attachment.attached()
-                            && !session.managed_remote
-                            && !session.transcript_read_only()
-                            && !session.presentation_held()
-                            && session.terminal.is_alt_buffer_active()
-                            && session.terminal.application_owns_pointer()
-                            && session
-                                .terminal
-                                .projection_interaction_allowed(&session.projection)
-                            && projected_live_grid_cell(
-                                &session.terminal,
-                                &session.projection,
-                                row,
-                                col,
-                            )
-                            .is_some()
-                            && codex_preview::foreground_codex(session.child_pid).is_some(),
-                    )
+                let route = if projection_callback_is_current(
+                    &session.terminal,
+                    &session.projection,
+                    &key,
+                ) {
+                    RedrawMouse::Forward
                 } else {
-                    false
+                    self.redrawn_mouse(index, &key, mouse_identity, input)
                 };
-                if fresh_wheel {
+                if route == RedrawMouse::IgnoreWheel {
+                    return Task::none();
+                }
+                if route == RedrawMouse::Forward {
+                    if let MouseInput::Press {
+                        button: MouseButton::Left,
+                        ..
+                    } = input
+                    {
+                        self.sessions[index].left_mouse_authority = key.alternate_mouse;
+                    }
                     return self.update_message(Message::MousePane(session_id, input, coordinates));
                 }
                 log::debug!("Rejected stale terminal mouse projection for session {session_id}");
@@ -31784,11 +31922,18 @@ impl Frost {
         );
         let mut mouse_projection_key = ProjectionCallbackIdentity::capture(&sess.projection);
         if sess.terminal.is_alt_buffer_active() && !sess.managed_remote {
-            mouse_projection_key.wheel_authority = Some((
-                sess.wheel_focus_epoch,
-                self.terminal_interaction_epoch,
-                sess.view_attachment.ticket(),
-            ));
+            mouse_projection_key.alternate_mouse = Some(AlternateMouseAuthority {
+                focus: sess.wheel_focus_epoch,
+                interaction: self.terminal_interaction_epoch,
+                attachment: sess.view_attachment.ticket(),
+                // One tcgetpgrp on a focused cell-mouse surface. Read the job
+                // name only when a queued event actually crosses a repaint.
+                foreground: (focused
+                    && sess.terminal.application_owns_pointer()
+                    && !sess.terminal.pixel_mouse_mode())
+                    .then(|| jterm_core::process::foreground_pgid(sess.master_fd, sess.child_pid))
+                    .flatten(),
+            });
         }
         let mouse_identity = pixel_mouse::CallbackIdentity {
             generation: sess.terminal.native_wheel_generation(),
@@ -48818,6 +48963,124 @@ expect(b'.')
         cancel_terminal_mouse_gestures_for_pane(&mut gestures, &mut clicks, 7);
         assert!(gestures.iter().all(Option::is_none));
         assert!(clicks.cancelled);
+    }
+
+    #[test]
+    fn vim_mouse_redraw_only_accepts_paint_on_the_same_raw_grid() {
+        let mut terminal = TerminalState::new(24, 8);
+        terminal.process_batch(b"shell\r\n\x1b[?1049h\x1b[?1006;1002h\x1b[4;5Hprice");
+        let before = terminal.get_projected_viewport(true);
+        let captured = super::ProjectionCallbackIdentity::capture(&before);
+        let identity = pixel_mouse::CallbackIdentity {
+            generation: terminal.native_wheel_generation(),
+            size: Some((24, 8, 240, 160)),
+        };
+        terminal.process_batch(b"\x1b[4;5H\x1b[7mprice\x1b[0m\x1b[5;5H");
+        let after = terminal.get_projected_viewport(true);
+        assert!(!super::projection_callback_is_current(
+            &terminal, &after, &captured
+        ));
+        assert!(super::vim_grid_repaint(&captured, &after.key()));
+        assert_eq!(
+            super::projected_live_grid_cell(&terminal, &after, 3, 4),
+            Some((4, 3))
+        );
+        assert_eq!(
+            super::projected_live_grid_cell(&terminal, &after, 8, 4),
+            None
+        );
+        assert!(identity.is_current(terminal.native_wheel_generation(), identity.size));
+        assert!(!identity.is_current(terminal.native_wheel_generation(), Some((24, 8, 360, 240))));
+        let mut changed = after.key();
+        changed.source.row_identity += 1;
+        assert!(!super::vim_grid_repaint(&captured, &changed));
+        let mut scrolled = after.key();
+        scrolled.scroll_offset = 1;
+        assert!(!super::vim_grid_repaint(&captured, &scrolled));
+        terminal.process_batch(b"\x1b[?1002l\x1b[?1002h");
+        assert!(!identity.is_current(terminal.native_wheel_generation(), identity.size));
+        terminal.process_batch(b"\x1b[?1049l");
+        let primary = terminal.get_projected_viewport(true);
+        assert!(!super::vim_grid_repaint(&captured, &primary.key()));
+    }
+
+    #[test]
+    fn vim_mouse_redraw_rejects_changed_job_and_unpaired_or_local_gestures() {
+        use super::{redraw_mouse_cell, vim_redraw_route, RedrawMouse};
+
+        let owner = super::AlternateMouseAuthority {
+            focus: 3,
+            interaction: 2,
+            attachment: crate::terminal_attachment::TerminalViewAttachment::new(1).ticket(),
+            foreground: Some(17),
+        };
+        assert!(owner.owns_vim(Some((17, "vim".into()))));
+        assert!(!owner.owns_vim(Some((18, "vim".into()))));
+        assert!(!owner.owns_vim(Some((17, "ssh".into()))));
+        assert!(!owner.owns_vim(None));
+        let mut press = caret_test_press(3, 4);
+        assert_eq!(redraw_mouse_cell(press, false), None);
+        if let MouseInput::Press { app_eligible, .. } = &mut press {
+            *app_eligible = true;
+        }
+        assert_eq!(redraw_mouse_cell(press, false), Some((3, 4)));
+        assert_eq!(
+            vim_redraw_route(press, false, keyboard::Modifiers::CTRL),
+            RedrawMouse::Reject
+        );
+        if let MouseInput::Press { shift, .. } = &mut press {
+            *shift = true;
+        }
+        assert_eq!(redraw_mouse_cell(press, true), None);
+        for event in [
+            MouseInput::Drag {
+                row: 7,
+                col: 4,
+                count: 1,
+            },
+            MouseInput::Release {
+                row: 7,
+                col: 4,
+                button: MouseButton::Left,
+            },
+        ] {
+            assert_eq!(redraw_mouse_cell(event, false), None);
+            assert_eq!(redraw_mouse_cell(event, true), Some((7, 4)));
+            for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
+                assert_eq!(vim_redraw_route(event, true, modifiers), RedrawMouse::Forward);
+                assert_eq!(vim_redraw_route(event, false, modifiers), RedrawMouse::Reject);
+            }
+        }
+        let wheel = MouseInput::Wheel {
+            row: 7,
+            col: 4,
+            up: true,
+            alt: false,
+            ctrl: false,
+            shift: true,
+            lines: 1,
+            app_eligible: true,
+            alternate_generation: None,
+        };
+        assert_eq!(
+            vim_redraw_route(wheel, true, keyboard::Modifiers::SHIFT),
+            RedrawMouse::IgnoreWheel
+        );
+        assert_eq!(
+            vim_redraw_route(wheel, false, keyboard::Modifiers::SHIFT),
+            RedrawMouse::Reject
+        );
+        assert_eq!(
+            redraw_mouse_cell(
+                MouseInput::Release {
+                    row: 7,
+                    col: 4,
+                    button: MouseButton::Middle,
+                },
+                true
+            ),
+            None
+        );
     }
 
     #[test]
