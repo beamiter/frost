@@ -23794,6 +23794,9 @@ impl Frost {
                             let accepted = sess.write_pty(&prepared.bytes);
                             if accepted && plain_echo {
                                 iced_winit::redraw_control::note_echo_key(true);
+                                if sess.reading_agent() {
+                                    self.wallpaper_clock.typing();
+                                }
                             }
                             sess.note_cli_keyboard_input(&prepared.bytes, accepted);
                             self.keyboard_reports.admit(prepared, accepted);

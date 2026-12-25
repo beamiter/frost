@@ -173,11 +173,17 @@ fn paint_shape(
 pub(crate) struct WallpaperClock {
     welcome_millis: std::sync::Arc<std::sync::atomic::AtomicU32>,
     busy_until: Option<Instant>,
+    typing_until: Option<Instant>,
 }
 
 impl WallpaperClock {
     pub(crate) fn busy(&mut self) {
         self.busy_until = Some(Instant::now() + Duration::from_millis(320));
+    }
+
+    pub(crate) fn typing(&mut self) {
+        self.busy();
+        self.typing_until = self.busy_until;
     }
 
     fn phase(&self) -> f64 {
@@ -335,6 +341,18 @@ impl canvas::Program<Message> for Wallpaper {
                     *now + Duration::from_secs(60 - since_epoch.as_secs() % 60),
                 )
             });
+        }
+        // Reuse the last workspace scene on the key and its echo. Output
+        // alone still animates and cannot extend this typing deadline.
+        if self.paper.is_some() && self.theme != WelcomeTheme::Daylight {
+            if let Some(until) = self.playback.clock.typing_until.filter(|until| now < until) {
+                if cursor.land().position_in(bounds).is_none() && state.pointer.take().is_some() {
+                    state.moving.clear();
+                }
+                state.last_frame = None;
+                state.requested_frame = Some(until);
+                return Some(canvas::Action::request_redraw_at(until));
+            }
         }
         let last = state.last_frame.get_or_insert(*now);
         let delta = now.saturating_duration_since(*last);
@@ -1351,6 +1369,62 @@ mod tests {
             assert_eq!(tick(ms), window::RedrawRequest::At(at(ms + 110)));
         }
         assert_eq!(tick(1410), window::RedrawRequest::At(at(1443)));
+    }
+
+    #[test]
+    fn typing_reuses_the_workspace_scene_but_output_still_animates() {
+        use iced::widget::canvas::Program;
+        use iced::{event, mouse, window};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut scene = Wallpaper {
+            theme: WelcomeTheme::Winter,
+            paper: Some(([12, 22, 36], 1.0)),
+            playback: WallpaperClock::default().playback(true, true),
+        };
+        let mut state = WallpaperState::default();
+        let tick = |scene: &Wallpaper, state: &mut WallpaperState, ms, due| {
+            let event = canvas::Event::Window(window::Event::RedrawRequested(at(ms)));
+            let bounds = Rectangle::with_size(iced::Size::new(800., 400.));
+            let (message, redraw, status) = scene
+                .update(state, &event, bounds, mouse::Cursor::Unavailable)
+                .unwrap()
+                .into_inner();
+            assert!(message.is_none());
+            assert_eq!(status, event::Status::Ignored);
+            assert_eq!(redraw, window::RedrawRequest::At(at(due)));
+        };
+        tick(&scene, &mut state, 0, 33);
+        tick(&scene, &mut state, 33, 66);
+        let phase = state.elapsed.get();
+        scene.playback.clock.typing_until = Some(at(360));
+        state.pointer = Some([1., 2.]);
+        tick(&scene, &mut state, 40, 360);
+        assert!(state.pointer.is_none());
+        scene.playback.clock.typing_until = Some(at(520));
+        tick(&scene, &mut state, 200, 520);
+        scene.playback.clock.busy_until = Some(at(680));
+        tick(&scene, &mut state, 360, 520);
+        tick(&scene, &mut state, 520, 630);
+        assert_eq!(state.elapsed.get(), phase);
+        assert!(state.slow_until.is_none());
+        tick(&scene, &mut state, 630, 740);
+        assert_eq!(state.elapsed.get(), phase + Duration::from_millis(110));
+        tick(&scene, &mut state, 740, 773);
+
+        scene.theme = WelcomeTheme::Daylight;
+        scene.playback.clock.typing_until = Some(at(1100));
+        tick(&scene, &mut state, 773, 806);
+
+        let mut clock = WallpaperClock::default();
+        clock.busy();
+        assert!(clock.typing_until.is_none());
+        clock.typing();
+        let typing = clock.typing_until;
+        assert!(typing.is_some());
+        clock.busy();
+        assert_eq!(typing, clock.typing_until);
     }
 
     #[test]

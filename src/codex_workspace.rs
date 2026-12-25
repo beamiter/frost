@@ -108,12 +108,25 @@ pub(crate) enum Action {
     File(usize, Option<u64>, String),
 }
 
+// The reader projects only the rows above the native input area. History
+// is immutable within its revision; compare the live part byte-for-byte, as
+// corrections can replace a row without changing its length or identity.
+#[derive(PartialEq, Eq)]
+struct ReaderBody {
+    start: usize,
+    end: usize,
+    history_len: usize,
+    history_revision: u64,
+    live: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Reader {
     direct: bool,
     scope: Option<Option<u64>>,
     raw: bool,
     model: Conversation,
+    body: Option<ReaderBody>,
     // A bounded CLI projection has no message IDs. Pin one snapshot so
     // rotation of the 240-row input window cannot move text under the reader.
     reading: Option<(f32, Conversation)>,
@@ -141,8 +154,10 @@ impl Reader {
             self.reading
                 .get_or_insert_with(|| (y, self.model.clone()))
                 .0 = y;
-        } else {
-            self.reading = None;
+        } else if self.reading.take().is_some() {
+            // The last projection retained expanded groups from the pinned
+            // snapshot. Reconcile them with the live model on the next refresh.
+            self.body = None;
         }
     }
 
@@ -179,6 +194,10 @@ impl Reader {
     }
 
     pub(crate) fn capture(&mut self, t: &TerminalState) {
+        self.capture_with_clock(t, Instant::now);
+    }
+
+    fn capture_with_clock(&mut self, t: &TerminalState, clock: impl FnOnce() -> Instant) {
         let Some((floor, epoch)) = t.inline_text_scope() else {
             if self.scope.is_some() {
                 *self = Self::new(self.direct)
@@ -212,6 +231,7 @@ impl Reader {
             capped || Self::native_prompt(&screen)
         };
         if blocked {
+            self.body = None;
             self.model = Conversation {
                 blocked: true,
                 ..Conversation::default()
@@ -220,24 +240,50 @@ impl Reader {
             self.last = None;
             return;
         }
-        let now = Instant::now();
-        if self
+        let now = clock();
+        let throttled = self
             .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
-        {
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100));
+        if throttled && self.dirty {
+            return;
+        }
+        // A footer-only echo needs neither a new projection nor a 110 ms
+        // reader tick. Check the full screen for interactive prompts first.
+        let history = t.scroll_history();
+        let from = floor.max(split.saturating_sub(240));
+        let (live, capped) = t.rows_text(from.max(history.len), split, 96 * 1024);
+        let source = ReaderBody {
+            start: from,
+            end: split,
+            history_len: history.len,
+            history_revision: history.revision,
+            live,
+        };
+        if !capped && self.body.as_ref() == Some(&source) {
+            self.dirty = false;
+            return;
+        }
+        if throttled {
             self.dirty = true;
             return;
         }
         self.last = Some(now);
         self.dirty = false;
-        let (body, capped) = t.rows_text(floor.max(split.saturating_sub(240)), split, 96 * 1024);
+        let full;
+        let (body, truncated) = if from < history.len {
+            full = t.rows_text(from, split, 96 * 1024);
+            (full.0.as_str(), full.1)
+        } else {
+            (source.live.as_str(), capped)
+        };
         let mut model = conversation::project(&body.lines().map(str::to_owned).collect::<Vec<_>>());
-        if capped || (model.groups == 0 && conversation::links(&body).is_empty()) {
+        if truncated || (model.groups == 0 && conversation::links(body).is_empty()) {
             model = Conversation {
-                blocked: capped,
+                blocked: truncated,
                 ..Conversation::default()
             };
         }
+        self.body = (!truncated).then_some(source);
         let shown = self
             .reading
             .as_ref()
@@ -3750,6 +3796,94 @@ mod tests {
         r.read(frame(Some(298.0), -60.0));
         assert!(r.reading.is_none());
         assert_eq!(r.shown(), &r.model);
+    }
+
+    #[test]
+    fn cli_footer_echo_skips_reader_ticks_but_not_edits_or_native_prompts() {
+        let mut t = TerminalState::new(92, 30);
+        t.set_inline_cli_launch(true);
+        t.process_input(
+            "› check\r\n• Ran cargo check\r\n  └ success\r\n• See README.md".as_bytes(),
+        );
+        t.process_input(b"\x1b[24;1H");
+        let mut r = Reader::new(true);
+        let start = Instant::now();
+        let capture = |r: &mut Reader, t: &TerminalState, ms| {
+            r.capture_with_clock(t, || start + Duration::from_millis(ms));
+        };
+        capture(&mut r, &t, 0);
+        assert_eq!(r.model.groups, 1);
+        r.read(Some(32.0));
+        let original = r.model.clone();
+
+        t.process_input(b"draft");
+        capture(&mut r, &t, 10);
+        assert!(!r.dirty);
+        capture(&mut r, &t, 120);
+        assert_eq!(r.last, Some(start));
+        assert_eq!(r.model, original);
+
+        // Same-length edits can leave every row identity untouched.
+        t.process_input(b"\x1b[3;5Hfailure\x1b[24;6H");
+        capture(&mut r, &t, 130);
+        assert_ne!(r.model, original);
+        assert_eq!(r.shown(), &original);
+        t.process_input(b"\x1b[3;5Hsuccess\x1b[24;6H");
+        capture(&mut r, &t, 140);
+        assert!(r.dirty);
+        capture(&mut r, &t, 240);
+        assert!(!r.dirty);
+        assert_eq!(r.model, original);
+
+        // A prompt wholly inside the excluded footer must bypass the cache.
+        t.process_input(b"\x1b[26;1HWould you like to run this command?\x1b[24;6H");
+        capture(&mut r, &t, 245);
+        assert!(r.model.blocked);
+        t.process_input(b"\x1b[26;1H\x1b[2K\x1b[24;6H");
+        capture(&mut r, &t, 250);
+        assert_eq!(r.model, original);
+        assert_eq!(r.reading.as_ref().unwrap().0, 32.0);
+    }
+
+    #[test]
+    fn unpinning_reconciles_expanded_groups_even_when_only_the_footer_changes() {
+        let mut t = TerminalState::new(92, 30);
+        t.set_inline_cli_launch(true);
+        t.process_input("• Ran cargo check\r\n  └ success\x1b[24;1H".as_bytes());
+        let mut r = Reader::new(true);
+        let start = Instant::now();
+        let capture = |r: &mut Reader, t: &TerminalState, ms| {
+            r.capture_with_clock(t, || start + Duration::from_millis(ms));
+        };
+        let first_group = |model: &Conversation| {
+            model.items.iter().find_map(|item| match item {
+                Item::Activity { id, .. } => Some(*id),
+                _ => None,
+            })
+        };
+        capture(&mut r, &t, 0);
+        let check = first_group(r.shown()).unwrap();
+        r.expanded.insert(check);
+        r.read(Some(32.0));
+        t.process_input("\x1b[1;1H\x1b[2K• Ran cargo build\x1b[24;1H".as_bytes());
+        capture(&mut r, &t, 120);
+        assert_ne!(first_group(&r.model).unwrap(), check);
+        assert_eq!(first_group(r.shown()), Some(check));
+        assert!(r.expanded.contains(&check));
+
+        r.read(None);
+        t.process_input(b"draft");
+        capture(&mut r, &t, 240);
+        assert!(!r.expanded.contains(&check));
+        // Returning to the live edge twice must not invalidate a fresh body.
+        r.read(None);
+        capture(&mut r, &t, 250);
+        assert!(!r.dirty);
+
+        t.process_input("\x1b[1;1H\x1b[2K• Ran cargo check\x1b[24;1H".as_bytes());
+        capture(&mut r, &t, 360);
+        assert_eq!(first_group(r.shown()), Some(check));
+        assert!(!r.expanded.contains(&check));
     }
 
     #[test]
