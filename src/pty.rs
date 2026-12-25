@@ -5,6 +5,18 @@ use std::os::unix::io::RawFd;
 const TERM_PROGRAM_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SHELL_NAME: &str = "jsh";
 
+/// Only a local interactive shell owns the OSC 2 / XTWINOPS title stack.
+/// Remove stale capabilities inherited from a parent terminal before exec,
+/// including for an IDE bridge, a remote wrapper or an explicit command.
+#[cfg(unix)]
+fn jvide_title_environment(mut block: Vec<CString>, local_shell: bool) -> Vec<CString> {
+    block.retain(|entry| !entry.as_bytes().starts_with(b"JTERM_JVIDE_TUI="));
+    if local_shell {
+        block.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
+    }
+    block
+}
+
 #[cfg(unix)]
 mod unix_pty {
     use super::*;
@@ -472,6 +484,7 @@ mod unix_pty {
                 .collect();
             let env_cstrings = jterm_core::child_env::envp(&child_env_options(), &child_overrides)
                 .map(crate::agent_cli::environment)
+                .map(|block| jvide_title_environment(block, command_argv.is_none()))
                 .map_err(|error| anyhow!("Failed to build the child environment: {error}"))?;
             let cwd_cstr = cwd.map(CString::new).transpose().map_err(|error| {
                 PtyLaunchError::PrepareWorkingDirectory(std::io::Error::from(error))
@@ -1065,6 +1078,59 @@ pub use windows_pty::Pty;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn jvide_title_capability_is_owned_by_each_local_shell() {
+        let base = vec![
+            c"TERM_PROGRAM=frost-kitty".to_owned(),
+            c"JTERM_VIM9_AUTO_GUI=0".to_owned(),
+            c"JTERM_JVIDE_TUI_EXTRA=keep".to_owned(),
+        ];
+        let mut local = base.clone();
+        local.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
+        let mut inherited = local.clone();
+        inherited.push(c"JTERM_JVIDE_TUI=old".to_owned());
+        assert_eq!(super::jvide_title_environment(base.clone(), true), local);
+        assert_eq!(
+            super::jvide_title_environment(inherited.clone(), true),
+            local
+        );
+        assert_eq!(super::jvide_title_environment(inherited, false), base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jvide_capability_reaches_the_login_shell_but_not_an_explicit_command() {
+        use jterm_core::session_actor::SessionTransport;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Launch the same executable through both real PTY paths. A shebang
+        // avoids sourcing user profiles or relying on a particular login shell.
+        let root = std::env::temp_dir().join(format!("frost-jvide-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let program = root.join("sh");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+test "$TERM_PROGRAM" = "frost-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-title-v1}"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = program.to_str().unwrap();
+        let argv = [path.to_owned(), "unset".to_owned()];
+        for command in [None, Some(argv.as_slice())] {
+            let mut child =
+                super::Pty::new_with_cwd(80, 24, Some("/"), None, Some(path), command).unwrap();
+            assert_eq!(
+                SessionTransport::wait_timeout(&mut child, 5000).unwrap(),
+                0,
+                "{command:?}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     use super::unix_pty::Pty;
 
