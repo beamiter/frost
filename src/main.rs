@@ -19829,6 +19829,28 @@ impl Frost {
         Some((self.terminal_interaction_epoch, frame))
     }
 
+    // An inline owner can keep running on the primary screen. Only reuse
+    // the layout cache while the same alternate screen remains active.
+    fn alternate_layout_owner(&self) -> Option<(usize, RawFd, u64)> {
+        let session = self.sessions.get(self.active)?;
+        if !session.terminal.is_alt_buffer_active()
+            || !self.focused
+            || !self.observers.is_empty()
+            || self.is_split()
+            || !self.terminal_input_active()
+            || session.transcript_read_only()
+            || session.managed_remote
+            || !session.can_share_echo_paint(self.config.effective_terminal_mode())
+        {
+            return None;
+        }
+        Some((
+            session.id,
+            session.master_fd,
+            session.terminal.keyboard_report_state().1,
+        ))
+    }
+
     fn update_owner(&mut self, message: Message) -> Task<Message> {
         if iced::advanced::subscription::Event::input_overloaded() {
             // The latch was set synchronously by admission. Reject even a
@@ -19913,6 +19935,11 @@ impl Frost {
         let visible_pty_output =
             matches!(&message, Message::PtyOutput(..)) && inactive_pty_view.is_none();
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
+        let alternate_before = if key_paint || (visible_pty_output && geometry_allowed) {
+            self.alternate_layout_owner()
+        } else {
+            None
+        };
         // The key reducer can also publish a media frame and retire its
         // timer without changing the terminal's cells or cursor.
         let frame_before =
@@ -20100,6 +20127,10 @@ impl Frost {
                 frame_before.is_some_and(|before| self.key_paint_frame() == Some(before)),
             );
         }
+        // The outer WindowKey owns this decision even after nested Key dispatch.
+        iced_winit::redraw_control::set_alternate_layout(
+            alternate_before.is_some_and(|owner| self.alternate_layout_owner() == Some(owner)),
+        );
         task
     }
 

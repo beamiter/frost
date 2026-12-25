@@ -8,6 +8,7 @@ thread_local! {
     static INTENT: Cell<Intent> = const { Cell::new(Intent::Immediate) };
     static KEY_PAINT_HINT: Cell<Option<Intent>> = const { Cell::new(None) };
     static TERMINAL_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static ALTERNATE_LAYOUT: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -70,6 +71,27 @@ pub fn apply_echo_paint(eligible: bool, unchanged_frame: bool) {
 /// Mark visible terminal content independently of the redraw request source.
 pub fn terminal_changed() {
     TERMINAL_CHANGED.set(true);
+}
+
+/// Allow layout sharing only for this update of the same active alternate screen.
+pub fn set_alternate_layout(eligible: bool) {
+    ALTERNATE_LAYOUT.set(eligible);
+}
+
+pub(crate) fn measure_layout<T>(update: impl FnOnce() -> T) -> (T, Intent, bool, bool) {
+    let previous = ALTERNATE_LAYOUT.replace(false);
+    let ((result, release), intent, changed) = measure(|| {
+        let result = update();
+        (result, KEY_PAINT_HINT.get() == Some(Intent::EchoRelease))
+    });
+    let share = ALTERNATE_LAYOUT.replace(previous)
+        && match intent {
+            Intent::Unchanged => release && !changed,
+            Intent::EchoOnly => !changed,
+            Intent::TerminalOutput => changed,
+            _ => false,
+        };
+    (result, intent, changed, share)
 }
 
 pub(crate) fn measure<T>(update: impl FnOnce() -> T) -> (T, Intent, bool) {
@@ -750,6 +772,57 @@ mod tests {
             apply_echo_hint(false);
         });
         assert_eq!(intent, Intent::Immediate);
+    }
+
+    #[test]
+    fn alternate_layout_permission_is_local_and_never_changes_paint_priority() {
+        for pressed in [true, false] {
+            let key = |alternate, stable| {
+                measure_layout(|| {
+                    note_echo_key(pressed);
+                    apply_echo_paint(true, stable);
+                    set_alternate_layout(alternate);
+                })
+            };
+            let primary = key(false, true);
+            let alternate = key(true, true);
+            assert_eq!(primary.1, alternate.1);
+            assert!(!primary.3);
+            assert!(alternate.3);
+            assert!(!key(true, false).3);
+        }
+        let output = |alternate| {
+            measure_layout(|| {
+                terminal_output();
+                terminal_changed();
+                set_alternate_layout(alternate);
+            })
+        };
+        assert_eq!(output(true), ((), Intent::TerminalOutput, true, true));
+        assert_eq!(output(false), ((), Intent::TerminalOutput, true, false));
+        assert!(
+            !measure_layout(|| {
+                terminal_changed();
+                terminal_output();
+            })
+            .3
+        );
+        assert!(
+            !measure_layout(|| {
+                set_alternate_layout(true);
+                unchanged();
+            })
+            .3
+        );
+        assert!(
+            !measure_layout(|| {
+                set_alternate_layout(true);
+                terminal_changed();
+                terminal_output();
+                set_alternate_layout(false);
+            })
+            .3
+        );
     }
 
     #[test]

@@ -1170,7 +1170,7 @@ async fn run_instance<P>(
                                         .map(|(id, interface)| (id, interface.into_cache()))
                                         .collect();
 
-                                let (actions, _, terminal_changed) =
+                                let (actions, _, terminal_changed, _) =
                                     update(&mut program, &mut runtime, &mut messages);
                                 if terminal_changed {
                                     window_manager.mark_terminal_change();
@@ -1681,7 +1681,7 @@ async fn run_instance<P>(
                                         .collect()
                                 });
 
-                            let (actions, update_redraw, terminal_changed) =
+                            let (actions, update_redraw, terminal_changed, share_layout) =
                                 update(&mut program, &mut runtime, &mut messages);
                             if terminal_changed {
                                 window_manager.mark_terminal_change();
@@ -1726,6 +1726,27 @@ async fn run_instance<P>(
                                         redraw_deferred = true;
                                     } else {
                                         window.raw.request_redraw();
+                                    }
+                                }
+                            }
+
+                            // Keep the original redraw request. An eligible
+                            // alternate-screen batch can reuse its widget cache
+                            // until the next draw, native event or widget action.
+                            if share_layout && !redraw_deferred && !immediate_redraw
+                                && !wake_ack_pending && cached_interfaces.len() == 1
+                            {
+                                let mut windows = window_manager.iter_mut();
+                                if let Some((id, window)) = windows.next()
+                                    && windows.next().is_none()
+                                    && cached_interfaces.contains_key(&id)
+                                    && window.surface.is_some()
+                                    && window.surface_version == window.state.surface_version()
+                                {
+                                    let size = window.state.physical_size();
+                                    if size.width > 0 && size.height > 0 {
+                                        window.state.synchronize(&program, id, &window.raw);
+                                        redraw_deferred = true;
                                     }
                                 }
                             }
@@ -1846,7 +1867,7 @@ fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     messages: &mut Vec<P::Message>,
-) -> (Vec<Action<P::Message>>, redraw_control::Intent, bool)
+) -> (Vec<Action<P::Message>>, redraw_control::Intent, bool, bool)
 where
     P::Theme: theme::Base,
 {
@@ -1855,10 +1876,13 @@ where
     let mut actions = Vec::new();
     let mut redraw = redraw_control::Intent::Unchanged;
     let mut terminal_changed = false;
+    let mut share_layout = !messages.is_empty();
 
     'messages: for message in messages.drain(..) {
-        let (task, requests_redraw, changed) =
-            redraw_control::measure(|| runtime.enter(|| program.update(message)));
+        let (task, requests_redraw, changed, share) =
+            redraw_control::measure_layout(|| runtime.enter(|| program.update(message)));
+        // One primary-screen or unrelated message vetoes the whole batch.
+        share_layout &= share;
         redraw = redraw.max(requests_redraw);
         terminal_changed |= changed;
 
@@ -1898,7 +1922,7 @@ where
 
     runtime.track(recipes);
 
-    (actions, redraw, terminal_changed)
+    (actions, redraw, terminal_changed, share_layout)
 }
 
 fn run_action<'a, P, C>(

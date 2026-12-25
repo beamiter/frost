@@ -18,6 +18,14 @@ batch metadata stays paired with its event and widget capture status.
 Widgets keep the upstream Iced event, and keypad listeners can still
 retrieve Num Lock for keypad presses.
 
+## Alternate-screen terminal layout
+
+A single configured window may keep the widget cache until the next draw,
+native event or widget action. Each message must opt in while the same
+alternate screen owns input. Mixed batches, pending proxy wakes, primary
+screens and immediate actions keep their normal paths. Window state,
+redraw requests and deadlines still update on the original schedule.
+
 ## Bounded native clipboard Action reads
 
 The R04 extension also modifies src/clipboard.rs and the Clipboard::Read Action branch in src/lib.rs. On Linux, it opts into window_clipboard's bounded owned provider and submits reads without waiting on the GUI thread. Cancellation follows the oneshot receiver; unavailable, oversized, expired, or cancelled reads resolve without clipboard text. Admission is capped at eight, and provider-enforced payload and decoded output limits are 1 MiB with an absolute three-second deadline. Clipboard contents are never logged.
