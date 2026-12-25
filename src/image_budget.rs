@@ -10,6 +10,7 @@ pub(crate) struct ImageBudget(Arc<State>);
 struct State {
     limit: usize,
     current: AtomicUsize,
+    admissions: AtomicUsize,
     #[cfg(any(test, feature = "image-budget-probe"))]
     peak: AtomicUsize,
     #[cfg(any(test, feature = "image-budget-probe"))]
@@ -48,6 +49,7 @@ impl ImageBudget {
         Self(Arc::new(State {
             limit,
             current: AtomicUsize::new(0),
+            admissions: AtomicUsize::new(0),
             #[cfg(any(test, feature = "image-budget-probe"))]
             peak: AtomicUsize::new(0),
             #[cfg(any(test, feature = "image-budget-probe"))]
@@ -102,6 +104,7 @@ impl ImageBudget {
         if pixels.as_ref().len() != bytes {
             return None;
         }
+        self.0.admissions.fetch_add(1, Ordering::Relaxed);
         Some(Handle::from_rgba(
             width,
             height,
@@ -110,6 +113,11 @@ impl ImageBudget {
                 _lease: lease,
             }),
         ))
+    }
+    /// A same-sized frame can replace the last one without changing the
+    /// byte count or scheduling another deadline.
+    pub fn admissions(&self) -> usize {
+        self.0.admissions.load(Ordering::Relaxed)
     }
     /// Leave one complete-frame handoff of headroom in the owned-byte pool.
     pub fn frame_limit(&self, historical_frame_limit: usize) -> usize {

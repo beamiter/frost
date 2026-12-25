@@ -5671,6 +5671,18 @@ impl ResizeRepaint {
     }
 }
 
+struct InactivePtyView {
+    index: usize,
+    title: String,
+    image_admissions: usize,
+}
+
+impl InactivePtyView {
+    fn unchanged(&self, title: &str, images: &image_budget::ImageBudget) -> bool {
+        self.title == title && self.image_admissions == images.admissions()
+    }
+}
+
 /// Existing published view keys and chrome refreshed by one ConfigTick.
 #[derive(PartialEq)]
 struct ConfigTickView {
@@ -19060,10 +19072,13 @@ impl Frost {
     }
 
     fn observer_frame(&self, session: &Session) -> observer::Frame {
-        self.rendered_snapshots
+        let mut frame = self
+            .rendered_snapshots
             .get(&session.id)
             .cloned()
-            .unwrap_or_else(|| self.build_rendered_snapshot(session))
+            .unwrap_or_else(|| self.build_rendered_snapshot(session));
+        observer::detach_stream_acks(&mut frame.images);
+        frame
     }
 
     fn build_rendered_snapshot(&self, session: &Session) -> observer::Frame {
@@ -19331,7 +19346,7 @@ impl Frost {
         }
     }
 
-    fn inactive_pty_title(&self, id: usize, fd: RawFd) -> Option<(usize, String)> {
+    fn inactive_pty_view(&self, id: usize, fd: RawFd) -> Option<InactivePtyView> {
         let active_tab = self.tabs.get(self.active_tab)?;
         let index = self
             .sessions
@@ -19351,10 +19366,11 @@ impl Frost {
         {
             return None;
         }
-        Some((
+        Some(InactivePtyView {
             index,
-            self.sessions[index].terminal.window_title().to_owned(),
-        ))
+            title: self.sessions[index].terminal.window_title().to_owned(),
+            image_admissions: self.kitty_image_budget.admissions(),
+        })
     }
 
     /// Compare the visible panes of a settled Block tab and the labels of
@@ -19478,12 +19494,12 @@ impl Frost {
             Message::PtyExited(..) | Message::WindowClose | Message::TabCloseConfirmYes => false,
             _ => true,
         };
-        let inactive_pty_title = match &message {
-            Message::PtyOutput(id, fd, ..) => self.inactive_pty_title(*id, *fd),
+        let inactive_pty_view = match &message {
+            Message::PtyOutput(id, fd, ..) => self.inactive_pty_view(*id, *fd),
             _ => None,
         };
         let visible_pty_output =
-            matches!(&message, Message::PtyOutput(..)) && inactive_pty_title.is_none();
+            matches!(&message, Message::PtyOutput(..)) && inactive_pty_view.is_none();
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
         // Observe the existing owner route. The canvas never subscribes to or
         // captures terminal keys, preedit, scroll gestures or PTY output.
@@ -19630,16 +19646,16 @@ impl Frost {
             && !layout_changed
             && !motion_changed
             && config_before.is_some_and(|before| self.config_tick_view() == Some(before));
-        // The inactive terminal still runs its parser and output handlers.
-        // Its OSC title is the only direct tab-strip change in this path.
+        // A background PTY update also samples visible panes. If it published
+        // a new frame, the previous media timer may already have been retired.
         if !eva_needs_redraw
             && task.units() == 0
             && (quiet_host_poll
                 || quiet_config_tick
-                || inactive_pty_title.is_some_and(|(index, title)| {
-                    self.sessions
-                        .get(index)
-                        .is_some_and(|session| session.terminal.window_title() == title)
+                || inactive_pty_view.is_some_and(|before| {
+                    self.sessions.get(before.index).is_some_and(|session| {
+                        before.unchanged(session.terminal.window_title(), &self.kitty_image_budget)
+                    })
                 }))
         {
             iced_winit::redraw_control::unchanged();
@@ -42329,6 +42345,24 @@ mod test_renderer;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_pty_output_cannot_hide_a_new_visible_frame() {
+        let images = image_budget::ImageBudget::new(4);
+        let first = images.handle_stream(1, 1, Arc::new(vec![0; 4])).unwrap();
+        let before = InactivePtyView {
+            index: 1,
+            title: "idle".into(),
+            image_admissions: images.admissions(),
+        };
+        assert!(before.unchanged("idle", &images));
+        assert!(!before.unchanged("busy", &images));
+        assert!(images.handle_stream(1, 1, Arc::new(vec![1; 4])).is_none());
+        assert!(before.unchanged("idle", &images));
+        drop(first);
+        let _last = images.handle_stream(1, 1, Arc::new(vec![1; 4])).unwrap();
+        assert!(!before.unchanged("idle", &images));
+    }
+
     #[test]
     fn remapped_live_projection_matches_canvas_before_first_frame() {
         let mut terminal = TerminalState::new(40, 10);
