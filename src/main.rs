@@ -1550,11 +1550,14 @@ fn vim_redraw_route(
     }
 }
 
-/// Vim repaints the cursor line and selection while the gesture is in flight.
-/// Permit a grid paint only. Even the underlying raw row identities must match.
+/// Vim can scroll its editing region while the pointer rests on the last line.
+/// Only an already paired drag/release follows screen coordinates across row
+/// changes. New presses and wheels still require the original row identities.
 fn vim_grid_repaint(
     captured: &ProjectionCallbackIdentity,
     current: &terminal::ProjectionKey,
+    input: MouseInput,
+    paired_left: bool,
 ) -> bool {
     let old = &captured.key;
     captured.view_revision != 0
@@ -1565,6 +1568,18 @@ fn vim_grid_repaint(
         && {
             let mut repainted = old.clone();
             repainted.source.grid = current.source.grid;
+            if paired_left
+                && matches!(
+                    input,
+                    MouseInput::Drag { .. }
+                        | MouseInput::Release {
+                            button: MouseButton::Left,
+                            ..
+                        }
+                )
+            {
+                repainted.source.row_identity = current.source.row_identity;
+            }
             repainted == *current
         }
 }
@@ -16626,7 +16641,7 @@ impl Frost {
             || !identity
                 .size
                 .is_some_and(|(cols, rows, _, _)| (cols, rows) == (current.cols, current.rows))
-            || !vim_grid_repaint(captured, &current)
+            || !vim_grid_repaint(captured, &current, input, paired_left)
             || !owner.owns_vim(session.foreground_job())
         {
             return RedrawMouse::Reject;
@@ -48978,7 +48993,11 @@ expect(b'.')
         assert!(!super::projection_callback_is_current(
             &terminal, &after, &captured
         ));
-        assert!(super::vim_grid_repaint(&captured, &after.key()));
+        let press = caret_test_press(3, 4);
+        let repaint = |key: &crate::terminal::ProjectionKey| {
+            super::vim_grid_repaint(&captured, key, press, false)
+        };
+        assert!(repaint(&after.key()));
         assert_eq!(
             super::projected_live_grid_cell(&terminal, &after, 3, 4),
             Some((4, 3))
@@ -48991,15 +49010,72 @@ expect(b'.')
         assert!(!identity.is_current(terminal.native_wheel_generation(), Some((24, 8, 360, 240))));
         let mut changed = after.key();
         changed.source.row_identity += 1;
-        assert!(!super::vim_grid_repaint(&captured, &changed));
+        assert!(!repaint(&changed));
         let mut scrolled = after.key();
         scrolled.scroll_offset = 1;
-        assert!(!super::vim_grid_repaint(&captured, &scrolled));
+        assert!(!repaint(&scrolled));
         terminal.process_batch(b"\x1b[?1002l\x1b[?1002h");
         assert!(!identity.is_current(terminal.native_wheel_generation(), identity.size));
         terminal.process_batch(b"\x1b[?1049l");
         let primary = terminal.get_projected_viewport(true);
-        assert!(!super::vim_grid_repaint(&captured, &primary.key()));
+        assert!(!repaint(&primary.key()));
+    }
+
+    #[test]
+    fn vim_mouse_redraw_keeps_only_paired_drag_and_release_across_region_scroll() {
+        let mut terminal = TerminalState::new(24, 8);
+        terminal.process_batch(b"shell\r\n\x1b[?1049h\x1b[?1006;1002h\x1b[6;1Hbefore");
+        let before = terminal.get_projected_viewport(true);
+        let captured = super::ProjectionCallbackIdentity::capture(&before);
+        // The bottom two rows are reserved for Vim's status and command lines.
+        terminal.process_batch(b"\x1b[1;6r\x1b[6;1H\nafter\x1b[r");
+        let current = terminal.get_projected_viewport(true).key();
+        assert_ne!(
+            current.source.row_identity,
+            captured.key.source.row_identity
+        );
+        let mut history = current.clone();
+        history.source.history += 1;
+        let mut resized = current.clone();
+        resized.cols += 1;
+        for input in [
+            MouseInput::Drag {
+                row: 5,
+                col: 4,
+                count: 1,
+            },
+            MouseInput::Release {
+                row: 5,
+                col: 4,
+                button: MouseButton::Left,
+            },
+        ] {
+            assert!(super::vim_grid_repaint(&captured, &current, input, true));
+            assert!(!super::vim_grid_repaint(&captured, &current, input, false));
+            assert!(!super::vim_grid_repaint(&captured, &history, input, true));
+            assert!(!super::vim_grid_repaint(&captured, &resized, input, true));
+        }
+        for input in [
+            caret_test_press(5, 4),
+            MouseInput::Release {
+                row: 5,
+                col: 4,
+                button: MouseButton::Middle,
+            },
+            MouseInput::Wheel {
+                row: 5,
+                col: 4,
+                up: true,
+                alt: false,
+                ctrl: false,
+                shift: false,
+                lines: 1,
+                app_eligible: true,
+                alternate_generation: None,
+            },
+        ] {
+            assert!(!super::vim_grid_repaint(&captured, &current, input, true));
+        }
     }
 
     #[test]
