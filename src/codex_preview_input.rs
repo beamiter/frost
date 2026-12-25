@@ -136,10 +136,16 @@ pub(super) fn key_action(
     no_modifier: bool,
     repeat: bool,
 ) -> Option<Action> {
+    if !no_modifier || repeat {
+        return None;
+    }
+    if matches!(key, Key::Named(iced::keyboard::key::Named::Enter)) {
+        return matches!(text, None | Some("\r" | "\n")).then_some(Action::Enter);
+    }
     let Key::Character(value) = key else {
         return None;
     };
-    if !no_modifier || repeat || value.len() != 1 || text.is_some_and(|s| s != value.as_str()) {
+    if value.len() != 1 || text.is_some_and(|s| s != value.as_str()) {
         return None;
     }
     Action::key(value.chars().next()?)
@@ -202,12 +208,21 @@ pub(super) fn sandbox_uri(
 
 impl Session {
     // Refuse to queue a synthetic key that could outlive this foreground job.
-    fn toggle_preview_path(&self, group: i32) -> bool {
+    fn preview_key(&self, group: i32, byte: u8) -> bool {
         self.chat_backlog().is_some_and(|queue| queue.is_empty())
             && self.pty_is_alive()
             && self
                 .pty
-                .try_write_control_byte(b'p', |current| current == group)
+                .try_write_control_byte(byte, |current| current == group)
+    }
+
+    fn preview_style(&self, row: usize, col: usize) -> Option<(bool, bool, bool)> {
+        let cell = self.terminal.vt.screen.grid.row_slice(row)?.get(col)?;
+        Some((
+            cell.flags.dim(),
+            cell.background != crate::terminal::Color::Default,
+            cell.flags.inverse(),
+        ))
     }
 
     fn preview_context(&self) -> bool {
@@ -264,19 +279,17 @@ impl Frost {
         let grid = &session.terminal.vt.screen.grid;
         // Reject Command Center keystrokes before flattening the grid.
         // The path-view poll still examines the complete screen.
-        if !grid.row_slice(0)?.iter().any(|cell| cell.character == '×') {
+        let marker = if action == Action::Enter { '+' } else { '×' };
+        if !grid
+            .row_slice(0)?
+            .iter()
+            .any(|cell| cell.character == marker)
+        {
             return None;
         }
         let mut preview = Preview::begin(&session.preview_screen()?, session.child_pid, action)?;
         preview
-            .capture(|row, col| {
-                let cell = grid.row_slice(row)?.get(col)?;
-                Some((
-                    cell.flags.dim(),
-                    cell.background != crate::terminal::Color::Default,
-                    cell.flags.inverse(),
-                ))
-            })
+            .capture(|row, col| session.preview_style(row, col))
             .then_some(preview)
     }
 
@@ -601,7 +614,7 @@ impl Frost {
 
     fn open_preview_path(&mut self, mut pending: Pending) -> Option<Task<Message>> {
         let session = self.sessions.get(self.active)?;
-        if session.toggle_preview_path(pending.group) {
+        if session.preview_key(pending.group, pending.preview.initial_byte()) {
             pending.stage = Stage::ReadingPath;
             pending.recheck = PathCheck::default();
             self.preview_input.pending = Some(pending);
@@ -679,33 +692,40 @@ impl Frost {
                 }
                 return self.open_preview_path(pending);
             }
-            Stage::ReadingPath => match pending.preview.poll(&screen, session.child_pid) {
-                Poll::Cancel => return None,
-                Poll::Waiting => {
-                    self.preview_input.pending = Some(pending);
-                    return None;
-                }
-                Poll::Restore(target) => {
-                    if !session.toggle_preview_path(pending.group) {
-                        // poll() verified the exact path page and foreground
-                        // owner. Do both checks again before every attempt.
-                        if let Some(task) = self.schedule_path_check(pending) {
-                            return Some(task);
-                        }
-                        self.push_toast(
-                            "Could not close the Codex path view. Press Esc to return.",
-                            ToastKind::Warning,
-                        );
-                        return None;
-                    }
-                    if pending.preview.queueable() {
-                        pending.stage = Stage::Restoring(target);
+            Stage::ReadingPath => {
+                match pending
+                    .preview
+                    .poll(&screen, session.child_pid, |row, col| {
+                        session.preview_style(row, col)
+                    }) {
+                    Poll::ShowPath => return self.open_preview_path(pending),
+                    Poll::Cancel => return None,
+                    Poll::Waiting => {
                         self.preview_input.pending = Some(pending);
                         return None;
                     }
-                    target
+                    Poll::Restore(target) => {
+                        if !session.preview_key(pending.group, b'p') {
+                            // poll() verified the exact path page and foreground
+                            // owner. Do both checks again before every attempt.
+                            if let Some(task) = self.schedule_path_check(pending) {
+                                return Some(task);
+                            }
+                            self.push_toast(
+                                "Could not close the Codex path view. Press Esc to return.",
+                                ToastKind::Warning,
+                            );
+                            return None;
+                        }
+                        if pending.preview.queueable() {
+                            pending.stage = Stage::Restoring(target);
+                            self.preview_input.pending = Some(pending);
+                            return None;
+                        }
+                        target
+                    }
                 }
-            },
+            }
             Stage::Restoring(ref mut target) => {
                 match pending.preview.restored(&screen, session.child_pid) {
                     Resume::Waiting => {
