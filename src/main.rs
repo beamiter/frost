@@ -4879,6 +4879,10 @@ fn main() -> iced::Result {
         ..Default::default()
     };
     let native_enter_ownership = native_enter::install();
+    #[cfg(target_os = "linux")]
+    if config.app_renderer != config::AppRendererType::Wgpu {
+        iced_winit::enable_local_software_fallback();
+    }
     iced::daemon(
         move || {
             let (id, open) = iced::window::open(win.clone());

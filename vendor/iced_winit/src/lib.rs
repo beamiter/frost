@@ -34,6 +34,10 @@ pub mod native_events;
 pub mod ime_control;
 pub mod presentation_observer;
 pub mod redraw_control;
+#[cfg(target_os = "linux")]
+mod renderer_policy;
+#[cfg(target_os = "linux")]
+pub use renderer_policy::enable_local_software_fallback;
 mod error;
 mod event_budget;
 mod proxy;
@@ -634,6 +638,43 @@ type QueuedEvent = (
     window::Id, core::Event, Option<crate::futures::event::KeyboardMetadata>,
 );
 
+async fn compositor_for_window<C: Compositor>(
+    settings: graphics::Settings,
+    display: winit::event_loop::OwnedDisplayHandle,
+    window: Arc<winit::window::Window>,
+    shell: Shell,
+    _previous: Option<compositor::Information>,
+) -> Result<C, graphics::Error> {
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    {
+        use winit::platform::x11::WindowExtX11;
+        if renderer_policy::enabled()
+            && window.native_x11_surface().is_some()
+            && !window.is_xwayland()
+        {
+            // Rebuilding a device keeps Iced's geometry caches. Never change
+            // between the primary and secondary renderer under those caches.
+            if let Some(previous) = _previous {
+                let backend = renderer_policy::recovery_backend(&previous.backend, &previous.adapter);
+                return C::with_backend(settings, display, window, shell, backend).await;
+            }
+            let primary = C::new(settings, display.clone(), window.clone(), shell.clone()).await?;
+            let selected = primary.information();
+            if renderer_policy::llvmpipe(&selected.backend, &selected.adapter) {
+                match C::with_backend(settings, display, window, shell, Some(renderer_policy::PROBE)).await {
+                    Ok(software) => {
+                        log::info!("Using tiny-skia for local X11 llvmpipe OpenGL");
+                        return Ok(software);
+                    }
+                    Err(error) => log::warn!("Keeping llvmpipe OpenGL: {error}"),
+                }
+            }
+            return Ok(primary);
+        }
+    }
+    C::new(settings, display, window, shell).await
+}
+
 async fn run_instance<P>(
     mut program: program::Instance<P>,
     mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
@@ -800,11 +841,12 @@ async fn run_instance<P>(
                             let shell = Shell::new(proxy.clone());
 
                             let mut compositor =
-                                <P::Renderer as compositor::Default>::Compositor::new(
+                                compositor_for_window::<<P::Renderer as compositor::Default>::Compositor>(
                                     graphics_settings,
                                     display_handle,
                                     window,
                                     shell,
+                                    None,
                                 ).await;
 
                             if let Ok(compositor) = &mut compositor {
@@ -1356,9 +1398,10 @@ async fn run_instance<P>(
                             let display = display_handle.clone();
                             let shell = Shell::new(proxy.clone());
                             let wake_proxy = proxy.clone();
+                            let previous = current_compositor.information();
                             let create = async move {
-                                let result = <P::Renderer as compositor::Default>::Compositor::new(
-                                    graphics_settings, display, raw, shell,
+                                let result = compositor_for_window::<<P::Renderer as compositor::Default>::Compositor>(
+                                    graphics_settings, display, raw, shell, Some(previous),
                                 ).await;
                                 let _ = sender.send(result);
                                 let (sender, _receiver) = oneshot::channel();

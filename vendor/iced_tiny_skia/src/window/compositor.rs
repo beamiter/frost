@@ -33,6 +33,19 @@ impl crate::graphics::Compositor for Compositor {
         backend: Option<&str>,
     ) -> Result<Self, Error> {
         match backend {
+            // Probe the native visual before replacing a working GL device.
+            // A rejected X11 format must leave the original compositor usable.
+            #[cfg(target_os = "linux")]
+            Some("tiny-skia-x11-probe") => {
+                let context = softbuffer::Context::new(Box::new(display) as _)
+                    .map_err(|error| Error::BackendError(error.to_string()))?;
+                softbuffer::Surface::new(&context, _compatible_window)
+                    .map_err(|error| Error::BackendError(error.to_string()))?;
+                Ok(Self {
+                    context,
+                    settings: settings.into(),
+                })
+            }
             None | Some("tiny-skia") | Some("tiny_skia") => Ok(new(settings.into(), display)),
             Some(backend) => Err(Error::GraphicsAdapterNotFound {
                 backend: "tiny-skia",

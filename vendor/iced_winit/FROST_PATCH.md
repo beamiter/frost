@@ -24,6 +24,15 @@ The R04 extension also modifies src/clipboard.rs and the Clipboard::Read Action 
 
 Synchronous core::Clipboard widget reads remain synchronous compatibility calls. Wayland compatibility reads pump only on the known winit run_app GUI reader outside a prepared-read guard; the provider worker never reads the shared socket. Existing window ownership and joined worker teardown are retained. The five provider patches retain locked upstream versions and licenses. Their default constructors retain legacy behavior. X11 connection initialization remains synchronous and no asynchronous request reconnects. Native hosted tests must cover both backends, cancellation, teardown, and unchanged strict delayed-owner UI latency fixtures before acceptance.
 
+## Local X11 software rendering
+
+The main daemon opts in before opening its first window unless the user
+requests WGPU. Native local X11 with no graphics overrides may use Tiny-Skia
+when WGPU reports llvmpipe OpenGL. XWayland and hardware adapters keep their
+normal renderer. The software compositor probes its X11 visual before the GL
+device is released. Recovery preserves the renderer family because Iced
+geometry caches belong to the original renderer.
+
 ## Presentation recovery after suspend
 
 `SurfaceError::Other` can represent a lost WGPU device. The shell replaces the

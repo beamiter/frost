@@ -47,3 +47,7 @@ mod presentation_observer;
 
 #[path = "../../../vendor/iced_winit/src/surface_recovery.rs"]
 mod surface_recovery;
+
+#[cfg(test)]
+#[path = "../../../vendor/iced_winit/src/renderer_policy.rs"]
+mod renderer_policy;

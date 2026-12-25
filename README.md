@@ -370,6 +370,8 @@ sudo apt-get install --no-install-recommends \
 透明 X11 窗口的 Vulkan 路径已验证 Ubuntu 24.04 的 Mesa 25.2.8 和 Ubuntu 26.04 的 Mesa 26.0.8。
 Mesa 23.2.1 的 Lavapipe 会向 32 位透明窗口提交 24 位 X11 `PutImage`，触发 `BadMatch` 并显示黑窗。
 旧环境可使用发行版提供的已修驱动，或用 `WGPU_BACKEND=gl frost` 保留透明窗口并走已验证的 X11 OpenGL 路径。
+
+在本机原生 X11 下，如果 WGPU 选中了 Mesa llvmpipe 的 OpenGL 软件渲染，Frost 会先检查窗口是否支持 Tiny-Skia。检查通过后，默认用 Tiny-Skia 绘制，减少视频播放时整窗重绘的开销。硬件 GPU、Wayland、XWayland 和显式指定的渲染后端沿用原选择。可用 `ICED_BACKEND=wgpu frost` 强制使用 WGPU 做对照。
 [原生同步输出验证与旧驱动修复记录](https://github.com/beamiter/jterm_core/blob/master/docs/terminal-plan/execution-2026-12-01.md#frost-transparent-vulkan-presentation-on-x11)
 
 安装脚本会把六个 workflow 示例一并复制到运行时数据目录。默认前缀会遵循
