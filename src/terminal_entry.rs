@@ -411,6 +411,7 @@ impl canvas::Program<Message> for Wallpaper {
         if previous != key {
             if previous.is_some_and(|(theme, ..)| theme != self.theme) {
                 state.elapsed.set(Duration::ZERO);
+                state.flattened.set(false);
             }
             state.landscape.clear();
             state.moving.clear();
@@ -432,13 +433,21 @@ impl canvas::Program<Message> for Wallpaper {
             paint_shape(frame, &mut sprites, self.theme, self.tint(shape))
         };
         if self.theme != WelcomeTheme::Aura {
-            // Latch for the life of this canvas to avoid alternating between
+            // Latch for this theme and size to avoid alternating between
             // vector and raster after the faster path catches up.
             let stable_size = state.last_size.replace(Some(bounds.size())) == Some(bounds.size());
+            // Tiny Skia replays intersecting gradients even for a single
+            // damaged cell. A costly repaint can still meet the animation
+            // deadline, especially while typing pauses the foreground.
+            // Only pre-render the shared seasonal sky. Replaying simple
+            // vector scenes can be cheaper than scaling a cached bitmap.
+            let seasonal_sky = matches!(self.theme, WelcomeTheme::Winter | WelcomeTheme::Christmas)
+                && matches!(renderer, Renderer::Secondary(_));
+            let flatten = seasonal_sky || state.slow_until.is_some();
             // Avoid a new bitmap and texture upload at every resize step.
             if !stable_size {
                 state.flattened.set(false);
-            } else if working && state.slow_until.is_some() && !state.flattened.replace(true) {
+            } else if working && flatten && !state.flattened.replace(true) {
                 state.landscape.clear();
             }
             layers.push(state.landscape.draw(renderer, bounds.size(), |frame| {
@@ -1257,6 +1266,71 @@ mod tests {
         scene.playback.animate = true;
         scene.update(&mut state, &redraw(60_000), bounds, cursor);
         assert_eq!(state.elapsed.get(), paused);
+    }
+
+    #[test]
+    fn software_workspace_caches_the_sky_without_waiting_for_a_late_frame() {
+        use iced::widget::canvas::Program;
+
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let draw = |scene: &Wallpaper, state: &WallpaperState, width| {
+            let bounds = Rectangle::with_size(iced::Size::new(width, 80.));
+            let layers = scene.draw(
+                state,
+                &renderer,
+                &Theme::Dark,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            );
+            assert_eq!(layers.len(), 2, "keep moving particles separate");
+            assert!(state.slow_until.is_none());
+            state.flattened.get()
+        };
+        let mut scene = Wallpaper {
+            theme: WelcomeTheme::Winter,
+            paper: Some(([12, 22, 36], 1.0)),
+            playback: WallpaperClock::default().playback(true, true),
+        };
+        let state = WallpaperState::default();
+        assert!(!draw(&scene, &state, 120.));
+        assert!(draw(&scene, &state, 120.));
+        assert!(!draw(&scene, &state, 140.));
+        assert!(!draw(&scene, &state, 160.));
+        assert!(draw(&scene, &state, 160.));
+
+        scene.paper = None;
+        let welcome = WallpaperState::default();
+        assert!(!draw(&scene, &welcome, 120.));
+        assert!(!draw(&scene, &welcome, 120.));
+    }
+
+    #[test]
+    fn changing_workspace_theme_drops_the_prepared_sky_but_keeps_late_frame_fallback() {
+        use iced::widget::canvas::Program;
+
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let mut state = WallpaperState::default();
+        let draw = |state: &WallpaperState, theme| {
+            let scene = Wallpaper {
+                theme,
+                paper: Some(([12, 22, 36], 1.0)),
+                playback: WallpaperClock::default().playback(true, true),
+            };
+            let _ = scene.draw(
+                state,
+                &renderer,
+                &Theme::Dark,
+                Rectangle::with_size(iced::Size::new(120., 80.)),
+                iced::mouse::Cursor::Unavailable,
+            );
+            state.flattened.get()
+        };
+        assert!(!draw(&state, WelcomeTheme::Christmas));
+        assert!(draw(&state, WelcomeTheme::Christmas));
+        assert!(!draw(&state, WelcomeTheme::Daylight));
+        assert!(!draw(&state, WelcomeTheme::Daylight));
+        state.slow_until = Some(Instant::now() + Duration::from_secs(1));
+        assert!(draw(&state, WelcomeTheme::Daylight));
     }
 
     #[test]
