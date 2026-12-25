@@ -375,6 +375,7 @@ impl PreviewPanel {
 }
 
 struct TerminalApp {
+    alternate_screen: bool,
     file_preview: PreviewPanel,
     config: config::Config,
     win_size: Size,
@@ -410,6 +411,11 @@ struct TerminalApp {
 impl TerminalApp {
     fn chrome_font_size(&self) -> f32 {
         14.0
+    }
+    // The fixture supplies the focused surface. The real glass policy
+    // decides when navigation moves from the dock to the drawer.
+    fn reference_navigation_docked(&self, requested: bool) -> bool {
+        glass_layout::dock_navigation(self.win_size.width, self.alternate_screen, requested)
     }
     // This fixture opens the Files surface without the Eva work card.
     fn reference_eva_dock(&self) -> Option<crate::glass_profile::Layout> {
@@ -480,6 +486,7 @@ fn setup() -> Rc<RefCell<TerminalApp>> {
         sidebar_panel: SidebarPanel::Tabs,
     };
     Rc::new(RefCell::new(TerminalApp {
+        alternate_screen: false,
         file_preview: PreviewPanel::default(),
         config: config::Config::default(),
         win_size: Size { width: 1356.0, height: 704.0 },
@@ -942,6 +949,27 @@ fn crossing_the_actual_glass_breakpoint_rejects_only_hidden_files_ownership() {
             }
         }
     }
+}
+
+#[test]
+fn narrow_alternate_navigation_drawer_occludes_files_only_while_visible() {
+    let app = pending_files_surface();
+    let mut a = app.borrow_mut();
+    a.win_size = Size { width: 775.0, height: 640.0 };
+    a.sidebar_open = true;
+    a.reference_inspector_drawer = true;
+    a.reference_navigation_drawer = true;
+    assert!(a.reference_layout().navigation.is_some());
+    assert!(a.files_surface_visible());
+    a.alternate_screen = true;
+    assert!(a.reference_layout().navigation.is_none());
+    assert!(a.reference_navigation_drawer_visible());
+    assert!(!a.files_surface_visible());
+    a.win_size.width = 960.0;
+    a.reconcile_reference_navigation_drawer();
+    assert!(a.reference_layout().navigation.is_some());
+    assert!(!a.reference_navigation_drawer);
+    assert!(a.files_surface_visible());
 }
 
 #[test]

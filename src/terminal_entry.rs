@@ -248,7 +248,7 @@ fn raster_landscape(size: iced::Size, paint: impl FnOnce(&mut Frame)) -> Option<
     // Iced's Tiny Skia backend targets a BGRA surface. Undo both the
     // channel swap and premultiplication for a straight RGBA image.
     let mut bytes = pixels.take();
-    for pixel in bytes.chunks_exact_mut(4) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         let a = u32::from(pixel[3]);
         if a != 0 && a != 255 {
@@ -1312,7 +1312,9 @@ mod tests {
         };
         assert_eq!(pixels.len(), 5 * 3 * 4);
         assert!(pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[0] == 255 && p[1] == 0 && p[2] == 0 && (127..=128).contains(&p[3])));
     }
 
