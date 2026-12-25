@@ -806,15 +806,41 @@ impl Frost {
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .width(left_width);
-        let mode_button = |caption, mode, selected| {
-            button(container(self.chrome_label(caption, 12.0, false, false)).center_x(Length::Fill))
+        let mode_popup = crate::theme::popup_style(&self.theme);
+        let mode_button = |caption, mode: config::TerminalMode, selected| {
+            let tip_text = match mode {
+                config::TerminalMode::Shell => {
+                    "Shell — classic raw terminal stream without block overlays"
+                }
+                config::TerminalMode::Block | config::TerminalMode::Normal => {
+                    "Block — boxed command cards with a docked prompt composer"
+                }
+                config::TerminalMode::Unified => {
+                    "Unified — continuous full-bleed terminal with subtle semantic rails, pill badges, and block navigation"
+                }
+                config::TerminalMode::Chat => {
+                    "Chat — conversation transcript with a docked live shell"
+                }
+            };
+            tooltip(
+                button(
+                    container(self.chrome_label(caption, 12.0, false, false))
+                        .center_x(Length::Fill),
+                )
                 .on_press(Message::SetTerminalMode(mode))
                 .width(mode_width)
                 .height(crate::glass_layout::chrome_control_height(
                     self.chrome_font_size(),
                 ))
                 .padding([4, 8])
-                .style(mode_control(selected))
+                .style(mode_control(selected)),
+                self.chrome_label(tip_text, 10.0, false, true),
+                iced::widget::tooltip::Position::Bottom,
+            )
+            .delay(std::time::Duration::from_millis(400))
+            .gap(4)
+            .padding(6)
+            .style(move |_| mode_popup)
         };
         let mut right = row![Space::new().width(Length::Fill)]
             .spacing(6)
@@ -1550,16 +1576,20 @@ impl Frost {
         }
         header = header
             .push(Space::new().width(4))
-            .push(action(Icon::Plus, Message::NewSession, tip("New session")))
+            .push(action(
+                Icon::Plus,
+                Message::NewSession,
+                tip("New session (Ctrl+Shift+T)"),
+            ))
             .push(action(
                 Icon::Search,
                 Message::ReferenceCommand(keybindings::Command::SearchOpen),
-                tip("Find in terminal"),
+                tip("Find in terminal (Ctrl+Shift+F)"),
             ))
             .push(action(
                 Icon::More,
                 Message::ReferencePalette,
-                tip("Command palette"),
+                tip("Command palette (Ctrl+Shift+P)"),
             ));
         container(header.spacing(6))
             .height(layout.header.height)

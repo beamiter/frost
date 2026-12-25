@@ -29298,8 +29298,30 @@ impl Frost {
                     tip.into(),
                 )
             };
-            if context.is_some() {
-                controls = controls.push(control("↓", "Go live", Message::BlockGoLive));
+            if context.is_some() || unseen > 0 {
+                let (live_text, live_tip) = if unseen > 0 {
+                    (
+                        format!("↓ {unseen} new"),
+                        format!("Go live ({unseen} new completions)"),
+                    )
+                } else {
+                    ("↓".to_owned(), "Go live".to_owned())
+                };
+                let has_unseen = unseen > 0;
+                controls = controls.push(help(
+                    button(text(live_text).size(font_size))
+                        .on_press(Message::BlockGoLive)
+                        .padding([3, 8])
+                        .style(move |t, s| {
+                            if has_unseen {
+                                native_shell::header_pill_style(true)(t, s)
+                            } else {
+                                native_shell::header_outlined_style()(t, s)
+                            }
+                        })
+                        .into(),
+                    live_tip,
+                ));
             }
             if back {
                 controls = controls.push(control("‹", "Back", Message::BlockReadingNavigate(true)));

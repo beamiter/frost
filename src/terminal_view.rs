@@ -5820,6 +5820,7 @@ impl<Message> TermWidget<'_, Message> {
                         );
                     }
                 }
+                let unified_badge = self.terminal_mode == crate::config::TerminalMode::Unified;
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle {
@@ -5829,14 +5830,26 @@ impl<Message> TermWidget<'_, Message> {
                             height: ch - 2.0,
                         },
                         border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: ((ch - 2.0) / 3.0).into(),
+                            color: if unified_badge {
+                                alpha(*color, 0.48)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: if unified_badge { 1.0 } else { 0.0 },
+                            radius: (if unified_badge {
+                                (ch - 2.0) * 0.5
+                            } else {
+                                (ch - 2.0) / 3.0
+                            })
+                            .into(),
                         },
                         shadow: Shadow::default(),
                         snap: true,
                     },
-                    Background::Color(Color { a: 0.12, ..*color }),
+                    Background::Color(Color {
+                        a: if unified_badge { 0.16 } else { 0.12 },
+                        ..*color
+                    }),
                 );
                 let shaping = glyph_shaping(badge);
                 renderer.fill_text(
@@ -7554,7 +7567,26 @@ where
                 .is_none_or(|(_, _, sb_x, _, _)| p.x < sb_x);
             if before_scrollbar
                 && self.blocks.get(r).is_some_and(|block| {
+                    let over_actions = block.actions && block.badge.is_some() && {
+                        let bounds = layout.bounds();
+                        let card_inset = if self.block_compact {
+                            BLOCK_CARD_COMPACT_INSET
+                        } else {
+                            BLOCK_CARD_INSET
+                        };
+                        let text_right =
+                            bounds.x + bounds.width - self.metrics.padding - SCROLLBAR_WIDTH;
+                        let (copy, more, _) = block_action_geometry(
+                            text_right,
+                            card_inset,
+                            self.row_y(bounds, r),
+                            self.metrics.cell_w,
+                            self.metrics.cell_h,
+                        );
+                        copy.contains(p) || more.contains(p)
+                    };
                     block.collapsed_summary.is_some()
+                        || over_actions
                         || self.organism_toggle_at(p, layout.bounds(), viewport)
                         || (block.selectable && (c < block.header_end_col || self.shift))
                 })
