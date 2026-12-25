@@ -25443,6 +25443,9 @@ impl Frost {
                 if self.media_due != Some(due) {
                     return Task::none();
                 }
+                // This is a one-shot subscription. Do not reuse its deadline
+                // when a coarsely rounded timer fires slightly early.
+                self.media_due = None;
             }
             Message::ConfigTick => {
                 // Reconcile external writers before local auto-save so a dirty
@@ -26126,7 +26129,7 @@ impl Frost {
     /// Cache crops for all visible panes under one pixel budget. Prioritize the
     /// focused pane when crops across the split exceed that budget.
     fn refresh_kitty_handles(&mut self) {
-        self.media_due = None;
+        let pending_media_due = self.media_due.take();
         let now = std::time::Instant::now();
         const MAX_KITTY_HANDLE_BYTES: usize = 256 * 1024 * 1024;
         #[cfg(feature = "image-budget-probe")]
@@ -26270,14 +26273,24 @@ impl Frost {
                             let sample = playback.sample(now);
                             (sample.index, Frame::Borrowed(sample.rgba), sample.next_in)
                         };
-                        if let Some(deadline) = next.and_then(|delay| now.checked_add(delay)) {
+                        let empty_preview = image.stream.is_some() && index == 0;
+                        let deadline = if empty_preview {
+                            kitty_graphics::StreamPreroll::preview_deadline(
+                                now,
+                                pending_media_due,
+                                next,
+                            )
+                        } else {
+                            next.and_then(|delay| now.checked_add(delay))
+                        };
+                        if let Some(deadline) = deadline {
                             self.media_due =
                                 Some(self.media_due.map_or(deadline, |due| due.min(deadline)));
                         }
                         // No placeholder handle: only drawing decoded pixels may
                         // release this stream's clock. An empty, ended stream
                         // has no deadline and needs no further repaint.
-                        if image.stream.is_some() && index == 0 {
+                        if empty_preview {
                             continue;
                         }
                         (index, pixels)

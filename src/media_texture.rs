@@ -11,7 +11,7 @@ use iced::{
     Rectangle,
 };
 use iced_wgpu::primitive::Renderer as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) trait VideoRenderer {
     fn draw_video(
@@ -87,9 +87,13 @@ struct VideoPipeline {
     // placements can share a frame. Cloned old snapshots keep their own slot
     // if drawn alongside the live stream.
     slots: Vec<Resident>,
-    // Immutable per-placement data. Two placements of the same video may be
-    // clipped differently, while the uploaded texture is shared.
+    // One UV buffer per distinct crop in the current submission. A scrolled
+    // video can rewrite a prior frame's buffer once the old draw is queued.
     crops: std::collections::HashMap<Uv, (wgpu::Buffer, bool)>,
+    // Iced prepares every primitive before drawing, then trims *before*
+    // submitting its encoder. Wait for the next prepare to attach a fence to
+    // a submission that actually contains this pipeline's first draws.
+    first_draws: Mutex<Vec<Arc<StreamPreroll>>>,
 }
 
 impl Pipeline for VideoPipeline {
@@ -113,7 +117,9 @@ impl Pipeline for VideoPipeline {
                 entry_point: Some("fragment"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // JTS decodes through RGB24 and then RGBA. All submitted
+                    // pixels are opaque. Transparent images use Iced instead.
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -140,6 +146,7 @@ impl Pipeline for VideoPipeline {
             format,
             slots: Vec::new(),
             crops: Default::default(),
+            first_draws: Mutex::default(),
         }
     }
 
@@ -160,6 +167,15 @@ impl Primitive for Video {
         _: &Rectangle,
         _: &Viewport,
     ) {
+        let pending = pipeline.first_draws.get_mut().unwrap();
+        if !pending.is_empty() {
+            let submitted = std::mem::take(pending);
+            queue.on_submitted_work_done(move || {
+                for stream in submitted {
+                    stream.drawn();
+                }
+            });
+        }
         let Handle::Rgba {
             width,
             height,
@@ -169,16 +185,28 @@ impl Primitive for Video {
         else {
             return;
         };
-        let (_, used) = pipeline.crops.entry(self.1).or_insert_with(|| {
-            use wgpu::util::DeviceExt;
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("video placement UV"),
-                contents: self.1.map(u32::to_ne_bytes).as_flattened(),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            (buffer, false)
-        });
-        *used = true;
+        if let Some((_, used)) = pipeline.crops.get_mut(&self.1) {
+            *used = true;
+        } else {
+            let reusable = pipeline
+                .crops
+                .iter()
+                .find_map(|(&uv, (_, used))| (!used).then_some(uv));
+            let contents = self.1.map(u32::to_ne_bytes);
+            let buffer = if let Some(uv) = reusable {
+                let (buffer, _) = pipeline.crops.remove(&uv).unwrap();
+                queue.write_buffer(&buffer, 0, contents.as_flattened());
+                buffer
+            } else {
+                use wgpu::util::DeviceExt;
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("video placement UV"),
+                    contents: contents.as_flattened(),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                })
+            };
+            pipeline.crops.insert(self.1, (buffer, true));
+        }
         if let Some(slot) = pipeline.slots.iter_mut().find(|slot| slot.id == *id) {
             slot.used = true;
             return;
@@ -249,7 +277,9 @@ impl Primitive for Video {
             pass.set_bind_group(0, &slot.binding, &[]);
             pass.set_vertex_buffer(0, pipeline.crops[&self.1].0.slice(..));
             pass.draw(0..3, 0..1);
-            self.2.drawn();
+            if self.2.needs_ack() {
+                pipeline.first_draws.lock().unwrap().push(self.2.clone());
+            }
         }
         true
     }
@@ -340,8 +370,18 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
     let left = Video(pair, [0., 0., 0.5, 1.].map(f32::to_bits), Arc::default());
     let now = std::time::Instant::now();
     assert!(right.2.waiting(now));
+    // A scroll replaces the previous full-frame UVs. Reuse its buffer, but
+    // never overwrite a crop that is already needed by this submission.
+    present(
+        &mut pipeline,
+        &Video(right.0.clone(), full, right.2.clone()),
+    );
+    let crop_buffer = pipeline.crops[&full].0.clone();
+    pipeline.trim();
     present(&mut pipeline, &right);
+    assert_eq!(pipeline.crops[&right.1].0, crop_buffer);
     present(&mut pipeline, &left);
+    assert_ne!(pipeline.crops[&left.1].0, crop_buffer);
     assert!(
         right.2.waiting(now),
         "prepare alone must not start playback"
@@ -383,7 +423,7 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
             assert!(video.draw(&pipeline, &mut pass));
         }
     }
-    assert!(!right.2.waiting(now), "the first draw must release preroll");
+    assert!(right.2.waiting(now), "encoding does not finish a GPU draw");
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
@@ -393,10 +433,15 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
         target.size(),
     );
     queue.submit([encoder.finish()]);
+    assert!(right.2.waiting(now), "no completion observed yet");
+    pipeline.trim();
+    present(&mut pipeline, &right);
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(!right.2.waiting(now), "finished GPU draw releases preroll");
+    assert!(!left.2.waiting(now));
     assert_eq!(
         &*readback.slice(..).get_mapped_range(),
         &[0, 0, 255, 255, 255, 0, 0, 255]
