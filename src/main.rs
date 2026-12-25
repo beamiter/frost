@@ -5738,6 +5738,7 @@ struct ConfigTickView {
 #[derive(Debug, PartialEq, Eq)]
 struct KeyPaintFrame {
     session: usize,
+    mode: config::TerminalMode,
     revision: u64,
     inline_scope: Option<(usize, Option<u64>)>,
     alternate: bool,
@@ -7034,8 +7035,19 @@ impl Session {
         let alternate = self.terminal.is_alt_buffer_active();
         let inline_scope = self.terminal.inline_text_scope();
         if !alternate {
-            if mode != config::TerminalMode::Shell
-                || self.projection_block_mode
+            // An inline CLI overrides Unified's normal command origins with
+            // the same scoped canvas used in Shell. Never extend this to the
+            // Unified prompt or to a stale mode during a tab transition.
+            let live_surface = match mode {
+                config::TerminalMode::Shell => !self.projection_block_mode,
+                config::TerminalMode::Unified => {
+                    self.projection_block_mode
+                        && !self.projection_policy.is_chat()
+                        && inline_scope.is_some()
+                }
+                _ => false,
+            };
+            if !live_surface
                 || self.terminal.is_mouse_enabled()
                 || !self.projection.chat_rows().is_empty()
             {
@@ -7069,6 +7081,7 @@ impl Session {
         }
         Some(KeyPaintFrame {
             session: self.id,
+            mode,
             revision: self.projection.view_revision(),
             inline_scope,
             alternate,
@@ -19706,7 +19719,10 @@ impl Frost {
         let visible_pty_output =
             matches!(&message, Message::PtyOutput(..)) && inactive_pty_view.is_none();
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
-        let frame_before = key_paint.then(|| self.key_paint_frame()).flatten();
+        // The key reducer can also publish a media frame and retire its
+        // timer without changing the terminal's cells or cursor.
+        let frame_before =
+            key_paint.then(|| (self.key_paint_frame(), self.kitty_image_budget.admissions()));
         // Observe the existing owner route. The canvas never subscribes to or
         // captures terminal keys, preedit, scroll gestures or PTY output.
         if visible_pty_output
@@ -19879,9 +19895,10 @@ impl Frost {
         {
             iced_winit::redraw_control::terminal_output();
         }
-        if key_paint {
+        if let Some((frame_before, image_admissions)) = frame_before {
             iced_winit::redraw_control::apply_echo_paint(
-                !eva_needs_redraw
+                image_admissions == self.kitty_image_budget.admissions()
+                    && !eva_needs_redraw
                     && !layout_changed
                     && !motion_changed
                     && self.input_dock_hold == previous_input_dock
@@ -43132,6 +43149,67 @@ mod tests {
         );
         session.terminal.process_batch(b"\x1b[?2026h");
         assert!(session.key_paint_frame(Shell).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unified_echo_frame_tracks_only_the_published_inline_cli() {
+        use super::config::TerminalMode::{Block, Chat, Shell, Unified};
+
+        let mut session = relative_scroll_fixture();
+        session.set_presentation(Unified);
+        assert!(
+            session.key_paint_frame(Unified).is_none(),
+            "reading history"
+        );
+        session.scroll_to_bottom();
+        let frame = session.key_paint_frame(Unified).unwrap();
+        assert!(frame.inline_scope.is_some());
+        for mode in [Shell, Block, Chat] {
+            assert!(session.key_paint_frame(mode).is_none());
+        }
+        // Accepted ASCII keys do not change the terminal's published cells
+        // until the child emits its echo. The echo itself must invalidate it.
+        for byte in b"draftkept" {
+            session.terminal.note_user_input(&[*byte]);
+            session.note_cli_keyboard_input(&[*byte], true);
+            assert_eq!(session.key_paint_frame(Unified).as_ref(), Some(&frame));
+        }
+        session.terminal.process_batch(b"draftkept");
+        assert!(session.key_paint_frame(Unified).is_none());
+        session.refresh();
+        assert_ne!(
+            session.key_paint_frame(Unified).unwrap().revision,
+            frame.revision
+        );
+
+        assert!(session.terminal.start_inline_text_selection(
+            &session.projection,
+            (2, 1),
+            super::terminal::SelectionMode::Normal,
+        ));
+        assert!(session.key_paint_frame(Unified).is_none());
+        session.terminal.clear_text_selection();
+        session.terminal.set_preedit("ni".into(), None);
+        assert!(session.key_paint_frame(Unified).is_none());
+        session.terminal.clear_preedit();
+        session.resize_repaint = Some(super::ResizeRepaint::new(std::time::Instant::now()));
+        assert!(session.key_paint_frame(Unified).is_none());
+        session.resize_repaint = None;
+        session.terminal.process_batch(b"\x1b[?1000h");
+        session.refresh();
+        assert!(session.key_paint_frame(Unified).is_none());
+        session.terminal.process_batch(b"\x1b[?1000l");
+        session.refresh();
+        assert!(session.key_paint_frame(Unified).is_some());
+        session.terminal.process_batch(b"\x1b[?2026h");
+        assert!(session.key_paint_frame(Unified).is_none());
+        session
+            .terminal
+            .process_batch(b"\x1b[?2026l\x1b]133;D;0\x07");
+        session.refresh();
+        assert!(!session.terminal.inline_cli_owner_active());
+        assert!(session.key_paint_frame(Unified).is_none(), "back at shell");
     }
 
     #[cfg(target_os = "linux")]
