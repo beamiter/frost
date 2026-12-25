@@ -5683,6 +5683,16 @@ impl InactivePtyView {
     }
 }
 
+/// A one-shot wake can outlive the pane or be replaced by a PTY update.
+/// Only the matching wake may retire the deadline before the next sample.
+fn take_media_tick(pending: &mut Option<std::time::Instant>, due: std::time::Instant) -> bool {
+    if *pending != Some(due) {
+        return false;
+    }
+    *pending = None;
+    true
+}
+
 /// Existing published view keys and chrome refreshed by one ConfigTick.
 #[derive(PartialEq)]
 struct ConfigTickView {
@@ -19440,6 +19450,7 @@ impl Frost {
         // A wake queued just before another resize can survive cancellation.
         let stale_timer = match &message {
             Message::HistoryReflowTick(due) => self.history_reflow_due != Some(*due),
+            Message::InlineMediaTick(due) => !take_media_tick(&mut self.media_due, *due),
             Message::TerminalPresentationTick(due) => {
                 self.terminal_presentation_deadline() != Some(*due)
             }
@@ -25453,16 +25464,9 @@ impl Frost {
                     }
                 }
             }
-            Message::InlineMediaTick(due) => {
-                // The common post-update path refreshes handles and arms
-                // budget retries. Ignore stale deadlines from a hidden pane.
-                if self.media_due != Some(due) {
-                    return Task::none();
-                }
-                // This is a one-shot subscription. Do not reuse its deadline
-                // when a coarsely rounded timer fires slightly early.
-                self.media_due = None;
-            }
+            // update_owner consumed the matching one-shot. The common path
+            // below still refreshes handles and schedules any budget retry.
+            Message::InlineMediaTick(_) => {}
             Message::ConfigTick => {
                 // Reconcile external writers before local auto-save so a dirty
                 // instance cannot erase a newer file without noticing it.
@@ -42345,6 +42349,25 @@ mod test_renderer;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_tick_only_consumes_the_current_deadline_once() {
+        let stale = std::time::Instant::now();
+        let due = stale + std::time::Duration::from_millis(6);
+        let mut pending = Some(due);
+        assert!(!take_media_tick(&mut pending, stale));
+        assert_eq!(pending, Some(due));
+        assert!(take_media_tick(&mut pending, due));
+        assert_eq!(pending, None);
+        assert!(!take_media_tick(&mut pending, due));
+
+        // A hidden pane drops its deadline. A new sample on return can arm
+        // a fresh wake without allowing the earlier one to cancel it.
+        let resumed = due + std::time::Duration::from_secs(1);
+        pending = Some(resumed);
+        assert!(!take_media_tick(&mut pending, due));
+        assert!(take_media_tick(&mut pending, resumed));
+    }
+
     #[test]
     fn background_pty_output_cannot_hide_a_new_visible_frame() {
         let images = image_budget::ImageBudget::new(4);
