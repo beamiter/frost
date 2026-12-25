@@ -1067,6 +1067,30 @@ fn projected_kitty_anchor(
     first
 }
 
+/// Visibility is independent of a successful GPU handle allocation. An image
+/// outside the projection or on the other screen cannot own playback.
+fn projected_playbacks<'a>(
+    terminal: &'a terminal::TerminalState,
+    projection: &'a ProjectedViewport,
+) -> impl Iterator<Item = (u32, &'a jterm_core::inline_media::Playback)> {
+    let graphics = &terminal.kitty_graphics;
+    let alternate = terminal.is_alt_buffer_active();
+    graphics.placements_on(alternate).filter_map(move |p| {
+        let image = graphics.get_image_on(p.image_id, alternate)?;
+        let playback = image.playback.as_deref()?;
+        kitty_graphics::placement_crop(image, p)?;
+        projected_kitty_anchor(
+            terminal,
+            projection,
+            terminal.kitty_placement_row(p)?,
+            p.col as usize,
+            p.cols as usize,
+            p.rows as usize,
+        )?;
+        Some((p.image_id, playback))
+    })
+}
+
 /// Translate a visible projected cell back onto the live PTY grid. History,
 /// padding and synthetic rows fail closed; only this mapping may feed app
 /// mouse reports or click-to-cursor movement while collapse shifts rows.
@@ -8304,6 +8328,7 @@ struct Frost {
     kitty_handles:
         std::collections::HashMap<KittyHandleKey, (iced::advanced::image::Handle, (u64, usize))>,
     media_due: Option<std::time::Instant>,
+    visible_stream_audio: jterm_core::inline_media::VisibleStreamAudio<usize>,
     rendered_snapshots: std::collections::HashMap<usize, observer::Frame>,
     kitty_image_budget: image_budget::ImageBudget,
     #[cfg(feature = "image-budget-probe")]
@@ -8710,6 +8735,7 @@ impl Frost {
             links_cache_key: None,
             kitty_handles: std::collections::HashMap::new(),
             media_due: None,
+            visible_stream_audio: Default::default(),
             rendered_snapshots: std::collections::HashMap::new(),
             kitty_image_budget: image_budget::ImageBudget::new(image_budget::configured_limit(
                 512 * 1024 * 1024,
@@ -26322,6 +26348,12 @@ impl Frost {
     /// Cache crops for all visible panes under one pixel budget. Prioritize the
     /// focused pane when crops across the split exceed that budget.
     fn refresh_kitty_handles(&mut self) {
+        self.update_kitty_handles();
+        // Finish even on an empty tab or after the final placement was removed.
+        self.visible_stream_audio.finish_frame();
+    }
+
+    fn update_kitty_handles(&mut self) {
         let pending_media_due = self.media_due.take();
         let now = std::time::Instant::now();
         const MAX_KITTY_HANDLE_BYTES: usize = 256 * 1024 * 1024;
@@ -26351,38 +26383,22 @@ impl Frost {
         } else {
             self.layout().leaves()
         };
+        let other_visible = leaves
+            .iter()
+            .filter(|&&index| index != self.active)
+            .filter_map(|&index| self.sessions.get(index));
+        let visible = std::iter::once(active).chain(other_visible);
         if self.kitty_handles.is_empty()
             && self
                 .rendered_snapshots
                 .values()
                 .all(|frame| frame.images.is_empty())
-            && active
-                .terminal
-                .kitty_graphics
-                .placements_on(false)
-                .next()
-                .is_none()
-            && active
-                .terminal
-                .kitty_graphics
-                .placements_on(true)
-                .next()
-                .is_none()
-            && leaves.iter().all(|index| {
-                self.sessions.get(*index).is_none_or(|session| {
-                    session
-                        .terminal
-                        .kitty_graphics
-                        .placements_on(false)
-                        .next()
-                        .is_none()
-                        && session
-                            .terminal
-                            .kitty_graphics
-                            .placements_on(true)
-                            .next()
-                            .is_none()
-                })
+            && visible.clone().all(|session| {
+                let graphics = &session.terminal.kitty_graphics;
+                let held = session.presentation_held() || session.terminal.inline_text_dragging();
+                graphics.placements_on(false).next().is_none()
+                    && graphics.placements_on(true).next().is_none()
+                    && (!held || self.visible_stream_audio.is_empty())
             })
         {
             self.rendered_snapshots.clear();
@@ -26404,48 +26420,34 @@ impl Frost {
             .filter(|id| held.contains(id))
             .copied()
             .collect();
-        let other_visible = leaves
-            .into_iter()
-            .filter(|&index| index != self.active)
-            .filter_map(|index| self.sessions.get(index));
         let mut remaining = self.kitty_image_budget.frame_limit(MAX_KITTY_HANDLE_BYTES);
         enum Frame<'a> {
             Borrowed(&'a [u8]),
             Stream(Arc<Vec<u8>>),
         }
         let mut live = std::collections::HashMap::new();
-        for session in std::iter::once(active).chain(other_visible) {
+        for session in visible {
             if held.contains(&session.id) {
+                self.visible_stream_audio.hold(&session.id);
                 continue;
             }
+            // Visit every visible split, even when an earlier pane exhausted
+            // the pixel budget. A retained player must survive a short retry.
+            let mut playbacks = smallvec::SmallVec::<[u32; 4]>::new();
+            for (id, playback) in projected_playbacks(&session.terminal, &session.projection) {
+                self.visible_stream_audio
+                    .mark(session.id, playback.raster());
+                playbacks.push(id);
+            }
             if remaining == 0 {
-                break;
+                continue;
             }
             let graphics = &session.terminal.kitty_graphics;
             let alternate_rows = session.terminal.kitty_alternate_rows();
             for (image_id, crop) in graphics.render_crops(&mut remaining, alternate_rows) {
                 if let Some(image) = graphics.get_image_on(image_id, alternate_rows.is_some()) {
                     let (frame, rgba) = if let Some(playback) = &image.playback {
-                        let visible = graphics
-                            .placements_on(alternate_rows.is_some())
-                            .filter(|p| p.image_id == image_id)
-                            .any(|p| {
-                                session
-                                    .terminal
-                                    .kitty_placement_row(p)
-                                    .and_then(|row| {
-                                        projected_kitty_anchor(
-                                            &session.terminal,
-                                            &session.projection,
-                                            row,
-                                            p.col as usize,
-                                            p.cols as usize,
-                                            p.rows as usize,
-                                        )
-                                    })
-                                    .is_some()
-                            });
-                        if !visible {
+                        if !playbacks.contains(&image_id) {
                             continue;
                         }
                         let (index, pixels, next) = if let Some(stream) = &image.stream {
@@ -42582,6 +42584,43 @@ mod tests {
         pending = Some(resumed);
         assert!(!take_media_tick(&mut pending, due));
         assert!(take_media_tick(&mut pending, resumed));
+    }
+
+    #[test]
+    fn media_visibility_follows_the_projected_placement_not_the_handle_budget() {
+        use base64::Engine;
+        let mut packet = jterm_engine::terminal::STREAM_MAGIC.to_vec();
+        packet.extend_from_slice(&1u64.to_be_bytes());
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&[0, 8, 0, 8, 24, 1]);
+        let body = base64::engine::general_purpose::STANDARD.encode(&packet);
+        let mut terminal = TerminalState::new(16, 4);
+        let osc =
+            format!("\x1b]1337;File=inline=1;width=2;height=1;preserveAspectRatio=0:{body}\x07");
+        terminal.process_input(osc.as_bytes());
+        let projection = terminal.get_projected_viewport(false);
+        let (id, playback) = projected_playbacks(&terminal, &projection).next().unwrap();
+        assert!(playback.raster().is_stream());
+        assert!(terminal
+            .kitty_graphics
+            .render_crops(&mut 0, None)
+            .is_empty());
+        let retained = terminal.kitty_graphics.get_image(id).unwrap().clone();
+
+        terminal.process_input(b"\x1b[?1049h");
+        let alternate = terminal.get_projected_viewport(false);
+        assert_eq!(projected_playbacks(&terminal, &alternate).count(), 0);
+        terminal.process_input(b"\x1b[?1049l");
+        let primary = terminal.get_projected_viewport(false);
+        assert_eq!(projected_playbacks(&terminal, &primary).count(), 1);
+
+        let removed = terminal
+            .kitty_graphics
+            .retain_placements_from_buffer_row(None);
+        assert_eq!(removed, 1);
+        assert_eq!(projected_playbacks(&terminal, &primary).count(), 0);
+        // An undo snapshot still owns the raster after the placement is gone.
+        assert!(retained.playback.is_some());
     }
 
     #[test]
