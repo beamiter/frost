@@ -5441,16 +5441,16 @@ impl<Message> TermWidget<'_, Message> {
                 } else {
                     2.5
                 };
-                let rail_alpha = if segment.selection_active || segment.kind == BlockCardKind::Active
-                {
-                    1.0
-                } else if segment.selected || segment.kind == BlockCardKind::Failed {
-                    0.9
-                } else if hovered {
-                    0.82
-                } else {
-                    0.66
-                };
+                let rail_alpha =
+                    if segment.selection_active || segment.kind == BlockCardKind::Active {
+                        1.0
+                    } else if segment.selected || segment.kind == BlockCardKind::Failed {
+                        0.9
+                    } else if hovered {
+                        0.82
+                    } else {
+                        0.66
+                    };
                 let rail_x = (ox - rail_w - 2.0).max(bounds.x + 1.0);
                 let rail_rect = Rectangle {
                     x: rail_x,

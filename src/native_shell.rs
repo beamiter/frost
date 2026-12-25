@@ -1443,12 +1443,9 @@ impl Frost {
             .then(|| self.block_reading_header())
             .flatten()
             .or_else(|| self.chat_reading_context_header());
-        let reading_expanded = self
-            .sessions
-            .get(self.active)
-            .is_some_and(|sess| {
-                sess.projection.scroll_offset() > 0 || !sess.block_selection.is_empty()
-            });
+        let reading_expanded = self.sessions.get(self.active).is_some_and(|sess| {
+            sess.projection.scroll_offset() > 0 || !sess.block_selection.is_empty()
+        });
         let reading_width = if reading.is_none() {
             0.0
         } else if self.block_reading_bar_compact() {
