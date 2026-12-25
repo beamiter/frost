@@ -71,6 +71,10 @@ impl Frost {
     fn chrome_font_size(&self) -> f32 { self.font_size }
     fn block_reading_bar_visible(&self) -> bool { self.reading }
     fn is_split(&self) -> bool { false }
+    fn reference_navigation_docked(&self, requested: bool) -> bool {
+        // The short Block prompt runs on the primary terminal screen.
+        glass_layout::dock_navigation(self.win_size.width, false, requested)
+    }
     fn held_input_metrics(&self) -> Option<native_input_surface::DockMetrics> { None }
     @methods@
 }

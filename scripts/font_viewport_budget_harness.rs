@@ -83,6 +83,13 @@ struct Frost {
 impl Frost {
     fn block_reading_bar_visible(&self) -> bool { self.reading }
     fn is_split(&self) -> bool { self.split }
+    fn reference_navigation_docked(&self, requested: bool) -> bool {
+        // This fixture has no IDE, AI chat or agent workspace overlays.
+        let alternate = self.sessions.get(self.active).is_some_and(|session| {
+            session.terminal.alternate_screen && !self.vim9_tabs.contains_key(&session.id)
+        });
+        glass_layout::dock_navigation(self.win_size.width, alternate, requested)
+    }
     @app-methods@
     fn apply_metrics(&mut self) { @apply-metrics@ }
 }
@@ -339,6 +346,15 @@ mod font_viewport_budget {
             assert!(!a.refresh_glass_grid_dimensions());
             assert_eq!((a.cols,a.rows),unchanged);
         }
+    }
+    #[test]
+    fn narrow_alternate_screen_borrows_the_dock_unless_owned_by_vim() {
+        let mut a = app(14.0, 14.0, 800.0, 640.0);
+        let docked = a.reference_layout().center.width;
+        a.sessions[0].terminal.alternate_screen = true;
+        assert!(a.reference_layout().center.width > docked);
+        a.vim9_tabs.insert(a.sessions[0].id, ());
+        close(a.reference_layout().center.width, docked);
     }
     #[test]
     fn actual_toolbar_width_fits_current_tools_and_compacts_narrow_windows() {
