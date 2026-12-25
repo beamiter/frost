@@ -8,7 +8,7 @@ pub(crate) const PROBE: &str = "tiny-skia-x11-probe";
 /// Called once before the main daemon creates any windows. No environment
 /// variables are changed or passed to child processes by this policy.
 pub fn enable_local_software_fallback() {
-    ENABLED.get_or_init(|| {
+    let _ = ENABLED.get_or_init(|| {
         local_display(&std::env::var("DISPLAY").unwrap_or_default())
             && !std::env::vars_os().any(|(key, _)| override_key(&key.to_string_lossy()))
     });

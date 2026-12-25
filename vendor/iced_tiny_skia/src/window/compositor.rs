@@ -39,7 +39,7 @@ impl crate::graphics::Compositor for Compositor {
             Some("tiny-skia-x11-probe") => {
                 let context = softbuffer::Context::new(Box::new(display) as _)
                     .map_err(|error| Error::BackendError(error.to_string()))?;
-                softbuffer::Surface::new(&context, _compatible_window)
+                let _probe = softbuffer::Surface::new(&context, _compatible_window)
                     .map_err(|error| Error::BackendError(error.to_string()))?;
                 Ok(Self {
                     context,
