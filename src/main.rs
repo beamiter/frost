@@ -23987,15 +23987,13 @@ impl Frost {
                     );
                     return Task::none();
                 }
-                let route = if projection_callback_is_current(
-                    &session.terminal,
-                    &session.projection,
-                    &key,
-                ) {
-                    RedrawMouse::Forward
-                } else {
-                    self.redrawn_mouse(index, &key, mouse_identity, input)
-                };
+                let route =
+                    if projection_callback_is_current(&session.terminal, &session.projection, &key)
+                    {
+                        RedrawMouse::Forward
+                    } else {
+                        self.redrawn_mouse(index, &key, mouse_identity, input)
+                    };
                 if route == RedrawMouse::IgnoreWheel {
                     return Task::none();
                 }
@@ -31931,8 +31929,8 @@ impl Frost {
                 foreground: (focused
                     && sess.terminal.application_owns_pointer()
                     && !sess.terminal.pixel_mouse_mode())
-                    .then(|| jterm_core::process::foreground_pgid(sess.master_fd, sess.child_pid))
-                    .flatten(),
+                .then(|| jterm_core::process::foreground_pgid(sess.master_fd, sess.child_pid))
+                .flatten(),
             });
         }
         let mouse_identity = pixel_mouse::CallbackIdentity {
@@ -49047,8 +49045,14 @@ expect(b'.')
             assert_eq!(redraw_mouse_cell(event, false), None);
             assert_eq!(redraw_mouse_cell(event, true), Some((7, 4)));
             for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
-                assert_eq!(vim_redraw_route(event, true, modifiers), RedrawMouse::Forward);
-                assert_eq!(vim_redraw_route(event, false, modifiers), RedrawMouse::Reject);
+                assert_eq!(
+                    vim_redraw_route(event, true, modifiers),
+                    RedrawMouse::Forward
+                );
+                assert_eq!(
+                    vim_redraw_route(event, false, modifiers),
+                    RedrawMouse::Reject
+                );
             }
         }
         let wheel = MouseInput::Wheel {
