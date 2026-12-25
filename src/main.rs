@@ -1,4 +1,5 @@
 mod agent_cli;
+mod artifact_uri;
 mod cli_tab;
 mod image_budget;
 use crate::theme::ThemeExt as _;
@@ -25379,7 +25380,7 @@ impl Frost {
                 for session in &mut self.sessions {
                     session.settle_presentation(now);
                 }
-                if let Some(task) = self.settle_preview_clear() {
+                if let Some(task) = self.preview_output() {
                     return task;
                 }
             }
@@ -34088,7 +34089,7 @@ impl Frost {
         let border_color = self.c_border();
         let picker = self.palette.quick_select.as_ref();
         let placeholder = if picker.is_some() {
-            "Filter by text or type (URL, Path, Hash, Address, UUID)…"
+            "Filter by keywords, e.g. type:path src…"
         } else {
             "Type to filter…"
         };

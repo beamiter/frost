@@ -7,15 +7,42 @@ use super::{
 use iced::keyboard::{key::Physical, Key};
 use jterm_core::vim9::Vim9EntryRequest;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Input {
     held: Option<(TerminalAttachment, Vec<Physical>)>,
     pending: Option<Pending>,
     recent: Option<RecentPanel>,
-    press: Option<(usize, Action)>,
-    sandbox_press: Option<(usize, usize, usize, String)>,
+    press: Option<(Press, bool)>,
+    sandbox_press: Option<(Press, String)>,
+}
+
+// A pane can keep its numerical ID across detach and reattach, and two
+// consecutive Codex jobs can paint the same link at the same location.
+struct Press {
+    ticket: TerminalAttachment,
+    group: i32,
+    cell: (usize, usize),
+    at: Instant,
+}
+
+impl Press {
+    fn capture(session: &Session, row: usize, col: usize) -> Option<Self> {
+        Some(Self {
+            ticket: session.view_attachment.input_ticket()?,
+            group: codex_preview::foreground_codex(session.child_pid)?,
+            cell: (row, col),
+            at: Instant::now(),
+        })
+    }
+
+    fn follows(&self, first: &Self) -> bool {
+        self.ticket == first.ticket
+            && self.group == first.group
+            && self.cell == first.cell
+            && self.at.saturating_duration_since(first.at) < Duration::from_millis(600)
+    }
 }
 
 impl Input {
@@ -92,6 +119,7 @@ impl RecentPanel {
 
 enum Stage {
     Clearing,
+    ContinueQueue,
     Opening(super::ProjectionKey),
     ReadingPath,
     Restoring(Option<Target>),
@@ -287,6 +315,8 @@ impl Frost {
     }
 
     pub(super) fn begin_preview_open(&mut self, action: Action) -> Option<Task<Message>> {
+        self.preview_input.press = None;
+        self.preview_input.sandbox_press = None;
         let recent = self.preview_input.recent.take();
         // The temporary path page has different hints. Keep subsequent
         // shortcuts on the same attachment until the reader is visible.
@@ -336,10 +366,20 @@ impl Frost {
                 }
             }
         }
+        // A new gesture cannot overwrite an outstanding path toggle. The
+        // ordinary input route cancels the old request if we decline it.
+        if self.preview_input.pending.is_some() {
+            return None;
+        }
         let preview = self.preview_request(action)?;
         let session = &self.sessions[self.active];
         let ticket = session.view_attachment.input_ticket()?;
         let group = jterm_core::process::tty_foreground_pgid(session.master_fd)?;
+        // The native write fence must name the same Codex process that
+        // authorized the frame, even if the job changed between probes.
+        if !preview.matches_foreground(group) {
+            return None;
+        }
         self.cancel_preview_request();
         Some(
             self.run_preview(
@@ -364,17 +404,15 @@ impl Frost {
         mut pending: Pending,
         mut clipboard: Option<String>,
     ) -> Option<Task<Message>> {
-        loop {
+        let tick = Instant::now();
+        let mut completed = 0;
+        let next_task = loop {
+            if !pending.preview.matches_foreground(pending.group) {
+                break None;
+            }
             let session = &mut self.sessions[self.active];
             let Some(feedback) = session.codex_collection.local(&pending.preview) else {
-                let retry = self.open_preview_path(pending);
-                return match (retry, clipboard) {
-                    (Some(task), Some(text)) => {
-                        Some(Task::batch([iced::clipboard::write(text), task]))
-                    }
-                    (task, None) => task,
-                    (None, Some(text)) => Some(iced::clipboard::write(text)),
-                };
+                break self.open_preview_path(pending);
             };
             let kind = ToastKind::CodexPreview(session.id);
             match feedback {
@@ -390,30 +428,41 @@ impl Frost {
                     clipboard = Some(text);
                 }
             }
-            let Some(next) = pending
-                .queue
-                .pop()
-                .and_then(|action| self.preview_request(action))
-            else {
-                break;
-            };
-            pending.preview = next;
+            completed += 1;
+            if !pending.queue.is_empty() && Queue::yield_frame(completed, tick.elapsed()) {
+                // This wake owns no input. New gestures join the same FIFO,
+                // and preview_output revalidates the reader before resuming.
+                pending.stage = Stage::ContinueQueue;
+                pending.recheck = PathCheck::default();
+                break self.schedule_path_check(pending);
+            }
+            if let Some(action) = pending.queue.pop() {
+                let Some(next) = self.preview_request(action) else {
+                    break None;
+                };
+                pending.preview = next;
+                continue;
+            }
+            // Local feedback consumed the body. Keep only the panel identity.
+            self.preview_input.recent = Some(RecentPanel {
+                ticket: pending.ticket,
+                group: pending.group,
+                projection: super::ProjectionCallbackIdentity::capture(
+                    &self.sessions[self.active].projection,
+                ),
+                panel: pending.preview,
+            });
+            break None;
+        };
+        match (next_task, clipboard) {
+            (Some(task), Some(text)) => Some(Task::batch([iced::clipboard::write(text), task])),
+            (task, None) => task,
+            (None, Some(text)) => Some(iced::clipboard::write(text)),
         }
-        // Local feedback has already consumed the preview body. No path
-        // read is active here, and no clipboard payload enters the marker.
-        self.preview_input.recent = Some(RecentPanel {
-            ticket: pending.ticket,
-            group: pending.group,
-            projection: super::ProjectionCallbackIdentity::capture(
-                &self.sessions[self.active].projection,
-            ),
-            panel: pending.preview,
-        });
-        clipboard.map(iced::clipboard::write)
     }
 
     pub(super) fn sandbox_mouse(&mut self, id: usize, input: MouseInput) {
-        let candidate = |this: &Self, row, col| -> Option<String> {
+        let candidate = |this: &Self, row, col| -> Option<(Press, String)> {
             if !this.focused
                 || !this.terminal_input_active()
                 || !this.active_projection_interaction_allowed()
@@ -428,13 +477,13 @@ impl Frost {
                 || !session.terminal.preedit_text.is_empty()
                 || session.presentation_held()
                 || !session.terminal.is_alt_buffer_active()
-                || codex_preview::foreground_codex(session.child_pid).is_none()
                 || projected_live_grid_cell(&session.terminal, &session.projection, row, col)
                     != Some((col, row))
             {
                 return None;
             }
-            sandbox_uri(&session.projection, row, col)
+            let uri = sandbox_uri(&session.projection, row, col)?;
+            Some((Press::capture(session, row, col)?, uri))
         };
         match input {
             MouseInput::Press {
@@ -448,17 +497,16 @@ impl Frost {
                 link: false,
                 ..
             } => {
-                self.preview_input.sandbox_press =
-                    candidate(self, row, col).map(|uri| (id, row, col, uri));
+                self.preview_input.sandbox_press = candidate(self, row, col);
             }
             MouseInput::Release {
                 button: MouseButton::Left,
                 row,
                 col,
             } => {
-                if let Some((owner, r, c, uri)) = self.preview_input.sandbox_press.take() {
-                    if (owner, r, c) == (id, row, col)
-                        && candidate(self, row, col).as_deref() == Some(uri.as_str())
+                if let Some((first, uri)) = self.preview_input.sandbox_press.take() {
+                    if candidate(self, row, col)
+                        .is_some_and(|(current, link)| current.follows(&first) && link == uri)
                     {
                         if let Err(error) = codex_preview::sandbox::open(&uri) {
                             self.push_toast(error.to_string(), ToastKind::Warning);
@@ -506,7 +554,8 @@ impl Frost {
                         == Some((col, row))
                     && self.preview_request(action).is_some()
                 {
-                    self.preview_input.press = Some((id, action));
+                    self.preview_input.press =
+                        Some((Press::capture(session, row, col)?, count == 2));
                     return Some(Task::none());
                 }
             }
@@ -515,20 +564,13 @@ impl Frost {
                 row,
                 col,
             } => {
-                if self.preview_input.press.is_some_and(|press| press.0 == id) {
-                    if let Some((
-                        _,
-                        Action::Click {
-                            row: start,
-                            col: column,
-                            double,
-                        },
-                    )) = self.preview_input.press.take()
+                let session = self.sessions.get(self.active).filter(|s| s.id == id)?;
+                if let Some((first, double)) = self.preview_input.press.take() {
+                    if Press::capture(session, row, col)
+                        .is_some_and(|current| current.follows(&first))
                     {
-                        if (row, col) == (start, column) && self.sessions[self.active].id == id {
-                            let task = self.begin_preview_open(Action::Click { row, col, double });
-                            return Some(task.unwrap_or_else(Task::none));
-                        }
+                        let task = self.begin_preview_open(Action::Click { row, col, double });
+                        return Some(task.unwrap_or_else(Task::none));
                     }
                     return Some(Task::none());
                 }
@@ -540,6 +582,7 @@ impl Frost {
     }
 
     pub(super) fn cancel_preview_request(&mut self) {
+        self.preview_input.press = None;
         self.preview_input.sandbox_press = None;
         self.preview_input.pending = None;
         self.preview_input.recent = None;
@@ -566,7 +609,9 @@ impl Frost {
         }) {
             self.preview_input.held = None;
         }
-        if (self.preview_input.pending.is_some() || self.preview_input.press.is_some())
+        if (self.preview_input.pending.is_some()
+            || self.preview_input.press.is_some()
+            || self.preview_input.sandbox_press.is_some())
             && (!self.focused
                 || !self.terminal_input_active()
                 || self.sessions.get(self.active).is_none_or(|session| {
@@ -580,7 +625,15 @@ impl Frost {
                     }) || self
                         .preview_input
                         .press
-                        .is_some_and(|press| press.0 != session.id)
+                        .as_ref()
+                        .is_some_and(|(press, _)| !session.view_attachment.matches(&press.ticket))
+                        || self
+                            .preview_input
+                            .sandbox_press
+                            .as_ref()
+                            .is_some_and(|(press, _)| {
+                                !session.view_attachment.matches(&press.ticket)
+                            })
                 }))
         {
             self.preview_input = Input::default();
@@ -635,22 +688,12 @@ impl Frost {
         self.preview_output()
     }
 
-    // The synchronized-output watchdog can publish without a final PTY
-    // chunk. Wake only a Clear that was already waiting for that redraw.
-    pub(super) fn settle_preview_clear(&mut self) -> Option<Task<Message>> {
-        if matches!(self.preview_input.pending.as_ref()?.stage, Stage::Clearing) {
-            self.preview_output()
-        } else {
-            None
-        }
-    }
-
-    // Check the originating pane on parsed output or a bounded recheck
-    // after contention. Never interpret a partial synchronized frame.
+    // A synchronized-output watchdog can publish without a final PTY
+    // chunk. Both paths must verify the complete frame and live attachment.
     pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
         let pending = self.preview_input.pending.as_ref()?;
         let session = self.sessions.get(self.active)?;
-        if session.terminal.vt.sync_output.active || pending.recheck.wake.is_some() {
+        if session.presentation_held() || pending.recheck.wake.is_some() {
             return None;
         }
         if !self.focused
@@ -663,17 +706,22 @@ impl Frost {
         let mut pending = self.preview_input.pending.take()?;
         let screen = session.preview_screen()?;
         let target = match pending.stage {
-            Stage::Clearing => {
-                if session.presentation_held()
-                    || jterm_core::process::tty_foreground_pgid(session.master_fd)
-                        != Some(pending.group)
+            Stage::Clearing | Stage::ContinueQueue => {
+                if jterm_core::process::tty_foreground_pgid(session.master_fd)
+                    != Some(pending.group)
                     || pending.preview.restored(&screen, session.child_pid) != Resume::Ready
                 {
                     return None;
                 }
                 // Rebuild from the complete live grid. Later copies stay
                 // behind this action in the existing per-request FIFO.
-                pending.preview = self.preview_request(Action::Clear)?;
+                let action = if matches!(pending.stage, Stage::Clearing) {
+                    Action::Clear
+                } else {
+                    pending.queue.pop()?
+                };
+                pending.preview = self.preview_request(action)?;
+                pending.recheck = PathCheck::default();
                 return self.run_preview(pending, None);
             }
             Stage::Opening(ref original) => {
@@ -710,12 +758,11 @@ impl Frost {
                             );
                             return None;
                         }
-                        if pending.preview.queueable() {
-                            pending.stage = Stage::Restoring(target);
-                            self.preview_input.pending = Some(pending);
-                            return None;
-                        }
-                        target
+                        // A successful write alone cannot authorize a focus
+                        // change. Observe the reader again before opening Vim.
+                        pending.stage = Stage::Restoring(target);
+                        self.preview_input.pending = Some(pending);
+                        return None;
                     }
                 }
             }
@@ -805,6 +852,27 @@ impl Frost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_release_requires_the_same_attachment_job_cell_and_short_delay() {
+        let now = Instant::now();
+        let press = |generation, group, cell, ms| Press {
+            ticket: TerminalAttachment {
+                session: "codex".into(),
+                epoch: 7,
+                generation,
+            },
+            group,
+            cell,
+            at: now + Duration::from_millis(ms),
+        };
+        let first = press(1, 42, (2, 7), 0);
+        assert!(press(1, 42, (2, 7), 599).follows(&first));
+        assert!(!press(1, 42, (2, 7), 600).follows(&first));
+        assert!(!press(2, 42, (2, 7), 50).follows(&first));
+        assert!(!press(1, 43, (2, 7), 50).follows(&first));
+        assert!(!press(1, 42, (2, 8), 50).follows(&first));
+    }
 
     #[test]
     fn redraw_clear_requires_the_verified_projection_and_excludes_resize() {
@@ -899,6 +967,7 @@ mod tests {
             ("i", Action::Check),
             ("n", Action::Relocate),
             ("g", Action::Prune),
+            ("9", Action::Merge),
             ("u", Action::Undo),
             ("z", Action::Clear),
         ] {
