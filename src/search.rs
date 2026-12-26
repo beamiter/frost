@@ -612,6 +612,32 @@ impl SearchScratch {
         self.meaningful_columns_len = 0;
     }
 
+    // Plain history occupies one column per original scalar. Only an
+    // expanding lowercase mapping needs explicit spans (e.g. İ → i + dot).
+    fn fold_plain_text(&mut self, text: &str) {
+        self.clear();
+        if text.is_ascii() {
+            self.text.push_str(text);
+            self.text.make_ascii_lowercase();
+            return;
+        }
+        self.text.reserve(text.len());
+        for (column, ch) in text.chars().enumerate() {
+            let lower = ch.to_lowercase();
+            if self.columns.is_empty() && lower.len() == 1 {
+                self.text.extend(lower);
+                continue;
+            }
+            if self.columns.is_empty() {
+                self.columns.extend((0..column).map(|i| (i, i + 1)));
+            }
+            for scalar in lower {
+                self.text.push(scalar);
+                self.columns.push((column, column + 1));
+            }
+        }
+    }
+
     #[inline]
     fn push(&mut self, column: usize, cell: TerminalCell, fold_case: bool) {
         if !cell.flags.wide_continuation() {
@@ -743,27 +769,20 @@ impl SearchEngine {
                     Self::identity_span,
                     &mut matches,
                 ),
-                // ASCII case folding never expands characters or changes cell
-                // positions, so no per-character column map is needed.
-                SearchLine::Text(text) if text.is_ascii() => {
-                    let folded = text.to_ascii_lowercase();
-                    Self::collect_plaintext_line(
-                        line_idx,
-                        &folded,
-                        &search_query,
-                        query_chars,
-                        Self::identity_span,
-                        &mut matches,
-                    )
-                }
                 SearchLine::Text(text) => {
-                    let (folded, columns) = Self::fold_plain_text(text);
+                    scratch.fold_plain_text(text);
                     Self::collect_plaintext_line(
                         line_idx,
-                        &folded,
+                        &scratch.text,
                         &search_query,
                         query_chars,
-                        |char_index| columns.get(char_index).copied(),
+                        |char_index| {
+                            if scratch.columns.is_empty() {
+                                Self::identity_span(char_index)
+                            } else {
+                                scratch.columns.get(char_index).copied()
+                            }
+                        },
                         &mut matches,
                     )
                 }
@@ -974,6 +993,7 @@ impl SearchEngine {
     /// Case-fold borrowed plain text, keeping the identity character→column
     /// map: fold expansions (e.g. `İ` → `i` + combining dot) still point at
     /// their source cell, exactly like the per-cell fold below.
+    #[cfg(test)] // Independent reference for the sparse mapping above.
     fn fold_plain_text(text: &str) -> (String, Vec<(usize, usize)>) {
         let mut folded = String::with_capacity(text.len());
         let mut columns = Vec::with_capacity(text.len());
@@ -2104,6 +2124,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plain_history_reuses_text_and_only_maps_lowercase_expansions() {
+        let mut scratch = super::SearchScratch::default();
+        scratch.fold_plain_text("Mixed text and some padding");
+        let allocation = scratch.text.as_ptr();
+        for text in ["ΣΟΣ", "abcK", "İ", "ÉİÆİ", "ASCII", ""] {
+            scratch.fold_plain_text(text);
+            let (folded, columns) = SearchEngine::fold_plain_text(text);
+            assert_eq!(scratch.text, folded);
+            assert_eq!(scratch.text.as_ptr(), allocation);
+            if text.contains('İ') {
+                assert_eq!(scratch.columns, columns);
+            } else {
+                assert!(scratch.columns.is_empty());
+            }
+        }
+        scratch.fold_plain_text(&"İ".repeat(super::SearchScratch::MAX_TEXT_CAPACITY));
+        scratch.release_oversized();
+        assert_eq!(
+            (scratch.text.capacity(), scratch.columns.capacity()),
+            (0, 0)
+        );
     }
 
     #[test]

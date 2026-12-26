@@ -34263,10 +34263,10 @@ impl Frost {
         let mut list = column![].spacing(3);
         let filtered = self.palette.filtered();
         if self.palette.result_count() == 0 {
-            let empty = if picker.is_some() {
-                "No matching paths, URLs, addresses, hashes or UUIDs"
-            } else {
-                "No commands match"
+            let empty = match picker {
+                Some(picker) if picker.invalid_type() => "Try type:path,url or -类型：地址、哈希",
+                Some(_) => "No matching paths, URLs, addresses, hashes or UUIDs",
+                None => "No commands match",
             };
             list = list.push(
                 container(self.popup_text(empty).color(self.c_text_dim()))
@@ -34417,7 +34417,12 @@ impl Frost {
             }))
             .padding([5, 10])
             .style(self.ghost_btn_style());
-            let heading = self.popup_text("Quick Select");
+            // Compact mode puts the full status in a pointer-only tooltip.
+            let heading = self.popup_text(if compact && picker.invalid_type() {
+                "Invalid type"
+            } else {
+                "Quick Select"
+            });
             let title: Element<'_, Message> = if compact {
                 tooltip(heading.width(Length::Fill), count, tooltip::Position::Top)
                     .style(self.popup_style())
