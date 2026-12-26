@@ -64,6 +64,7 @@ mod image_drop;
 mod immersive_command;
 mod inspector_layout;
 mod jvide_heading;
+mod jvide_title;
 #[cfg(target_os = "linux")]
 mod notebook;
 #[cfg(target_os = "linux")]
@@ -6602,14 +6603,15 @@ impl Session {
             (None, Some(d)) => d,
             (None, None) => format!("Session {}", self.id + 1),
         };
-        jterm_core::title_bar::tab_label(self.terminal.window_title(), &fallback)
+        let reported = crate::jvide_title::for_display(self.terminal.window_title());
+        jterm_core::title_bar::tab_label(reported, &fallback)
     }
 
     /// Pane-header title. Same preference order as [`Session::label`], minus
     /// the foreground process: the header shows that in its own field, and
     /// repeating it there would crowd out the directory.
     fn pane_title(&self) -> String {
-        let title = self.terminal.window_title().trim();
+        let title = crate::jvide_title::for_display(self.terminal.window_title()).trim();
         let title = if !title.is_empty() {
             title.to_string()
         } else {
