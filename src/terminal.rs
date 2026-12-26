@@ -251,7 +251,7 @@ pub(crate) struct RetainedFindWindow {
 }
 impl RetainedFindWindow {
     pub fn partial(&self) -> bool {
-        self.start != 0
+        self.rows() < self.total_rows
     }
     pub fn rows(&self) -> usize {
         self.end - self.start
@@ -7823,13 +7823,21 @@ impl TerminalState {
         max_rows: usize,
         max_bytes: usize,
     ) -> RetainedFindWindow {
-        let total_rows = self
+        // Fullscreen applications own only their live grid. Keep absolute
+        // coordinates for paint/reveal, but never scan inaccessible history
+        // or include it in the coverage denominator on the alternate screen.
+        let end = self
             .scrollback
             .len()
             .saturating_add(self.vt.screen.grid.rows());
-        let mut start = total_rows;
+        let first = if self.is_alt_buffer_active() {
+            self.scrollback.len()
+        } else {
+            0
+        };
+        let mut start = end;
         let mut bytes = 0usize;
-        while start > 0 && total_rows - start < max_rows {
+        while start > first && end - start < max_rows {
             let absolute = start - 1;
             let columns = if absolute < self.scrollback.len() {
                 self.scrollback[absolute].columns()
@@ -7847,8 +7855,8 @@ impl TerminalState {
         }
         RetainedFindWindow {
             start,
-            end: total_rows,
-            total_rows,
+            end,
+            total_rows: end - first,
             source_bytes_upper: bytes,
             rows_visited: 0,
         }

@@ -1137,6 +1137,43 @@ mod tests {
     }
 
     #[test]
+    fn alternate_find_scans_only_live_rows_and_restores_primary_history_on_exit() {
+        for regex in [false, true] {
+            let mut terminal = TerminalState::new(24, 4);
+            terminal.process_batch("甲界\r\n\r\n\r\n\r\n".as_bytes());
+            let mut state = SearchState::new();
+            state.set_query("界");
+            state.use_regex = regex;
+            state.refresh_matches(&terminal, 1, false);
+            assert_eq!(state.current_match().unwrap().line, 0);
+            terminal.process_batch(b"\x1b[?1049h\x1b[H");
+            assert!(terminal.is_alt_buffer_active());
+            let base = terminal.scrollback_len();
+            assert!(base > 0);
+            state.refresh_matches(&terminal, 1, true);
+            assert!(state.matches.is_empty());
+            let coverage = state.coverage.as_ref().unwrap();
+            assert_eq!((coverage.start, coverage.end), (base, base + 4));
+            assert_eq!((coverage.rows_visited, coverage.total_rows), (4, 4));
+            assert!(!coverage.partial());
+            assert_eq!(state.feedback(false, false).status, "No matches");
+            let limited = terminal.retained_find_window(2, usize::MAX);
+            assert_eq!((limited.rows(), limited.total_rows), (2, 4));
+            assert!(limited.partial());
+            terminal.process_batch("乙界\r\n丙界".as_bytes());
+            let mut dirty = true;
+            state.navigate(&terminal, &mut dirty, 1, true);
+            assert_eq!(state.matches.len(), 2);
+            let hit = state.current_match().unwrap();
+            assert_eq!((hit.line, hit.col_start, hit.col_end), (base + 1, 2, 4));
+            terminal.process_batch(b"\x1b[?1049l");
+            assert!(!terminal.is_alt_buffer_active());
+            state.refresh_matches(&terminal, 1, true);
+            assert_eq!(state.current_match().unwrap().line, 0);
+        }
+    }
+
+    #[test]
     fn capped_retained_search_keeps_live_hits_in_terminal_order() {
         let mut terminal = TerminalState::new(86, 8);
         terminal.set_max_scrollback(3000);

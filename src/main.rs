@@ -34264,8 +34264,9 @@ impl Frost {
         let filtered = self.palette.filtered();
         if self.palette.result_count() == 0 {
             let empty = match picker {
-                Some(picker) if picker.invalid_type() => "Try type:path,url or -类型：地址、哈希",
-                Some(_) => "No matching paths, URLs, addresses, hashes or UUIDs",
+                Some(picker) => picker
+                    .filter_hint()
+                    .unwrap_or("No matching paths, URLs, addresses, hashes or UUIDs"),
                 None => "No commands match",
             };
             list = list.push(
@@ -34418,8 +34419,8 @@ impl Frost {
             .padding([5, 10])
             .style(self.ghost_btn_style());
             // Compact mode puts the full status in a pointer-only tooltip.
-            let heading = self.popup_text(if compact && picker.invalid_type() {
-                "Invalid type"
+            let heading = self.popup_text(if compact {
+                picker.filter_error().unwrap_or("Quick Select")
             } else {
                 "Quick Select"
             });
