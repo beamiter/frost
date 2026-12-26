@@ -174,9 +174,9 @@ fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
         return None;
     }
     let lower = query.to_ascii_lowercase();
-    // Chinese verbs may touch the product name. Feed only the leading
-    // verb into the same exact grammar, leaving the search text intact.
-    let text = lower.trim_start_matches(' ');
+    // A Chinese verb can touch either end of the product name. Move only
+    // one verb to the front so the exact grammar still rejects extra words.
+    let text = lower.trim_matches(' ');
     let (verb, rest) = [
         ("打开", "open"),
         ("新建", "new"),
@@ -184,7 +184,11 @@ fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
         ("继续", "resume"),
     ]
     .into_iter()
-    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .find_map(|(word, verb)| {
+        text.strip_prefix(word)
+            .or_else(|| text.strip_suffix(word))
+            .map(|rest| (Some(verb), rest))
+    })
     .unwrap_or((None, text));
     let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
@@ -206,7 +210,7 @@ fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
     match (provider, action) {
         ("codex", "" | "sidebar") => Some(PaletteAction::ShowCodexCli),
         ("codex", "new" | "open") => Some(PaletteAction::LaunchCodex),
-        ("codex", "resume" | "--last") => Some(PaletteAction::ResumeCodex),
+        ("codex", "resume" | "continue" | "--last") => Some(PaletteAction::ResumeCodex),
         ("agy" | "antigravity", "" | "new" | "open") => Some(PaletteAction::LaunchAgy),
         ("agy" | "antigravity", "resume" | "continue" | "--continue") => {
             Some(PaletteAction::ResumeAgy)
@@ -1278,6 +1282,12 @@ mod tests {
     fn localized_agent_verbs_require_a_complete_destination() {
         for text in [
             "新建",
+            "新建Codex继续",
+            "Codex IDE恢复",
+            "Codex --continue",
+            "agy --continue打开",
+            "Codex\n新建",
+            "Codex CLI 新建 项目",
             "打开 Codex IDE extra",
             "继续 agy --continue",
             "恢复codex 项目",
@@ -1324,6 +1334,13 @@ mod tests {
             ("打开 AGY", PaletteAction::LaunchAgy),
             ("继续Antigravity CLI", PaletteAction::ResumeAgy),
             ("打开Codex IDE", PaletteAction::ShowCodexIde),
+            ("Codex CLI新建", PaletteAction::LaunchCodex),
+            ("AGY 打开", PaletteAction::LaunchAgy),
+            ("Codex继续", PaletteAction::ResumeCodex),
+            ("Antigravity CLI 恢复", PaletteAction::ResumeAgy),
+            ("Codex IDE打开", PaletteAction::ShowCodexIde),
+            ("continue codex", PaletteAction::ResumeCodex),
+            ("codex cli continue", PaletteAction::ResumeCodex),
             ("new codex", PaletteAction::LaunchCodex),
             ("codex new", PaletteAction::LaunchCodex),
             ("new agy", PaletteAction::LaunchAgy),
