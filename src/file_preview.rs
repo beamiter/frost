@@ -2465,8 +2465,7 @@ fn md_code_rich_text<'a>(
         if idx > 0 {
             spans.push(span("\n").color(default_fg));
         }
-        push_highlighted_spans(&mut spans, line, lang, state, light, &[], None, None);
-        let _ = tokenize_line_stateful(line, lang, &mut state);
+        state = push_highlighted_spans(&mut spans, line, lang, state, light, &[], None, None);
     }
     rich_text::<(), Message, _, _>(spans)
         .size(size)
@@ -2498,9 +2497,9 @@ fn push_highlighted_spans<'a>(
     hits: &[crate::preview_navigation::Occurrence],
     active: Option<crate::preview_navigation::Occurrence>,
     reported_col: Option<Range<usize>>,
-) {
+) -> LineLexState {
     if line.is_empty() {
-        return;
+        return entry_state;
     }
     let tokens = tokenize_line_stateful(line, lang, &mut entry_state);
     let mut cursor = 0usize;
@@ -2573,6 +2572,7 @@ fn push_highlighted_spans<'a>(
         }
         cursor = next;
     }
+    entry_state
 }
 
 fn preview_chip<'a>(label: String, accent: bool, light: bool, size: f32) -> Element<'a, Message> {

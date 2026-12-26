@@ -599,6 +599,12 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 筛选忽略行列号、网址参数和片段，复制仍保留原文。`.env` 这类只有前导点的文件名没有后缀。
 可用 `扩展名` 代替 `后缀`。后缀列表留空、多写逗号或使用 `*.rs` 等通配符时会暂停复制。
 
+如果编译器输出 `Program.cs(8,3): error`，可用 `文件名：Program.cs` 或 `后缀：cs`
+筛选，复制结果会保留行列号 `Program.cs(8,3)`。同目录的裸文件名需要在位置后带冒号，
+以免选中普通函数调用。也支持 `C:/src/Main.cpp(42)` 和 `\\server\share\Main.cpp`。
+含空格的 Windows 绝对路径可在诊断行开头直接识别，例如
+`C:\My Project\Main.cpp(42): error`。在其他位置请用引号括住完整路径。
+
 需要把结果交给脚本时，按 `Shift+Enter` 或点击 **Copy JSON**，按列表顺序复制所有
 筛选结果，得到一个 JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 例如 `["./src/main.rs:7:2"]`。无匹配或筛选条件有误时不会改写剪贴板。
