@@ -334,6 +334,39 @@ fn label(
         }))
 }
 
+// Only measure a bounded, public editor title. Use the same font, shaping
+// and fallback as the actual Iced text, including for wide CJK glyphs.
+pub(crate) fn editor_heading(
+    name: &str,
+    prefix: &str,
+    width: f32,
+    size: f32,
+    font: iced::Font,
+) -> Option<String> {
+    use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
+    crate::jvide_heading::compact(name, |candidate| {
+        let with_prefix;
+        let content = if prefix.is_empty() {
+            candidate
+        } else {
+            with_prefix = format!("{prefix}{candidate}");
+            &with_prefix
+        };
+        let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+            content,
+            bounds: iced::Size::INFINITE,
+            size: iced::Pixels(size),
+            line_height: Default::default(),
+            font,
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: Wrapping::None,
+        });
+        paragraph.min_width().ceil() <= width
+    })
+}
+
 fn short(value: &str, count: usize) -> String {
     let mut result: String = value.chars().take(count).collect();
     if value.chars().count() > count {
@@ -469,7 +502,7 @@ impl Frost {
         self.eva_work_card_open() && self.reference_eva_dock().is_none()
     }
 
-    fn reference_navigation_width(&self) -> f32 {
+    pub(crate) fn reference_navigation_width(&self) -> f32 {
         self.reference_layout().navigation.map_or_else(
             || {
                 self.config
@@ -1502,9 +1535,19 @@ impl Frost {
             .max(0.0);
         let title_size = ui_typography::reference_role_size(14.0, self.chrome_font_size());
         let title_chars = (available / (title_size * 0.58).max(1.0)).floor() as usize;
+        let font = iced::Font {
+            weight: iced::font::Weight::Semibold,
+            ..iced::Font::with_name(shell::FONT_SANS)
+        };
+        // The 4px spacer takes a slot in the header row. Allow for the
+        // extra gap before it and for the optional reading controls.
+        let title_width = available
+            - 4.0
+            - if show_tile { 0.0 } else { 6.0 }
+            - if reading.is_some() { 6.0 } else { 0.0 };
         let heading = self
             .chrome_label(
-                crate::jvide_heading::compact(&name, title_chars).unwrap_or_else(|| {
+                editor_heading(&name, "", title_width, title_size, font).unwrap_or_else(|| {
                     short(
                         if layout.header.width < 600.0 {
                             &name
@@ -1520,10 +1563,7 @@ impl Frost {
             )
             .width(Length::Fill)
             .wrapping(text::Wrapping::None)
-            .font(iced::Font {
-                weight: iced::font::Weight::Semibold,
-                ..iced::Font::with_name(shell::FONT_SANS)
-            });
+            .font(font);
         let presentation = self.config.effective_terminal_mode().label();
         let subtitle = self.reference_session_location().map_or_else(
             || format!("{presentation} terminal"),

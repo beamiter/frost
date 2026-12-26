@@ -2292,6 +2292,9 @@ impl super::Frost {
                 .color(iced::Color::from_rgb8(164, 181, 205)),
         );
         let terminal_dock = self.reference_layout().navigation.is_some();
+        // Match the navigation container and button padding. Docked,
+        // single-pane rows also reserve space for a tab drag handle.
+        let label_width = self.reference_navigation_width() - 2.0 * (12.0 + 10.0);
         for (tab_index, tab) in self.tabs.iter().enumerate() {
             let title = self.tab_label(tab_index);
             // Moving panes within a split keeps their existing sidebar order.
@@ -2304,17 +2307,37 @@ impl super::Frost {
                 if visible && state.bindings.values().any(|&id| id == session.id) {
                     continue;
                 }
-                let row_title = if split {
+                let (prefix, name) = if split {
                     let pane_title = if tab.private_title {
                         "Private".to_owned()
                     } else {
                         session.label()
                     };
-                    format!("Pane {} · {pane_title}", pane + 1)
+                    (format!("Pane {} · ", pane + 1), pane_title)
                 } else {
-                    title.clone()
+                    (String::new(), title.clone())
                 };
-                let mut label = column![text(row_title).size(size)].spacing(2);
+                let width = label_width - if !split && terminal_dock { 24.0 } else { 0.0 };
+                let caption = crate::native_shell::editor_heading(
+                    &name,
+                    &prefix,
+                    width,
+                    size,
+                    iced::Font::default(),
+                );
+                let row_title: iced::Element<'_, M> = match caption {
+                    Some(short) if short != name => tooltip(
+                        text(format!("{prefix}{short}"))
+                            .size(size)
+                            .wrapping(text::Wrapping::None),
+                        text(format!("{prefix}{name}")).size(size),
+                        tooltip::Position::Right,
+                    )
+                    .style(self.popup_style())
+                    .into(),
+                    _ => text(format!("{prefix}{name}")).size(size).into(),
+                };
+                let mut label = column![row_title].spacing(2);
                 if split && !tab.private_title {
                     if let Some(tab_title) = &tab.title {
                         label = label.push(text(tab_title.as_str()).size(size - 2.0));
