@@ -166,6 +166,59 @@ impl Default for PaletteState {
     }
 }
 
+// Only complete phrases promote an existing command. Name the visible
+// split layout, since toolkit axis names differ across the terminal family.
+fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
+    if query.is_ascii() {
+        return None;
+    }
+    let text = query.replace([' ', '　'], "");
+    let text = text.strip_prefix('>').unwrap_or(&text);
+    match text {
+        "快速选择" | "快速提取" | "提取路径" | "复制路径" => {
+            Some(PaletteAction::QuickSelect)
+        }
+        "查找文本" | "查找终端" | "搜索终端" | "终端查找" | "终端搜索" => {
+            Some(PaletteAction::OpenSearch)
+        }
+        "跨块搜索" | "跨块查找" | "搜索命令块" | "查找命令块" => {
+            Some(PaletteAction::BlockSearch)
+        }
+        "命令历史" | "历史命令" | "搜索命令历史" | "查找历史命令" => {
+            Some(PaletteAction::CommandHistory)
+        }
+        "新建标签" | "新建标签页" | "新标签页" => Some(PaletteAction::NewTab),
+        "上一个标签" | "上一个标签页" | "上一标签页" => {
+            Some(PaletteAction::PrevTab)
+        }
+        "下一个标签" | "下一个标签页" | "下一标签页" => {
+            Some(PaletteAction::NextTab)
+        }
+        "最近标签" | "最近标签页" | "切回标签页" => Some(PaletteAction::RecentTab),
+        "左右分屏" | "左右拆分" | "左右分栏" => Some(PaletteAction::SplitVertical),
+        "上下分屏" | "上下拆分" | "上下分栏" => Some(PaletteAction::SplitHorizontal),
+        "缩放窗格" | "缩放分屏" | "最大化窗格" => Some(PaletteAction::ZoomPane),
+        "放大字体" | "增大字号" | "字体放大" => Some(PaletteAction::ZoomIn),
+        "缩小字体" | "减小字号" | "字体缩小" => Some(PaletteAction::ZoomOut),
+        "重置字体" | "重置字号" | "恢复字号" => Some(PaletteAction::ZoomReset),
+        "设置" | "打开设置" | "终端设置" => Some(PaletteAction::OpenSettings),
+        _ => None,
+    }
+}
+
+// An IME can commit a whole phrase with ideographic spaces. Normalize
+// only recognized local commands, before the general review-text filter.
+// Keep prompt text, Quick Select values and other Unicode controls untouched.
+fn terminal_query(query: &str) -> String {
+    if query.len() <= MAX_PALETTE_QUERY_BYTES
+        && query.contains('　')
+        && chinese_terminal_action(query).is_some()
+    {
+        return query.replace('　', " ");
+    }
+    bound_input_line(query, MAX_PALETTE_QUERY_BYTES)
+}
+
 // A short, explicit CLI query can put the provider before or after
 // the action. Avoid letting a word in a resume description outrank
 // the requested new session. All other queries keep their fuzzy order.
@@ -1049,7 +1102,8 @@ impl PaletteState {
             self.filtered_indices.clear();
             return;
         }
-        let preferred = preferred_cli_action(&self.query);
+        let preferred =
+            chinese_terminal_action(&self.query).or_else(|| preferred_cli_action(&self.query));
         let mut scored: Vec<(i64, usize)> = self
             .haystacks
             .iter()
@@ -1181,7 +1235,12 @@ impl PaletteState {
     /// boundary so iced `text_input` and the raw-key path share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
         self.cancel_opening_paste();
-        let query = bound_input_line(&query.into(), MAX_PALETTE_QUERY_BYTES);
+        let raw = query.into();
+        let query = if self.quick_select.is_some() {
+            bound_input_line(&raw, MAX_PALETTE_QUERY_BYTES)
+        } else {
+            terminal_query(&raw)
+        };
         if contains_spoofing_or_replacement(&query) {
             return;
         }
@@ -1276,6 +1335,57 @@ mod tests {
         assert!(!p.finish_opening_paste(&missing, None));
         assert!(!p.awaiting_opening_paste());
         assert_eq!(p.query(), "");
+    }
+
+    #[test]
+    fn chinese_terminal_phrases_select_existing_actions_by_layout() {
+        assert_eq!(terminal_query("上下　分屏"), "上下 分屏");
+        for text in [
+            "打开　Codex",
+            "?查询　文本",
+            "上下　分屏\u{200b}",
+            "新建　标签页 2",
+        ] {
+            assert_eq!(
+                terminal_query(text),
+                bound_input_line(text, MAX_PALETTE_QUERY_BYTES)
+            );
+        }
+        let mut palette = PaletteState::new();
+        for (text, action) in [
+            ("快速提取", PaletteAction::QuickSelect),
+            ("查找文本", PaletteAction::OpenSearch),
+            ("跨块 搜索", PaletteAction::BlockSearch),
+            ("命令历史", PaletteAction::CommandHistory),
+            ("新建标签页", PaletteAction::NewTab),
+            ("上一个标签页", PaletteAction::PrevTab),
+            ("下一个标签", PaletteAction::NextTab),
+            ("最近标签", PaletteAction::RecentTab),
+            ("左右分屏", PaletteAction::SplitVertical),
+            ("上下　分屏", PaletteAction::SplitHorizontal),
+            ("缩放窗格", PaletteAction::ZoomPane),
+            ("放大字体", PaletteAction::ZoomIn),
+            ("减小字号", PaletteAction::ZoomOut),
+            ("重置字号", PaletteAction::ZoomReset),
+            ("打开设置", PaletteAction::OpenSettings),
+            ("> 快速选择", PaletteAction::QuickSelect),
+        ] {
+            palette.set_query(text);
+            assert_eq!(palette.selected_action(), Some(action), "{text}");
+        }
+        for text in [
+            "分屏",
+            "左右分屏 1",
+            "打开设置项",
+            "查找\n文本",
+            "跨块\u{200B}搜索",
+            "关闭标签页",
+            "?快速提取",
+            "@快速提取",
+            ":快速提取",
+        ] {
+            assert_eq!(chinese_terminal_action(text), None, "{text:?}");
+        }
     }
 
     #[test]

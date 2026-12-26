@@ -573,6 +573,10 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 主内容放大 / 缩小 / 恢复默认字号 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | 窗口透明度增 / 减 | `Ctrl+Alt+=` / `Ctrl+Alt+-`（写回配置 `opacity`，设置面板也有滑块） |
 
+按 `Ctrl+Shift+P` 打开命令面板，输入 `查找文本`、`跨块搜索`、`命令历史` 或 `快速提取`，
+再按 `Enter` 执行排在首位的可用命令。分屏时输入 `左右分屏` 或 `上下分屏` 即可指定布局。
+完整短语中可以夹入半角或全角空格，例如 `左右　分屏`。
+
 按 `Ctrl+Shift+Space` 打开 **Quick Select**，也可按 `Ctrl+Shift+P`，搜索 `Quick Select` 后按 `Enter`。
 从当前窗格复制路径、链接、网络地址、哈希或 UUID 时，输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
 进行筛选。用 ↑/↓ 或 Page Up/Down 移动，`Enter` 复制选中项，`Alt+1` 至 `Alt+9` 直接复制
