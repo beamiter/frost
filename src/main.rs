@@ -63,6 +63,7 @@ mod hosted_repair_ui;
 mod image_drop;
 mod immersive_command;
 mod inspector_layout;
+mod jvide_heading;
 #[cfg(target_os = "linux")]
 mod notebook;
 #[cfg(target_os = "linux")]

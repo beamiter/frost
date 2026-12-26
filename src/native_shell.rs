@@ -1504,14 +1504,16 @@ impl Frost {
         let title_chars = (available / (title_size * 0.58).max(1.0)).floor() as usize;
         let heading = self
             .chrome_label(
-                short(
-                    if layout.header.width < 600.0 {
-                        &name
-                    } else {
-                        &full_title
-                    },
-                    title_chars.saturating_sub(1),
-                ),
+                crate::jvide_heading::compact(&name, title_chars).unwrap_or_else(|| {
+                    short(
+                        if layout.header.width < 600.0 {
+                            &name
+                        } else {
+                            &full_title
+                        },
+                        title_chars.saturating_sub(1),
+                    )
+                }),
                 14.0,
                 false,
                 true,
