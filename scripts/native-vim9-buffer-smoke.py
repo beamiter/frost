@@ -455,9 +455,15 @@ def main():
         report["cursor_foreground_pixels"] = color_count("cursor-readable-ink", (0x10, 0x20, 0x30))
         assert report["cursor_foreground_pixels"] > 0, "solid block must repaint its glyph in the cursor foreground"
         xdo("key", "Right")
-        wide = wait_for(lambda: state().get("render", {}).get("cursor", {}).get("width") == 2
-                        and cursor_region("cursor-wide", block_rgb), "wide native cursor", app)
-        assert wide["width"] >= block_cursor["width"] * 1.8, (block_cursor, wide)
+
+        def painted_wide_cursor():
+            # The cursor can still be animating from its single-cell position.
+            if state().get("render", {}).get("cursor", {}).get("width") != 2:
+                return None
+            region = cursor_region("cursor-wide", block_rgb)
+            return region if region and region["width"] >= block_cursor["width"] * 1.8 else None
+
+        wide = wait_for(painted_wide_cursor, "wide native cursor covering two cells", app)
         xdo("key", "Left", "i")
         insert_cursor = wait_for(lambda: cursor_shape("vertical") and cursor_region("cursor-insert", insert_rgb), "native insertion bar RGB", app)
         assert insert_cursor["width"] < block_cursor["width"] * 0.6, (block_cursor, insert_cursor)
@@ -492,11 +498,23 @@ def main():
                     and snapshot.get("render", {}).get("completion") else None)
         xdo("key", "i", "F8")
         wait_for(completion_open, "native Insert completion overlay", app)
-        assert color_count("completion-native-buffer") > 30, "completion must preserve native GUI buffer RGB"
-        report["completion_menu_rgb_pixels"] = wait_for(
-            lambda: color_count("completion-open", pmenu_rgb) > 100 and color_count("completion-open", pmenu_rgb), "Pmenu GUI background", app)
-        report["completion_foreground_rgb_pixels"] = wait_for(
-            lambda: color_count("completion-ink", (0x58, 0xd5, 0xc9)) > 10 and color_count("completion-ink", (0x58, 0xd5, 0xc9)), "Pmenu GUI foreground", app)
+
+        def painted_completion():
+            # Vim can publish its menu before X11 presents the native frame.
+            # Check the buffer on the very frame that shows both menu colors.
+            image = capture("completion-native-buffer")
+            counts = {rgb: n for n, rgb in image.getcolors(image.width * image.height)}
+            background = counts.get(pmenu_rgb, 0)
+            foreground = counts.get((0x58, 0xd5, 0xc9), 0)
+            if background <= 100 or foreground <= 10:
+                return None
+            buffer_pixels = counts.get((0x19, 0xc3, 0xa7), 0)
+            assert buffer_pixels > 30, "completion must preserve native GUI buffer RGB"
+            return background, foreground, buffer_pixels
+
+        (report["completion_menu_rgb_pixels"], report["completion_foreground_rgb_pixels"],
+         report["completion_buffer_rgb_pixels"]) = wait_for(
+            painted_completion, "painted Pmenu GUI background and foreground", app)
         xdo("key", "ctrl+n")
         wait_for(lambda: completion_open() and state().get("selected") == 0
                  and state().get("text") == "alpha_native", "Ctrl-N selects first Vim completion", app)

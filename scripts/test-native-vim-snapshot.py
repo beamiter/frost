@@ -283,6 +283,40 @@ class BufferSmokeTests(unittest.TestCase):
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(__file__), "exec"), namespace)
         return namespace[name]
 
+    def test_wide_cursor_waits_for_both_two_cell_state_and_painted_width(self):
+        state = Mock(side_effect=[{"render": {"cursor": {"width": n}}} for n in (1, 2, 2, 2)])
+        region = Mock(side_effect=[None, {"width": 21}, {"width": 24}])
+        probe = self.extracted("painted_wide_cursor", {
+            "state": state, "cursor_region": region, "block_cursor": {"width": 12},
+            "block_rgb": (0xe1, 0xa2, 0x73)})
+        self.assertIsNone(probe())
+        region.assert_not_called()
+        self.assertIsNone(probe())
+        self.assertIsNone(probe())
+        self.assertEqual(probe(), {"width": 24})
+
+    def test_completion_requires_menu_and_buffer_in_one_presented_frame(self):
+        background = (0x24, 0x36, 0x4a)
+        foreground = (0x58, 0xd5, 0xc9)
+        buffer_rgb = (0x19, 0xc3, 0xa7)
+        image = Mock(width=1400, height=950)
+        capture = Mock(return_value=image)
+        probe = self.extracted("painted_completion", {"capture": capture, "pmenu_rgb": background})
+        # A stale frame can have buffer ink alone, or just one menu color.
+        image.getcolors.side_effect = [
+            [], [(31, buffer_rgb)], [(100, background), (11, foreground)],
+            [(101, background), (10, foreground)],
+            [(101, background), (11, foreground), (30, buffer_rgb)],
+            [(101, background), (11, foreground), (31, buffer_rgb)],
+        ]
+        for _ in range(4):
+            self.assertIsNone(probe())
+        # Once the menu is painted, missing buffer ink must fail immediately.
+        with self.assertRaisesRegex(AssertionError, "preserve native GUI buffer RGB"):
+            probe()
+        self.assertEqual(probe(), (101, 11, 31))
+        self.assertEqual(capture.call_count, 6)
+
     def test_form_input_waits_for_focused_borders_and_unavailable_reason(self):
         image = Mock(width=1400, height=100)
         edges = {10}
