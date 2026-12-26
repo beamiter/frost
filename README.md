@@ -570,13 +570,15 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 主内容放大 / 缩小 / 恢复默认字号 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
 | 窗口透明度增 / 减 | `Ctrl+Alt+=` / `Ctrl+Alt+-`（写回配置 `opacity`，设置面板也有滑块） |
 
-按 `Ctrl+Shift+Space` 或在命令面板选择 **Quick Select**，从当前窗格快速复制路径、
-链接、网络地址、哈希或 UUID。输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
+按 `Ctrl+Shift+Space` 打开 **Quick Select**，也可按 `Ctrl+Shift+P`，搜索 `Quick Select` 后按 `Enter`。
+从当前窗格复制路径、链接、网络地址、哈希或 UUID 时，输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
 进行筛选。用 ↑/↓ 或 Page Up/Down 移动，`Enter` 复制选中项，`Alt+1` 至 `Alt+9` 直接复制
 筛选后的前九项之一。`Ctrl+Enter` 复制全部匹配项，去重后每行一项。`Esc` 取消。
 空格分隔的关键词可按任意顺序输入。用 `type:` 精确限定类型，例如 `type:path src .rs`
 只显示同时包含 `src` 和 `.rs` 的路径。文件行号链接（如 `lib.rs#L7-L9`）和
 `sandbox:/mnt/data/…` 路径会按原文复制。
+相邻的 Markdown 链接会分开列出。例如，屏幕上出现 `[源码](./src/示例 1.rs#L2-L5)` 时，
+输入 `type:path 示例`，选中该项后按 `Enter`，即可复制完整的 `./src/示例 1.rs#L2-L5`。
 筛选只在本机进行，输入 `?` 也不会请求 AI。复制不会打开链接、回填或执行命令。
 
 列表在打开时固定，重新打开可刷新。优先读取终端网格，还可包含最近 32 条已完成命令的
