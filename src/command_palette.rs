@@ -178,6 +178,10 @@ fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
         return None;
     }
     let (provider, action) = match (first, second, third) {
+        ("codex", "resume", Some("--last")) => return Some(PaletteAction::ResumeCodex),
+        ("codex", "ide", None) | ("open", "codex", Some("ide")) => {
+            return Some(PaletteAction::ShowCodexIde)
+        }
         ("new" | "open" | "resume" | "continue", provider, None | Some("cli")) => (provider, first),
         (provider, "cli", action) => (provider, action.unwrap_or("")),
         (provider, action, None) => (provider, action),
@@ -1206,6 +1210,8 @@ mod tests {
             ("codex resume", PaletteAction::ResumeCodex),
             ("codex --last", PaletteAction::ResumeCodex),
             ("codex cli resume", PaletteAction::ResumeCodex),
+            ("Codex resume --last", PaletteAction::ResumeCodex),
+            ("open codex ide", PaletteAction::ShowCodexIde),
             ("new tab", PaletteAction::NewTab),
             ("resume agy", PaletteAction::ResumeAgy),
             ("resume codex", PaletteAction::ResumeCodex),

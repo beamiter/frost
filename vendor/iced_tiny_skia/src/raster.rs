@@ -67,10 +67,10 @@ impl Pipeline {
         let x = (bounds.x / width_scale) as i32;
         let y = (bounds.y / height_scale) as i32;
         if let Some((mask, damage)) = clip {
-            // draw_pixmap samples the entire wallpaper before masking. When
-            // damage lies inside it, restrict the fill, not the texture or
-            // its sampling origin. Retain the mask for exact subpixel edges.
-            if let Some(rect) = interior_damage(damage, transform, x, y, image) {
+            // draw_pixmap samples the entire wallpaper before masking.
+            // Restrict the fill even when the damage crosses an image edge.
+            // Keep the sampling origin and mask for exact subpixel edges.
+            if let Some(rect) = clipped_damage(damage, transform, x, y, image) {
                 pixels.fill_rect(
                     rect,
                     &tiny_skia::Paint {
@@ -109,7 +109,7 @@ impl Pipeline {
     }
 }
 
-fn interior_damage(
+fn clipped_damage(
     damage: Rectangle,
     transform: tiny_skia::Transform,
     x: i32,
@@ -124,14 +124,17 @@ fn interior_damage(
     let top = (damage.y.floor() - 1.0 - transform.ty) / transform.sy;
     let right = ((damage.x + damage.width).ceil() + 1.0 - transform.tx) / transform.sx;
     let bottom = ((damage.y + damage.height).ceil() + 1.0 - transform.ty) / transform.sy;
-    if left < x as f32
-        || top < y as f32
-        || right > x as f32 + image.width() as f32
-        || bottom > y as f32 + image.height() as f32
+    // Clamp the padded fill so SpreadMode::Pad never paints outside the image.
+    let full = tiny_skia::IntRect::from_xywh(x, y, image.width(), image.height())?.to_rect();
+    // At 1x Tiny Skia rounds a negative origin and the width separately.
+    // Preserve draw_pixmap's far edge when clipping could change that rounding.
+    if transform.is_identity()
+        && ((x < 0 && right >= full.right()) || (y < 0 && bottom >= full.bottom()))
     {
         return None;
     }
-    tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+    let fill = full.intersect(&tiny_skia::Rect::from_ltrb(left, top, right, bottom)?)?;
+    (fill != full && fill.width() > 0.0 && fill.height() > 0.0).then_some(fill)
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +224,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallpaper_damage_intersects_the_image_and_rejects_full_or_empty_fills() {
+        let image = tiny_skia::Pixmap::new(96, 64).unwrap();
+        let fill = |x, y, width, height| {
+            clipped_damage(
+                Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                tiny_skia::Transform::identity(),
+                4,
+                5,
+                image.as_ref(),
+            )
+        };
+        assert_eq!(
+            fill(1.5, 2.25, 11.5, 6.25),
+            tiny_skia::Rect::from_ltrb(4.0, 5.0, 14.0, 10.0)
+        );
+        assert_eq!(
+            fill(92.5, 62.125, 19.875, 17.5),
+            tiny_skia::Rect::from_ltrb(91.0, 61.0, 100.0, 69.0)
+        );
+        assert!(fill(0.0, 0.0, 104.0, 80.0).is_none());
+        assert!(fill(101.0, 30.0, 1.0, 9.0).is_none());
+    }
+
+    #[test]
     fn wallpaper_damage_preserves_texture_coordinates_and_masked_edges() {
         let bytes: Vec<u8> = (0..96 * 64)
             .flat_map(|i| [i as u8, (i / 12) as u8, 231, (i * 17) as u8])
@@ -229,10 +261,18 @@ mod tests {
         let mut pipeline = Pipeline::new();
         let mut cache = Cache::default();
         let image = cache.allocate(&handle).unwrap();
-        let mut mask = tiny_skia::Mask::new(104, 80).unwrap();
-        for (scale, rotation) in [(0.75, 0.0), (1.0, 0.0), (1.25, 0.0), (1.0, 15.0)] {
+        let mut mask = tiny_skia::Mask::new(208, 144).unwrap();
+        for (scale, rotation, origin) in [
+            (0.75, 0.0, -4.25),
+            (1.0, 0.0, -4.25),
+            (1.0, 0.0, 4.25),
+            (1.25, 0.0, -4.25),
+            (1.5, 0.0, -4.25),
+            (2.0, 0.0, -4.25),
+            (1.0, 15.0, -4.25),
+        ] {
             let bounds = Rectangle {
-                x: -4.25,
+                x: origin,
                 y: 2.5,
                 width: 96.0 * scale,
                 height: 64.0 * scale,
@@ -241,16 +281,23 @@ mod tests {
             let mapped = transform.pre_scale(scale, scale);
             let x = (bounds.x / scale) as i32;
             let y = (bounds.y / scale) as i32;
-            for top in [0.0, 12.0, 12.625] {
+            let right = (x + 96) as f32 * scale;
+            let bottom = (y + 64) as f32 * scale;
+            for (left, top, clipped) in [
+                (0.25, 0.0, true),
+                (16.25, 12.0, true),
+                (16.25, 12.625, true),
+                (right - 7.5, bottom - 6.875, scale != 1.0 || x >= 0),
+            ] {
                 let damage = Rectangle {
-                    x: 16.25,
+                    x: left,
                     y: top,
                     width: 19.875,
                     height: 17.5,
                 };
                 assert_eq!(
-                    interior_damage(damage, mapped, x, y, image).is_some(),
-                    top > 0.0 && rotation == 0.0
+                    clipped_damage(damage, mapped, x, y, image).is_some(),
+                    clipped && rotation == 0.0
                 );
                 crate::engine::adjust_clip_mask(&mut mask, damage);
                 for (method, quality) in [
@@ -263,7 +310,7 @@ mod tests {
                         tiny_skia::FilterQuality::Bilinear,
                     ),
                 ] {
-                    let mut expected = tiny_skia::Pixmap::new(104, 80).unwrap();
+                    let mut expected = tiny_skia::Pixmap::new(mask.width(), mask.height()).unwrap();
                     expected.fill(tiny_skia::Color::from_rgba8(47, 89, 157, 183));
                     let mut actual = expected.clone();
                     expected.draw_pixmap(
@@ -289,7 +336,7 @@ mod tests {
                     );
                     assert!(
                         actual.data() == expected.data(),
-                        "scale={scale} rotation={rotation} top={top} filter={method:?}"
+                        "scale={scale} rotation={rotation} damage={damage:?} filter={method:?}"
                     );
                 }
             }
