@@ -140,6 +140,7 @@ impl PaletteItem {
 /// 命令面板状态。
 pub struct PaletteState {
     epoch: std::sync::Arc<()>,
+    opening_paste: Option<std::sync::Arc<()>>,
     greeting_target: Option<usize>,
     pub(crate) quick_select: Option<crate::quick_select::QuickSelect>,
     pub is_open: bool,
@@ -169,8 +170,23 @@ impl Default for PaletteState {
 // the action. Avoid letting a word in a resume description outrank
 // the requested new session. All other queries keep their fuzzy order.
 fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
+    if query.chars().any(char::is_control) {
+        return None;
+    }
     let lower = query.to_ascii_lowercase();
-    let mut words = lower.split_ascii_whitespace();
+    // Chinese verbs may touch the product name. Feed only the leading
+    // verb into the same exact grammar, leaving the search text intact.
+    let text = lower.trim_start_matches(' ');
+    let (verb, rest) = [
+        ("打开", "open"),
+        ("新建", "new"),
+        ("恢复", "resume"),
+        ("继续", "resume"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .unwrap_or((None, text));
+    let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
     let second = words.next().unwrap_or("");
     let third = words.next();
@@ -865,6 +881,7 @@ impl PaletteState {
         let filtered_indices = (0..all.len()).collect();
         Self {
             epoch: std::sync::Arc::new(()),
+            opening_paste: None,
             greeting_target: None,
             quick_select: None,
             is_open: false,
@@ -921,6 +938,7 @@ impl PaletteState {
     }
 
     pub fn close(&mut self) {
+        self.cancel_opening_paste();
         self.greeting_target = None;
         self.is_open = false;
         if self.quick_select.take().is_some() {
@@ -1076,6 +1094,60 @@ impl PaletteState {
             .map(|&index| self.all[index].action)
     }
 
+    // The opener and Ctrl+V can arrive in the same native batch, before
+    // the input widget exists. Only an untouched, empty palette can accept
+    // this fallback. Real edits and reopening retire the one-shot token.
+    pub(crate) fn begin_opening_paste(&mut self) -> Option<std::sync::Arc<()>> {
+        if !self.is_open
+            || !self.query.is_empty()
+            || self.quick_select.is_some()
+            || self.selected != 0
+            || self.opening_paste.is_some()
+        {
+            return None;
+        }
+        let token = std::sync::Arc::new(());
+        self.opening_paste = Some(token.clone());
+        Some(token)
+    }
+
+    pub(crate) fn cancel_opening_paste(&mut self) {
+        self.opening_paste = None;
+    }
+
+    pub(crate) fn awaiting_opening_paste(&self) -> bool {
+        self.opening_paste.is_some()
+    }
+
+    pub(crate) fn finish_opening_paste(
+        &mut self,
+        token: &std::sync::Arc<()>,
+        text: Option<String>,
+    ) -> bool {
+        if !self
+            .opening_paste
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, token))
+        {
+            return false;
+        }
+        self.cancel_opening_paste();
+        if !self.is_open
+            || self.quick_select.is_some()
+            || !self.query.is_empty()
+            || self.selected != 0
+        {
+            return false;
+        }
+        let Some(mut text) = text else {
+            return false;
+        };
+        // Match iced text_input's single-line treatment of clipboard text.
+        text.retain(|c| !c.is_control());
+        self.set_query(text);
+        !self.query.is_empty()
+    }
+
     /// Identity of this opening, retained by rendered input/row callbacks.
     pub fn epoch(&self) -> std::sync::Arc<()> {
         std::sync::Arc::clone(&self.epoch)
@@ -1104,6 +1176,7 @@ impl PaletteState {
     /// characters are dropped and the byte budget is enforced on a char
     /// boundary so iced `text_input` and the raw-key path share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
+        self.cancel_opening_paste();
         let query = bound_input_line(&query.into(), MAX_PALETTE_QUERY_BYTES);
         if contains_spoofing_or_replacement(&query) {
             return;
@@ -1127,6 +1200,7 @@ impl PaletteState {
     /// Delete the last character of the query. Returns whether anything was
     /// deleted.
     pub fn backspace(&mut self) -> bool {
+        self.cancel_opening_paste();
         if self.query.pop().is_none() {
             return false;
         }
@@ -1169,6 +1243,52 @@ mod tests {
     }
 
     #[test]
+    fn opening_paste_cannot_overtake_an_edit_or_another_opening() {
+        let mut p = PaletteState::new();
+        assert!(p.begin_opening_paste().is_none());
+        p.open();
+        let old = p.begin_opening_paste().unwrap();
+        assert!(p.awaiting_opening_paste());
+        assert!(p.begin_opening_paste().is_none());
+        p.close();
+        p.open();
+        let current = p.begin_opening_paste().unwrap();
+        assert!(!p.finish_opening_paste(&old, Some("old".into())));
+        assert!(p.awaiting_opening_paste());
+        assert!(p.finish_opening_paste(&current, Some("新建Codex CLI\r\n".into())));
+        assert_eq!(p.query(), "新建Codex CLI");
+        assert_eq!(p.selected_action(), Some(PaletteAction::LaunchCodex));
+        assert!(!p.finish_opening_paste(&current, Some("duplicate".into())));
+        assert!(p.begin_opening_paste().is_none());
+        p.set_query("");
+        let stale = p.begin_opening_paste().unwrap();
+        p.set_query("x");
+        p.backspace();
+        assert!(!p.finish_opening_paste(&stale, Some("stale".into())));
+        let cancelled = p.begin_opening_paste().unwrap();
+        p.cancel_opening_paste();
+        assert!(!p.finish_opening_paste(&cancelled, Some("blur".into())));
+        let missing = p.begin_opening_paste().unwrap();
+        assert!(!p.finish_opening_paste(&missing, None));
+        assert!(!p.awaiting_opening_paste());
+        assert_eq!(p.query(), "");
+    }
+
+    #[test]
+    fn localized_agent_verbs_require_a_complete_destination() {
+        for text in [
+            "新建",
+            "打开 Codex IDE extra",
+            "继续 agy --continue",
+            "恢复codex 项目",
+            "恢复\ncodex",
+            "? 新建 agy",
+        ] {
+            assert_eq!(preferred_cli_action(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
     fn codex_sidebar_is_searchable_separately_from_launch() {
         let mut palette = PaletteState::new();
         palette.open();
@@ -1199,6 +1319,11 @@ mod tests {
             );
         }
         for (query, action) in [
+            ("新建Codex CLI", PaletteAction::LaunchCodex),
+            ("恢复 Codex", PaletteAction::ResumeCodex),
+            ("打开 AGY", PaletteAction::LaunchAgy),
+            ("继续Antigravity CLI", PaletteAction::ResumeAgy),
+            ("打开Codex IDE", PaletteAction::ShowCodexIde),
             ("new codex", PaletteAction::LaunchCodex),
             ("codex new", PaletteAction::LaunchCodex),
             ("new agy", PaletteAction::LaunchAgy),

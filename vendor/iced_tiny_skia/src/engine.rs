@@ -949,15 +949,39 @@ impl<'a> ClipMask<'a> {
             return None;
         }
         if self.bounds != Some(clip) {
-            adjust_clip_mask(self.pixels, clip);
+            replace_clip_mask(self.pixels, self.bounds, clip);
             self.bounds = Some(clip);
         }
         Some(self.pixels)
     }
 }
 
+#[cfg(test)]
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
-    clip_mask.clear();
+    replace_clip_mask(clip_mask, None, bounds);
+}
+
+fn replace_clip_mask(
+    clip_mask: &mut tiny_skia::Mask,
+    previous: Option<Rectangle>,
+    bounds: Rectangle,
+) {
+    // The first mask in a draw may contain arbitrary bytes. After that,
+    // only the last rectangle can have set pixels. Clear its scanlines,
+    // padded for rounding, instead of the whole window on every row change.
+    let height = clip_mask.height() as usize;
+    let stride = clip_mask.width() as usize;
+    if let Some(old) = previous.filter(|r| {
+        r.y >= 0.0 && r.height > 0.0 && r.y + r.height <= height as f32
+    }) {
+        let first = (old.y.floor() as usize).saturating_sub(1).min(height);
+        let end = ((old.y + old.height).ceil() as usize)
+            .saturating_add(1)
+            .min(height);
+        clip_mask.data_mut()[first * stride..end * stride].fill(0);
+    } else {
+        clip_mask.clear();
+    }
 
     let path = {
         let mut builder = tiny_skia::PathBuilder::new();

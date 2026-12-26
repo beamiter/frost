@@ -5561,6 +5561,7 @@ enum Message {
     SearchReplaceApply(search_replace_panel::SearchReplaceAction),
     SearchReplaceClose,
     PaletteInput(std::sync::Arc<()>, String),
+    PaletteOpeningPaste(std::sync::Arc<()>, Option<String>),
     PaletteExecute(std::sync::Arc<()>, usize),
     QuickSelectCopy(std::sync::Arc<()>, usize),
     QuickSelectSlot(std::sync::Arc<()>, usize),
@@ -17832,6 +17833,7 @@ impl Frost {
         key: &keyboard::Key,
         mods: keyboard::Modifiers,
         text: Option<&str>,
+        repeat: bool,
     ) -> Option<Task<Message>> {
         use keyboard::key::Named;
         use keyboard::Key;
@@ -17855,6 +17857,11 @@ impl Frost {
                 return Some(self.finish_command_palette(None));
             }
             Key::Named(Named::Enter) => {
+                // Never submit the empty palette's default action while
+                // waiting for a paste. A clipboard reply cannot run commands.
+                if self.palette.awaiting_opening_paste() {
+                    return Some(Task::none());
+                }
                 if let Some(picker) = &self.palette.quick_select {
                     let value = if mods == keyboard::Modifiers::CTRL {
                         picker.copy_all()
@@ -17901,6 +17908,18 @@ impl Frost {
                     "p" => {
                         self.palette.select_prev();
                         return Some(self.reveal_palette_selection());
+                    }
+                    // Captured Ctrl+V is filtered by listen_with_keyboard.
+                    // Only handle a key that never reached the new widget.
+                    "v" if self.focused
+                        && !repeat
+                        && !self.native_enter_ownership.lock().ime_composing() =>
+                    {
+                        if let Some(token) = self.palette.begin_opening_paste() {
+                            return Some(iced::clipboard::read().map(move |text| {
+                                Message::PaletteOpeningPaste(token.clone(), text)
+                            }));
+                        }
                     }
                     _ => {}
                 }
@@ -23582,7 +23601,9 @@ impl Frost {
                     if let Some(task) = self.handle_config_panel_key(&key, modifiers) {
                         return task;
                     }
-                    if let Some(task) = self.handle_palette_key(&key, modifiers, text.as_deref()) {
+                    if let Some(task) =
+                        self.handle_palette_key(&key, modifiers, text.as_deref(), repeat)
+                    {
                         return task;
                     }
                     if let Some(task) = self.handle_search_replace_key(&key, modifiers) {
@@ -24402,6 +24423,7 @@ impl Frost {
             }
             Message::Focus(f) => {
                 if !f {
+                    self.palette.cancel_opening_paste();
                     self.recent_tab_key = find_focus::ShortcutHold::default();
                     if let Some(eva) = self.eva.as_mut() {
                         eva.cancel_key_focus_lost();
@@ -25387,6 +25409,11 @@ impl Frost {
                 return self.apply_search_replace(action);
             }
             Message::SearchReplaceClose => self.search_replace.is_open = false,
+            Message::PaletteOpeningPaste(token, text) => {
+                if self.palette.finish_opening_paste(&token, text) {
+                    return self.reveal_palette_selection();
+                }
+            }
             Message::PaletteInput(epoch, value) => {
                 if self.palette.accepts_epoch(&epoch) {
                     self.palette.set_query(value);

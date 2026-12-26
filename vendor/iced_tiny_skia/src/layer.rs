@@ -266,9 +266,19 @@ impl Layer {
                 .map(|bounds| bounds * item.transformation())
                 .collect::<Vec<_>>()
         };
+        // Inserting or deleting a run on the input line shifts every
+        // subsequent index, even for a stationary footer. Match the equal
+        // tail first. The draw pass still replays all overlapping text.
+        let common_tail = if previous.text.len() != current.text.len() {
+            previous.text.iter().rev().zip(current.text.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            0
+        };
         let text = damage::diff(
-            &previous.text,
-            &current.text,
+            &previous.text[..previous.text.len() - common_tail],
+            &current.text[..current.text.len() - common_tail],
             text_bounds,
             |text_a, text_b| {
                 if text_a.transformation() != text_b.transformation() {
@@ -422,7 +432,7 @@ impl graphics::Layer for Layer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Item<T> {
     Live(T),
     Group(Vec<T>, Rectangle, Transformation),

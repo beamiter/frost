@@ -313,6 +313,76 @@ fn text_mask_reuse_preserves_fractional_edges_and_restores_after_empty_masks() {
 }
 
 #[test]
+fn replacing_line_clips_matches_a_clean_mask_across_fractional_row_boundaries() {
+    let mut pixels = tiny_skia::Mask::new(157, 113).unwrap();
+    pixels.data_mut().fill(37);
+    let mut mask = ClipMask::new(&mut pixels);
+    let mut reference = tiny_skia::Mask::new(157, 113).unwrap();
+    let crossing = Rectangle::with_size(Size::new(250.0, 250.0));
+    for i in 0..256 {
+        let clip = Rectangle {
+            x: ((i * 37) % 201) as f32 - 12.25,
+            y: ((i * 17) % 121) as f32 - 3.0 + (i % 8) as f32 / 8.0,
+            width: (i % 43) as f32 + 0.375,
+            height: (i % 11) as f32 + 0.5,
+        };
+        adjust_clip_mask(&mut reference, clip);
+        let current = mask.for_bounds(clip, crossing).unwrap();
+        assert_eq!(current.data(), reference.data(), "step {i}: {clip:?}");
+    }
+}
+
+#[test]
+fn a_typing_edit_repaints_its_row_without_invalidating_the_fixed_footer() {
+    use crate::core::text::Renderer as _;
+    let scene = |insert: bool, footer: &str| {
+        let mut renderer = Renderer::new(Font::MONOSPACE, Pixels(12.0));
+        renderer.reset(bounds());
+        let mut label = |content: &str, x, y| {
+            renderer.fill_text(
+                crate::core::Text {
+                    content: content.to_owned(),
+                    bounds: Size::new(25.0, 16.0),
+                    size: Pixels(12.0),
+                    line_height: crate::core::text::LineHeight::Absolute(Pixels(16.0)),
+                    font: Font::MONOSPACE,
+                    align_x: crate::core::text::Alignment::Left,
+                    align_y: crate::core::alignment::Vertical::Top,
+                    shaping: crate::core::text::Shaping::Advanced,
+                    wrapping: crate::core::text::Wrapping::None,
+                },
+                Point::new(x, y),
+                Color::WHITE,
+                bounds(),
+            );
+        };
+        label(">", 2.0, 3.0);
+        if insert {
+            label("ab", 12.0, 3.0);
+        }
+        label(footer, 2.0, 30.0);
+        label("end", 36.0, 30.0);
+        renderer
+    };
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for (insert, footer) in [(true, "top"), (false, "top"), (true, "run")] {
+            let mut before = scene(!insert, "top");
+            let mut after = scene(insert, footer);
+            let mut pixels = full(&mut before, scale);
+            let damage = Layer::damage(&before.layers()[0], &after.layers()[0]);
+            assert!(!damage.is_empty());
+            if footer == "top" {
+                assert!(damage.iter().all(|r| r.y + r.height < 30.0), "{damage:?}");
+            }
+            let expected = full(&mut after, scale);
+            assert_ne!(pixels, expected, "typed glyph must be visible");
+            draw(&mut after, &mut pixels, scale, &damage);
+            assert_eq!(pixels, expected, "the footer and input must both be current");
+        }
+    }
+}
+
+#[test]
 fn contained_work_never_rasterizes_a_clip_and_first_crossing_ignores_stale_pixels() {
     let mut pixels = tiny_skia::Mask::new(64, 48).unwrap();
     pixels.data_mut().fill(17);
