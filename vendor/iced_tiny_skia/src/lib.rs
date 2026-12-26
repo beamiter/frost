@@ -7,6 +7,7 @@ mod layer;
 mod primitive;
 mod settings;
 mod text;
+mod underlay;
 
 #[cfg(feature = "image")]
 mod raster;
@@ -72,6 +73,25 @@ impl Renderer {
         damage: &[Rectangle],
         background_color: Color,
     ) {
+        self.draw_with_underlay(
+            pixels,
+            clip_mask,
+            viewport,
+            damage,
+            background_color,
+            None,
+        );
+    }
+
+    fn draw_with_underlay(
+        &mut self,
+        pixels: &mut tiny_skia::PixmapMut<'_>,
+        clip_mask: &mut tiny_skia::Mask,
+        viewport: &Viewport,
+        damage: &[Rectangle],
+        background_color: Color,
+        mut underlay: Option<&mut underlay::Underlay>,
+    ) {
         let scale_factor = viewport.scale_factor();
 
         self.layers.flush();
@@ -80,39 +100,57 @@ impl Renderer {
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
 
-            let path = tiny_skia::PathBuilder::from_rect(
-                tiny_skia::Rect::from_xywh(
-                    damage_bounds.x,
-                    damage_bounds.y,
-                    damage_bounds.width,
-                    damage_bounds.height,
-                )
-                .expect("Create damage rectangle"),
-            );
+            let resume =
+                underlay.as_ref().and_then(|saved| saved.restore(pixels));
+            if resume.is_none() {
+                let path = tiny_skia::PathBuilder::from_rect(
+                    tiny_skia::Rect::from_xywh(
+                        damage_bounds.x,
+                        damage_bounds.y,
+                        damage_bounds.width,
+                        damage_bounds.height,
+                    )
+                    .expect("Create damage rectangle"),
+                );
 
-            pixels.fill_path(
-                &path,
-                &tiny_skia::Paint {
-                    shader: tiny_skia::Shader::SolidColor(engine::into_color(
-                        background_color,
-                    )),
-                    anti_alias: false,
-                    blend_mode: tiny_skia::BlendMode::Source,
-                    ..Default::default()
-                },
-                tiny_skia::FillRule::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
-
-            for layer in self.layers.iter() {
+                pixels.fill_path(
+                    &path,
+                    &tiny_skia::Paint {
+                        shader: tiny_skia::Shader::SolidColor(
+                            engine::into_color(background_color),
+                        ),
+                        anti_alias: false,
+                        blend_mode: tiny_skia::BlendMode::Source,
+                        ..Default::default()
+                    },
+                    tiny_skia::FillRule::default(),
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+            let (first_layer, first_image) = resume.unwrap_or_default();
+            #[cfg(feature = "image")]
+            if resume.is_some() {
+                let layers = self.layers.as_slice();
+                for image in layers[..first_layer]
+                    .iter()
+                    .flat_map(|layer| &layer.images)
+                    .chain(&layers[first_layer].images[..first_image])
+                {
+                    self.engine.raster_pipeline.keep_background(image);
+                }
+            }
+            for (index, layer) in
+                self.layers.iter().enumerate().skip(first_layer)
+            {
+                let resumed = resume.is_some() && index == first_layer;
                 let Some(layer_bounds) =
                     damage_bounds.intersection(&(layer.bounds * scale_factor))
                 else {
                     continue;
                 };
 
-                if !layer.quads.is_empty() {
+                if !resumed && !layer.quads.is_empty() {
                     let render_span = debug::render(debug::Primitive::Quad);
                     for (quad, background) in &layer.quads {
                         self.engine.draw_quad(
@@ -127,7 +165,7 @@ impl Renderer {
                     render_span.finish();
                 }
 
-                if !layer.primitives.is_empty() {
+                if !resumed && !layer.primitives.is_empty() {
                     let render_span = debug::render(debug::Primitive::Triangle);
 
                     for group in &layer.primitives {
@@ -156,7 +194,13 @@ impl Renderer {
                 if !layer.images.is_empty() {
                     let render_span = debug::render(debug::Primitive::Image);
 
-                    for image in &layer.images {
+                    let start = if resumed { first_image } else { 0 };
+                    for (i, image) in
+                        layer.images.iter().enumerate().skip(start)
+                    {
+                        if let Some(saved) = &mut underlay {
+                            saved.capture(index, i, pixels);
+                        }
                         self.engine.draw_image(
                             image,
                             Transformation::scale(scale_factor),

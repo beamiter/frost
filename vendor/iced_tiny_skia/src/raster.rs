@@ -107,6 +107,14 @@ impl Pipeline {
     pub fn trim_cache(&mut self) {
         self.cache.borrow_mut().trim();
     }
+
+    /// Keep already decoded background images while a saved patch supplies
+    /// their pixels. A later caret blink must not decode the wallpaper again.
+    pub(crate) fn keep_background(&mut self, image: &graphics::Image) {
+        if let graphics::Image::Raster { image, .. } = image {
+            let _ = self.cache.get_mut().hits.insert(image.handle.id());
+        }
+    }
 }
 
 fn clipped_damage(

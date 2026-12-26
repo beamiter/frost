@@ -5847,6 +5847,25 @@ fn take_media_tick(pending: &mut Option<std::time::Instant>, due: std::time::Ins
     true
 }
 
+/// A short synchronized redraw should not reopen the audio device. For a
+/// longer freeze, let finish_frame suspend the retained stream while recovery
+/// is still possible, before the active owner's watchdog releases it.
+fn keep_retained_audio(
+    until: &mut std::collections::HashMap<usize, std::time::Instant>,
+    session: usize,
+    now: std::time::Instant,
+    pending: &mut Option<std::time::Instant>,
+) -> bool {
+    let deadline = *until
+        .entry(session)
+        .or_insert_with(|| now + std::time::Duration::from_secs(1));
+    if now >= deadline {
+        return false;
+    }
+    *pending = Some(pending.map_or(deadline, |due| due.min(deadline)));
+    true
+}
+
 /// A PTY batch can sample the next frame and retire the very timer that
 /// would have painted it. Give that frame the same priority as its timer.
 fn pty_advanced_media_tick(
@@ -5863,6 +5882,7 @@ fn pty_advanced_media_tick(
 struct ConfigTickView {
     config: persistence::FileRevision,
     keybindings: persistence::FileRevision,
+    image_admissions: usize,
     active: usize,
     interaction_epoch: u64,
     panes: Vec<ConfigTickPane>,
@@ -8494,6 +8514,7 @@ struct Frost {
         std::collections::HashMap<KittyHandleKey, (iced::advanced::image::Handle, (u64, usize))>,
     media_due: Option<std::time::Instant>,
     visible_stream_audio: jterm_core::inline_media::VisibleStreamAudio<usize>,
+    retained_audio_until: std::collections::HashMap<usize, std::time::Instant>,
     rendered_snapshots: std::collections::HashMap<usize, observer::Frame>,
     kitty_image_budget: image_budget::ImageBudget,
     #[cfg(feature = "image-budget-probe")]
@@ -8907,6 +8928,7 @@ impl Frost {
             kitty_handles: std::collections::HashMap::new(),
             media_due: None,
             visible_stream_audio: Default::default(),
+            retained_audio_until: Default::default(),
             rendered_snapshots: std::collections::HashMap::new(),
             kitty_image_budget: image_budget::ImageBudget::new(image_budget::configured_limit(
                 512 * 1024 * 1024,
@@ -19864,6 +19886,9 @@ impl Frost {
         Some(ConfigTickView {
             config: self.config_revision.clone()?,
             keybindings: self.keybindings_revision.clone()?,
+            // The config reducer can retire the media timer while admitting
+            // its next (or final) picture without changing a terminal row.
+            image_admissions: self.kitty_image_budget.admissions(),
             active: self.active,
             interaction_epoch: self.terminal_interaction_epoch,
             panes: tab
@@ -26679,6 +26704,7 @@ impl Frost {
             self.kitty_handles.clear();
             self.rendered_snapshots.clear();
             self.image_presentation_blocked.clear();
+            self.retained_audio_until.clear();
             return;
         };
         let leaves = if self.pane_zoomed() {
@@ -26706,6 +26732,7 @@ impl Frost {
         {
             self.rendered_snapshots.clear();
             self.image_presentation_blocked.clear();
+            self.retained_audio_until.clear();
             self.kitty_image_budget.trace();
             return;
         }
@@ -26717,6 +26744,8 @@ impl Frost {
             })
             .map(|session| session.id)
             .collect();
+        self.retained_audio_until
+            .retain(|id, _| held.contains(id) && visible.clone().any(|session| session.id == *id));
         let mut refused_sessions: std::collections::HashSet<_> = self
             .image_presentation_blocked
             .iter()
@@ -26731,7 +26760,16 @@ impl Frost {
         let mut live = std::collections::HashMap::new();
         for session in visible {
             if held.contains(&session.id) {
-                self.visible_stream_audio.hold(&session.id);
+                if !self.visible_stream_audio.is_empty()
+                    && keep_retained_audio(
+                        &mut self.retained_audio_until,
+                        session.id,
+                        now,
+                        &mut self.media_due,
+                    )
+                {
+                    self.visible_stream_audio.hold(&session.id);
+                }
                 continue;
             }
             // Visit every visible split, even when an earlier pane exhausted
@@ -42900,6 +42938,47 @@ mod tests {
         pending = Some(resumed);
         assert!(!take_media_tick(&mut pending, due));
         assert!(take_media_tick(&mut pending, resumed));
+    }
+
+    #[test]
+    fn media_tick_for_a_retained_pane_expires_even_during_repeated_drag_events() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut held = std::collections::HashMap::new();
+        let other = now + Duration::from_millis(20);
+        let mut due = Some(other);
+        assert!(keep_retained_audio(&mut held, 1, now, &mut due));
+        assert_eq!(due, Some(other), "preserve a live sibling's wake");
+        assert!(take_media_tick(&mut due, other));
+        let expiry = now + Duration::from_secs(1);
+        assert!(keep_retained_audio(&mut held, 1, other, &mut due));
+        assert!(keep_retained_audio(&mut held, 2, other, &mut due));
+        assert_eq!(due, Some(expiry), "drag updates cannot postpone suspension");
+        assert!(take_media_tick(&mut due, expiry));
+        assert!(!keep_retained_audio(&mut held, 1, expiry, &mut due));
+        assert_eq!(due, None);
+        assert!(keep_retained_audio(&mut held, 2, expiry, &mut due));
+        assert_eq!(due, Some(other + Duration::from_secs(1)));
+        held.remove(&1);
+        assert!(keep_retained_audio(&mut held, 1, expiry, &mut due));
+    }
+
+    #[test]
+    fn media_tick_replaced_by_config_refresh_still_paints_its_final_frame() {
+        let images = image_budget::ImageBudget::new(4);
+        let view = || ConfigTickView {
+            config: persistence::FileRevision::Missing,
+            keybindings: persistence::FileRevision::Missing,
+            active: 0,
+            image_admissions: images.admissions(),
+            interaction_epoch: 0,
+            panes: Vec::new(),
+            tab_labels: Vec::new(),
+        };
+        let before = view();
+        assert!(before == view());
+        let _last = images.handle_stream(1, 1, Arc::new(vec![0; 4])).unwrap();
+        assert!(before != view());
     }
 
     #[test]

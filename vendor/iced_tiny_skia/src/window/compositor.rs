@@ -3,6 +3,7 @@ use crate::graphics::compositor::{self, Information};
 use crate::graphics::damage;
 use crate::graphics::error::{self, Error};
 use crate::graphics::{self, Shell, Viewport};
+use crate::underlay::Underlay;
 use crate::{Layer, Renderer, Settings};
 
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ pub struct Surface {
     layer_stack: VecDeque<Vec<Layer>>,
     background_color: Color,
     max_age: u8,
+    underlay: Option<Underlay>,
 }
 
 impl crate::graphics::Compositor for Compositor {
@@ -75,6 +77,7 @@ impl crate::graphics::Compositor for Compositor {
             layer_stack: VecDeque::new(),
             background_color: Color::BLACK,
             max_age: 0,
+            underlay: None,
         };
 
         if width > 0 && height > 0 {
@@ -95,6 +98,7 @@ impl crate::graphics::Compositor for Compositor {
 
         surface.clip_mask = tiny_skia::Mask::new(width, height).expect("Create clip mask");
         surface.layer_stack.clear();
+        surface.underlay = None;
     }
 
     fn information(&self) -> Information {
@@ -190,11 +194,25 @@ pub fn present(
     let raw_regions = damage.len();
     let mut raster_regions = 0;
     let mut raster_area = 0.0_f32;
+    // Only age one guarantees the cached patch belongs to this buffer's
+    // immediate predecessor. A newly acquired or older buffer starts cold.
+    if age != 1 {
+        surface.underlay = None;
+    }
     if damage.is_empty() {
         if let Some(last_layers) = last_layers {
             surface.layer_stack.push_front(last_layers.clone());
         }
     } else {
+        surface.underlay = last_layers.filter(|_| age == 1).and_then(|previous| {
+            Underlay::prepare(
+                surface.underlay.take(),
+                previous,
+                renderer.layers(),
+                &damage,
+                viewport,
+            )
+        });
         surface.layer_stack.push_front(renderer.layers().to_vec());
         surface.background_color = background_color;
 
@@ -214,12 +232,13 @@ pub fn present(
         )
         .expect("Create pixel map");
 
-        renderer.draw(
+        renderer.draw_with_underlay(
             &mut pixels,
             &mut surface.clip_mask,
             viewport,
             &damage,
             background_color,
+            surface.underlay.as_mut(),
         );
     }
 
