@@ -34226,7 +34226,7 @@ impl Frost {
         let border_color = self.c_border();
         let picker = self.palette.quick_select.as_ref();
         let placeholder = if picker.is_some() {
-            "Filter, e.g. type:path ext:rs,md src…"
+            "Filter, e.g. ext:rs -name:*test*…"
         } else {
             "Type to filter…"
         };

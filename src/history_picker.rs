@@ -7,7 +7,6 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::CommandHistoryRecord;
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
@@ -186,6 +185,9 @@ pub struct HistoryPickerState {
     unique: bool,
     /// Indices into the immutable entry snapshot. Query/filter changes do the
     /// expensive matching once; drawing, navigation and acceptance reuse it.
+    // Keep every matching index, including rows outside the visible top 15.
+    // A longer query can promote any of them without reviving a non-match.
+    candidates: Vec<(i64, usize)>,
     results: Vec<usize>,
     match_count: usize,
     older_not_loaded: bool,
@@ -255,13 +257,14 @@ impl HistoryPickerState {
             directory_only: false,
             status: HistoryStatus::All,
             unique: false,
+            candidates: Vec::new(),
             results: Vec::new(),
             match_count: 0,
             older_not_loaded: false,
             #[cfg(test)]
             rebuild_count: 0,
         };
-        state.rebuild_results();
+        state.rebuild_results(false);
         state
     }
 
@@ -296,7 +299,7 @@ impl HistoryPickerState {
         self.loading = None;
         self.entries.clone_from(&snapshot.entries);
         self.older_not_loaded = snapshot.older_not_loaded;
-        self.rebuild_results();
+        self.rebuild_results(false);
         true
     }
 
@@ -384,7 +387,7 @@ impl HistoryPickerState {
             self.directory_only = false;
         }
         if was_directory_only {
-            self.rebuild_results();
+            self.rebuild_results(false);
         }
     }
 
@@ -434,56 +437,78 @@ impl HistoryPickerState {
                 self.query.clear();
             }
         }
-        self.rebuild_results();
+        self.rebuild_results(false);
     }
 
-    fn rebuild_results(&mut self) {
+    fn rebuild_results(&mut self, extending: bool) {
         #[cfg(test)]
         {
             self.rebuild_count += 1;
         }
         self.selected = 0;
-        let mut seen = HashSet::new();
-        let mut scored = Vec::new();
-        for (index, record) in self.entries.iter().enumerate() {
-            if !self.status.matches(record.exit_code)
-                || (self.directory_only
-                    && record.cwd.as_deref() != self.current_directory.as_deref())
-            {
-                continue;
-            }
-            // Keep the newest matching execution per command+cwd. Apply the
-            // status filter first so a later success cannot hide a failure.
-            if self.unique && !seen.insert((record.command.as_str(), record.cwd.as_deref())) {
-                continue;
-            }
-            let score = if self.query.is_empty() {
-                0
-            } else {
-                let haystack = match record.cwd.as_deref() {
-                    Some(cwd) => Cow::Owned(format!("{} {cwd}", record.command)),
-                    None => Cow::Borrowed(record.command.as_str()),
-                };
-                let matcher = if use_linear_history_match(&haystack, &self.query) {
-                    &self.linear_matcher
-                } else {
-                    &self.matcher
-                };
-                let Some(score) = matcher.fuzzy_match(&haystack, &self.query) else {
+        if !extending {
+            self.candidates.clear();
+            let mut seen = HashSet::new();
+            for (index, record) in self.entries.iter().enumerate() {
+                if !self.status.matches(record.exit_code)
+                    || (self.directory_only
+                        && record.cwd.as_deref() != self.current_directory.as_deref())
+                {
                     continue;
-                };
-                score
-            };
-            scored.push((score, index));
+                }
+                // Apply status first so a later success cannot hide a failure.
+                if self.unique && !seen.insert((record.command.as_str(), record.cwd.as_deref())) {
+                    continue;
+                }
+                self.candidates.push((0, index));
+            }
         }
-        // Stable sort keeps newest-first ordering for equal fuzzy scores.
-        scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        self.match_count = scored.len();
-        self.results = scored
-            .into_iter()
-            .take(MAX_RESULTS)
-            .map(|(_, index)| index)
-            .collect();
+        if self.query.is_empty() {
+            self.match_count = self.candidates.len();
+            self.results.clear();
+            self.results
+                .extend(self.candidates.iter().take(MAX_RESULTS).map(|&(_, i)| i));
+            return;
+        }
+
+        // Reuse one join buffer per edit. Preserve the literal space between
+        // command and cwd so a query can still match across the boundary.
+        let mut joined = String::new();
+        self.candidates.retain_mut(|(score, index)| {
+            let record = &self.entries[*index];
+            let haystack = if let Some(cwd) = &record.cwd {
+                joined.clear();
+                joined.reserve(record.command.len() + 1 + cwd.len());
+                joined.push_str(&record.command);
+                joined.push(' ');
+                joined.push_str(cwd);
+                joined.as_str()
+            } else {
+                record.command.as_str()
+            };
+            let matcher = if use_linear_history_match(haystack, &self.query) {
+                &self.linear_matcher
+            } else {
+                &self.matcher
+            };
+            let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
+                return false;
+            };
+            *score = value;
+            true
+        });
+        // Recompute every score. Explicit index ties preserve newest-first
+        // order even after the previous query partitioned the candidates.
+        let rank = |&(score, index): &(i64, usize)| (std::cmp::Reverse(score), index);
+        let visible = self.candidates.len().min(MAX_RESULTS);
+        if self.candidates.len() > visible {
+            self.candidates.select_nth_unstable_by_key(visible, rank);
+        }
+        self.candidates[..visible].sort_unstable_by_key(rank);
+        self.results.clear();
+        self.results
+            .extend(self.candidates[..visible].iter().map(|&(_, index)| index));
+        self.match_count = self.candidates.len();
     }
 
     /// 高亮项下移（在过滤结果中循环）。
@@ -556,8 +581,11 @@ impl HistoryPickerState {
             return;
         }
         if self.query != query {
+            // Both Skim scorers require a subsequence. Appending can only
+            // narrow that set, including when an uppercase letter enables smart case.
+            let extending = !self.query.is_empty() && query.starts_with(&self.query);
             self.query = query;
-            self.rebuild_results();
+            self.rebuild_results(extending);
         }
     }
 
@@ -576,7 +604,7 @@ impl HistoryPickerState {
         if self.query.pop().is_none() {
             return false;
         }
-        self.rebuild_results();
+        self.rebuild_results(false);
         true
     }
 }
@@ -772,6 +800,60 @@ mod tests {
             .map(|r| r.command.as_str())
             .collect();
         assert_eq!(commands, vec!["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn extending_history_query_can_promote_hits_beyond_the_visible_cap() {
+        let mut entries: Vec<_> = (0..MAX_RESULTS + 5)
+            .map(|i| record("build", Some("/home"), i as i32))
+            .collect();
+        entries.push(record("build", Some("/目标X"), 77));
+        entries.push(record("BUILD", Some("/目标X"), 88));
+        let mut picker = HistoryPickerState::new(entries);
+        picker.set_query("build");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        assert_eq!(picker.candidates.len(), MAX_RESULTS + 7);
+        picker.set_query("build 目标");
+        assert_eq!(picker.candidates.len(), 2);
+        picker.set_query("build 目标X");
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.filtered()[0].exit_code, 77);
+        picker.set_query("build 目标XYZ");
+        assert!(picker.filtered().is_empty());
+        picker.set_query("build");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        picker.set_query("");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn history_load_and_filters_replace_candidates_even_after_zero_hits() {
+        let (mut picker, request) = HistoryPickerState::begin_load(1, Some("/甲".into()));
+        picker.set_query("编");
+        let snapshot = HistorySnapshot {
+            entries: vec![
+                Arc::new(record("编译", Some("/甲"), 0)),
+                Arc::new(record("编译", Some("/乙"), 1)),
+                Arc::new(record("编译", Some("/乙"), 1)),
+            ],
+            ..Default::default()
+        };
+        assert!(picker.finish_load(&request, &snapshot));
+        picker.apply_filter(HistoryFilterAction::ToggleDirectory);
+        picker.set_query("编译 乙");
+        assert_eq!(picker.match_count(), 0);
+        picker.set_current_directory(Some("/乙".into()));
+        assert_eq!(picker.match_count(), 2);
+        picker.apply_filter(HistoryFilterAction::ToggleUnique);
+        assert_eq!(picker.match_count(), 1);
+        picker.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Success));
+        assert_eq!(picker.match_count(), 0);
+        picker.apply_filter(HistoryFilterAction::Reset);
+        assert_eq!(picker.match_count(), 3);
+        picker.set_query("编译 甲");
+        assert_eq!(picker.match_count(), 1);
+        assert!(picker.backspace());
+        assert_eq!(picker.match_count(), 3);
     }
 
     #[test]
