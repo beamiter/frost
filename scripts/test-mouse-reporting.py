@@ -45,6 +45,7 @@ use jterm_engine::{
 struct TerminalState {
     vt: NativeTerminal,
     projection_scroll_guard: relative_scroll_admission::ScrollGuard,
+    native_wheel_generation: Option<u64>,
     output_buffer: Vec<u8>,
     background: Color,
     saved_background: Color,
@@ -59,13 +60,16 @@ impl TerminalState {
                 ProtocolState::with_modes(Self::initial_protocol_modes()),
                 Parser::with_profile(ParserLimits {pending_bytes:16384,kitty_recovery_bytes:16384}, ParserProfile::FrostLegacyV1)),
             projection_scroll_guard: relative_scroll_admission::ScrollGuard::default(),
+            native_wheel_generation: Some(1),
             output_buffer: Vec::new(), background:Color::Black,saved_background:Color::Black,
             colors:DynamicColorState::default(),saved_colors:DynamicColorState::default(),
         }
     }
     fn process_input(&mut self,input:&[u8]) { NativeTerminal::feed_frost(self,input,None); }
     fn process_batch(&mut self,input:&[u8]) { self.process_input(input); }
-    fn retire_native_wheel(&mut self) {}
+    // No inline transcript in this fixture. Use the host's real scope and
+    // pointer checks, including the alternate-screen and pixel-mode gates.
+    fn inline_cli_owner_floor(&self) -> Option<usize> { None }
     fn apply_alternate_mode(&mut self,mode:u16,enabled:bool)->bool { jterm_engine::native_alternate::apply_frost_mode(self,mode,enabled) }
     fn finish_synchronized_output(&mut self) { panic!("sync-output lifecycle is not exercised by mouse wire fixtures"); }
 }
@@ -93,7 +97,15 @@ impl FrostCsiHost for TerminalState {
     }
 """
 code += item('fn csi_state(') + '\n}\nimpl TerminalState {\n'
-for marker in ['fn initial_protocol_modes(', 'fn apply_mode_effect(', 'pub fn get_mouse_report(', 'pub fn get_mouse_release_report(', 'pub fn is_mouse_enabled(']:
+for marker in [
+    'fn initial_protocol_modes(', 'fn apply_mode_effect(',
+    'pub fn get_mouse_report(', 'pub fn get_mouse_release_report(',
+    'pub fn is_mouse_enabled(', 'pub fn is_mouse_motion_enabled(',
+    'pub fn enable_pixel_mouse(', 'pub fn pixel_mouse_mode(',
+    'pub fn inline_cli_scope_floor(', 'pub fn application_owns_pointer(',
+    'pub fn reports_cell_hover(', 'pub fn native_wheel_generation(',
+    'fn retire_native_wheel(',
+]:
     code += item(marker) + '\n'
 guard = (ROOT / 'src/relative_scroll_admission.rs').read_text()
 assert guard.count('\n#[cfg(test)]') == 1
