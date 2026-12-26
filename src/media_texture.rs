@@ -11,7 +11,7 @@ use iced::{
     Rectangle,
 };
 use iced_wgpu::primitive::Renderer as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub(crate) trait VideoRenderer {
     fn draw_video(
@@ -90,10 +90,6 @@ struct VideoPipeline {
     // One UV buffer per distinct crop in the current submission. A scrolled
     // video can rewrite a prior frame's buffer once the old draw is queued.
     crops: std::collections::HashMap<Uv, (wgpu::Buffer, bool)>,
-    // Iced prepares every primitive before drawing, then trims *before*
-    // submitting its encoder. Wait for the next prepare to attach a fence to
-    // a submission that actually contains this pipeline's first draws.
-    first_draws: Mutex<Vec<Arc<StreamPreroll>>>,
 }
 
 impl Pipeline for VideoPipeline {
@@ -146,7 +142,6 @@ impl Pipeline for VideoPipeline {
             format,
             slots: Vec::new(),
             crops: Default::default(),
-            first_draws: Mutex::default(),
         }
     }
 
@@ -167,15 +162,6 @@ impl Primitive for Video {
         _: &Rectangle,
         _: &Viewport,
     ) {
-        let pending = pipeline.first_draws.get_mut().unwrap();
-        if !pending.is_empty() {
-            let submitted = std::mem::take(pending);
-            queue.on_submitted_work_done(move || {
-                for stream in submitted {
-                    stream.drawn();
-                }
-            });
-        }
         let Handle::Rgba {
             width,
             height,
@@ -278,7 +264,10 @@ impl Primitive for Video {
             pass.set_vertex_buffer(0, pipeline.crops[&self.1].0.slice(..));
             pass.draw(0..3, 0..1);
             if self.2.needs_ack() {
-                pipeline.first_draws.lock().unwrap().push(self.2.clone());
+                // Tie preroll to this draw's submission. A dropped encoder
+                // must not start the clock on a later, unrelated submission.
+                let stream = Arc::clone(&self.2);
+                pass.on_submitted_work_done(move || stream.drawn());
             }
         }
         true
@@ -407,8 +396,7 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
+    let record = |pipeline: &VideoPipeline, encoder: &mut wgpu::CommandEncoder| {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.create_view(&Default::default()),
@@ -420,9 +408,23 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
         });
         for (x, video) in [&right, &left].into_iter().enumerate() {
             pass.set_viewport(x as f32, 0., 1., 1., 0., 1.);
-            assert!(video.draw(&pipeline, &mut pass));
+            assert!(video.draw(pipeline, &mut pass));
         }
-    }
+    };
+    let mut discarded = device.create_command_encoder(&Default::default());
+    record(&pipeline, &mut discarded);
+    drop(discarded);
+    pipeline.trim();
+    present(&mut pipeline, &right);
+    present(&mut pipeline, &left);
+    queue.submit([]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(
+        right.2.waiting(now) && left.2.waiting(now),
+        "discarded draw released preroll"
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    record(&pipeline, &mut encoder);
     assert!(right.2.waiting(now), "encoding does not finish a GPU draw");
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -433,9 +435,8 @@ fn video_pipeline_reuses_a_slot_without_aliasing_held_snapshots() {
         target.size(),
     );
     queue.submit([encoder.finish()]);
-    assert!(right.2.waiting(now), "no completion observed yet");
     pipeline.trim();
-    present(&mut pipeline, &right);
+    // No subsequent prepare is required to acknowledge the completed pass.
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());

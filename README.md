@@ -348,7 +348,7 @@ sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   fonts-noto-color-emoji ffmpeg
 ```
 
-Cargo 从 `jterm_core` 的同一提交 `f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
+Cargo 从 `jterm_core` 的同一提交 `5288f388f6f7984c29dcdf3f96d28688d764d766` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -1050,11 +1050,13 @@ OSC 1337 `File=inline=1` 支持 GIF、动态 WebP、APNG 和 VP8 WebM。安装 L
 
 在 Frost 窗口内运行下方 `stream_media.py` 命令可播放长视频。发送端使用 FFmpeg 和 ffprobe，经由一系列有序 JTS 数据包复用同一个图像位置。接收端在后台解码，按播放时钟选择当前帧，跳过已经过期的画面。流离开可视区域后音频授权将超时。仅需视频可加 `--mute`。
 
-Frost 在后台解码。还没有画面时，空预览的定时刷新间隔至少为 16 毫秒。有画面后，刷新时间由播放器决定。等待首次绘制期间，更新操作复用同一帧。WGPU 在下一轮渲染时监听上一轮提交的队列，收到执行完成回调后才让下一次采样启动播放时钟和音频。软件渲染器在接收第一帧的绘制请求后即可开始播放。这能减少冷启动时着色器编译和排队造成的片头跳帧。队列完成无法确认显示器已显示画面。
+还没有画面时，空预览的定时刷新间隔至少为 16 毫秒。有画面后，刷新时间由播放器决定。等待首次绘制期间，更新操作复用同一帧。WGPU 在绘制首帧时注册完成回调，GPU 执行完这次提交后，下一次采样即可启动播放时钟和音频。如果绘制命令在提交前被丢弃，其他提交不会代为确认。软件渲染器在接收第一帧的绘制请求后即可开始播放。这能减少冷启动时着色器编译和排队造成的片头跳帧。GPU 执行完成无法确认显示器已显示画面。
 
-每个流最多等待首次绘制 45 秒。若终端仍判定该位置可见，但渲染器因裁剪等原因没有绘制它，等待超时后也可启动时钟。这个上限不会延长缓冲或解码超时。压缩数据队列最多容纳 2 MiB，按 4 Mbps 连续写入且没有消费时约 4 秒就能填满。第一帧解码完成前若连续 10 秒没有进展，解码器会停止。
+每个流最多等待首次绘制 45 秒。若终端仍判定该位置可见，但渲染器因裁剪等原因没有绘制它，等待超时后也可启动时钟。这个上限不会延长缓冲或解码超时。压缩数据队列默认容量为 2 MiB。启用音频且视频带有音轨时，播放器根据分辨率、帧率和剩余预算分配 2 到 6 MiB。第一帧解码完成前若连续 10 秒没有进展，解码器会停止。
 
-Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次。滚动导致视频部分离开视口时，着色器按可见区域调整纹理坐标。渲染器复用上次提交的裁剪坐标缓冲区，同一帧的多次绘制共用一次上传。完全离开视口的画面跳过绘制。Tiny-Skia 软件渲染只交换不透明像素的红蓝通道，半透明像素保留原有的预乘处理。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
+Iced 的图像句柄直接持有解码器的共享 RGBA 帧。WGPU 为可见流复用纹理和绑定，每个新解码帧仍需上传一次。滚动导致视频部分离开视口时，着色器按可见区域调整纹理坐标。渲染器复用上次提交的裁剪坐标缓冲区，同一帧的多次绘制共用一次上传。完全离开视口的画面跳过绘制。
+
+前台 PTY 更新如果恰好接替定时器取到了到期的新帧，会立即请求重绘。Tiny-Skia 在视频局部刷新时只采样该区域周围的壁纸，保留原有的缩放与裁剪。旋转图像和边缘区域仍走完整绘制流程。转换像素时只交换不透明像素的红蓝通道，半透明像素保留原有的预乘处理。可在 Frost 仓库执行下面的测试命令验证纹理复用和持续播放。
 
 ```bash
 python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
@@ -1062,6 +1064,7 @@ python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm
 cargo test --locked --bin frost video_pipeline_reuses_a_slot -- --ignored
 cargo test --locked --bin frost clipping_preserves_fractional_video_uvs
 cargo test --locked --bin frost stream_preroll
+cargo test --locked --bin frost media_tick
 cargo test --locked --bin frost stream_handle_construction_benchmark -- --ignored --nocapture
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --stream 34
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/frost --out evidence --stream 34 --av1

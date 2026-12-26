@@ -5843,6 +5843,17 @@ fn take_media_tick(pending: &mut Option<std::time::Instant>, due: std::time::Ins
     true
 }
 
+/// A PTY batch can sample the next frame and retire the very timer that
+/// would have painted it. Give that frame the same priority as its timer.
+fn pty_advanced_media_tick(
+    (due, admissions): (std::time::Instant, usize),
+    pending: Option<std::time::Instant>,
+    images: &image_budget::ImageBudget,
+    now: std::time::Instant,
+) -> bool {
+    due <= now && pending != Some(due) && images.admissions() != admissions
+}
+
 /// Existing published view keys and chrome refreshed by one ConfigTick.
 #[derive(PartialEq)]
 struct ConfigTickView {
@@ -19964,6 +19975,10 @@ impl Frost {
         };
         let visible_pty_output =
             matches!(&message, Message::PtyOutput(..)) && inactive_pty_view.is_none();
+        let prior_media = self
+            .media_due
+            .filter(|_| visible_pty_output)
+            .map(|due| (due, self.kitty_image_budget.admissions()));
         let key_paint = matches!(&message, Message::WindowKey(..) | Message::Key(..));
         let alternate_before = if key_paint || (visible_pty_output && geometry_allowed) {
             self.alternate_layout_owner()
@@ -20143,6 +20158,14 @@ impl Frost {
             && !motion_changed
             && self.input_dock_hold == previous_input_dock
             && task.units() == 0
+            && !prior_media.is_some_and(|before| {
+                pty_advanced_media_tick(
+                    before,
+                    self.media_due,
+                    &self.kitty_image_budget,
+                    std::time::Instant::now(),
+                )
+            })
         {
             iced_winit::redraw_control::terminal_output();
         }
@@ -42828,6 +42851,26 @@ mod tests {
         pending = Some(resumed);
         assert!(!take_media_tick(&mut pending, due));
         assert!(take_media_tick(&mut pending, resumed));
+    }
+
+    #[test]
+    fn pty_media_tick_prioritizes_new_and_final_frames_only_when_due() {
+        let images = image_budget::ImageBudget::new(4);
+        let first = images.handle_stream(1, 1, Arc::new(vec![0; 4])).unwrap();
+        let now = std::time::Instant::now();
+        let due = now + std::time::Duration::from_millis(6);
+        let next = due + std::time::Duration::from_millis(42);
+        let before = (due, images.admissions());
+        let advanced = |pending, at| pty_advanced_media_tick(before, pending, &images, at);
+        assert!(!advanced(Some(next), due), "unchanged preview");
+        assert!(images.handle_stream(1, 1, Arc::new(vec![1; 4])).is_none());
+        assert!(!advanced(None, due), "budget refusal");
+        drop(first);
+        let _frame = images.handle_stream(1, 1, Arc::new(vec![1; 4])).unwrap();
+        assert!(!advanced(Some(next), now), "early PTY output");
+        assert!(!advanced(Some(due), due), "current timer still armed");
+        assert!(advanced(Some(next), due), "new frame, timer advanced");
+        assert!(advanced(None, next), "last frame, no more timers");
     }
 
     #[test]

@@ -499,6 +499,49 @@ fn opaque_quad_interior_clip_matches_complete_shadow_border_and_corner_replay() 
 }
 
 #[test]
+fn translucent_video_damage_blends_like_full_replay_and_preserves_shadows() {
+    let mut panel = quad();
+    panel.bounds = bounds();
+    panel.border.width = 1.0;
+    panel.border.color = Color::from_rgba(0.9, 0.3, 0.4, 0.7);
+    let shadow = panel.shadow;
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for clip in [
+            Rectangle::new(Point::new(8.0, 10.0), Size::new(40.0, 24.0)),
+            Rectangle::new(Point::new(8.25, 9.875), Size::new(40.375, 23.5)),
+        ] {
+            for alpha in [0.0, 0.035, 0.32, 0.6, 0.999] {
+                let color = Color::from_rgba(0.13, 0.31, 0.47, alpha);
+                for with_shadow in [false, true] {
+                    panel.shadow = if with_shadow {
+                        shadow
+                    } else {
+                        Shadow::default()
+                    };
+                    assert_eq!(
+                        solid_interior(
+                            &panel,
+                            &Background::Color(color),
+                            Transformation::scale(scale),
+                            clip * scale
+                        )
+                        .is_some(),
+                        !with_shadow
+                    );
+                    let expected = paint_opaque_probe(&panel, color, scale, clip, false);
+                    let actual = paint_opaque_probe(&panel, color, scale, clip, true);
+                    let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert!(
+                        mismatch.is_none(),
+                        "DPR{scale} alpha={alpha} clip={clip:?} with_shadow={with_shadow} first differing byte={mismatch:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "CPU-only diagnostic for a narrow 2x damage clip"]
 fn opaque_quad_narrow_damage_cpu_diagnostic() {
     use std::time::Instant;

@@ -37,7 +37,7 @@ impl Engine {
         clip_bounds: Rectangle,
     ) {
         if let Some((color, fill, aligned)) =
-            opaque_interior(quad, background, transformation, clip_bounds)
+            solid_interior(quad, background, transformation, clip_bounds)
         {
             // Integer clips need no mask. Retain TinySkia's exact hard-mask
             // rounding for subpixel edges of a partial repaint.
@@ -611,7 +611,7 @@ impl Engine {
                     image.opacity,
                     _pixels,
                     transform,
-                    clip_mask,
+                    clip_mask.map(|mask| (mask, _clip_bounds)),
                 );
             }
             #[cfg(feature = "svg")]
@@ -691,10 +691,11 @@ pub fn into_color(color: Color) -> tiny_skia::Color {
         .expect("Convert color from iced to tiny_skia")
 }
 
-/// A narrow clip inside a solid background sees exactly the fill color.
+/// A narrow clip inside a solid background needs only the fill operation.
 /// Exclude the border, the largest corner radius and the antialiasing fringe.
-/// The opaque fill completely covers any shadow beneath these pixels.
-fn opaque_interior(
+/// Translucent terminal backdrops still blend over the previous layers.
+/// Only an opaque fill can hide the quad's own shadow.
+fn solid_interior(
     quad: &Quad,
     background: &Background,
     transform: Transformation,
@@ -704,7 +705,9 @@ fn opaque_interior(
         return None;
     };
     let scale = transform.scale_factor();
-    if color.a != 1.0 || transform != Transformation::scale(scale) {
+    if (color.a != 1.0 && quad.shadow.color.a > 0.0)
+        || transform != Transformation::scale(scale)
+    {
         return None;
     }
     let bounds = quad.bounds * transform;

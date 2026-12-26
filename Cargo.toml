@@ -25,8 +25,8 @@ eva-handoff-recovery = []
 unicode-segmentation = { version = "=1.13.3", optional = true }
 unicode-width = { version = "=0.2.3", optional = true }
 # The engine and core declare the same immutable release source.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "5288f388f6f7984c29dcdf3f96d28688d764d766" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "5288f388f6f7984c29dcdf3f96d28688d764d766" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced", "image", "wgpu"] }
 # Direct handle on the shaper iced embeds (same locked version), used to
@@ -38,7 +38,7 @@ iced_winit = { version = "=0.14.0", default-features = false }
 # Custom video primitive on Iced's existing WGPU backend.
 iced_wgpu = { version = "=0.14.0", default-features = false }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "5288f388f6f7984c29dcdf3f96d28688d764d766" }
 tokio = { version = "1", features = ["rt", "sync"] }
 anyhow = "1.0"
 log = "0.4"
@@ -102,7 +102,7 @@ unicode-normalization = "=0.1.26"
 # Bounded immutable title-oracle transport (already present in the lockfile).
 zstd = "=0.14.3"
 sha2 = "=0.10.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests"], git = "https://github.com/beamiter/jterm_core.git", rev = "5288f388f6f7984c29dcdf3f96d28688d764d766" }
 
 [patch."https://github.com/beamiter/jcompanion.git"]
 companion-protocol = { path = "vendor/companion-protocol" }
