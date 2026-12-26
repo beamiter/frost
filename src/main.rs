@@ -5565,7 +5565,7 @@ enum Message {
     PaletteExecute(std::sync::Arc<()>, usize),
     QuickSelectCopy(std::sync::Arc<()>, usize),
     QuickSelectSlot(std::sync::Arc<()>, usize),
-    QuickSelectMatches(std::sync::Arc<()>, String),
+    QuickSelectMatches(std::sync::Arc<()>, String, command_palette::MatchFormat),
     ToggleConfigPanel,
     SetTheme(String),
     SetFontSize(f32),
@@ -17885,7 +17885,12 @@ impl Frost {
                     return Some(Task::none());
                 }
                 if let Some(picker) = &self.palette.quick_select {
-                    let value = if mods == keyboard::Modifiers::CTRL {
+                    if repeat {
+                        return Some(Task::none());
+                    }
+                    let value = if mods == keyboard::Modifiers::SHIFT {
+                        picker.copy_json()
+                    } else if mods == keyboard::Modifiers::CTRL {
                         picker.copy_all()
                     } else if mods.is_empty() {
                         picker.copy_at(self.palette.selected)
@@ -25457,8 +25462,8 @@ impl Frost {
                     return self.finish_quick_select(value);
                 }
             }
-            Message::QuickSelectMatches(epoch, query) => {
-                let value = self.palette.copy_matches(&epoch, &query);
+            Message::QuickSelectMatches(epoch, query, format) => {
+                let value = self.palette.copy_matches(&epoch, &query, format);
                 return self.finish_quick_select(value);
             }
             Message::QuickSelectCopy(epoch, id) => {
@@ -34396,7 +34401,7 @@ impl Frost {
             });
         let hints = self
             .popup_text(if picker.is_some() {
-                "↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Esc close"
+                "↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Shift+Enter JSON · Esc close"
             } else {
                 "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close"
             })
@@ -34409,15 +34414,19 @@ impl Frost {
             .color(self.c_text_dim());
         let results = scrollable(list).id(PALETTE_LIST_ID);
         let (body, height) = if let Some(picker) = picker {
-            let copy = button(
-                self.popup_text("Copy matches")
-                    .size((font_size - 1.0).max(9.0)),
-            )
-            .on_press_maybe((picker.len() > 0).then(|| {
-                Message::QuickSelectMatches(epoch.clone(), self.palette.query().to_owned())
-            }))
-            .padding([5, 10])
-            .style(self.ghost_btn_style());
+            use command_palette::MatchFormat;
+            let copy = |label: &'static str, format| {
+                button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
+                    .on_press_maybe((picker.len() > 0).then(|| {
+                        Message::QuickSelectMatches(
+                            epoch.clone(),
+                            self.palette.query().to_owned(),
+                            format,
+                        )
+                    }))
+                    .padding([5, 10])
+                    .style(self.ghost_btn_style())
+            };
             // Compact mode puts the full status in a pointer-only tooltip.
             let heading = self.popup_text(if compact {
                 picker.filter_error().unwrap_or("Quick Select")
@@ -34435,9 +34444,19 @@ impl Frost {
                     .align_y(iced::Alignment::Center)
                     .into()
             };
-            let header = row![title, copy]
-                .spacing(8)
-                .align_y(iced::Alignment::Center);
+            let header = row![
+                title,
+                copy(
+                    if compact { "JSON" } else { "Copy JSON" },
+                    MatchFormat::Json
+                ),
+                copy(
+                    if compact { "Copy all" } else { "Copy matches" },
+                    MatchFormat::Lines
+                ),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
             let mut body = column![header, query_line];
             if !compact {
                 body = body.push(hints);

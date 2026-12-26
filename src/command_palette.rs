@@ -137,6 +137,12 @@ impl PaletteItem {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MatchFormat {
+    Lines,
+    Json,
+}
+
 /// 命令面板状态。
 pub struct PaletteState {
     epoch: std::sync::Arc<()>,
@@ -1028,11 +1034,20 @@ impl PaletteState {
         self.quick_select.as_ref()?.copy_row(id)
     }
 
-    pub(crate) fn copy_matches(&self, epoch: &std::sync::Arc<()>, query: &str) -> Option<String> {
+    pub(crate) fn copy_matches(
+        &self,
+        epoch: &std::sync::Arc<()>,
+        query: &str,
+        format: MatchFormat,
+    ) -> Option<String> {
         if !self.accepts_epoch(epoch) || self.query != query {
             return None;
         }
-        self.quick_select.as_ref()?.copy_all()
+        let picker = self.quick_select.as_ref()?;
+        match format {
+            MatchFormat::Lines => picker.copy_all(),
+            MatchFormat::Json => picker.copy_json(),
+        }
     }
 
     pub fn bind_greeting_target(&mut self, target: Option<usize>) {
@@ -1499,9 +1514,18 @@ mod tests {
         assert_eq!(palette.result_count(), 1);
         assert_eq!(palette.selected, 0);
         assert_eq!(palette.copy_at_row(&epoch, 0), None);
-        assert_eq!(palette.copy_matches(&epoch, ""), None);
+        assert_eq!(palette.copy_matches(&epoch, "", MatchFormat::Lines), None);
+        assert_eq!(palette.copy_matches(&epoch, "", MatchFormat::Json), None);
         assert_eq!(
-            palette.copy_matches(&epoch, "?x=").as_deref(),
+            palette
+                .copy_matches(&epoch, "?x=", MatchFormat::Json)
+                .as_deref(),
+            Some(r#"["https://example.test/?x=1"]"#)
+        );
+        assert_eq!(
+            palette
+                .copy_matches(&epoch, "?x=", MatchFormat::Lines)
+                .as_deref(),
             Some("https://example.test/?x=1")
         );
         assert_eq!(
@@ -1513,7 +1537,8 @@ mod tests {
             &palette.row_identity(1).unwrap()
         ));
         palette.close();
-        assert_eq!(palette.copy_matches(&epoch, ""), None);
+        assert_eq!(palette.copy_matches(&epoch, "", MatchFormat::Lines), None);
+        assert_eq!(palette.copy_matches(&epoch, "", MatchFormat::Json), None);
         assert_eq!(palette.copy_at_row(&epoch, 1), None);
         assert_eq!(palette.query(), "");
         palette.open();
