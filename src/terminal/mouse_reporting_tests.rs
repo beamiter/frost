@@ -2,6 +2,31 @@
 use super::TerminalState;
 
 #[test]
+fn cell_hover_tracks_any_motion_without_stealing_pixel_or_drag_reports() {
+    let mut terminal = TerminalState::new(80, 24);
+    terminal.enable_pixel_mouse();
+    terminal.process_batch(b"\x1b[?1049h\x1b[?1006h\x1b[?1002h");
+    assert!(!terminal.reports_cell_hover());
+    assert!(terminal.is_mouse_motion_enabled());
+    terminal.process_batch(b"\x1b[?1003h");
+    assert!(terminal.reports_cell_hover());
+    assert_eq!(
+        terminal.get_mouse_report(35, 12, 3).unwrap(),
+        b"\x1b[<35;13;4M"
+    );
+    let active = terminal.native_wheel_generation();
+    terminal.process_batch(b"\x1b[?1016h");
+    assert!(terminal.pixel_mouse_mode());
+    assert!(!terminal.reports_cell_hover());
+    terminal.process_batch(b"\x1b[?1016l");
+    assert!(terminal.reports_cell_hover());
+    assert_ne!(active, terminal.native_wheel_generation());
+    terminal.process_batch(b"\x1b[?1003l");
+    assert!(!terminal.reports_cell_hover());
+    assert!(terminal.is_mouse_motion_enabled());
+}
+
+#[test]
 fn mouse_mode_round_trip_in_one_batch_retires_queued_scroll() {
     let mut terminal = TerminalState::new(20, 5);
     let initial = terminal.projection_scroll_guard.snapshot();

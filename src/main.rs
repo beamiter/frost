@@ -1491,10 +1491,12 @@ impl AlternateMouseAuthority {
     }
 }
 
-/// Only an application-owned left press (never a link, card or host selection),
-/// its paired drag/release, or an ordinary wheel has raw fullscreen semantics.
+/// An application-owned left press (never a link, card or host selection),
+/// its paired drag/release, an ordinary wheel or unheld cell motion can
+/// refer to the live fullscreen grid during a repaint.
 fn redraw_mouse_cell(input: MouseInput, paired_left: bool) -> Option<(usize, usize)> {
     match input {
+        MouseInput::AppMotion { row, col } if !paired_left => Some((row, col)),
         MouseInput::Wheel {
             row,
             col,
@@ -1572,6 +1574,7 @@ fn vim_grid_repaint(
             let mut repainted = old.clone();
             repainted.source.grid = current.source.grid;
             let follows_screen = match input {
+                MouseInput::AppMotion { .. } => !paired_left,
                 // Keep a held button alive for IgnoreWheel. vim_redraw_route
                 // never forwards modified or ineligible wheels.
                 MouseInput::Wheel { .. } => {
@@ -5933,7 +5936,7 @@ struct Session {
     terminal: TerminalState,
     pty: SessionActor<Pty>,
     measured_pty_size: Option<(usize, usize, u16, u16)>,
-    last_pixel_motion: Option<(pixel_mouse::PixelPosition, u8)>,
+    last_app_motion: Option<(pixel_mouse::ReportPosition, u8, Option<u64>)>,
     child_pid: i32,
     /// Explicit argv owns this PTY as work, even if its root child is the
     /// foreground group. This comes from spawn admission, never a tab title.
@@ -6542,7 +6545,7 @@ impl Session {
             terminal,
             pty,
             measured_pty_size: None,
-            last_pixel_motion: None,
+            last_app_motion: None,
             child_pid,
             command_owned: command_argv.is_some(),
             entry: terminal_entry::Phase::Dismissed,
@@ -7516,9 +7519,11 @@ impl Session {
         }
     }
 
-    fn write_pixel_motion(&mut self, position: pixel_mouse::PixelPosition, button: u8) -> bool {
-        let motion = (position, button);
-        if self.last_pixel_motion == Some(motion) {
+    fn write_app_motion(&mut self, position: pixel_mouse::ReportPosition, button: u8) -> bool {
+        // A move within the same reported cell is redundant. A new mouse
+        // mode or resized grid starts a new stream even at the same cell.
+        let motion = (position, button, self.terminal.native_wheel_generation());
+        if self.last_app_motion == Some(motion) {
             return false;
         }
         let accepted = self
@@ -7529,7 +7534,7 @@ impl Session {
             .get_mouse_report_at(button, position.wire())
             .is_some_and(|report| self.write_pty(&report));
         if accepted {
-            self.last_pixel_motion = Some(motion);
+            self.last_app_motion = Some(motion);
         }
         accepted
     }
@@ -16627,6 +16632,14 @@ impl Frost {
         let Some(owner) = captured.alternate_mouse.as_ref() else {
             return RedrawMouse::Reject;
         };
+        // A hover can race the repaint that opens or closes a Vim popup.
+        // Recheck the current mode and never reclassify a held gesture.
+        if matches!(input, MouseInput::AppMotion { .. })
+            && (!session.terminal.reports_cell_hover()
+                || self.terminal_mouse_gestures.iter().any(Option::is_some))
+        {
+            return RedrawMouse::Reject;
+        }
         let paired_left = session.left_mouse_authority.as_ref() == Some(owner)
             && self.terminal_mouse_gestures[MouseButton::Left.slot()].is_some_and(|held| {
                 held.button == MouseButton::Left
@@ -16690,7 +16703,7 @@ impl Frost {
         vim_redraw_route(input, paired_left, self.modifiers)
     }
 
-    fn handle_pixel_motion(
+    fn handle_app_motion(
         &mut self,
         session_id: usize,
         col: usize,
@@ -16731,11 +16744,15 @@ impl Frost {
         else {
             return;
         };
-        let Some(position @ ReportPosition::Pixel(pixel)) =
-            sess.app_mouse_position(cell, coordinates)
-        else {
+        let Some(position) = sess.app_mouse_position(cell, coordinates) else {
             return;
         };
+        // Only left-button drags use the widget's MouseInput::Drag path.
+        if matches!(position, ReportPosition::Cell(..))
+            && gesture.is_some_and(|held| held.button == MouseButton::Left)
+        {
+            return;
+        }
         if gesture.is_some_and(|held| {
             !held
                 .last_app_position
@@ -16750,7 +16767,7 @@ impl Frost {
             self.modifiers.alt(),
             self.modifiers.control(),
         );
-        let accepted = sess.write_pixel_motion(pixel, report);
+        let accepted = sess.write_app_motion(position, report);
         if let Some(held) = gesture.filter(|_| accepted) {
             record_terminal_app_mouse_position(
                 &mut self.terminal_mouse_gestures,
@@ -16781,7 +16798,7 @@ impl Frost {
         }
         self.sync_terminal_pane_owners();
         if let MouseInput::AppMotion { col, row } = input {
-            self.handle_pixel_motion(source_session_id, col, row, coordinates);
+            self.handle_app_motion(source_session_id, col, row, coordinates);
             return Task::none();
         }
         let speed = self.config.scroll_speed.max(1) as isize;
@@ -17106,7 +17123,7 @@ impl Frost {
                             position.wire(),
                         ) {
                             if sess.write_pty(&report) {
-                                sess.last_pixel_motion = None;
+                                sess.last_app_motion = None;
                                 record_terminal_app_mouse_position(
                                     &mut self.terminal_mouse_gestures,
                                     target_session_id,
@@ -17201,8 +17218,8 @@ impl Frost {
                                     self.modifiers.control(),
                                 );
                                 let accepted = match position {
-                                    ReportPosition::Pixel(pixel) => {
-                                        sess.write_pixel_motion(pixel, button)
+                                    ReportPosition::Pixel(_) => {
+                                        sess.write_app_motion(position, button)
                                     }
                                     ReportPosition::Cell(col, row) => sess
                                         .terminal
@@ -17264,7 +17281,7 @@ impl Frost {
                             )
                         {
                             sess.write_pty(&report);
-                            sess.last_pixel_motion = None;
+                            sess.last_app_motion = None;
                         }
                     }
                     return Task::none();
@@ -32173,20 +32190,25 @@ impl Frost {
         .shared_shell()
         .blink_on(self.blink_on)
         .opacity(self.config.opacity * glass_shell_tokens::TERMINAL[3] as f32 / 255.0)
-        .on_mouse_with_offset(pixel_tracking, input_pixel_scale, move |input, offset| {
-            let coordinates = if pixel_mouse {
-                pixel_mouse::ReportCoordinates::Pixel(pixel_viewport.zip(offset))
-            } else {
-                pixel_mouse::ReportCoordinates::Cell
-            };
-            Message::ProjectedMousePane(
-                session_id,
-                mouse_projection_key.clone(),
-                mouse_identity,
-                input,
-                coordinates,
-            )
-        })
+        .on_mouse_with_offset(
+            sess.terminal.reports_cell_hover(),
+            pixel_tracking,
+            input_pixel_scale,
+            move |input, offset| {
+                let coordinates = if pixel_mouse {
+                    pixel_mouse::ReportCoordinates::Pixel(pixel_viewport.zip(offset))
+                } else {
+                    pixel_mouse::ReportCoordinates::Cell
+                };
+                Message::ProjectedMousePane(
+                    session_id,
+                    mouse_projection_key.clone(),
+                    mouse_identity,
+                    input,
+                    coordinates,
+                )
+            },
+        )
         .on_summary(sess.projection.key(), move |activation| {
             Message::ProjectedAction(
                 session_id,
@@ -49196,6 +49218,16 @@ expect(b'.')
             alternate_generation,
         };
         let plain = keyboard::Modifiers::empty();
+        let hover = MouseInput::AppMotion { row: 5, col: 4 };
+        assert!(vim_grid_repaint(&captured, &current, hover, false));
+        assert!(!vim_grid_repaint(&captured, &history, hover, false));
+        assert!(!vim_grid_repaint(&captured, &resized, hover, false));
+        assert_eq!(vim_redraw_route(hover, false, plain), RedrawMouse::Forward);
+        assert_eq!(vim_redraw_route(hover, true, plain), RedrawMouse::Reject);
+        assert_eq!(
+            vim_redraw_route(hover, false, keyboard::Modifiers::SHIFT),
+            RedrawMouse::Reject
+        );
         for up in [true, false] {
             let input = wheel(up, false, false, false, true, None);
             assert!(vim_grid_repaint(&captured, &current, input, false));

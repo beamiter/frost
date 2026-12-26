@@ -8193,6 +8193,12 @@ impl TerminalState {
         self.vt.protocol.modes().is_mouse_enabled()
     }
 
+    pub fn reports_cell_hover(&self) -> bool {
+        self.application_owns_pointer()
+            && !self.pixel_mouse_mode()
+            && self.vt.protocol.modes().should_report_mouse_motion(false)
+    }
+
     /// True when the app requested button-drag (1002) or any-motion (1003) reporting.
     pub fn is_mouse_motion_enabled(&self) -> bool {
         self.vt.protocol.modes().should_report_mouse_motion(true)

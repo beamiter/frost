@@ -273,7 +273,7 @@ pub enum MouseInput {
         row: usize,
         count: u32,
     },
-    /// Pointer motion for an application with physical coordinate reporting.
+    /// Application motion in cell (1003) or physical pixel (1016) coordinates.
     AppMotion {
         col: usize,
         row: usize,
@@ -1220,6 +1220,7 @@ pub struct TermWidget<'a, Message> {
     alt: bool,
     ctrl: bool,
     on_mouse: Option<MouseHandler<'a, Message>>,
+    cell_hover: bool,
     pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
     pixel_scale: Option<f64>,
     on_summary: Option<Box<dyn Fn(SummaryActivation) -> Message + 'a>>,
@@ -1364,6 +1365,7 @@ impl<'a, Message> TermWidget<'a, Message> {
             alt: false,
             ctrl: false,
             on_mouse: None,
+            cell_hover: false,
             pixel_tracking: None,
             pixel_scale: None,
             on_summary: None,
@@ -1512,11 +1514,7 @@ impl<'a, Message> TermWidget<'a, Message> {
         self.link_at(col, row)
     }
 
-    fn link_cell_at_position(&self, position: Point, bounds: Rectangle) -> Option<(usize, usize)> {
-        if !self.projection_available {
-            return None;
-        }
-        let (col, row) = self.cell_at(position, bounds);
+    fn over_real_grid(&self, position: Point, bounds: Rectangle) -> bool {
         let before_scrollbar = self
             .scrollbar_geometry(bounds)
             .is_none_or(|(_, _, scrollbar_x, _, _)| position.x < scrollbar_x);
@@ -1532,12 +1530,20 @@ impl<'a, Message> TermWidget<'a, Message> {
             .grid
             .first()
             .map_or(0.0, |cells| cells.len() as f32 * self.metrics.cell_w);
-        let block = self.blocks.get(row);
-        let over_real_grid = before_scrollbar
+        before_scrollbar
             && position.y >= grid_top
             && position.y < grid_bottom
             && position.x >= grid_left
-            && position.x < grid_left + grid_width;
+            && position.x < grid_left + grid_width
+    }
+
+    fn link_cell_at_position(&self, position: Point, bounds: Rectangle) -> Option<(usize, usize)> {
+        if !self.projection_available {
+            return None;
+        }
+        let (col, row) = self.cell_at(position, bounds);
+        let over_real_grid = self.over_real_grid(position, bounds);
+        let block = self.blocks.get(row);
         let eligible = block
             .is_none_or(|block| !block.host_spacer && block.collapsed_summary.is_none())
             && link_surface_eligible(
@@ -2055,11 +2061,13 @@ impl<'a, Message> TermWidget<'a, Message> {
 
     pub(crate) fn on_mouse_with_offset(
         mut self,
+        cell_hover: bool,
         pixel_tracking: Option<jterm_engine::mouse::MouseTracking>,
         pixel_scale: Option<f64>,
         f: impl Fn(MouseInput, Option<crate::pixel_mouse::CellOffset>) -> Message + 'a,
     ) -> Self {
         self.on_mouse = Some(Box::new(f));
+        self.cell_hover = cell_hover;
         self.pixel_tracking = pixel_tracking;
         self.pixel_scale = pixel_scale;
         self
@@ -7061,11 +7069,13 @@ where
                 }
                 if !state.dragging {
                     use jterm_engine::mouse::MouseTracking::{Any, Drag};
-                    if self.pixel_tracking.is_some_and(|tracking| {
-                        tracking == Any
-                            || (tracking == Drag
-                                && state.published_presses.iter().any(|pressed| *pressed))
-                    }) {
+                    if self.cell_hover
+                        || self.pixel_tracking.is_some_and(|tracking| {
+                            tracking == Any
+                                || (tracking == Drag
+                                    && state.published_presses.iter().any(|pressed| *pressed))
+                        })
+                    {
                         if let Some(at) = bounds
                             .intersection(viewport)
                             .and_then(|view| cursor.position_over(view))
@@ -7073,11 +7083,17 @@ where
                             let (col, row) = self.cell_at(at, bounds);
                             let app_eligible = self.app_mouse_full_grid
                                 || self.blocks.get(row).is_some_and(|block| block.app_eligible);
-                            if app_eligible {
-                                if let Some(offset) = self.cell_offset(at, bounds, col, row) {
+                            if app_eligible
+                                && self.over_real_grid(at, bounds)
+                                && self.chat_terminal_point_allowed(at, bounds, viewport)
+                            {
+                                // Fractional cell widths may round differently in
+                                // logical and physical space. Only 1016 needs an offset.
+                                let offset = self.cell_offset(at, bounds, col, row);
+                                if self.cell_hover || offset.is_some() {
                                     shell.publish(publish_mouse(
                                         MouseInput::AppMotion { col, row },
-                                        Some(offset),
+                                        offset,
                                     ));
                                 }
                             }
