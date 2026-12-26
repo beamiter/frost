@@ -7816,8 +7816,9 @@ impl TerminalState {
     }
 
     /// Choose a bounded newest contiguous window before any history decode,
-    /// UTF-8 conversion, case folding or regex scan. Four bytes per physical
-    /// cell is a conservative decoded-source UTF-8 bound, not retained bytes.
+    /// UTF-8 conversion, case folding or regex scan. Plain history already
+    /// stores UTF-8 without implicit padding. Encoded and live rows still
+    /// require a conservative four-byte bound per physical cell.
     pub(crate) fn retained_find_window(
         &self,
         max_rows: usize,
@@ -7839,13 +7840,13 @@ impl TerminalState {
         let mut bytes = 0usize;
         while start > first && end - start < max_rows {
             let absolute = start - 1;
-            let columns = if absolute < self.scrollback.len() {
-                self.scrollback[absolute].columns()
+            let cost = if let Some(line) = self.scrollback.get(absolute) {
+                match line.content() {
+                    jterm_engine::ScrollbackContent::Plain(text, _) => text.len(),
+                    jterm_engine::ScrollbackContent::Encoded(_) => line.columns().saturating_mul(4),
+                }
             } else {
-                self.vt.screen.grid.row_len()
-            };
-            let Some(cost) = columns.checked_mul(4) else {
-                break;
+                self.vt.screen.grid.row_len().saturating_mul(4)
             };
             let Some(next) = bytes.checked_add(cost).filter(|value| *value <= max_bytes) else {
                 break;

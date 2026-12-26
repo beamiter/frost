@@ -41,6 +41,50 @@ fn no_hit_retained_find_has_total_byte_and_row_bounds() {
     }
 }
 #[test]
+fn short_logs_on_a_wide_terminal_reach_older_hits_without_charging_padding() {
+    let mut t = TerminalState::new(512, 2);
+    t.set_max_scrollback(5100);
+    t.process_input("é target\r\n".as_bytes());
+    t.process_input(&b"ok\r\n".repeat(5000));
+    assert_eq!(t.scrollback_len(), 5000);
+    for regex in [false, true] {
+        let mut state = SearchState::new();
+        state.set_query("target");
+        state.use_regex = regex;
+        state.refresh_matches(&t, 7, false);
+        let window = state.coverage.as_ref().unwrap();
+        assert_eq!(window.rows_visited, 5002);
+        assert!(!window.partial());
+        assert_eq!(
+            window.source_bytes_upper,
+            512 * 2 * 4 + "é target".len() + 4999 * 2
+        );
+        let hit = state.current_match().unwrap();
+        assert_eq!((hit.line, hit.col_start, hit.col_end), (0, 2, 8));
+    }
+}
+
+#[test]
+fn retained_budget_counts_utf8_and_preserves_the_encoded_and_live_upper_bounds() {
+    let mut t = TerminalState::new(24, 2);
+    t.process_input("éé\r\n中文\r\nok\r\n".as_bytes());
+    assert_eq!(t.scrollback_len(), 2);
+    let fixed = 24 * 4;
+    let cost = 3 * fixed + "éé".len();
+    for (bytes, rows, charged) in [
+        (fixed - 1, 0, 0),
+        (3 * fixed - 1, 2, 2 * fixed),
+        (cost - 1, 3, 3 * fixed),
+        (cost, 4, cost),
+    ] {
+        let scope = t.retained_find_window(MAX_RETAINED_FIND_ROWS, bytes);
+        assert_eq!((scope.rows(), scope.source_bytes_upper), (rows, charged));
+        assert_eq!(scope.partial(), rows < 4);
+    }
+    assert_eq!(t.retained_find_window(2, cost).rows(), 2);
+}
+
+#[test]
 fn ordinary_results_regex_memo_and_absolute_coordinates_are_preserved() {
     let mut t = TerminalState::new(24, 4);
     t.process_input("needle A\r\n中é needle B\r\nneedle C\r\n\r\n".as_bytes());

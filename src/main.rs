@@ -34226,7 +34226,7 @@ impl Frost {
         let border_color = self.c_border();
         let picker = self.palette.quick_select.as_ref();
         let placeholder = if picker.is_some() {
-            "Filter by keywords, e.g. type:path src…"
+            "Filter, e.g. type:path ext:rs,md src…"
         } else {
             "Type to filter…"
         };
