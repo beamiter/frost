@@ -117,6 +117,7 @@ fn chat_real_bash_preserves_native_state_completion_multiline_hidden_input_and_i
             ("INPUTRC", "/dev/null"),
             ("BASH_ENV", "/dev/null"),
         ],
+        None,
     )
     .expect("spawn real Bash PTY");
     let pid = pty.get_child_pid();

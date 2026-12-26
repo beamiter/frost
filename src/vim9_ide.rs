@@ -1159,6 +1159,7 @@ fn editor_session(
         editor.root().to_str(),
         Some(&argv),
         &env,
+        None,
     )
 }
 

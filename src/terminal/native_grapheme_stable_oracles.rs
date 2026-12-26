@@ -96,6 +96,7 @@ fn real_product_pty_stable_original_utf8_archive_copy() {
                     ("HOME", root.to_str().unwrap()),
                     ("XDG_CONFIG_HOME", root.to_str().unwrap()),
                 ],
+                None,
             )
             .unwrap();
             let child = pty.get_child_pid();

@@ -6361,12 +6361,16 @@ fn native_grapheme_layout(
 impl Session {
     fn spawn(
         config: &Config,
+        theme: &Theme,
         id: usize,
         cols: usize,
         rows: usize,
         cwd: Option<&str>,
     ) -> anyhow::Result<Session> {
-        Self::spawn_argv(config, id, cols, rows, cwd, None)
+        // Use the loaded terminal palette even if the chrome has a different
+        // theme or the on-disk theme has changed since this window loaded.
+        let [r, g, b] = theme.terminal.background;
+        Self::spawn_argv_env(config, id, cols, rows, cwd, None, &[], Some((r, g, b)))
     }
 
     /// Spawn a session that runs an explicit argv instead of the configured
@@ -6379,11 +6383,12 @@ impl Session {
         cwd: Option<&str>,
         command_argv: Option<&[String]>,
     ) -> anyhow::Result<Session> {
-        Self::spawn_argv_env(config, id, cols, rows, cwd, command_argv, &[])
+        Self::spawn_argv_env(config, id, cols, rows, cwd, command_argv, &[], None)
     }
 
     /// [`Self::spawn_argv`] plus explicit child-environment overrides. The
     /// task-validation terminal uses this to neutralize shell startup files.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_argv_env(
         config: &Config,
         id: usize,
@@ -6392,6 +6397,7 @@ impl Session {
         cwd: Option<&str>,
         command_argv: Option<&[String]>,
         extra_env: &[(&str, &str)],
+        background: Option<jterm_engine::colors::Rgb>,
     ) -> anyhow::Result<Session> {
         // Construct and opt in before creating the child/reader. No initial
         // PTY byte can enter the scalar route and then switch interpretation.
@@ -6453,6 +6459,7 @@ impl Session {
             shell_program.as_deref().or(config.shell.as_deref()),
             command_argv,
             &child_env,
+            background,
         )
         .map_err(|error| {
             let message = format!("cannot create terminal session: {error}");
@@ -8754,7 +8761,13 @@ impl Frost {
             diagnostic: session_diagnostic,
             startup_recovery,
             session_writes_blocked,
-        } = Self::restore_or_spawn(&config, cols, rows, is_first_instance && !no_restore);
+        } = Self::restore_or_spawn(
+            &config,
+            &theme,
+            cols,
+            rows,
+            is_first_instance && !no_restore,
+        );
 
         // In Side mode the dock hosts the tab list and starts open (there is no
         // top bar to show tabs otherwise); in Top mode it starts collapsed.
@@ -11533,6 +11546,7 @@ impl Frost {
     /// protection even when the saved session list is empty or every spawn fails.
     fn restore_or_spawn(
         config: &Config,
+        theme: &Theme,
         cols: usize,
         rows: usize,
         is_first_instance: bool,
@@ -11541,12 +11555,13 @@ impl Frost {
             let cwd = terminal_launch::Launch::current()
                 .terminal_directory
                 .as_deref();
-            let spawned = Session::spawn(config, id_start, cols, rows, cwd).map(|mut session| {
-                if cwd.is_none() && config.show_welcome_on_startup {
-                    session.entry = terminal_entry::Phase::Welcome;
-                }
-                session
-            });
+            let spawned =
+                Session::spawn(config, theme, id_start, cols, rows, cwd).map(|mut session| {
+                    if cwd.is_none() && config.show_welcome_on_startup {
+                        session.entry = terminal_entry::Phase::Welcome;
+                    }
+                    session
+                });
             RestoredState::from_spawn_result(spawned, id_start)
         };
         if !config.restore_session || !is_first_instance {
@@ -11633,7 +11648,7 @@ impl Frost {
             .take(session_persistence::MAX_RESTORED_SESSIONS)
             .enumerate()
         {
-            match Session::spawn(config, next_id, cols, rows, snap.cwd.as_deref()) {
+            match Session::spawn(config, theme, next_id, cols, rows, snap.cwd.as_deref()) {
                 Ok(mut session) => {
                     completed_history::restore(&path, &mut session, snap.pane_history_id);
                     sessions.push(session);
@@ -11650,7 +11665,7 @@ impl Frost {
                     log::warn!(
                         "[SessionPersistence] Cannot restore cwd {cwd:?}: {error}; using default cwd"
                     );
-                    match Session::spawn(config, next_id, cols, rows, None) {
+                    match Session::spawn(config, theme, next_id, cols, rows, None) {
                         Ok(mut session) => {
                             completed_history::restore(&path, &mut session, snap.pane_history_id);
                             restore_warnings.push(format!(
@@ -11825,7 +11840,14 @@ impl Frost {
 
     fn new_session_at_with_mode(&mut self, cwd: Option<&str>, mode: Option<config::TerminalMode>) {
         let spawn_config = self.config.for_new_tab(mode);
-        match Session::spawn(&spawn_config, self.next_id, self.cols, self.rows, cwd) {
+        match Session::spawn(
+            &spawn_config,
+            &self.theme,
+            self.next_id,
+            self.cols,
+            self.rows,
+            cwd,
+        ) {
             Ok(session) => {
                 self.session_diagnostic = None;
                 self.next_id += 1;
@@ -12531,6 +12553,7 @@ impl Frost {
                     .and_then(|s| s.cwd_cache.clone().or_else(|| s.cwd()));
                 match Session::spawn(
                     &spawn_config,
+                    &self.theme,
                     self.next_id,
                     self.cols,
                     self.rows,
@@ -13230,6 +13253,7 @@ impl Frost {
         let cwd = self.sessions.get(self.active).and_then(|s| s.cwd());
         match Session::spawn(
             &self.config,
+            &self.theme,
             self.next_id,
             self.cols,
             self.rows,
@@ -37971,6 +37995,7 @@ impl Frost {
             pinned_cwd.to_str(),
             Some(&argv),
             &agent_task_ui::VALIDATION_ENV_OVERRIDES,
+            None,
         );
         let session = match spawned {
             Ok(session) => session,
@@ -43045,7 +43070,8 @@ mod tests {
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut interactive = super::Session::spawn(&config, 0, 80, 24, Some("/tmp")).unwrap();
+        let mut interactive =
+            super::Session::spawn(&config, &Default::default(), 0, 80, 24, Some("/tmp")).unwrap();
         let argv = vec!["/bin/sleep".into(), "30".into()];
         let mut command =
             super::Session::spawn_argv(&config, 1, 80, 24, Some("/tmp"), Some(&argv)).unwrap();
@@ -43128,7 +43154,8 @@ mod tests {
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut session = super::Session::spawn(&config, 0, 80, 24, Some("/tmp")).unwrap();
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 80, 24, Some("/tmp")).unwrap();
         session.pty.write(b"exec /bin/sleep 30\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let sleep = std::fs::canonicalize("/bin/sleep").unwrap();
@@ -43176,7 +43203,8 @@ mod tests {
             argv.extend(["resume".into(), "fixture-id".into()]);
             let mut session = if configured_shell {
                 config.shell = Some(program.to_string_lossy().into_owned());
-                super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap()
+                super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp"))
+                    .unwrap()
             } else {
                 super::Session::spawn_argv(&config, 0, 40, 10, Some("/tmp"), Some(&argv)).unwrap()
             };
@@ -43239,7 +43267,8 @@ mod tests {
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut session = super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap();
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
         session.projection_block_mode = false;
         session.terminal.process_input(
             b"\x1b]133;A\x07$ \x1b]133;B\x07codex\r\n\x1b]133;C;cmdline_url=codex\x07",
@@ -43974,7 +44003,8 @@ mod tests {
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut session = super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap();
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
         session.projection_block_mode = false;
         // Controlled protocol input; no Codex process or user session is read.
         session.terminal.process_input(
@@ -44033,7 +44063,8 @@ mod tests {
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut session = super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap();
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
         session.projection_block_mode = false;
         session.terminal.process_input(
             b"\x1b]133;A\x07$ \x1b]133;B\x07codex\r\n\x1b]133;C;cmdline_url=codex\x07",
@@ -44495,7 +44526,9 @@ expect(b'.')
                 ..Default::default()
             };
             config.vim9.auto_gui = false;
-            let mut session = super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap();
+            let mut session =
+                super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp"))
+                    .unwrap();
             session.projection_block_mode = false;
             session.terminal.process_input(
                 b"\x1b]133;A\x07$ \x1b]133;B\x07codex\r\n\x1b]133;C;cmdline_url=codex\x07",
@@ -44560,7 +44593,8 @@ expect(b'.')
             ..Default::default()
         };
         config.vim9.auto_gui = false;
-        let mut session = super::Session::spawn(&config, 0, 40, 10, Some("/tmp")).unwrap();
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
         session.fg_proc_cache = Some("codex".into());
         session.projection_block_mode = false;
         session.terminal.process_input(
