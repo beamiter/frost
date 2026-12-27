@@ -1996,13 +1996,19 @@ impl<'a, Message> TermWidget<'a, Message> {
     /// Scrollbar track + thumb geometry, or `None` when there is nothing to
     /// scroll. Returns `(track_top, track_h, x, thumb_y, thumb_h)`.
     fn scrollbar_geometry(&self, bounds: Rectangle) -> Option<(f32, f32, f32, f32, f32)> {
-        if self.scrollback_len == 0 {
-            return None;
-        }
         // Auto mode: only reveal the scrollbar while scrolled up into history.
         if !self.scrollbar_always
             && self.canvas_position.unwrap_or(self.scroll_offset as f64) == 0.0
         {
+            return None;
+        }
+        self.scrollbar_track(bounds)
+    }
+
+    // Auto-hide affects paint and new presses. A captured drag can reach
+    // the live edge and reverse direction without releasing the pointer.
+    fn scrollbar_track(&self, bounds: Rectangle) -> Option<(f32, f32, f32, f32, f32)> {
+        if self.scrollback_len == 0 {
             return None;
         }
         let pad = self.metrics.padding;
@@ -2032,7 +2038,7 @@ impl<'a, Message> TermWidget<'a, Message> {
     }
 
     fn exact_offset_from_y(&self, y: f32, bounds: Rectangle, grab_offset: f32) -> f64 {
-        let Some((track_top, track_h, _, _, thumb_h)) = self.scrollbar_geometry(bounds) else {
+        let Some((track_top, track_h, _, _, thumb_h)) = self.scrollbar_track(bounds) else {
             return 0.0;
         };
         let usable = (track_h - thumb_h).max(1.0);
@@ -7014,7 +7020,7 @@ where
                 }
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let pos = cursor.position().unwrap_or(Point::new(bounds.x, bounds.y));
                 if state
                     .image_press
@@ -7053,8 +7059,12 @@ where
                     return;
                 }
                 if state.scrollbar_dragging {
+                    // The dock can mask the cursor as the thumb crosses it.
+                    // Keep the captured drag in pane coordinates, falling back
+                    // to the motion event instead of the top of the terminal.
+                    let drag = cursor.land().position().unwrap_or(*position);
                     shell.publish(on_mouse(self.scrollbar_input(
-                        pos.y,
+                        drag.y,
                         bounds,
                         state.scrollbar_grab_offset,
                     )));
@@ -8408,6 +8418,14 @@ mod mode_gesture_tests {
         event: Event,
         point: Point,
     ) -> (Vec<Output>, iced::window::RedrawRequest) {
+        send_with_cursor(widget, tree, event, mouse::Cursor::Available(point))
+    }
+    fn send_with_cursor(
+        widget: &mut TermWidget<'_, Output>,
+        tree: &mut Tree,
+        event: Event,
+        cursor: mouse::Cursor,
+    ) -> (Vec<Output>, iced::window::RedrawRequest) {
         let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
         let node = layout::Node::new(bounds.size());
         let mut messages = Vec::new();
@@ -8418,7 +8436,7 @@ mod mode_gesture_tests {
             tree,
             &event,
             Layout::new(&node),
-            mouse::Cursor::Available(point),
+            cursor,
             &renderer,
             &mut iced::advanced::clipboard::Null,
             &mut shell,
@@ -8436,6 +8454,84 @@ mod mode_gesture_tests {
     fn moved(point: Point) -> Event {
         Event::Mouse(mouse::Event::CursorMoved { position: point })
     }
+    #[test]
+    fn captured_scrollbar_uses_motion_over_the_dock_and_returns_from_the_live_edge() {
+        let mut terminal = crate::terminal::TerminalState::new(80, 8);
+        let projection = terminal.get_projected_viewport(false);
+        let theme = Theme::default();
+        let bounds = Rectangle::with_size(Size::new(600.0, 150.0));
+        for mode in MODES {
+            for exact in [false, true] {
+                let mut widget = fixture(&projection, &theme, mode, 0);
+                widget.scrollback_len = 200;
+                widget.scroll_offset = 100;
+                widget.canvas_position = exact.then_some(100.0);
+                widget.scrollbar_always = false;
+                let (_, _, x, y, height) = widget.scrollbar_geometry(bounds).unwrap();
+                let grab = Point::new(x + 1.0, y + height / 2.0);
+                let mut retained = tree(&widget);
+                send(&mut widget, &mut retained, press(), grab);
+                assert!(retained.state.downcast_ref::<State>().scrollbar_dragging);
+
+                let bottom = Point::new(grab.x, bounds.height + 30.0);
+                for cursor in [
+                    mouse::Cursor::Levitating(bottom),
+                    mouse::Cursor::Unavailable,
+                ] {
+                    let events =
+                        send_with_cursor(&mut widget, &mut retained, moved(bottom), cursor).0;
+                    assert!(
+                        matches!(
+                            events.as_slice(),
+                            [Output::Mouse(MouseInput::ScrollTo { offset: 0 })]
+                                | [Output::Mouse(MouseInput::ScrollToExact { offset: 0.0 })]
+                        ),
+                        "{mode:?} {cursor:?}: {events:?}"
+                    );
+                }
+
+                // Reaching the bottom hides the auto scrollbar. The original drag
+                // still owns movement and can reverse direction before release.
+                widget.scroll_offset = 0;
+                widget.canvas_position = exact.then_some(0.0);
+                assert!(widget.scrollbar_geometry(bounds).is_none());
+                let top = Point::new(grab.x, -20.0);
+                let events = send_with_cursor(
+                    &mut widget,
+                    &mut retained,
+                    moved(top),
+                    mouse::Cursor::Unavailable,
+                )
+                .0;
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Output::Mouse(MouseInput::ScrollTo { offset: 200 })]
+                            | [Output::Mouse(MouseInput::ScrollToExact { offset: 200.0 })]
+                    ),
+                    "{mode:?}: {events:?}"
+                );
+                let released = send_with_cursor(
+                    &mut widget,
+                    &mut retained,
+                    release(),
+                    mouse::Cursor::Unavailable,
+                )
+                .0;
+                assert!(released.is_empty());
+                assert!(!retained.state.downcast_ref::<State>().scrollbar_dragging);
+                let hover = send_with_cursor(
+                    &mut widget,
+                    &mut retained,
+                    moved(bottom),
+                    mouse::Cursor::Unavailable,
+                )
+                .0;
+                assert!(hover.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn image_click_tracks_the_top_painted_handle_and_cancels_on_drag_or_replacement() {
         let mut terminal = crate::terminal::TerminalState::new(80, 8);
