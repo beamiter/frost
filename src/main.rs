@@ -2344,27 +2344,42 @@ impl BlockSearchFilter {
         bookmarked: bool,
         seen_through: Option<u64>,
         slow_threshold_ms: u64,
+        outcome: impl FnOnce() -> block_mode::BlockOutcome,
     ) -> bool {
         match self {
             Self::All => true,
-            Self::Failed => matches!(
-                block_mode::classify(zone.command.as_deref(), zone.exit_code),
-                block_mode::BlockOutcome::Failed(_)
-            ),
-            Self::Success => matches!(
-                block_mode::classify(zone.command.as_deref(), zone.exit_code),
-                block_mode::BlockOutcome::Success
-            ),
-            Self::Slow => zone
-                .duration_ms
-                .is_some_and(|duration| duration >= slow_threshold_ms),
+            Self::Failed => matches!(outcome(), block_mode::BlockOutcome::Failed(_)),
+            Self::Success => matches!(outcome(), block_mode::BlockOutcome::Success),
+            Self::Slow => zone.duration_ms.is_some_and(|ms| ms >= slow_threshold_ms),
             Self::Bookmarked => bookmarked,
             Self::Unread => seen_through.is_none_or(|seen| zone.id > seen),
-            Self::Background => matches!(
-                block_mode::classify(zone.command.as_deref(), zone.exit_code),
-                block_mode::BlockOutcome::Background
-            ),
+            Self::Background => matches!(outcome(), block_mode::BlockOutcome::Background),
         }
+    }
+
+    // Classify each retained zone once for all seven chips. Single-filter
+    // searches can skip inspecting command text for metadata-only filters.
+    fn counts<'a>(
+        zones: impl IntoIterator<Item = &'a terminal::CommandZone>,
+        bookmarks: &block_mode::BlockBookmarks,
+        seen_through: Option<u64>,
+        slow_threshold_ms: u64,
+    ) -> [usize; Self::ORDER.len()] {
+        let mut counts = [0; Self::ORDER.len()];
+        for zone in zones {
+            let bookmarked = bookmarks.contains(zone.id);
+            let outcome = block_mode::classify(zone.command.as_deref(), zone.exit_code);
+            for filter in Self::ORDER {
+                counts[filter as usize] += usize::from(filter.matches(
+                    zone,
+                    bookmarked,
+                    seen_through,
+                    slow_threshold_ms,
+                    || outcome,
+                ));
+            }
+        }
+        counts
     }
 
     /// Next/previous filter, wrapping. Keyboard-only users could otherwise
@@ -2542,12 +2557,11 @@ const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on select
 
 fn block_search_bookmarks_have_indexed_text(
     cache: &[block_mode::CachedBlockSearchZone],
-    bookmarked_zone_ids: &std::collections::HashSet<u64>,
+    is_bookmarked: impl Fn(u64) -> bool,
     scope: block_mode::BlockSearchScope,
 ) -> bool {
     cache.iter().any(|zone| {
-        bookmarked_zone_ids.contains(&zone.zone_id)
-            && block_mode::metadata_block_search_hit(zone, scope).is_some()
+        is_bookmarked(zone.zone_id) && block_mode::metadata_block_search_hit(zone, scope).is_some()
     })
 }
 
@@ -15430,6 +15444,7 @@ impl Frost {
                             sess.block_bookmarks.contains(zone.id),
                             sess.block_reading.seen_through,
                             self.config.notify_long_block_threshold_ms,
+                            || block_mode::classify(zone.command.as_deref(), zone.exit_code),
                         )
                     })
                     .map(|zone| zone.id)
@@ -29283,22 +29298,15 @@ impl Frost {
             .sessions
             .iter()
             .find(|sess| sess.id == state.session_id);
-        let filter_counts = BlockSearchFilter::ORDER.map(|filter| {
-            owner.map_or(0, |sess| {
-                sess.terminal
-                    .command_zones
-                    .iter()
-                    .filter(|zone| {
-                        filter.matches(
-                            zone,
-                            sess.block_bookmarks.contains(zone.id),
-                            sess.block_reading.seen_through,
-                            self.config.notify_long_block_threshold_ms,
-                        )
-                    })
-                    .count()
-            })
+        let filter_counts = owner.map_or_else(Default::default, |sess| {
+            BlockSearchFilter::counts(
+                &sess.terminal.command_zones,
+                &sess.block_bookmarks,
+                sess.block_reading.seen_through,
+                self.config.notify_long_block_threshold_ms,
+            )
         });
+        let count = |filter: BlockSearchFilter| filter_counts[filter as usize];
         let case_toggle = button(text("Aa").size(self.effective_font_size()))
             .on_press(Message::BlockSearchSetCaseSensitive(!state.case_sensitive))
             .padding([3, 7])
@@ -29404,12 +29412,8 @@ impl Frost {
         .align_y(iced::Alignment::Center)
         .wrap();
         let filter_btn = |filter: BlockSearchFilter| {
-            let index = BlockSearchFilter::ORDER
-                .iter()
-                .position(|value| *value == filter)
-                .unwrap_or(0);
             button(
-                text(format!("{} {}", filter.label(), filter_counts[index]))
+                text(format!("{} {}", filter.label(), count(filter)))
                     .size(self.effective_font_size()),
             )
             .on_press(Message::BlockSearchSetFilter(filter))
@@ -29465,46 +29469,6 @@ impl Frost {
         .align_y(iced::Alignment::Center)
         .wrap();
 
-        // Outcome/duration for each hit's block, resolved once instead of
-        // rescanning the zone deque per drawn row.
-        let (zone_badges, bookmarked_zone_ids): (
-            std::collections::HashMap<u64, String>,
-            std::collections::HashSet<u64>,
-        ) = self
-            .sessions
-            .iter()
-            .find(|sess| sess.id == state.session_id)
-            .map(|sess| {
-                let badges = sess
-                    .terminal
-                    .command_zones
-                    .iter()
-                    .map(|zone| {
-                        let outcome = block_mode::classify(zone.command.as_deref(), zone.exit_code);
-                        let badge = block_mode::badge_text_with_lifecycle(
-                            outcome,
-                            zone.duration_ms,
-                            zone.start_mark_seen,
-                            zone.completion_provenance,
-                        )
-                        .unwrap_or_default();
-                        (zone.id, badge)
-                    })
-                    .collect();
-                let bookmarks = sess
-                    .terminal
-                    .command_zones
-                    .iter()
-                    .filter(|zone| sess.block_bookmarks.contains(zone.id))
-                    .map(|zone| zone.id)
-                    .collect();
-                (badges, bookmarks)
-            })
-            .unwrap_or_default();
-        // A pane whose shell emits no OSC 133 has nothing to search; blaming
-        // the query for that sends the user off tweaking a working filter.
-        let pane_has_blocks = !zone_badges.is_empty();
-
         // Normal panels keep the count and controls outside the windowed hit
         // list. Short panels have one bounded scroll area below the query, so
         // these controls cannot consume the space needed for results or help.
@@ -29548,7 +29512,7 @@ impl Frost {
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
-        } else if !pane_has_blocks {
+        } else if count(BlockSearchFilter::All) == 0 {
             body = body.push(
                 container(
                     text(
@@ -29563,19 +29527,29 @@ impl Frost {
                 .id(block_search_layout::FEEDBACK_ID),
             );
         } else if state.hits.is_empty() {
-            let has_bookmarked_indexed_text = block_search_bookmarks_have_indexed_text(
-                &state.cache,
-                &bookmarked_zone_ids,
-                state.scope,
-            );
-            let mut empty = if state.filter == BlockSearchFilter::Unread && filter_counts[5] == 0 {
+            let has_live_bookmarks = count(BlockSearchFilter::Bookmarked) != 0;
+            let has_bookmarked_indexed_text = state.filter == BlockSearchFilter::Bookmarked
+                && has_live_bookmarks
+                && owner.is_some_and(|sess| {
+                    block_search_bookmarks_have_indexed_text(
+                        &state.cache,
+                        |id| {
+                            sess.block_bookmarks.contains(id)
+                                && sess.terminal.zone_by_id(id).is_some()
+                        },
+                        state.scope,
+                    )
+                });
+            let mut empty = if state.filter == BlockSearchFilter::Unread
+                && count(BlockSearchFilter::Unread) == 0
+            {
                 "No unread blocks. New completions appear here while you read older output; Go live marks them seen.".to_string()
             } else {
                 block_search_empty_message(
                     &state.query,
                     state.filter,
                     state.scope,
-                    !bookmarked_zone_ids.is_empty(),
+                    has_live_bookmarks,
                     has_bookmarked_indexed_text,
                     state.older_not_indexed,
                 )
@@ -29612,6 +29586,11 @@ impl Frost {
                 state.selected,
                 BLOCK_SEARCH_VISIBLE_ROWS,
             );
+            // Results for the same block are contiguous. Format only the
+            // visible badges, once per run, without allocating a history map.
+            let mut last_zone = None;
+            let mut badge = None;
+            let mut bookmarked = false;
             let mut list = column![].spacing(2);
             for (offset, hit) in state.hits[window.clone()].iter().enumerate() {
                 let pos = window.start + offset;
@@ -29630,10 +29609,21 @@ impl Frost {
                 } else {
                     "command".to_string()
                 };
-                if let Some(badge) = zone_badges
-                    .get(&hit.zone_id)
-                    .filter(|badge| !badge.is_empty())
-                {
+                if last_zone != Some(hit.zone_id) {
+                    last_zone = Some(hit.zone_id);
+                    let zone = owner.and_then(|sess| sess.terminal.zone_by_id(hit.zone_id));
+                    bookmarked = zone.is_some()
+                        && owner.is_some_and(|sess| sess.block_bookmarks.contains(hit.zone_id));
+                    badge = zone.and_then(|zone| {
+                        block_mode::badge_text_with_lifecycle(
+                            block_mode::classify(zone.command.as_deref(), zone.exit_code),
+                            zone.duration_ms,
+                            zone.start_mark_seen,
+                            zone.completion_provenance,
+                        )
+                    });
+                }
+                if let Some(badge) = badge.as_deref().filter(|badge| !badge.is_empty()) {
                     context.push_str(" · ");
                     context.push_str(badge);
                 }
@@ -29653,7 +29643,6 @@ impl Frost {
                 ]
                 .spacing(1)
                 .width(Length::Fill);
-                let bookmarked = bookmarked_zone_ids.contains(&hit.zone_id);
                 let bookmark_help = block_search_bookmark_button_help(bookmarked, stale);
                 let bookmark_button = button(
                     text(block_search_bookmark_button_text(bookmarked))
@@ -53892,18 +53881,18 @@ expect(b'.')
         let command_only = std::collections::HashSet::from([1]);
         assert!(block_search_bookmarks_have_indexed_text(
             &cache,
-            &command_only,
+            |id| command_only.contains(&id),
             block_mode::BlockSearchScope::Command,
         ));
         assert!(!block_search_bookmarks_have_indexed_text(
             &cache,
-            &command_only,
+            |id| command_only.contains(&id),
             block_mode::BlockSearchScope::Output,
         ));
         let output_bookmark = std::collections::HashSet::from([2]);
         assert!(block_search_bookmarks_have_indexed_text(
             &cache,
-            &output_bookmark,
+            |id| output_bookmark.contains(&id),
             block_mode::BlockSearchScope::Output,
         ));
     }

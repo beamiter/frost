@@ -5815,7 +5815,13 @@ impl TerminalState {
     /// [`CommandZone::completion_provenance`] when that distinction matters.
     /// `None` means the bounded zone deque no longer retains the id.
     pub fn zone_by_id(&self, id: u64) -> Option<&CommandZone> {
-        self.command_zones.iter().find(|zone| zone.id == id)
+        // IDs increase on append. Checkpoints validate strict sequence order
+        // and undo prepends older zones. Gaps are allowed. Search the deque
+        // in place so resolving a whole set of folds never rescans each prefix.
+        self.command_zones
+            .binary_search_by_key(&id, |zone| zone.id)
+            .ok()
+            .map(|index| &self.command_zones[index])
     }
 
     #[allow(dead_code)] // Used by the Stage A resolver before consumer wiring lands.
@@ -20335,6 +20341,24 @@ mod tests {
             terminal.command_zones.back().expect("newest zone").id,
             (MAX_COMMAND_ZONES + 8 - 1) as u64
         );
+    }
+
+    #[test]
+    fn lookup_handles_id_gaps_and_retained_prefixes_after_undo() {
+        let mut terminal = TerminalState::new(40, 8);
+        for i in 0..7 {
+            emit_zone(&mut terminal, i);
+        }
+        assert_eq!(terminal.clear_completed_blocks(), 7);
+        terminal.next_zone_id = 20;
+        for i in 20..25 {
+            emit_zone(&mut terminal, i);
+        }
+        assert_eq!(terminal.undo_clear_completed_blocks(), 7);
+        for id in (0..=25).chain([u64::MAX]) {
+            let expected = (id < 7 || (20..25).contains(&id)).then_some(id);
+            assert_eq!(terminal.zone_by_id(id).map(|zone| zone.id), expected);
+        }
     }
 
     #[test]

@@ -340,15 +340,32 @@ fn filters_count_retained_metadata_and_never_infer_success() {
         zone
     })
     .collect();
-    let counts = BlockSearchFilter::ORDER.map(|filter| {
-        zones
-            .iter()
-            .filter(|zone| filter.matches(zone, [2, 4].contains(&zone.id), Some(2), 10_000))
-            .count()
-    });
-    assert_eq!(counts, [4, 1, 1, 2, 2, 2, 1]);
-    assert!(BlockSearchFilter::Unread.matches(&zones[0], false, None, 10_000));
-    assert!(!BlockSearchFilter::Unread.matches(&zones[3], false, Some(4), 10_000));
+    for filter in [
+        BlockSearchFilter::All,
+        BlockSearchFilter::Bookmarked,
+        BlockSearchFilter::Slow,
+        BlockSearchFilter::Unread,
+    ] {
+        assert!(filter.matches(&zones[1], true, None, 10_000, || {
+            panic!("a metadata-only filter must not inspect command text")
+        }));
+    }
+    let mut bookmarks = block_mode::BlockBookmarks::default();
+    for id in [2, 4, 99] {
+        bookmarks.toggle(id);
+    }
+    let counts = BlockSearchFilter::counts(&zones, &bookmarks, Some(2), 10_000);
+    assert_eq!(
+        BlockSearchFilter::ORDER.map(|f| counts[f as usize]),
+        [4, 1, 1, 2, 2, 2, 1]
+    );
+    let unread = |seen| {
+        BlockSearchFilter::counts(&zones, &bookmarks, seen, 10_000)
+            [BlockSearchFilter::Unread as usize]
+    };
+    assert_eq!(unread(None), 4);
+    assert_eq!(unread(Some(4)), 0);
+    assert_eq!(BlockSearchFilter::counts([], &bookmarks, None, 0), [0; 7]);
 }
 
 #[test]
