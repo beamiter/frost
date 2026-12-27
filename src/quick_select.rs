@@ -1,10 +1,11 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
+use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
-use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
+use jterm_core::quick_select::{grep_location, PositionRange, MAX_ITEMS, MAX_VALUE, URL_SCHEMES};
 use jterm_core::quick_select::{
-    matches_location, Candidate, FileReference, GridLine, PositionGroup, PositionRange, Scanner,
-    SourceSpan, MAX_BYTES,
+    matches_location, Candidate, FileReference, GridLine, PositionGroup, Scanner, SourceSpan,
+    MAX_BYTES,
 };
 use jterm_core::quick_select::{path_components, unique_lines, WildcardPattern};
 use std::{
@@ -102,6 +103,7 @@ enum FilterError {
     RegexCount,
     RegexScan,
     Host,
+    Scheme,
     Port,
     Line,
     Column,
@@ -117,11 +119,6 @@ enum Host<'a> {
 struct Endpoint<'a> {
     host: Host<'a>,
     port: Option<u16>,
-}
-
-fn explicit_port(text: &str) -> Option<u16> {
-    // u16::from_str also accepts a leading '+', unlike a socket address.
-    text.parse().ok().filter(|_| !text.starts_with('+'))
 }
 
 fn bracketed_ipv6(value: &str) -> Option<Ipv6Addr> {
@@ -730,6 +727,7 @@ impl QuickSelect {
         // Each term narrows the current set, including exclusions. Parse all
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
+        let mut schemes = SchemeFilter::default();
         let mut origins = Origin::Grid as u8 | Origin::History as u8;
         let mut words = Vec::new();
         let mut phrases = Vec::new();
@@ -803,23 +801,29 @@ impl QuickSelect {
                 }
                 continue;
             }
+            if matches!(field, "scheme" | "协议") {
+                let Some(narrower) = schemes.intersect(list, exclude) else {
+                    self.error = Some(FilterError::Scheme);
+                    return;
+                };
+                schemes = narrower;
+                continue;
+            }
+            if matches!(field, "port" | "端口") {
+                let Some(group) = PortGroup::parse(list, exclude) else {
+                    self.error = Some(FilterError::Port);
+                    return;
+                };
+                ports.push(group);
+                continue;
+            }
             let numeric = match field {
-                "port" | "端口" => Some((&mut ports, FilterError::Port)),
                 "line" | "行号" => Some((&mut lines, FilterError::Line)),
-                "col" | "column" | "列号" => Some((&mut columns, FilterError::Column)),
+                "col" | "column" | "列" | "列号" => Some((&mut columns, FilterError::Column)),
                 _ => None,
             };
             if let Some((groups, error)) = numeric {
-                // The literal port 0 is distinct from an absent port. File
-                // coordinates remain one-based, even in exclusions.
-                let group = if error == FilterError::Port {
-                    PositionGroup::parse_with(list, exclude, |text| {
-                        explicit_port(text).map(u32::from)
-                    })
-                } else {
-                    PositionGroup::parse(list, exclude)
-                };
-                let Some(group) = group else {
+                let Some(group) = PositionGroup::parse(list, exclude) else {
                     self.error = Some(error);
                     return;
                 };
@@ -863,7 +867,7 @@ impl QuickSelect {
         globs.sort_unstable();
         globs.dedup();
         let mut glob_steps = GLOB_STEPS;
-        if allowed == 0 || origins == 0 {
+        if allowed == 0 || origins == 0 || schemes.is_empty() {
             return;
         }
         words.sort_unstable();
@@ -883,11 +887,12 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
+                if !schemes.matches(item.kind, &item.value) {
+                    return None;
+                }
                 if !hosts.is_empty() || !ports.is_empty() {
                     let endpoint = Endpoint::from_item(item.kind, value);
-                    let port = endpoint
-                        .and_then(|ep| ep.port)
-                        .map(|number| PositionRange::single(u32::from(number)));
+                    let port = endpoint.and_then(|ep| ep.port);
                     if !hosts.iter().all(|group| group.matches(endpoint))
                         || !ports.iter().all(|group| group.matches(port))
                     {
@@ -1088,6 +1093,7 @@ impl QuickSelect {
             FilterError::RegexScan => Some("Regex scan limit"),
             FilterError::Host => Some("Invalid host"),
             FilterError::Port => Some("Invalid port"),
+            FilterError::Scheme => Some("Invalid scheme"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -1121,6 +1127,7 @@ impl QuickSelect {
             FilterError::Host => {
                 Some("Try host:example.com,localhost:3000 or -主机：*.example.com")
             }
+            FilterError::Scheme => Some("Try scheme:https,wss or -协议：ssh、git+ssh"),
             FilterError::Port => Some("Try port:3000,8000-8100 or -端口：8080 · Use 0–65535"),
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
@@ -1313,6 +1320,65 @@ mod tests {
         ] {
             picker.filter(query);
             assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn scheme_groups_intersect_host_origin_and_file_filters() {
+        let mut picker = QuickSelect::new();
+        let https = "https://api.example.org:443/src/a.rs#L4";
+        let git = "git+ssh://git@code.example.org:22/repo";
+        picker.scan(&format!("{https} {git} ./local.rs 127.0.0.1:443"));
+        picker.scan_archive(
+            "ssh://host/path?next=https://api.example.org",
+            std::iter::empty(),
+        );
+        for (query, expected) in [
+            ("scheme:https ext:rs line:4", https),
+            ("协议：HTTPS、SSH source:grid", https),
+            (
+                "scheme:https,git+ssh -scheme:HTTPS host:*.example.org port:22",
+                git,
+            ),
+            ("-scheme:ssh,https,git+ssh type:path", "./local.rs"),
+            ("type:address -协议：file", "127.0.0.1:443"),
+            (
+                "scheme:ssh source:history",
+                "ssh://host/path?next=https://api.example.org",
+            ),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in [
+            "scheme:https scheme:ssh",
+            "-协议：https scheme:https",
+            "scheme:https source:history",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        for query in [
+            "scheme:",
+            "scheme:ssl",
+            "-协议：ssh，",
+            "-scheme:https,invalid",
+            "scheme:http://",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid scheme"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("scheme:"));
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        for scheme in URL_SCHEMES {
+            let mut picker = QuickSelect::new();
+            let url = format!("{scheme}://host/one");
+            picker.scan(&url);
+            picker.filter(&format!("scheme:{scheme}"));
+            assert_eq!(picker.copy_all().as_deref(), Some(url.as_str()));
         }
     }
 

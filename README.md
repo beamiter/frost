@@ -77,6 +77,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 按 `Esc` 或 `q` 可取消。Anvil、Forge、Ember、Frost 和 Aether 都支持这两个选项。
 如果原进程已经重启或被其他视图接回，请重新打开列表选择。
 
+会话较多时，给上面任一命令加上 `--filter "codex 发布"`。
+每个词都要出现在提供方、标题或运行编号中，英文忽略大小写，终端输出不参与筛选。
+例如 `frost --jterm-reattach --pick --filter "codex 发布"` 会从 1 开始给匹配的已分离会话编号。
+即使只匹配一个会话，也要输入编号并按回车才能接回。
+
 展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
 也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
 项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
@@ -499,7 +504,7 @@ sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   fonts-noto-color-emoji ffmpeg
 ```
 
-Cargo 从 `jterm_core` 的同一提交 `592a714abc99d4ed0af2bf687ddb613d0217d813` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
+Cargo 从 `jterm_core` 的同一提交 `a8184aa1274a2749fab1b06729316fbd5d12f073` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -802,6 +807,9 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 用 `host:example.org` 精确筛选网址的主机名。用 `host:*.example.org -host:old.example.org` 只保留子域并排除旧站点，根域不会命中。
 可同时筛选 IP 和端口，例如 `主机：192.0.2.8:8080、localhost:3000` 或 `host:[::1]:443`。省略端口时不限端口，写了端口时只匹配明确显示该端口的结果。
 主机筛选忽略大小写，只检查网址的主机部分和已识别的网络地址，不会联网。可与 `dir:src`、`ext:rs` 等条件组合。
+
+用 `scheme:https,wss` 或 `协议：https、wss` 按网址的最外层协议筛选。例如 `scheme:https host:*.example.org port:443` 只匹配明确写出 443 端口的 HTTPS 子域网址。
+`-scheme:file` 会排除文件网址，保留普通路径和独立地址。写错协议名会暂停复制。
 
 用 `port:3000,8000-8100 -端口：8080` 查找端口 3000 或 8000 至 8100 的地址和网址，并排除 8080。
 可与 `host:localhost` 组合。只匹配原文中明确写出的端口，范围为 0 到 65535。`port:0` 不匹配省略端口的网址。
