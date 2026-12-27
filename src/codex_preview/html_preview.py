@@ -188,6 +188,55 @@ def icon_button(icon, label, callback, *args):
     return button
 
 
+class PageZoom:
+    """Use WebKit's page scale, shared by the header and keyboard in this window."""
+
+    LEVELS = (30, 40, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300)
+
+    def __init__(self, view):
+        from gi.repository import Gtk
+
+        self.view = view
+        self.button = Gtk.MenuButton()
+        self.button.set_tooltip_text("Page zoom (Ctrl++ / Ctrl+- / Ctrl+0)")
+        self.button.set_focus_on_click(False)
+        popover = Gtk.Popover()
+        controls = Gtk.Box(spacing=6, margin=8)
+        self.minus = icon_button("zoom-out-symbolic", "Zoom out (Ctrl+-)", lambda _: self.change(-1))
+        self.plus = icon_button("zoom-in-symbolic", "Zoom in (Ctrl++)", lambda _: self.change(1))
+        reset = Gtk.Button(label="Reset to 100%")
+        reset.set_tooltip_text("Reset zoom (Ctrl+0)")
+        reset.connect("clicked", lambda _: self.change(0))
+        controls.add(self.minus)
+        controls.add(reset)
+        controls.add(self.plus)
+        popover.add(controls)
+        controls.show_all()
+        self.button.set_popover(popover)
+        view.connect("notify::zoom-level", self.sync)
+        self.sync()
+
+    def sync(self, *_):
+        percent = round(self.view.get_zoom_level() * 100)
+        self.button.set_label(f"{percent}%")
+        self.button.get_accessible().set_name(f"Page zoom: {percent}%")
+        self.minus.set_sensitive(percent > self.LEVELS[0])
+        self.plus.set_sensitive(percent < self.LEVELS[-1])
+
+    @classmethod
+    def step(cls, percent, direction):
+        # Step to a fixed percentage to avoid drift on repeated in/out pairs.
+        if direction > 0:
+            return next((v for v in cls.LEVELS if v > percent), cls.LEVELS[-1])
+        if direction < 0:
+            return next((v for v in reversed(cls.LEVELS) if v < percent), cls.LEVELS[0])
+        return 100
+
+    def change(self, direction):
+        percent = round(self.view.get_zoom_level() * 100)
+        self.view.set_zoom_level(self.step(percent, direction) / 100)
+
+
 class PageFind:
     """Keep the query in GTK and search the rendered document through WebKit."""
 
@@ -443,6 +492,16 @@ def preview(path):
     external = add_button("web-browser-symbolic", "Open original file in browser (Ctrl+O)", open_browser, True)
     external.set_label("Open in browser")
     external.set_always_show_image(True)
+    zoom = PageZoom(view)
+    header.pack_end(zoom.button)
+
+    def adapt_header(_window, event):
+        # Keep one-click access to the browser when the title needs more room.
+        label = "Open in browser" if event.width >= 760 else ""
+        if external.get_label() != label:
+            external.set_label(label)
+
+    window.connect("configure-event", adapt_header)
 
     def update_history(*_):
         back.set_sensitive(view.can_go_back())
@@ -476,7 +535,9 @@ def preview(path):
 
     def key(_window, event):
         if event.keyval == Gdk.KEY_Escape:
-            if find.bar.get_search_mode():
+            if zoom.button.get_active():
+                zoom.button.set_active(False)
+            elif find.bar.get_search_mode():
                 find.bar.set_search_mode(False)
             else:
                 window.destroy()
@@ -502,10 +563,14 @@ def preview(path):
                 view.reload_bypass_cache()
             elif k == Gdk.KEY_o:
                 open_browser()
-            elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_minus, Gdk.KEY_0):
-                factor = 1 / 1.15 if k == Gdk.KEY_minus else 1.15
-                zoom = 1 if k == Gdk.KEY_0 else view.get_zoom_level() * factor
-                view.set_zoom_level(min(3, max(.3, zoom)))
+            elif event.state & (Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK):
+                return False
+            elif k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add, Gdk.KEY_KP_Equal):
+                zoom.change(1)
+            elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                zoom.change(-1)
+            elif k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                zoom.change(0)
             else:
                 return False
         else:

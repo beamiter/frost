@@ -33,6 +33,18 @@ def previews():
                     yield window, child
 
 
+def press(window, keyval, state=0, target=None):
+    from gi.repository import Gdk
+
+    target = target or window
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.set_device(window.get_display().get_default_seat().get_keyboard())
+    event.window = target.get_window()
+    event.keyval = keyval
+    event.state = state
+    return target.emit("key-press-event", event)
+
+
 class HtmlPreview(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -141,6 +153,90 @@ class HtmlPreview(unittest.TestCase):
         live.reset()
         self.assertFalse(live.files)
         self.assertFalse(live.monitors)
+
+    def test_zoom_steps_are_reversible_and_bounded(self):
+        step = viewer.PageZoom.step
+        self.assertEqual(step(30, -1), 30)
+        self.assertEqual(step(300, 1), 300)
+        for low, high in zip(viewer.PageZoom.LEVELS, viewer.PageZoom.LEVELS[1:]):
+            self.assertEqual(step(low, 1), high)
+            self.assertEqual(step(high, -1), low)
+            self.assertEqual(step(high, 0), 100)
+        # If WebKit reports an intermediate scale, find its adjacent levels.
+        self.assertEqual((step(115, -1), step(115, 1)), (110, 125))
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_zoom_controls_shortcuts_and_live_reload(self):
+        from gi.repository import GLib
+
+        self.page.write_text("<!doctype html><title>before</title>Preview")
+        deadline = time.monotonic() + 15
+        steps, errors = [], []
+
+        def check_page():
+            from gi.repository import Gdk, Gtk
+
+            window, view = next(previews())
+            if time.monotonic() >= deadline:
+                window.destroy()
+                return False
+            if view.is_loading():
+                return True
+            try:
+                buttons = window.get_titlebar().get_children()
+                menu = next(b for b in buttons if isinstance(b, Gtk.MenuButton))
+                minus, reset, plus = menu.get_popover().get_child().get_children()
+                ctrl = Gdk.ModifierType.CONTROL_MASK
+                if not steps and view.get_title() == "before":
+                    self.assertEqual(menu.get_label(), "100%")
+                    press(window, Gdk.KEY_equal, ctrl)
+                    press(window, Gdk.KEY_KP_Add, ctrl)
+                    self.assertAlmostEqual(view.get_zoom_level(), 1.25)
+                    self.assertEqual(menu.get_label(), "125%")
+                    press(window, Gdk.KEY_KP_Subtract, ctrl)
+                    self.assertEqual(menu.get_label(), "110%")
+                    press(window, Gdk.KEY_0, ctrl)
+                    self.assertEqual(menu.get_label(), "100%")
+                    window.resize(680, 480)
+                    steps.append("keys")
+                elif steps == ["keys"] and window.get_size().width < 760:
+                    external = next(b for b in buttons if b.get_tooltip_text()
+                                    and "Open original" in b.get_tooltip_text())
+                    self.assertTrue(external.get_image().get_visible())
+                    self.assertEqual(external.get_label(), "")
+                    self.assertTrue(menu.get_mapped())
+                    menu.set_active(True)
+                    view.set_zoom_level(3)
+                    self.assertFalse(plus.get_sensitive())
+                    view.set_zoom_level(.3)
+                    self.assertFalse(minus.get_sensitive())
+                    reset.clicked()
+                    self.assertEqual(menu.get_label(), "100%")
+                    plus.clicked()
+                    self.assertEqual(menu.get_label(), "110%")
+                    press(window, Gdk.KEY_Escape)
+                    self.assertFalse(menu.get_active())
+                    self.page.write_text("<!doctype html><title>after</title>Updated")
+                    steps.append("menu")
+                elif view.get_title() == "after":
+                    self.assertAlmostEqual(view.get_zoom_level(), 1.1)
+                    self.assertEqual(menu.get_label(), "110%")
+                    press(window, Gdk.KEY_KP_0, ctrl)
+                    self.assertEqual(view.get_zoom_level(), 1.0)
+                    steps.append("live")
+                    window.destroy()
+                    return False
+            except Exception as exc:
+                errors.append(exc)
+                window.destroy()
+                return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        if errors:
+            raise errors[0]
+        self.assertEqual(steps, ["keys", "menu", "live"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_live_updates_keep_scroll_and_follow_atomic_saves(self):
@@ -264,19 +360,11 @@ class HtmlPreview(unittest.TestCase):
                 return False
 
             for window, view in previews():
-                def press(keyval, state=0, target=window):
-                    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
-                    event.set_device(window.get_display().get_default_seat().get_keyboard())
-                    event.window = target.get_window()
-                    event.keyval = keyval
-                    event.state = state
-                    target.emit("key-press-event", event)
-
                 if view.is_loading() or not (view.get_title() or "").isdigit():
                     continue
                 top = int(view.get_title())
                 if not steps:
-                    press(Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK)
+                    press(window, Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK)
                     entry = window.get_focus()
                     if not isinstance(entry, Gtk.SearchEntry):
                         continue
@@ -287,10 +375,10 @@ class HtmlPreview(unittest.TestCase):
                     entry.emit("activate")
                     steps.append("next")
                 elif steps[-1] == "next" and 1000 < top < 3000:
-                    press(Gdk.KEY_Return, Gdk.ModifierType.SHIFT_MASK, entry)
+                    press(window, Gdk.KEY_Return, Gdk.ModifierType.SHIFT_MASK, entry)
                     steps.append("previous")
                 elif steps[-1] == "previous" and top < 100:
-                    press(Gdk.KEY_F3, Gdk.ModifierType.SHIFT_MASK)
+                    press(window, Gdk.KEY_F3, Gdk.ModifierType.SHIFT_MASK)
                     steps.append("wrapped")
                 elif steps[-1] == "wrapped" and top > 3000:
                     self.page.write_text(self.page.read_text() + "<p>中文alpha</p>")
@@ -300,10 +388,10 @@ class HtmlPreview(unittest.TestCase):
                         entry.set_text("missing")
                         steps.append("retained")
                 elif steps[-1] == "retained" and status.get_text() == "No matches":
-                    press(Gdk.KEY_Escape)
+                    press(window, Gdk.KEY_Escape)
                     if window.get_focus() is view and not status.get_text():
                         steps.append("dismissed")
-                        press(Gdk.KEY_Escape)
+                        press(window, Gdk.KEY_Escape)
                         return False
             return True
 
