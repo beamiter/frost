@@ -1,7 +1,7 @@
 //! Pointer actions belong to the displayed snapshot, query and marked set.
 //! Keyboard actions instead use the live selection in the ordered key stream.
 use crate::{
-    command_palette::{MarkAction, PaletteState},
+    command_palette::{MarkAction, MatchFormat, PaletteState},
     quick_select::QuickSelect,
     widget_identity_scope, Frost, Message,
 };
@@ -40,6 +40,33 @@ pub(super) fn mark_key(key: &Key, mods: Modifiers, selected: usize) -> Option<Ma
         }
         _ => None,
     }
+}
+
+/// Enter is owned by the palette. A modified Enter that is not an exact
+/// copy chord must never fall back to copying the highlighted row.
+pub(super) fn enter_copy(
+    picker: &QuickSelect,
+    selected: usize,
+    mods: Modifiers,
+    repeat: bool,
+) -> Option<String> {
+    if repeat {
+        return None;
+    }
+    let format = if mods == (Modifiers::CTRL | Modifiers::ALT) {
+        MatchFormat::Args
+    } else if mods == (Modifiers::CTRL | Modifiers::SHIFT) {
+        MatchFormat::Paths
+    } else if mods == Modifiers::SHIFT {
+        MatchFormat::Json
+    } else if mods == Modifiers::CTRL {
+        MatchFormat::Lines
+    } else if mods.is_empty() {
+        return picker.copy_at(selected);
+    } else {
+        return None;
+    };
+    format.copy(picker)
 }
 
 fn selection_label(total: usize, visible: usize) -> String {
@@ -145,6 +172,33 @@ mod tests {
         assert_eq!(selection_label(1, 1), "1 marked");
         assert_eq!(selection_label(5, 3), "5 marked · 2 hidden");
         assert_eq!(selection_label(3, 0), "3 marked · 3 hidden");
+    }
+
+    #[test]
+    fn enter_copies_only_on_a_fresh_exact_chord() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./a.rs:3 ./a.rs:9");
+        let args = Modifiers::CTRL | Modifiers::ALT;
+        for (mods, expected) in [
+            (Modifiers::NONE, "./a.rs:9"),
+            (Modifiers::CTRL, "./a.rs:3\n./a.rs:9"),
+            (Modifiers::SHIFT, r#"["./a.rs:3","./a.rs:9"]"#),
+            (Modifiers::CTRL | Modifiers::SHIFT, "./a.rs"),
+            (args, "'./a.rs'"),
+        ] {
+            assert_eq!(
+                enter_copy(&picker, 1, mods, false).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(enter_copy(&picker, 1, mods, true), None);
+        }
+        for other in [
+            Modifiers::ALT,
+            args | Modifiers::SHIFT,
+            args | Modifiers::LOGO,
+        ] {
+            assert_eq!(enter_copy(&picker, 1, other, false), None);
+        }
     }
 
     #[test]

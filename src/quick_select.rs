@@ -1300,21 +1300,33 @@ impl QuickSelect {
         self.batch_paths().next().is_some()
     }
 
-    /// One original path per line, in first selected occurrence order. Never
-    /// resolve, unescape, case-fold or shell-quote the displayed filenames.
-    pub fn copy_paths(&self) -> Option<String> {
+    /// Deduplicate after stripping valid source positions. Both exports
+    /// preserve the original spelling and first occurrence in snapshot order.
+    fn format_paths(&self, separator: char, append: impl Fn(&mut String, &str)) -> Option<String> {
         let mut seen = HashSet::new();
         let mut text = String::new();
         for item in self.batch_paths() {
             let path = item.path_without_location();
             if seen.insert(path) {
                 if !text.is_empty() {
-                    text.push('\n');
+                    text.push(separator);
                 }
-                text.push_str(path);
+                append(&mut text, path);
             }
         }
         (!text.is_empty()).then_some(text)
+    }
+
+    pub fn copy_paths(&self) -> Option<String> {
+        self.format_paths('\n', String::push_str)
+    }
+
+    /// POSIX shell words only. A command-specific option terminator such as
+    /// -- belongs to the caller, since not every program understands one.
+    pub fn copy_args(&self) -> Option<String> {
+        self.format_paths(' ', |args, path| {
+            args.push_str(&jterm_core::process::shell_single_quote(path));
+        })
     }
 
     pub fn copy_all(&self) -> Option<String> {
@@ -2863,6 +2875,34 @@ mod tests {
             assert!(!picker.has_paths(), "{query}");
             assert_eq!(picker.copy_paths(), None, "{query}");
         }
+    }
+
+    #[test]
+    fn copy_args_preserves_literal_posix_words_without_changing_other_exports() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./My Project/O'Brien.rs:7" "./My Project/O'Brien.rs:9:2" "./$HOME/$(value); *.rs#L4" -draft.rs:3"#);
+        picker.scan(r#"https://host/other.rs#L7 127.0.0.1 deadbeef "C:\My Project\入口.rs(42,2)" ./İ.rs:10 ./i.rs:4"#);
+        let before = picker.copy_all();
+        let expected = r#"'./My Project/O'"'"'Brien.rs' './$HOME/$(value); *.rs' '-draft.rs' 'C:\My Project\入口.rs' './İ.rs' './i.rs'"#;
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        assert_eq!(picker.copy_all(), before);
+        picker.filter("glob:**/*.rs");
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        picker.filter("type:url");
+        assert!(picker.toggle_visible());
+        picker.filter("type:path");
+        assert_eq!(picker.copy_args(), None);
+        assert!(picker.toggle_visible());
+        picker.filter("type:uuid");
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        picker.filter("glob:***");
+        assert_eq!(picker.copy_args(), None);
+        picker.filter("type:url");
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        assert!(picker.clear_marks());
+        assert_eq!(picker.copy_args(), None);
+        assert_eq!(QuickSelect::unavailable().copy_args(), None);
     }
 
     #[test]

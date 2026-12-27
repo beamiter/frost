@@ -213,7 +213,11 @@ fn terminal_find_copy_is_ordered_with_enter_and_respects_composition_and_custom_
             repeat,
         })
     };
-    for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+    for mods in [
+        Modifiers::CTRL,
+        Modifiers::CTRL | Modifiers::SHIFT,
+        Modifiers::CTRL | Modifiers::ALT,
+    ] {
         let mut widget = FindWidget::new(None, true);
         // No direct widget callback may overtake an ignored Enter.
         let (messages, captured) = widget.event(press(mods, false));

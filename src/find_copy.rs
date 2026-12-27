@@ -50,7 +50,8 @@ impl Frost {
         // While a button is pressed the field can temporarily lose focus.
         // Preserve F3 navigation so moving away also retires the old button.
         let step = find_focus::find_move(key, modifiers);
-        if step.is_none() && !paste && !find_focus::is_picker_copy_chord(key, modifiers) {
+        let copy = find_focus::find_copy_chord(key, modifiers);
+        if step.is_none() && !paste && copy.is_none() {
             return None;
         }
         if repeat || !self.focused || !self.terminal_mouse_active() {
@@ -80,11 +81,7 @@ impl Frost {
             );
         }
         // Use the selection *after* earlier Enter/arrow keys in this batch.
-        let part = if modifiers.shift() {
-            FindCopy::Line
-        } else {
-            FindCopy::Match
-        };
+        let part = copy?;
         let request = Request {
             session_id,
             identity: self.search.copy_identity(),
@@ -148,8 +145,11 @@ impl Frost {
         match copy {
             Ok(value) => {
                 let note = match request.part {
-                    FindCopy::Match => "Copied match",
-                    FindCopy::Line => "Copied terminal row",
+                    FindCopy::Match => "Copied match".to_owned(),
+                    FindCopy::Rows if self.search.matching_rows > 1 => {
+                        format!("Copied {} matching rows", self.search.matching_rows)
+                    }
+                    FindCopy::Line | FindCopy::Rows => "Copied terminal row".to_owned(),
                 };
                 self.push_toast(note, ToastKind::Success);
                 Task::batch([iced::clipboard::write(value), refocus])
@@ -171,11 +171,16 @@ impl Frost {
         let size = self.effective_font_size();
         let compact = self.win_size.width < 52.0 * size;
         let control = |part: FindCopy,
-                       label: &'static str,
+                       label: iced::widget::Text<'static>,
                        hint: &'static str,
                        shortcut: &'static str,
                        mods: Modifiers| {
-            let action = session.map(|s| {
+            let blocked = if part == FindCopy::Rows {
+                self.search.batch_copy_error()
+            } else {
+                None
+            };
+            let action = session.filter(|_| blocked.is_none()).map(|s| {
                 Message::SearchCopy(Request {
                     session_id: s.id,
                     identity: identity.clone(),
@@ -188,38 +193,54 @@ impl Frost {
                 mods,
             )
             .is_none();
-            let help = if available {
+            let help = if let Some(reason) = blocked {
+                reason.to_owned()
+            } else if available {
                 format!("{hint} ({shortcut})")
             } else {
                 hint.to_owned()
             };
             tooltip(
-                button(text(label).size((size - 1.0).max(10.0)))
+                button(label.size((size - 1.0).max(10.0)))
                     .padding([3, 7])
                     .style(self.ghost_btn_style())
                     .on_press_maybe(action),
-                text(help),
+                iced::widget::container(text(help)).max_width(310.0),
                 tooltip::Position::Bottom,
             )
             .style(self.popup_style())
         };
-        let buttons = row![
+        let mut buttons = row![
             control(
                 FindCopy::Match,
-                if compact { "Copy hit" } else { "Copy match" },
+                text(if compact { "Copy hit" } else { "Copy match" }),
                 "Copy highlighted text",
                 "Ctrl+Y",
                 Modifiers::CTRL
             ),
             control(
                 FindCopy::Line,
-                "Copy row",
+                text("Copy row"),
                 "Copy this terminal row without a newline",
                 "Ctrl+Shift+Y",
                 Modifiers::CTRL | Modifiers::SHIFT
             ),
         ]
         .spacing(2);
-        widget_identity_scope::scope(identity, buttons)
+        if self.search.matching_rows > 1 {
+            let label = if self.search_dirty {
+                "Copy rows".to_owned()
+            } else {
+                format!("Copy {} rows", self.search.matching_rows)
+            };
+            buttons = buttons.push(control(
+                FindCopy::Rows,
+                text(label),
+                "Copy all matching rows once, including folded rows and scrollback",
+                "Ctrl+Alt+Y",
+                Modifiers::CTRL | Modifiers::ALT,
+            ));
+        }
+        widget_identity_scope::scope(identity, buttons.wrap())
     }
 }

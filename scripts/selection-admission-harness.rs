@@ -3,6 +3,8 @@
 pub(crate) use jterm_core::char_width;
 #[path = "../src/ansi.rs"]
 mod ansi;
+#[path = "../src/block_hit_copy.rs"]
+mod block_hit_copy;
 #[path = "../src/block_mode.rs"]
 mod block_mode;
 #[path = "../src/block_numbers.rs"]

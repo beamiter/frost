@@ -676,6 +676,7 @@ pub(crate) enum Action {
     CopyText,
     CopyLine(LineSelection),
     CopyMatchingLines(Arc<()>),
+    CopyLocation(Arc<()>),
     CopySnippet(String),
     EditLine(String),
     Jump,
@@ -729,6 +730,7 @@ struct Page {
     use_regex: bool,
     matches: SourceMatches,
     match_identity: Arc<()>,
+    location_identity: Arc<()>,
     snapshot_current: bool,
     line_states: Vec<LineLexState>,
     markdown_blocks: Vec<MdBlock>,
@@ -773,6 +775,7 @@ impl Page {
             use_regex: false,
             matches: SourceMatches::default(),
             match_identity: Arc::new(()),
+            location_identity: Arc::new(()),
             snapshot_current: false,
             line_states: Vec::new(),
             markdown_blocks: Vec::new(),
@@ -801,9 +804,72 @@ impl Page {
         self.selection?.text(text, lines)
     }
 
+    fn location_target(&self) -> Option<(&str, LineSelection)> {
+        let Phase::Ready(Preview {
+            content: Content::Text(text),
+            path,
+            lines,
+            ..
+        }) = &self.phase
+        else {
+            return None;
+        };
+        let selection = self.selection.filter(|s| s.fits(lines.len()))?;
+        if !self.snapshot_current
+            || self.markdown_rendered
+            || text.is_empty()
+            || !path.is_absolute()
+        {
+            return None;
+        }
+        // Never export a display-escaped path or silently shorten an invalid
+        // column to a line reference after the file changes.
+        let path = path.to_str()?;
+        if crate::review_text::line_is_unsafe(path) {
+            return None;
+        }
+        if self.column.is_some() {
+            self.column_range(selection.first(), self.selected_text()?)?;
+        }
+        Some((path, selection))
+    }
+
+    fn location_text(&self, identity: &Arc<()>) -> Option<String> {
+        if !Arc::ptr_eq(identity, &self.location_identity) {
+            return None;
+        }
+        let (path, selection) = self.location_target()?;
+        let row = selection.first();
+        if selection.multiple() {
+            return Some(format!("{path}#L{row}-L{}", selection.last()));
+        }
+        let column = match self.column {
+            Some(SelectedColumn::Entered(n) | SelectedColumn::Reported(n)) => Some(n),
+            None => match self
+                .matches
+                .active()
+                .filter(|hit| self.find_open && hit.line == row)
+            {
+                // Regex and literal hits are byte offsets. Count Unicode scalars
+                // only when copying, never on a normal preview redraw.
+                Some(hit) => Some(self.selected_text()?.get(..hit.start)?.chars().count() + 1),
+                None => None,
+            },
+        };
+        Some(match column {
+            Some(column) => format!("{path}:{row}:{column}"),
+            None => format!("{path}:{row}"),
+        })
+    }
+
+    fn reset_find_identity(&mut self) {
+        self.match_identity = Arc::new(());
+        self.location_identity = Arc::new(());
+    }
+
     fn set_find_open(&mut self, open: bool) {
         if self.find_open != open {
-            self.match_identity = Arc::new(());
+            self.reset_find_identity();
             self.find_open = open;
         }
     }
@@ -866,7 +932,7 @@ impl Page {
     }
 
     fn update_matches(&mut self) {
-        self.match_identity = Arc::new(());
+        self.reset_find_identity();
         self.matches.clear_active();
         if let Phase::Ready(Preview {
             content: Content::Text(text),
@@ -998,6 +1064,8 @@ impl Page {
     }
 
     fn select_lines(&mut self, selection: LineSelection) {
+        // A Find step can move the column without changing the selected line.
+        self.location_identity = Arc::new(());
         self.selection = Some(selection);
         self.column = None;
         self.line_input = if selection.multiple() {
@@ -1014,7 +1082,7 @@ impl Page {
         // A failed reload can leave the previous snapshot visible for
         // navigation. Bulk copy only uses a successfully refreshed snapshot.
         self.snapshot_current = result.is_ok();
-        self.match_identity = Arc::new(());
+        self.reset_find_identity();
         let preview = match result {
             Ok(preview) => preview,
             Err(error) => {
@@ -1629,12 +1697,14 @@ impl Frost {
     }
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
-        if matches!(action, Action::CopyMatchingLines(_))
-            && (!self.focused
-                || self.overlay_owns_escape()
-                || !self.reference_inspector_visible()
-                || self.reference_inspector_tab != InspectorTab::Files
-                || self.native_enter_ownership.lock().ime_composing())
+        if matches!(
+            action,
+            Action::CopyMatchingLines(_) | Action::CopyLocation(_)
+        ) && (!self.focused
+            || self.overlay_owns_escape()
+            || !self.reference_inspector_visible()
+            || self.reference_inspector_tab != InspectorTab::Files
+            || self.native_enter_ownership.lock().ime_composing())
         {
             return Task::none();
         }
@@ -1713,6 +1783,12 @@ impl Frost {
                     return Task::batch([iced::clipboard::write(copied), focus]);
                 }
             }
+            Action::CopyLocation(identity) if !reading => {
+                if let Some(location) = page.location_text(&identity) {
+                    self.push_toast("Copied file location", ToastKind::Info);
+                    return iced::clipboard::write(location);
+                }
+            }
             Action::CopySnippet(snippet) => {
                 self.push_toast("Copied code block", ToastKind::Info);
                 return iced::clipboard::write(snippet);
@@ -1747,6 +1823,7 @@ impl Frost {
                 }
             }
             Action::ToggleMarkdown => {
+                page.location_identity = Arc::new(());
                 page.markdown_rendered = !page.markdown_rendered;
                 if page.markdown_rendered {
                     page.set_find_open(false);
@@ -2120,6 +2197,19 @@ impl Frost {
                         let copy_selection = page.selection.filter(|s| {
                             !reading && !value.is_empty() && s.fits(preview.lines.len())
                         });
+                        let location_key = self.keybindings.get_command("ctrl+alt+y").is_none();
+                        let copy_location =
+                            move || event(Action::CopyLocation(page.location_identity.clone()));
+                        let location_shortcut = move |key: &keyboard::Event| {
+                            let keyboard::Event::KeyPressed { key, modifiers, .. } = key else {
+                                return None;
+                            };
+                            (location_key
+                                && *modifiers
+                                    == (keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+                                && crate::find_focus::is_copy_key(key))
+                            .then(copy_location)
+                        };
                         tools = tools
                             .push(
                                 control("Copy text", false)
@@ -2128,6 +2218,25 @@ impl Frost {
                             .push(control(copy_label, false).on_press_maybe(
                                 copy_selection.map(|s| event(Action::CopyLine(s))),
                             ));
+                        if !page.markdown_rendered {
+                            let ready = !reading && page.location_target().is_some();
+                            let hint = if !ready {
+                                "Select a valid location in the current file."
+                            } else if location_key {
+                                "Copy path:line[:column] or path#L1-L3\nCtrl+Alt+Y in Go to line or Find"
+                            } else {
+                                "Copy path:line[:column] or path#L1-L3"
+                            };
+                            tools = tools.push(crate::widget_identity_scope::scope(
+                                page.location_identity.clone(),
+                                iced::widget::tooltip(
+                                    control("Copy location", false)
+                                        .on_press_maybe(ready.then(copy_location)),
+                                    text(hint).size(chrome_size - 0.5),
+                                    iced::widget::tooltip::Position::Bottom,
+                                ),
+                            ));
+                        }
                         // Do not transfer a held press to new content or a
                         // different range when a reload completes.
                         body = body.push(crate::widget_identity_scope::scope_key(
@@ -2150,12 +2259,17 @@ impl Frost {
                                 .height(Length::Fill)
                                 .into();
                         }
-                        let line_input = text_input("Line or range", &page.line_input)
-                            .id(line_input_id(page.view_token))
-                            .size(chrome_size - 0.5)
-                            .width(Length::Fixed(104.0))
-                            .on_input(move |value| event(Action::EditLine(value)))
-                            .on_submit(event(Action::Jump));
+                        let line_input = crate::find_focus::query_input(
+                            line_input_id(page.view_token),
+                            &page.line_input,
+                            text_input("Line or range", &page.line_input)
+                                .size(chrome_size - 0.5)
+                                .width(Length::Fixed(104.0))
+                                .on_input(move |value| event(Action::EditLine(value)))
+                                .on_submit(event(Action::Jump)),
+                            Some(Box::new(location_shortcut)),
+                            !self.overlay_owns_escape(),
+                        );
                         let navigation = row![
                             line_input,
                             iced::widget::tooltip(
@@ -2215,7 +2329,7 @@ impl Frost {
                                     {
                                         Some(copy_matches())
                                     }
-                                    _ => None,
+                                    _ => location_shortcut(key),
                                 })),
                                 !self.overlay_owns_escape(),
                             );
@@ -3821,6 +3935,115 @@ mod tests {
         assert!(page.matches.error().is_some());
         assert!(!page.step_find(false));
         assert_eq!(page.selected_text(), Some("R5"));
+    }
+
+    #[test]
+    fn copy_location_uses_the_resolved_path_and_committed_source_selection() {
+        let mut page = text_page("one\n雪🌱xyz\nthree\nfour");
+        assert!(page.location_text(&page.location_identity).is_none());
+        page.finish_read(decode_preview(
+            "one\n雪🌱xyz\nthree\nfour".as_bytes().to_vec(),
+            "/tmp/库.rs".into(),
+            Some((2, Some(3))),
+            false,
+        ));
+        let location = page.location_text(&page.location_identity).unwrap();
+        assert_eq!(location, "/tmp/库.rs:2:3");
+        page.click_line(4, false);
+        assert_eq!(
+            page.location_text(&page.location_identity).as_deref(),
+            Some("/tmp/库.rs:4")
+        );
+        page.click_line(2, true);
+        let range = page.location_text(&page.location_identity).unwrap();
+        assert_eq!(range, "/tmp/库.rs#L2-L4");
+        assert_eq!(page.selected_text(), Some("雪🌱xyz\nthree\nfour"));
+
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan(&format!("{location}\n{range}"));
+        picker.filter("line:2 col:3");
+        assert_eq!(picker.copy_all(), Some(location));
+        picker.filter("line:3");
+        assert_eq!(picker.copy_all(), Some(range));
+    }
+
+    #[test]
+    fn copy_location_uses_scalar_columns_and_retires_same_line_find_requests() {
+        let mut page = text_page("α🌱A\u{301}雪 雪\r\nother");
+        page.line_input = "1:2".into();
+        page.jump_to_input().unwrap();
+        page.line_input = "2:4".into();
+        assert_eq!(
+            page.location_text(&page.location_identity).as_deref(),
+            Some("/tmp/sample.txt:1:2")
+        );
+        assert_eq!(page.line_input, "2:4");
+        page.set_find_open(true);
+        page.edit_find("雪");
+        assert!(page.step_find(false));
+        let old = page.location_identity.clone();
+        assert_eq!(
+            page.location_text(&old).as_deref(),
+            Some("/tmp/sample.txt:1:5")
+        );
+        assert!(page.step_find(false));
+        assert!(page.location_text(&old).is_none());
+        assert_eq!(
+            page.location_text(&page.location_identity).as_deref(),
+            Some("/tmp/sample.txt:1:7")
+        );
+        page.set_find_open(false);
+        assert_eq!(
+            page.location_text(&page.location_identity).as_deref(),
+            Some("/tmp/sample.txt:1")
+        );
+    }
+
+    #[test]
+    fn copy_location_refuses_stale_columns_ranges_and_snapshots() {
+        let mut page = text_page("abc\ndef");
+        page.line_input = "1:3".into();
+        page.jump_to_input().unwrap();
+        let old = page.location_identity.clone();
+        page.snapshot_current = false;
+        assert!(page.location_text(&old).is_none());
+        page.finish_read(Err("failed".into()));
+        assert!(page.location_text(&page.location_identity).is_none());
+        page.finish_read(decode_preview(
+            b"x".to_vec(),
+            "/tmp/sample.txt".into(),
+            None,
+            false,
+        ));
+        assert!(page.location_text(&page.location_identity).is_none());
+        page.click_line(1, false);
+        assert!(page.location_text(&old).is_none());
+        page.select_lines(LineSelection {
+            anchor: 2,
+            extent: 1,
+        });
+        assert!(page.location_text(&page.location_identity).is_none());
+    }
+
+    #[test]
+    fn copy_location_does_not_escape_or_lossily_rewrite_unsafe_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut page = text_page("x");
+        for path in [
+            Path::new("relative.txt"),
+            Path::new("/tmp/unsafe\nfile"),
+            Path::new("/tmp/unsafe\u{202e}file"),
+            Path::new("/tmp/replacement\u{fffd}"),
+            Path::new(std::ffi::OsStr::from_bytes(b"/tmp/raw\xff")),
+        ] {
+            page.finish_read(decode_preview(
+                b"x".to_vec(),
+                path.into(),
+                Some((1, None)),
+                false,
+            ));
+            assert!(page.location_text(&page.location_identity).is_none());
+        }
     }
 
     #[test]

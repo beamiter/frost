@@ -74,14 +74,19 @@ enum FuzzyPass {
 /// Only construct widgets and click payloads for the current page.
 pub const MAX_RESULTS: usize = 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// As in file previews, budget the compiled pattern, the DFA cache and the
+// cumulative remaining lengths before each search (including zero-width hits).
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const REGEX_SCAN_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Candidate {
     index: usize,
     runs: usize,
     score: i64,
-    // UTF-8 byte offset from the last literal search. Keep long commands
-    // out of the render path except for the bounded excerpt around the hit.
-    literal_start: usize,
+    // First non-empty match in the original command, or 0..0 for fuzzy
+    // and metadata-only results. Never repeat a search during rendering.
+    matched: std::ops::Range<usize>,
 }
 
 impl Candidate {
@@ -271,6 +276,7 @@ pub enum HistoryAction {
     ToggleUnique,
     ToggleFrequent,
     ToggleLiteral,
+    ToggleRegex,
     ToggleHelp,
     Reset,
 }
@@ -284,6 +290,7 @@ impl HistoryAction {
         };
         Some(match key.to_ascii_lowercase() {
             b'f' => Self::ToggleLiteral,
+            b'e' => Self::ToggleRegex,
             b'd' => Self::ToggleDirectory,
             b'o' => Self::CycleStatus,
             b'u' => Self::ToggleUnique,
@@ -344,10 +351,17 @@ fn sanitized_record(mut record: CommandHistoryRecord) -> Option<Arc<CommandHisto
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    Fuzzy,
+    Literal,
+    Regex,
+}
+
+#[derive(PartialEq, Eq)]
 enum QueryState {
     Text,
     Filtered,
-    Invalid(&'static str),
+    Invalid(String),
     /// Unsafe or overlong metadata was refused. Keep the previous text
     /// editable, but never offer its rows until the user edits or resets.
     Rejected,
@@ -384,7 +398,7 @@ pub struct HistoryPickerState {
     // temporarily groups the results.
     unique: bool,
     frequent: bool,
-    literal: bool,
+    mode: MatchMode,
     /// Include hits beyond the first page to narrow subsequent queries.
     candidates: Vec<Candidate>,
     matching_runs: usize,
@@ -461,7 +475,7 @@ impl HistoryPickerState {
             status: HistoryStatus::All,
             unique: false,
             frequent: false,
-            literal: false,
+            mode: MatchMode::Fuzzy,
             candidates: Vec::new(),
             matching_runs: 0,
             tail_unranked: false,
@@ -582,11 +596,14 @@ impl HistoryPickerState {
     pub(crate) fn page_rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, CommandPreview, usize)> {
-        let query = &self.query[self.text_start..];
         self.candidates[self.page_range()].iter().map(move |hit| {
             let record = &self.entries[hit.index];
-            let preview = if self.literal && !query.is_empty() {
-                literal_preview(&record.command, hit.literal_start, query)
+            let preview = if !hit.matched.is_empty() {
+                literal_preview(
+                    &record.command,
+                    hit.matched.start,
+                    &record.command[hit.matched.clone()],
+                )
             } else {
                 CommandPreview {
                     text: display_command(&record.command),
@@ -601,8 +618,8 @@ impl HistoryPickerState {
         &self.query
     }
 
-    pub(crate) fn query_error(&self) -> Option<&'static str> {
-        match self.query_state {
+    pub(crate) fn query_error(&self) -> Option<&str> {
+        match &self.query_state {
             QueryState::Text | QueryState::Filtered => None,
             QueryState::Invalid(error) => Some(error),
             QueryState::Rejected => {
@@ -672,7 +689,11 @@ impl HistoryPickerState {
     }
 
     pub fn literal(&self) -> bool {
-        self.literal
+        self.mode == MatchMode::Literal
+    }
+
+    pub fn regex(&self) -> bool {
+        self.mode == MatchMode::Regex
     }
 
     pub fn entry_count(&self) -> usize {
@@ -717,14 +738,25 @@ impl HistoryPickerState {
                 self.frequent = false;
             }
             HistoryAction::ToggleFrequent => self.frequent = !self.frequent,
-            HistoryAction::ToggleLiteral => self.literal = !self.literal,
+            HistoryAction::ToggleLiteral | HistoryAction::ToggleRegex => {
+                let mode = if matches!(action, HistoryAction::ToggleLiteral) {
+                    MatchMode::Literal
+                } else {
+                    MatchMode::Regex
+                };
+                self.mode = if self.mode == mode {
+                    MatchMode::Fuzzy
+                } else {
+                    mode
+                };
+            }
             HistoryAction::ToggleHelp => {
                 self.filter_help = !self.filter_help;
                 return;
             }
             HistoryAction::Reset => {
                 self.filter_help = false;
-                self.literal = false;
+                self.mode = MatchMode::Fuzzy;
                 self.directory_only = false;
                 self.recent = false;
                 self.status = HistoryStatus::All;
@@ -758,7 +790,7 @@ impl HistoryPickerState {
         let query = match crate::block_query::parse_history(&self.query) {
             Ok(query) => query,
             Err(error) => {
-                self.clear_invalid_results(QueryState::Invalid(error));
+                self.clear_invalid_results(QueryState::Invalid(error.into()));
                 return;
             }
         };
@@ -769,10 +801,14 @@ impl HistoryPickerState {
         // or turn ordinary text into a new predicate. Only reuse candidates
         // and literal offsets when the exact parsed prefix stays unchanged.
         let text_start = self.query.len() - query.text.len();
-        let extending = extending && self.query_error().is_none() && self.text_start == text_start;
+        // Appending a regex operator can broaden results (e.g. abc → abc|d).
+        let extending = extending
+            && !self.regex()
+            && self.query_error().is_none()
+            && self.text_start == text_start;
         self.text_start = text_start;
         let has_metadata = self.recent || query.has_filters();
-        self.query_state = if has_metadata {
+        self.query_state = if has_metadata || self.regex() {
             QueryState::Filtered
         } else {
             QueryState::Text
@@ -817,7 +853,7 @@ impl HistoryPickerState {
                     index,
                     runs: 1,
                     score: 0,
-                    literal_start: 0,
+                    matched: 0..0,
                 });
             }
             if let Some(count) = &query.count {
@@ -833,14 +869,21 @@ impl HistoryPickerState {
         let has_text = !query.text.is_empty();
         self.invalidate_copy();
         if has_text {
-            self.filter_by_query();
+            if self.regex() {
+                if let Err(error) = self.filter_regex() {
+                    self.clear_invalid_results(QueryState::Invalid(error));
+                    return;
+                }
+            } else {
+                self.filter_by_query();
+            }
         }
         self.matching_runs = if grouped {
             self.candidates.iter().map(|hit| hit.runs).sum()
         } else {
             self.candidates.len()
         };
-        if !self.frequent && (!has_text || self.literal) {
+        if !self.frequent && (!has_text || self.mode != MatchMode::Fuzzy) {
             return;
         }
 
@@ -855,19 +898,62 @@ impl HistoryPickerState {
         self.candidates[..visible].sort_unstable_by_key(rank);
     }
 
+    fn filter_regex(&mut self) -> Result<(), String> {
+        let pattern = regex::RegexBuilder::new(&self.query[self.text_start..])
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|error| {
+                if matches!(error, regex::Error::CompiledTooBig(_)) {
+                    return "Regex exceeds the 2 MiB compiler limit. Simplify the pattern."
+                        .to_owned();
+                }
+                let detail = crate::review_text::safe_regex_error(error);
+                let summary = crate::review_text::find_error_summary(&detail);
+                if summary == "Invalid regex" {
+                    "Invalid regex. Check the pattern or switch to Literal.".to_owned()
+                } else {
+                    format!("Invalid regex · {summary}")
+                }
+            })?;
+
+        let mut budget = REGEX_SCAN_LIMIT;
+        for hit in &mut self.candidates {
+            let command = &self.entries[hit.index].command;
+            let mut matches = pattern.find_iter(command);
+            let mut remaining = command.len();
+            while remaining != 0 {
+                budget = budget.checked_sub(remaining).ok_or(
+                    "Regex scan limit reached. Narrow with @tree or @age, or avoid empty matches.",
+                )?;
+                let Some(found) = matches.next() else {
+                    break;
+                };
+                if !found.is_empty() {
+                    hit.matched = found.range();
+                    break;
+                }
+                remaining = command.len() - found.end();
+            }
+        }
+        self.candidates.retain(|hit| !hit.matched.is_empty());
+        Ok(())
+    }
+
     fn filter_by_query(&mut self) {
-        if self.literal {
+        if self.literal() {
             // Match shell syntax as written. A path in the cwd metadata
             // must not make an unrelated command look like an exact hit.
             let query = &self.query[self.text_start..];
             self.candidates.retain_mut(|hit| {
                 // An extension cannot start earlier than its prefix's
                 // first occurrence. Other edits reset the cached offsets.
-                let suffix = &self.entries[hit.index].command[hit.literal_start..];
+                let suffix = &self.entries[hit.index].command[hit.matched.start..];
                 let Some(offset) = suffix.find(query) else {
                     return false;
                 };
-                hit.literal_start += offset;
+                let start = hit.matched.start + offset;
+                hit.matched = start..start + query.len();
                 true
             });
             return;
@@ -1054,6 +1140,7 @@ impl HistoryPickerState {
                     && !matches!(crate::block_query::parse_history(input), Ok(q) if !q.has_filters())
             };
             if editor
+                || self.regex()
                 || filtered(&query)
                 || filtered(&raw)
                 || (invisible && filtered(&query.replace('\u{fffd}', "")))
@@ -1929,6 +2016,164 @@ mod tests {
         assert!(!picker.literal());
         assert_eq!(picker.match_count(), 5);
         assert!(picker.query().is_empty());
+    }
+
+    #[test]
+    fn regex_toggles_are_exclusive_and_extensions_can_restore_rows() {
+        use HistoryAction::*;
+        let mut state = session_picker(
+            4,
+            vec![
+                record("other", Some("/cargo"), 1),
+                record("Cargo test", None, 1),
+                record("cargo test", None, 0),
+                record("cargo.*", None, 1),
+            ],
+        );
+        state.set_query("cargo.*");
+        state.apply_action(ToggleLiteral);
+        assert_eq!(state.match_count(), 1);
+        state.apply_action(HistoryAction::ctrl_filter("E").unwrap());
+        assert!(state.regex() && !state.literal());
+        assert_eq!(state.match_count(), 2);
+        state.apply_action(ToggleLiteral);
+        assert!(state.literal() && !state.regex());
+        assert_eq!(state.match_count(), 1);
+        state.apply_action(ToggleRegex);
+        state.set_query("^cargo test$");
+        assert_eq!(state.match_count(), 1);
+        assert!(state.push_query_text("|^Cargo"));
+        assert_eq!(state.match_count(), 2);
+        assert_eq!(state.selected_recall(), Some((4, "Cargo test".into())));
+        state.set_query("(?i)cargo");
+        assert_eq!(state.match_count(), 3);
+        state.set_query("cargo");
+        state.apply_action(HistoryAction::ctrl_filter("e").unwrap());
+        assert!(!state.literal() && !state.regex());
+        assert_eq!(state.query(), "cargo");
+        assert_eq!(state.match_count(), 4);
+        state.apply_action(ToggleRegex);
+        state.apply_action(Reset);
+        assert!(!state.literal() && !state.regex());
+        assert!(state.query().is_empty());
+    }
+
+    #[test]
+    fn regex_highlights_original_text_and_reuses_complete_commands() {
+        let command = format!("printf '{}构建CAFÉ-42 结束'", "界".repeat(600));
+        let mut state = session_picker(
+            7,
+            vec![
+                record(&command, Some("/work"), 1),
+                record("echo @count:4", Some("/work"), 1),
+                record("other", Some("/work/构建café-42"), 0),
+            ],
+        );
+        state.apply_action(HistoryAction::ToggleRegex);
+        state.set_query(r"@tree:/work (?i)构建café-\d+");
+        assert_eq!(state.match_count(), 1);
+        let (_, preview, _) = state.page_rows().next().unwrap();
+        assert!(preview.text.starts_with("printf '"));
+        assert!(preview.text.chars().count() <= MAX_DISPLAY_CHARS);
+        assert_eq!(&preview.text[preview.matched.unwrap()], "构建CAFÉ-42");
+        let copy = state.copy_request(CopyPart::Command).unwrap();
+        assert_eq!(state.copy_selected(&copy), Some(command.as_str()));
+        assert_eq!(state.selected_recall(), Some((7, command)));
+        state.set_query(r"@exit:1 @@count:\d+$");
+        assert_eq!(state.match_count(), 1);
+        let preview = state.page_rows().next().unwrap().1;
+        assert_eq!(&preview.text[preview.matched.unwrap()], "@count:4");
+        state.set_query("^|构建");
+        assert_eq!(state.match_count(), 1);
+        state.set_query("^$|^");
+        assert!(state.query_error().is_none());
+        assert_eq!(state.match_count(), 0);
+        state.set_query("@exit:1");
+        assert_eq!(state.match_count(), 2);
+        assert!(state.page_rows().all(|(_, p, _)| p.matched.is_none()));
+    }
+
+    #[test]
+    fn regex_filters_before_pagination_and_frequency_even_after_async_load() {
+        let (mut state, request) = HistoryPickerState::begin_load(5, None);
+        state.apply_action(HistoryAction::ToggleRegex);
+        state.set_query(r"@次数：>=2　@exit:1 ^构建-\d+$");
+        let other = Arc::new(record("other", None, 1));
+        let mut entries = vec![other; MAX_RESULTS + 4];
+        for n in 0..=MAX_RESULTS {
+            let row = Arc::new(record(&format!("构建-{n}"), None, 1));
+            entries.extend([row.clone(), row]);
+        }
+        entries.push(entries.last().unwrap().clone());
+        entries.push(Arc::new(record("构建-0", None, 0)));
+        assert!(state.finish_load(
+            &request,
+            &HistorySnapshot {
+                entries,
+                older_not_loaded: false
+            }
+        ));
+        assert_eq!(state.match_count(), 2 * (MAX_RESULTS + 1) + 1);
+        assert_eq!(state.selected_recall(), Some((5, "构建-0".into())));
+        state.apply_action(HistoryAction::ToggleUnique);
+        assert_eq!(state.match_count(), MAX_RESULTS + 1);
+        state.apply_action(HistoryAction::NextPage);
+        let last = format!("构建-{MAX_RESULTS}");
+        assert_eq!(state.selected_command().as_deref(), Some(last.as_str()));
+        state.apply_action(HistoryAction::ToggleFrequent);
+        assert_eq!(state.matching_runs(), 2 * (MAX_RESULTS + 1) + 1);
+        assert_eq!(state.selected_command(), Some(last));
+        assert_eq!(state.page_rows().next().unwrap().2, 3);
+    }
+
+    #[test]
+    fn regex_errors_and_cumulative_scan_limit_never_expose_partial_results() {
+        let long = "x".repeat(4200);
+        let state = session_picker(
+            3,
+            vec![
+                record("ok", Some("/work"), 0),
+                record(&long, Some("/a"), 0),
+                record(&long, Some("/b"), 0),
+            ],
+        );
+        let mut picker = Some(state);
+        picker
+            .as_mut()
+            .unwrap()
+            .apply_action(HistoryAction::ToggleRegex);
+        for (bad, reason) in [
+            ("[", "unclosed character class"),
+            (r"\w{10000}", "compiler limit"),
+            // Each 4,200-byte row fits separately. Repeated empty matches
+            // must share a single budget, including the earlier valid row.
+            ("^ok|a*", "scan limit"),
+        ] {
+            let state = picker.as_mut().unwrap();
+            state.set_query("^ok");
+            let click = state.page_records().next().unwrap().clone();
+            let copy = state.copy_request(CopyPart::Command).unwrap();
+            state.set_query(bad);
+            assert!(state.query_error().unwrap().contains(reason), "{bad}");
+            assert_eq!((state.match_count(), state.matching_runs()), (0, 0));
+            assert!(state.copy_request(CopyPart::Command).is_none());
+            assert!(state.copy_selected(&copy).is_none());
+            assert!(state.selected_recall().is_none());
+            assert!(accept_clicked_record(&mut picker, &click).is_none());
+        }
+        let state = picker.as_mut().unwrap();
+        state.set_query("@cwd:/work ^ok|a*");
+        assert_eq!(state.selected_recall(), Some((3, "ok".into())));
+        let click = state.page_records().next().unwrap().clone();
+        state.set_query("^x");
+        assert_eq!(state.match_count(), 2);
+        assert!(accept_clicked_record(&mut picker, &click).is_none());
+        let state = picker.as_mut().unwrap();
+        state.set_query("x".repeat(MAX_HISTORY_QUERY_BYTES + 1));
+        assert!(state.query_error().is_some());
+        assert!(state.selected_recall().is_none());
+        state.set_query("^ok");
+        assert_eq!(state.selected_recall(), Some((3, "ok".into())));
     }
 
     #[test]

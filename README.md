@@ -330,6 +330,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 查找从最新输出向前扫描，最多读取 8,192 行，最多显示 20,000 个匹配。8 MiB 扫描预算对普通纯文本历史按存储的 UTF-8 字节数计费，其他行按每格 4 字节估算，另计原始字素标注的字节数。出现 **Partial** 时，较早的输出未全部搜索。
 - 输出变化时，查找栏会显示 **Updating…** 并暂时隐藏过期高亮。前后跳转会立即刷新结果。若当前匹配在折叠块内，按 `Ctrl+Enter` 或点击 **Reveal match** 可展开该块并定位，达到匹配数量上限后仍可使用。
 - 在终端查找栏按 `Ctrl+Y`（**Copy match**，窄窗口为 **Copy hit**）复制当前匹配的原文。比如忽略大小写查找 `warning`，命中 `Warning` 时复制的是 `Warning`。按 `Ctrl+Shift+Y`（**Copy row**）复制命中所在的物理行，不加换行，也不拼接自动折行的相邻行。两种操作都保留终端选区和提示符草稿。自定义标签或窗格导航快捷键优先。
+- 在终端查找框内按 `Ctrl+Alt+Y` 复制全部命中行。命中多行时也可以点击 **Copy N rows**。每个物理行只取一次，内容相同但行号不同的行都会保留。按终端顺序用 LF 分隔，末尾不加换行，范围包括回滚和折叠块里的匹配。
+- 查找结果显示 **Partial**、达到 20,000 处上限、含不安全字符或复制结果超过 1 MiB 时，批量复制会停止，剪贴板保持原样。仍可用 `Ctrl+Shift+Y` 复制当前安全行。
 - 重新打开查找栏会选中上次的查询，直接粘贴即可替换。查询按 UTF-8 计算，最多 4 KiB。超长、含控制符或不安全显示字符的查询会被拒绝。查询出错、粘贴待处理或结果更新时，无法复制旧结果。复制内容含不安全字符时，剪贴板保持原样。
 - 选中文本后按 `Ctrl+Alt+R` 打开查找替换面板。可按字面或正则匹配，切换大小写、全词和全部替换。全词模式也支持 `--help`、`C++` 这类带标点的词。留空替换字段可删除匹配内容。结果最多 256 KiB，可复制到剪贴板或回填到提示符，回填不会执行命令，原始回滚内容保持不变。
 - UTF-8、中文宽字符、True Color、256 色、鼠标报告、括号粘贴和扩展键盘协议
@@ -339,6 +341,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 在普通文件的文本预览中按 `Ctrl+G` 选中行号框，输入 `42`、`L42` 或 `#L42` 后按 Enter 跳到第 42 行。`$` 跳到最后一行。
   已选中一行时，用 `.+10` 向后跳 10 行，`.-10` 向前跳 10 行。`+10` 仍表示第 10 行。超出范围会保留原选择。
   输入 `12:5`、`L12:5` 或 `#L12:5` 可定位到第 12 行第 5 个 Unicode 字符。列号从 1 开始，中文字符占一列。空行不接受列号。
+  点击 **Copy location** 复制已选中的源文件位置。例如 `/work/src/lib.rs:12:5` 表示第 12 行第 5 个字符，跨行选择会复制为 `/work/src/lib.rs#L8-L12`。未指定列时只带行号，定位到查找结果时可带命中起始列。
+  在行号框或预览查找框内按 `Ctrl+Alt+Y` 也可复制位置，已自定义该快捷键时请用按钮。未提交的行号草稿不会改变复制目标。
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
   勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
   查询最多 256 个字符。无效表达式会显示错误，零长度匹配会跳过。最多索引 4,096 处匹配。正则编译上限为 2 MiB，按每次搜索剩余行长累计的扫描预算为 16 MiB。若显示 **Partial scan**，仍可在已找到的结果间跳转。
@@ -644,8 +648,9 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 跳到上一个 / 下一个命中行 | 终端查找框内按 `Ctrl+↑` / `Ctrl+↓` |
 | 跳到首个 / 末个匹配 | 终端查找框内按 `Ctrl+Home` / `Ctrl+End` |
 | 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
-| 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制命中所在行 |
-| 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序，Enter 只回填） |
+| 复制预览中的源文件位置 | 行号框或文件预览查找框内按 `Ctrl+Alt+Y` |
+| 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制当前行，`Ctrl+Alt+Y` 复制全部命中行 |
+| 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序、`Ctrl+E` 切换正则，Enter 只回填） |
 | 复制命令历史中的当前记录 | `Ctrl+Y` 复制完整命令，`Ctrl+Shift+Y` 复制执行时的完整目录路径 |
 | 查找替换（选中文本） | `Ctrl+Alt+R`（替换结果进剪贴板或回填提示符，从不改写 scrollback） |
 | 上/下一个命令提示符 | `Ctrl+Shift+↑` / `Ctrl+Shift+↓`（需 shell 发送 OSC 133 集成序列） |
@@ -669,6 +674,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | [Workflow 选择器](#workflow-模板) | `Ctrl+Shift+M` 打开，`F1` 查看标签与参数筛选，`PgUp/PgDn` 翻页，`Ctrl+Home/End` 跳到首条或末条。Enter 打开参数表单或回填命令，不自动执行 |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
 | 命令面板 | `Ctrl+Shift+P` |
+| 复制 POSIX Shell 路径参数 | Quick Select 内按 `Ctrl+Alt+Enter` |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` 打开，`Insert` 勾选，`Ctrl+Enter` 批量复制，`Ctrl+Shift+Enter` 只复制去重后的路径 |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
 | 快速切换标签或窗格 | `Ctrl+Shift+L`，输入 `#3.2` 直达窗格，或输入 `窗格：` 后按标题查找 |
@@ -709,7 +715,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 批量复制文本和 JSON 时仍包含被当前条件隐藏的那一项。
 
 `Ctrl+Enter` 按原始列表顺序复制勾选项，去重后每行一项。未勾选时复制全部匹配项。
-**Copy JSON** 和 **Copy paths** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
+**Copy JSON**、**Copy paths** 和 **Copy args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
 `Enter`、`Alt+数字` 和点击行正文始终只复制对应的单项。刷新或关闭面板会清空勾选。
 
 空格分隔的关键词可按任意顺序输入。用 `type:` 精确限定类型，例如 `type:path src .rs`
@@ -774,6 +780,12 @@ JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 例如，`src/main.rs:7:2` 和 `src/main.rs#L9-L12` 合并为一条 `src/main.rs`。
 路径保留原有大小写、空格和相对路径前缀，不做 Shell 转义。只有网址等非路径结果时，剪贴板保持不变。
 要保留位置或同时复制网址，可用 `Ctrl+Enter`。
+要拿这些路径当作 POSIX Shell 命令的参数，按 `Ctrl+Alt+Enter` 或点击 **Copy args**（窄窗口显示 **Args**）。
+范围和去重规则与 **Copy paths** 相同。每个路径单独用单引号引用，再用空格连接，保留空格、美元符号和单引号等字符。
+例如终端中的 `src/app.rs:4 "src/My File.rs:7:2"` 会复制为 `'src/app.rs' 'src/My File.rs'`。
+路径以 `-` 开头时，若命令支持，请先在命令后加 `--`，再粘贴参数。引用格式适用于 Bash、sh 等 POSIX Shell。
+此操作只写入剪贴板，不会回填或执行命令。
+
 筛选词之间也可用全角空格。粘贴超长或含换行的条件时会暂停复制，`F5` 刷新后仍须先修改查询。
 
 输入 `文件名：main.rs` 或 `name:main.rs` 匹配完整文件名，忽略大小写。
@@ -955,6 +967,13 @@ Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败�
 匹配结果按最近执行顺序排列，可叠加目录、退出状态和去重筛选。列表高亮每条命令中首次匹配的文字。
 命中位置靠后时，预览会同时显示命令开头和命中附近的文字。复制和回填仍会使用完整命令。
 再按 `Ctrl+F` 可保留查询并切回模糊匹配。
+
+点击 **Regex** 或按 `Ctrl+E`，可以用 Rust 正则匹配命令正文。默认区分大小写，`(?i)` 可忽略大小写。
+例如 `@count:>=2 (?i)^cargo (build|test)$` 可以找到同一目录中各自至少执行过两次的构建或测试命令。
+目录、年龄和退出码等条件写在正则前。按 `Ctrl+F` 可直接切到逐字查找，再按当前模式的快捷键恢复模糊查找。
+高亮显示每条命令的首个非空命中，复制和回填仍使用完整命令。只匹配零宽位置的表达式不会选中命令。
+正则编译和 DFA 缓存分别限 2 MiB，累计扫描预算为 16 MiB。表达式无效或超限时会清空结果并暂停复制和回填。
+可用 `@tree` 或 `@age` 缩小范围，或改写会反复产生空匹配的表达式。
 
 **Unique**（`Ctrl+U`）将同一命令、同一目录的重复记录折叠为最新的一次匹配执行；它在状态筛选
 之后生效，因此失败视图仍会保留较早的失败，即使后来同一命令成功了。默认不启用筛选或折叠，
@@ -1618,6 +1637,12 @@ horizontally. Queries accept up to 256 characters. Invalid expressions show
 an inline error. The preview indexes up to 4,096 matches and adds a plus sign
 when more exist. **Partial scan** indicates that the regex scan budget ran
 out. You can still navigate the matches already indexed. Ctrl+R reloads the file.
+
+Use **Copy location** for the selected source line, column or range. For example,
+`/work/src/lib.rs:12:5` points to character 5 on line 12, while
+`/work/src/lib.rs#L8-L12` covers lines 8 through 12. The copy uses the full
+path and the committed selection, including the start of an active Find hit.
+With focus in **Go to line** or **Find**, Ctrl+Alt+Y does the same when unassigned.
 
 Click **Copy N lines** to copy each matching source line once in file order.
 With focus in **Find**, Ctrl+Shift+Y does the same if the shortcut is unassigned.

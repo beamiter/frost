@@ -1,15 +1,17 @@
-//! Copy from the exact physical source row used by Find. No terminal selection,
-//! reflowed viewport text, style escapes, or adjacent soft-wrapped rows.
+//! Copy the exact physical source rows used by Find. No terminal selection,
+//! reflowed viewport text, style escapes, or non-matching continuations.
 use super::{
-    Arc, FindLine, SearchEngine, SearchMatch, SearchRow, SearchScratch, SearchState, TerminalState,
-    MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES,
+    Arc, FindLine, SearchEngine, SearchRow, SearchScratch, SearchState, TerminalState,
+    MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES, MAX_SEARCH_MATCHES,
 };
+use crate::block_hit_copy::MAX_COPY_BYTES;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FindCopy {
     Match,
     Line,
+    Rows,
 }
 
 // Scrolling the viewport alone never changes a physical hit. PTY batches,
@@ -33,6 +35,10 @@ impl CopySource {
 
 const STALE: &str = "Find result changed. Choose a current match to copy.";
 const UNSAFE: &str = "Not copied. Text contains control or visual-spoofing characters.";
+
+const PARTIAL: &str = "Only part of the terminal was searched. Copy a single row instead.";
+const CAPPED: &str = "Match limit reached. Narrow the search to copy matching rows.";
+const TOO_LARGE: &str = "Matching rows exceed 1 MiB. Narrow the search to copy them.";
 
 impl SearchState {
     pub(crate) fn copy_identity(&self) -> Arc<()> {
@@ -59,6 +65,21 @@ impl SearchState {
             })
     }
 
+    /// A batch promises every matching row. Never export an incomplete list
+    /// or silently drop rows at either the scan or clipboard limit.
+    pub(crate) fn batch_copy_error(&self) -> Option<&'static str> {
+        let Some(coverage) = &self.coverage else {
+            return Some(STALE);
+        };
+        if self.matches.len() >= MAX_SEARCH_MATCHES {
+            Some(CAPPED)
+        } else if coverage.partial() || coverage.rows_visited < coverage.rows() {
+            Some(PARTIAL)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn copy_text(
         &self,
         terminal: &TerminalState,
@@ -69,90 +90,123 @@ impl SearchState {
         if !self.can_copy(terminal, session_id, dirty) {
             return Err(STALE);
         }
-        let found = self.current_match().ok_or(STALE)?;
-        // Restrict the normal budgeted reader to this one source row.
-        let mut scope = terminal.retained_find_scope(MAX_RETAINED_FIND_ROWS);
-        if !(scope.start..scope.end).contains(&found.line) {
-            return Err(STALE);
-        }
-        scope.start = found.line;
-        scope.end = found.line + 1;
-        let line = terminal
-            .retained_find_lines(&mut scope, MAX_RETAINED_FIND_SOURCE_BYTES)
-            .next()
-            .ok_or(STALE)?;
-
+        let selected = self.current_match().ok_or(STALE)?;
+        let hits = if part == FindCopy::Rows {
+            if let Some(reason) = self.batch_copy_error() {
+                return Err(reason);
+            }
+            self.matches.as_slice()
+        } else {
+            std::slice::from_ref(&selected)
+        };
+        // The raw ID of a row can survive in-place writes. Verify the actual
+        // occurrences against the cached regex or folded literal, reusing
+        // buffers across rows. Decode only rows represented in the result.
+        let regex = if self.use_regex {
+            Some(
+                self.regex_cache
+                    .as_ref()
+                    .and_then(|c| c.compiled.as_ref().ok())
+                    .ok_or(STALE)?,
+            )
+        } else {
+            None
+        };
+        let fold = !self.use_regex && !self.case_sensitive;
+        let folded = fold.then(|| {
+            self.query
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        });
+        let query = folded.as_deref().unwrap_or(&self.query);
+        let query_chars = query.chars().count();
         let mut scratch = SearchScratch::default();
-        // A raw row identity can survive in-place writes. Recheck the hit on
-        // that row alone, using Find's literal and cached regex semantics.
-        if !self.still_matches(&line, &mut scratch, found) {
-            return Err(STALE);
+        let mut verified = Vec::new();
+        let mut output = String::new();
+        let mut scope = terminal.retained_find_scope(MAX_RETAINED_FIND_ROWS);
+        let bounds = scope.start..scope.end;
+        for group in hits.chunk_by(|a, b| a.line == b.line) {
+            let found = group[0];
+            if !bounds.contains(&found.line) {
+                return Err(STALE);
+            }
+            // Keep source_bytes_upper cumulative over this entire operation.
+            scope.start = found.line;
+            scope.end = found.line + 1;
+            let line = terminal
+                .retained_find_lines(&mut scope, MAX_RETAINED_FIND_SOURCE_BYTES)
+                .next()
+                .ok_or(STALE)?;
+            verified.clear();
+            let row = scratch.find_row(&line, fold);
+            if let Some(regex) = regex {
+                SearchEngine::collect_regex_line(found.line, row, regex, &mut verified);
+            } else {
+                SearchEngine::collect_plaintext_line(
+                    found.line,
+                    row,
+                    query,
+                    query_chars,
+                    self.whole_word,
+                    &mut verified,
+                );
+            }
+            let valid = if part == FindCopy::Rows {
+                verified == group
+            } else {
+                verified.contains(&found)
+            };
+            if !valid {
+                return Err(STALE);
+            }
+
+            let original = if fold {
+                scratch.find_row(&line, false)
+            } else {
+                row
+            };
+            let columns = (part == FindCopy::Match).then_some(found.col_start..found.col_end);
+            let text = original.copy_fragment(terminal, &line, columns)?;
+            if part == FindCopy::Rows
+                && output.len() + usize::from(!output.is_empty()) + text.len() > MAX_COPY_BYTES
+            {
+                return Err(TOO_LARGE);
+            }
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(text);
+            scratch.release_oversized();
         }
-        let original = scratch.find_row(&line, false);
-        let columns = match part {
-            FindCopy::Match => found.col_start..found.col_end,
+        Ok(output)
+    }
+}
+
+impl SearchRow<'_> {
+    fn copy_fragment(
+        &self,
+        terminal: &TerminalState,
+        line: &FindLine<'_>,
+        columns: Option<Range<usize>>,
+    ) -> Result<&str, &'static str> {
+        let (text, columns) = match columns {
+            Some(span) => (self.original_columns(span.clone()).ok_or(STALE)?, span),
             // Only rich rows have annotated spans to certify. Plain text
             // with an unsafe character must fail regardless of its length.
-            FindCopy::Line => 0..original.columns.last().map_or(0, |&(_, end)| end),
-        };
-        let text = match part {
-            FindCopy::Match => original.original_columns(columns.clone()).ok_or(STALE)?,
-            FindCopy::Line => original.text,
+            None => (self.text, 0..self.columns.last().map_or(0, |&(_, end)| end)),
         };
         if text.is_empty() {
             return Err(STALE);
         }
         if crate::review_text::line_is_unsafe(text)
-            && !terminal.find_columns_are_certified(&line, columns, text)
+            && !terminal.find_columns_are_certified(line, columns, text)
         {
             return Err(UNSAFE);
         }
-        Ok(text.to_owned())
+        Ok(text)
     }
 
-    fn still_matches(
-        &self,
-        line: &FindLine<'_>,
-        scratch: &mut SearchScratch,
-        found: SearchMatch,
-    ) -> bool {
-        let mut matches = Vec::new();
-        if self.use_regex {
-            let Some(regex) = self
-                .regex_cache
-                .as_ref()
-                .and_then(|c| c.compiled.as_ref().ok())
-            else {
-                return false;
-            };
-            SearchEngine::collect_regex_line(
-                found.line,
-                scratch.find_row(line, false),
-                regex,
-                &mut matches,
-            );
-        } else {
-            let folded: String;
-            let query = if self.case_sensitive {
-                self.query.as_str()
-            } else {
-                folded = self.query.chars().flat_map(char::to_lowercase).collect();
-                &folded
-            };
-            SearchEngine::collect_plaintext_line(
-                found.line,
-                scratch.find_row(line, !self.case_sensitive),
-                query,
-                query.chars().count(),
-                self.whole_word,
-                &mut matches,
-            );
-        }
-        matches.contains(&found)
-    }
-}
-
-impl SearchRow<'_> {
     /// Map physical edges back to original scalar boundaries. Every scalar
     /// of an annotated glyph shares one span, even for a partial regex hit.
     fn original_columns(&self, columns: Range<usize>) -> Option<&str> {
@@ -197,6 +251,170 @@ mod tests {
         assert!(state.set_query(query));
         state.refresh_matches(terminal, 7, false);
         state
+    }
+
+    #[test]
+    fn batch_copy_reads_only_matching_rows_in_source_order_and_preserves_selection() {
+        let mut terminal = TerminalState::new(40, 4);
+        terminal.set_max_scrollback(128);
+        terminal.process_batch(b"  \x1b[1;33mHit\x1b[0m HIT\r\n");
+        terminal.process_batch(&b"not included\r\n".repeat(67));
+        terminal.process_batch("中hit here\r\nHit HIT\r\nHit HIT".as_bytes());
+        terminal.scroll(13);
+        let viewport = terminal.viewport_absolute_start();
+        let expected = "  Hit HIT\n中hit here\nHit HIT\nHit HIT";
+        for (pattern, regex) in [("hit", false), ("h[i]t", true)] {
+            let mut state = find(&terminal, pattern, regex);
+            assert_eq!(state.matches.len(), 7);
+            assert_eq!(state.matching_rows, 4);
+            state.navigate(&terminal, &mut false, 7, crate::search::FindMove::Last);
+            let identity = state.copy_identity();
+            let selected = state.current_match();
+            FIND_SOURCE_ROWS.with(|n| n.set(0));
+            assert_eq!(state.batch_copy_error(), None);
+            assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 0);
+            assert_eq!(
+                state
+                    .copy_text(&terminal, 7, false, FindCopy::Rows)
+                    .as_deref(),
+                Ok(expected)
+            );
+            assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 4);
+            assert_eq!(state.current_match(), selected);
+            assert!(Arc::ptr_eq(&identity, &state.copy_identity()));
+            assert_eq!(terminal.viewport_absolute_start(), viewport);
+        }
+    }
+
+    #[test]
+    fn batch_copy_is_atomic_across_unsafe_rows_stale_results_and_pending_edits() {
+        let mut terminal = TerminalState::new(32, 4);
+        terminal.process_batch("OK foo\r\nfoo \u{fffd}\r\nfoo bar".as_bytes());
+        let mut state = find(&terminal, "foo", false);
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(UNSAFE)
+        );
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, Line).as_deref(),
+            Ok("OK foo")
+        );
+        terminal.process_batch(b"\x1b[2;1H\x1b[2Kfoo clean");
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(STALE)
+        );
+        state.refresh_matches(&terminal, 7, true);
+        assert_eq!(
+            state
+                .copy_text(&terminal, 7, false, FindCopy::Rows)
+                .as_deref(),
+            Ok("OK foo\nfoo clean\nfoo bar")
+        );
+        assert_eq!(
+            state.copy_text(&terminal, 7, true, FindCopy::Rows),
+            Err(STALE)
+        );
+        assert_eq!(
+            state.copy_text(&terminal, 9, false, FindCopy::Rows),
+            Err(STALE)
+        );
+        // An unrelated stale hit must invalidate the full batch even when
+        // the selected row and its coordinates have not changed.
+        state.matches[2].col_start += 1;
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(STALE)
+        );
+        state.refresh_matches(&terminal, 7, false);
+        let _ = state.begin_opening_paste();
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(STALE)
+        );
+        assert!(!state.set_query("fo\no"));
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(STALE)
+        );
+    }
+
+    #[test]
+    fn batch_copy_requires_complete_scope_and_respects_the_alternate_screen() {
+        let mut terminal = TerminalState::new(80, 3);
+        terminal.set_max_scrollback(MAX_RETAINED_FIND_ROWS + 20);
+        terminal.process_batch(&b"foo\r\n".repeat(MAX_RETAINED_FIND_ROWS + 1));
+        let state = find(&terminal, "foo", false);
+        assert_eq!(state.batch_copy_error(), Some(PARTIAL));
+        FIND_SOURCE_ROWS.with(|n| n.set(0));
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(PARTIAL)
+        );
+        assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 0);
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, Line).as_deref(),
+            Ok("foo")
+        );
+        terminal.process_batch(b"\x1b[?1049h\x1b[Hfoo ALT\r\nALT foo");
+        let state = find(&terminal, "foo", false);
+        assert_eq!(
+            state
+                .copy_text(&terminal, 7, false, FindCopy::Rows)
+                .as_deref(),
+            Ok("foo ALT\nALT foo")
+        );
+        terminal.process_batch(b"\x1b[?1049l");
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, FindCopy::Rows),
+            Err(STALE)
+        );
+
+        let mut dense = TerminalState::new(96, 4);
+        dense.set_max_scrollback(512);
+        dense.process_batch(&[vec![b'x'; 90], b"\r\n".to_vec()].concat().repeat(250));
+        let state = find(&dense, "x", false);
+        assert_eq!(state.matches.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(state.batch_copy_error(), Some(CAPPED));
+        FIND_SOURCE_ROWS.with(|n| n.set(0));
+        assert_eq!(
+            state.copy_text(&dense, 7, false, FindCopy::Rows),
+            Err(CAPPED)
+        );
+        assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 0);
+    }
+
+    #[test]
+    fn batch_copy_budget_includes_separators_and_never_clips_a_row() {
+        let mut terminal = TerminalState::new(1024, 3);
+        terminal.set_max_scrollback(1100);
+        // 1024 rows of 1023 bytes, 1023 separators and one extra byte.
+        let row = format!("A{}\r\n", "b".repeat(1022));
+        terminal.process_batch(row.repeat(1023).as_bytes());
+        terminal.process_batch(format!("A{}", "b".repeat(1023)).as_bytes());
+        let state = find(&terminal, "A", false);
+        assert_eq!(
+            state
+                .copy_text(&terminal, 7, false, FindCopy::Rows)
+                .unwrap()
+                .len(),
+            MAX_COPY_BYTES
+        );
+        // Replace a single cell by a two-byte scalar. Appending a cell
+        // could wrap to the next (nonmatching) physical line.
+        terminal.process_batch("\rAé".as_bytes());
+        let state = find(&terminal, "A", false);
+        assert_eq!(state.matching_rows, 1024);
+        assert_eq!(
+            state
+                .copy_text(&terminal, 7, false, FindCopy::Rows)
+                .map(|text| text.len()),
+            Err(TOO_LARGE)
+        );
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, Match).as_deref(),
+            Ok("A")
+        );
     }
 
     #[test]

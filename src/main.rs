@@ -2623,7 +2623,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 }
 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Try @exit:1 @time:>=2s @tree:/work @id:0..9 error. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h, unknown for missing values and @@ for a literal @.";
-const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @.";
+const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
 const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args for templates with parameters, has:required for required input, or -has:args for no parameters. Prefix a literal field with \."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
@@ -18365,22 +18365,8 @@ impl Frost {
                     return Some(Task::none());
                 }
                 if let Some(picker) = &self.palette.quick_select {
-                    if repeat {
-                        return Some(Task::none());
-                    }
-                    use command_palette::MatchFormat;
-                    use keyboard::Modifiers;
-                    let value = if mods == (Modifiers::CTRL | Modifiers::SHIFT) {
-                        MatchFormat::Paths.copy(picker)
-                    } else if mods == Modifiers::SHIFT {
-                        MatchFormat::Json.copy(picker)
-                    } else if mods == Modifiers::CTRL {
-                        MatchFormat::Lines.copy(picker)
-                    } else if mods.is_empty() {
-                        picker.copy_at(self.palette.selected)
-                    } else {
-                        None
-                    };
+                    let value =
+                        quick_select_panel::enter_copy(picker, self.palette.selected, mods, repeat);
                     return Some(self.finish_quick_select(value));
                 }
                 let action = self.palette.selected_action();
@@ -26044,6 +26030,9 @@ impl Frost {
                 }
             }
             Message::QuickSelectMatches(batch, format) => {
+                if !self.focused || self.native_enter_ownership.lock().ime_composing() {
+                    return Task::none();
+                }
                 let value = self.palette.copy_matches(
                     &batch.snapshot,
                     &batch.revision,
@@ -29780,7 +29769,9 @@ impl Frost {
             || history_picker_shared_scroll(panel_size, self.effective_font_size());
         let accent = self.c_accent();
 
-        let placeholder = if state.literal() {
+        let placeholder = if state.regex() {
+            "Command regex, e.g. (?i)^cargo +test"
+        } else if state.literal() {
             "Exact text in command (case-sensitive)…"
         } else {
             "Command or @tree:/work @exit:1…"
@@ -29804,18 +29795,32 @@ impl Frost {
             "Match exact text in the command, including case (Ctrl+F)",
             tooltip::Position::Bottom,
         );
+        let regex = tooltip(
+            button(self.popup_text(if compact { ".*" } else { "Regex" }))
+                .on_press(Message::HistoryPickerAction(HistoryAction::ToggleRegex))
+                .padding([4, 8])
+                .style(self.picker_control_style(state.regex())),
+            "Match a case-sensitive command regex (Ctrl+E) · Use (?i) to ignore case",
+            tooltip::Position::Bottom,
+        );
         let help = tooltip(
             button(self.popup_text(if compact { "?" } else { "Filters" }))
                 .on_press(Message::HistoryPickerAction(HistoryAction::ToggleHelp))
                 .padding([4, 7])
                 .style(self.picker_control_style(state.filter_help)),
-            "Show directory, age, exit code and run count examples (F1)",
+            "Show metadata filters and regex examples (F1)",
             tooltip::Position::Bottom,
         )
         .style(self.popup_style());
-        let query_line = row![self.popup_text("↺").color(accent), query, literal, help]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
+        let query_line = row![
+            self.popup_text("↺").color(accent),
+            query,
+            literal,
+            regex,
+            help
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
 
         let directory = tooltip(
             button(self.popup_text(if compact {
@@ -29942,9 +29947,9 @@ impl Frost {
             list = list.push(
                 container(
                     if state.query_error().is_some() {
-                        self.popup_text(hint).color(self.c_text())
+                        self.popup_text(hint.to_owned()).color(self.c_text())
                     } else {
-                        self.popup_text(hint).color(self.c_text_dim())
+                        self.popup_text(hint.to_owned()).color(self.c_text_dim())
                     }
                     .wrapping(text::Wrapping::WordOrGlyph),
                 )
@@ -30054,7 +30059,7 @@ impl Frost {
         let keys = self.popup_text(if compact {
             "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close"
         } else {
-            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+T 24h · Ctrl+U unique · Ctrl+R frequent"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+E regex · Ctrl+D dir · Ctrl+O status · Ctrl+T 24h · Ctrl+U unique · Ctrl+R frequent"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
@@ -35180,17 +35185,11 @@ impl Frost {
             self.terminal_mouse_active(),
             Some(find_focus::PickerKeys::TerminalFind),
         );
-        let mut bar = row![
-            input,
-            regex_btn,
-            case_btn,
-            word_btn,
-            navigation,
-            self.find_copy_buttons(),
-            close_btn,
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+        // Keep counts with navigation so wrapped copy controls can share
+        // the last line with Close on narrow panes.
+        let mut bar = row![input, regex_btn, case_btn, word_btn, navigation]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
         if !status.is_empty() {
             let err = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[1]);
             let warn = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
@@ -35246,6 +35245,7 @@ impl Frost {
             };
             bar = bar.push(status);
         }
+        let bar = bar.push(self.find_copy_buttons()).push(close_btn);
         let mut content = column![bar.wrap()].spacing(6);
         if let Some(target) = reveal {
             content = content.push(
@@ -35687,10 +35687,10 @@ impl Frost {
         let hints = self
             .popup_text(match picker {
                 Some(picker) if picker.marked_count() > 0 => {
-                    "Enter copy row · Ctrl+Enter marked · Shift+Enter JSON · Ctrl+Shift+Enter paths"
+                    "Enter row · Ctrl+Enter marked · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
                 }
                 Some(_) => {
-                    "Enter copy row · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths"
+                    "Enter row · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
                 }
                 None => "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close",
             })
@@ -35704,10 +35704,10 @@ impl Frost {
         let results = scrollable(list).id(PALETTE_LIST_ID);
         let body = if let (Some(picker), Some(batch)) = (picker, batch) {
             use command_palette::MatchFormat;
-            let small = compact || panel_width < 39.0 * font_size;
+            let small = compact || panel_width < 40.0 * font_size;
             let copy = |label: &'static str, format, help: &'static str| {
                 let enabled = match format {
-                    MatchFormat::Paths => picker.has_paths(),
+                    MatchFormat::Paths | MatchFormat::Args => picker.has_paths(),
                     _ => picker.has_matches(),
                 };
                 let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
@@ -35716,7 +35716,7 @@ impl Frost {
                     )
                     .padding([4, if small { 5 } else { 8 }])
                     .style(self.ghost_btn_style());
-                tooltip(button, help, tooltip::Position::Top).style(self.popup_style())
+                tooltip(button, help, tooltip::Position::Bottom).style(self.popup_style())
             };
             let title: Element<'_, Message> = if small {
                 count
@@ -35745,6 +35745,11 @@ impl Frost {
                     "Copy unique paths from marked items or all matches (Ctrl+Shift+Enter)"
                 ),
                 copy(
+                    if small { "Args" } else { "Copy args" },
+                    MatchFormat::Args,
+                    "POSIX shells only (Ctrl+Alt+Enter). If a path starts with -, add -- before the paths when supported."
+                ),
+                copy(
                     if small { "JSON" } else { "Copy JSON" },
                     MatchFormat::Json,
                     "Copy marked items or all matches as a JSON array (Shift+Enter)"
@@ -35767,7 +35772,7 @@ impl Frost {
             ]
             .spacing(if small { 2 } else { 6 })
             .align_y(iced::Alignment::Center);
-            let header: Element<'_, Message> = if panel_width < 23.0 * font_size {
+            let header: Element<'_, Message> = if panel_width < 27.0 * font_size {
                 column![title, actions.wrap()].spacing(2).into()
             } else {
                 row![title, actions].align_y(iced::Alignment::Center).into()

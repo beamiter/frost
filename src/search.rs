@@ -752,6 +752,7 @@ struct SearchScratch {
 }
 
 /// Plain, narrow text only needs an explicit map when a fold expands.
+#[derive(Clone, Copy)]
 struct SearchRow<'a> {
     text: &'a str,
     columns: &'a [(usize, usize)],

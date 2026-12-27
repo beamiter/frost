@@ -183,6 +183,7 @@ pub(crate) enum MatchFormat {
     Lines,
     Json,
     Paths,
+    Args,
 }
 
 impl MatchFormat {
@@ -191,6 +192,7 @@ impl MatchFormat {
             Self::Lines => picker.copy_all(),
             Self::Json => picker.copy_json(),
             Self::Paths => picker.copy_paths(),
+            Self::Args => picker.copy_args(),
         }
     }
 }
@@ -1673,6 +1675,13 @@ impl PaletteState {
 mod tests {
     use super::*;
 
+    const MATCH_FORMATS: [MatchFormat; 4] = [
+        MatchFormat::Lines,
+        MatchFormat::Json,
+        MatchFormat::Paths,
+        MatchFormat::Args,
+    ];
+
     #[test]
     fn palette_actions_never_retarget_a_neighbor_after_source_exit() {
         use PaletteAction::*;
@@ -1892,7 +1901,7 @@ mod tests {
         assert_eq!(picker.copy_at(0), None);
         assert!(!picker.has_matches());
         assert!(!picker.has_paths());
-        for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
+        for format in MATCH_FORMATS {
             assert_eq!(format.copy(picker), None);
             assert_eq!(p.copy_matches(&snapshot, &pending, "", format), None);
         }
@@ -2318,7 +2327,7 @@ mod tests {
         ));
         assert!(!palette.mark_matches(&epoch, &before, query, ToggleRow(2)));
         assert_eq!(palette.copy_at_row(&epoch, 0).as_deref(), Some("./a.rs:2"));
-        for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
+        for format in MATCH_FORMATS {
             assert_eq!(palette.copy_matches(&epoch, &before, query, format), None);
         }
         let marked = palette.quick_revision();
@@ -2340,6 +2349,17 @@ mod tests {
                 )
                 .as_deref(),
             Some("./c.rs:1")
+        );
+        assert_eq!(
+            palette
+                .copy_matches(
+                    &epoch,
+                    &palette.quick_revision(),
+                    "type:uuid",
+                    MatchFormat::Args
+                )
+                .as_deref(),
+            Some("'./c.rs'")
         );
         palette.set_query(query);
         // Returning to the same query or same marks does not revive a gesture.
@@ -2436,7 +2456,7 @@ mod tests {
             assert!(!picker.has_paths());
             assert_eq!(picker.copy_at(0), None);
             assert_eq!(palette.copy_at_row(&epoch, 0), None);
-            for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
+            for format in MATCH_FORMATS {
                 assert_eq!(
                     palette.copy_matches(&epoch, &palette.quick_revision(), accepted, format),
                     None
@@ -2512,7 +2532,7 @@ mod tests {
         assert_eq!(palette.result_count(), 1);
         assert!(!palette.accepts_quick_epoch(&epoch));
         assert_eq!(palette.copy_at_row(&epoch, 0), None);
-        for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
+        for format in MATCH_FORMATS {
             assert_eq!(
                 palette.copy_matches(&epoch, &palette.quick_revision(), "line:12", format),
                 None

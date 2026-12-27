@@ -109,6 +109,25 @@ pub(crate) fn is_picker_copy_chord(key: &keyboard::Key, modifiers: keyboard::Mod
         && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
 }
 
+pub(crate) fn find_copy_chord(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<crate::search::FindCopy> {
+    use crate::search::FindCopy;
+    use keyboard::Modifiers;
+    if is_picker_copy_chord(key, modifiers) {
+        Some(if modifiers.shift() {
+            FindCopy::Line
+        } else {
+            FindCopy::Match
+        })
+    } else if modifiers == (Modifiers::CTRL | Modifiers::ALT) && is_copy_key(key) {
+        Some(FindCopy::Rows)
+    } else {
+        None
+    }
+}
+
 impl PickerKeys {
     fn routes(self, event: &keyboard::Event) -> bool {
         use keyboard::{key::Named, Key, Modifiers};
@@ -588,7 +607,7 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                         // Keep copying in order with Enter and history navigation.
                         // Explicit pane bindings stay with the shortcut handler.
                         PickerKeys::TerminalFind => {
-                            (is_picker_copy_chord(key, *modifiers)
+                            (find_copy_chord(key, *modifiers).is_some()
                                 || find_move(
                                     shortcut_key(key, modified_key, *location),
                                     *modifiers,
@@ -946,6 +965,7 @@ mod tests {
             (PickerKeys::History, "d", Code::KeyD),
             (PickerKeys::History, "o", Code::KeyO),
             (PickerKeys::History, "f", Code::KeyF),
+            (PickerKeys::History, "e", Code::KeyE),
             (PickerKeys::History, "r", Code::KeyR),
             (PickerKeys::History, "u", Code::KeyU),
         ] {
