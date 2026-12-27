@@ -246,14 +246,14 @@ mod tests {
             Ok("read ABC")
         );
         let mut dirty = false;
-        state.navigate(&terminal, &mut dirty, 7, false);
+        state.navigate(&terminal, &mut dirty, 7, crate::search::FindMove::Next);
         let second = state.copy_identity();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(
             state.copy_text(&terminal, 7, false, Line).as_deref(),
             Ok("read DEF")
         );
-        state.navigate(&terminal, &mut dirty, 7, true);
+        state.navigate(&terminal, &mut dirty, 7, crate::search::FindMove::Previous);
         assert!(!Arc::ptr_eq(&first, &state.copy_identity()));
         assert_eq!(state.copy_text(&terminal, 8, false, Match), Err(STALE));
         assert_eq!(state.copy_text(&terminal, 7, true, Match), Err(STALE));
@@ -290,7 +290,7 @@ mod tests {
             assert_eq!(state.query, "needle");
             assert!(!Arc::ptr_eq(&before, &state.copy_identity()));
             assert!(!state.refresh_matches(&terminal, 7, true));
-            state.navigate(&terminal, &mut true, 7, false);
+            state.navigate(&terminal, &mut true, 7, crate::search::FindMove::Next);
             assert_eq!(state.current_match(), hit);
             assert!(!state.can_present(7, false));
             assert!(!state.feedback(true, false).can_navigate);
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(state.copy_text(&terminal, 7, false, Line), Err(STALE));
         let hit = state.current_match();
         let mut dirty = true;
-        state.navigate(&terminal, &mut dirty, 7, false);
+        state.navigate(&terminal, &mut dirty, 7, crate::search::FindMove::Next);
         assert!(dirty);
         assert_eq!(state.current_match(), hit);
         terminal.process_batch(b"\r\nnew three");
@@ -466,7 +466,7 @@ mod tests {
                 assert_eq!(state.copy_text(&terminal, 7, false, Match), Err(UNSAFE));
             }
             let mut dirty = false;
-            state.navigate(&terminal, &mut dirty, 7, false);
+            state.navigate(&terminal, &mut dirty, 7, crate::search::FindMove::Next);
             assert_eq!(state.copy_text(&terminal, 7, false, Line), Err(UNSAFE));
             let mut scope = terminal.retained_find_scope(32);
             scope.start = 1;

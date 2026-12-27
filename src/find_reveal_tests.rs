@@ -376,6 +376,105 @@ fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
 }
 
 #[test]
+fn find_row_and_edge_shortcuts_follow_focus_and_exact_ctrl() {
+    use iced::advanced::input_method::Event as Ime;
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Modifiers,
+    };
+    use search::FindMove;
+    for (key, code, binding, movement) in [
+        (
+            Named::ArrowUp,
+            Code::ArrowUp,
+            "ctrl+up",
+            FindMove::PreviousRow,
+        ),
+        (
+            Named::ArrowDown,
+            Code::ArrowDown,
+            "ctrl+down",
+            FindMove::NextRow,
+        ),
+        (Named::Home, Code::Home, "ctrl+home", FindMove::First),
+        (Named::End, Code::End, "ctrl+end", FindMove::Last),
+    ] {
+        let key = Key::Named(key);
+        let press = |repeat| keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::CTRL,
+            text: None,
+            repeat,
+        };
+        for mods in [
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::LOGO,
+        ] {
+            assert_eq!(find_focus::find_move(&key, mods), None);
+        }
+        assert_eq!(find_focus::find_move(&key, Modifiers::CTRL), Some(movement));
+        let mut bindings = keybindings::KeyBindings::default_bindings();
+        assert!(focused_find_shortcut(&bindings, &press(false), None).is_none());
+        bindings
+            .bindings
+            .insert(binding.into(), "pane:focus_prev".into());
+        assert!(matches!(
+            focused_find_shortcut(&bindings, &press(false), None),
+            Some(Message::SearchWorkspaceNavigation(
+                keybindings::Command::PaneFocusPrev
+            ))
+        ));
+        let mut widget = FindWidget::new(None, true);
+        let (messages, captured) = widget.event(Event::Keyboard(press(false)));
+        assert!(!captured && messages.is_empty());
+        let (messages, captured) = widget.event(Event::Keyboard(press(true)));
+        assert!(captured && messages.is_empty());
+        for text in ["候选", ""] {
+            widget.event(Event::InputMethod(Ime::Preedit(text.into(), None)));
+            let (messages, captured) = widget.event(Event::Keyboard(press(false)));
+            assert!(captured && messages.is_empty());
+        }
+    }
+}
+
+#[test]
+fn keypad_digits_cannot_trigger_find_edges_or_a_custom_pane_binding() {
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Location, Modifiers,
+    };
+    let mut bindings = keybindings::KeyBindings::new();
+    bindings
+        .bindings
+        .insert("ctrl+home".into(), "session:next".into());
+    let key = Key::Named(Named::Home);
+    let digit = Key::Character("7".into());
+    assert_eq!(
+        find_focus::find_move(
+            find_focus::shortcut_key(&key, &digit, Location::Numpad),
+            Modifiers::CTRL
+        ),
+        None
+    );
+    let event = keyboard::Event::KeyPressed {
+        key,
+        modified_key: digit,
+        physical_key: Physical::Code(Code::Numpad7),
+        location: Location::Numpad,
+        modifiers: Modifiers::CTRL,
+        text: None,
+        repeat: false,
+    };
+    assert!(focused_find_shortcut(&bindings, &event, None).is_none());
+}
+
+#[test]
 fn ctrl_enter_requires_real_focus_target_and_exact_modifiers() {
     let fixture = search_reveal_fixture();
     for focused in [false, true] {
@@ -723,7 +822,7 @@ fn production_reveal_routing_preserves_ime_native_ownership_and_navigation() {
         .split_once("    /// While the Find & Replace")
         .unwrap()
         .0;
-    assert!(navigation.contains("self.navigate_search(mods.shift());"));
+    assert!(navigation.contains("self.navigate_search(search::FindMove::step(mods.shift()));"));
     assert!(!navigation.contains("SearchReveal"));
     let captured = source
         .split_once("            Message::CapturedEnterPress(id, event) => {")

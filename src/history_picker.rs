@@ -780,6 +780,7 @@ impl HistoryPickerState {
         if !extending {
             self.candidates.clear();
             let mut groups: HashMap<_, usize> = HashMap::new();
+            let mut duplicates = Vec::new();
             for (index, record) in self.entries.iter().enumerate() {
                 if !self.status.matches(record.exit_code)
                     || (self.directory_only
@@ -795,13 +796,17 @@ impl HistoryPickerState {
                         continue;
                     }
                 }
-                // Count only eligible executions. Identical command/cwd pairs
-                // also match the same queries, so score only the newest one.
-                if grouped {
+                // Identical command/cwd pairs always match the same text. Count
+                // eligible executions once, before scoring and pagination.
+                if grouped || query.count.is_some() {
                     match groups.entry((record.command.as_str(), record.cwd.as_deref())) {
                         Entry::Occupied(slot) => {
-                            self.candidates[*slot.get()].runs += 1;
-                            continue;
+                            let first = *slot.get();
+                            self.candidates[first].runs += 1;
+                            if grouped {
+                                continue;
+                            }
+                            duplicates.push((self.candidates.len(), first));
                         }
                         Entry::Vacant(slot) => {
                             slot.insert(self.candidates.len());
@@ -814,6 +819,15 @@ impl HistoryPickerState {
                     score: 0,
                     literal_start: 0,
                 });
+            }
+            if let Some(count) = &query.count {
+                // Preserve each run in newest-first order in the ungrouped view.
+                // Copy totals by index to avoid hashing long commands twice.
+                for (index, first) in duplicates {
+                    self.candidates[index].runs = self.candidates[first].runs;
+                }
+                self.candidates
+                    .retain(|hit| count.matches(Some(hit.runs as i128)));
             }
         }
         let has_text = !query.text.is_empty();
@@ -1190,6 +1204,76 @@ mod tests {
     }
 
     #[test]
+    fn run_counts_preserve_repetitions_until_grouped_and_follow_status_and_directory() {
+        let mut state = session_picker(
+            4,
+            vec![
+                record("job", Some("/b"), 0),
+                record("job", Some("/a"), 0),
+                record("job-2", Some("/a"), 1),
+                record("job", Some("/a"), 1),
+                record("job", Some("/b"), 1),
+                record("job", Some("/a"), 2),
+            ],
+        );
+        state.set_current_directory(Some("/b".into()));
+        state.set_query("@次数：2..3　job");
+        assert_eq!(state.query(), "@次数：2..3 job");
+        let rows = |picker: &HistoryPickerState| {
+            picker
+                .page_rows()
+                .map(|(row, _, count)| (row.exit_code, count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&state), [(0, 2), (0, 3), (1, 3), (1, 2), (2, 3)]);
+        assert_eq!(state.matching_runs(), 5);
+        state.apply_action(HistoryAction::ToggleUnique);
+        assert_eq!(rows(&state), [(0, 2), (0, 3)]);
+        state.apply_action(HistoryAction::ToggleFrequent);
+        assert_eq!(rows(&state), [(0, 3), (0, 2)]);
+        assert_eq!(state.matching_runs(), 5);
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        assert_eq!(rows(&state), [(1, 2)]);
+        assert_eq!(state.matching_runs(), 2);
+        state.apply_action(HistoryAction::ToggleUnique);
+        assert_eq!(rows(&state), [(1, 2), (2, 2)]);
+        state.apply_action(HistoryAction::ToggleDirectory);
+        assert_eq!(state.matching_runs(), 0);
+        state.set_query("@count:1");
+        assert_eq!(rows(&state), [(1, 1)]);
+    }
+
+    #[test]
+    fn count_uses_all_eligible_runs_before_paging_and_prefix_edits_restore_hits() {
+        let mut rows = (0..=MAX_RESULTS)
+            .map(|n| ended(&format!("job-{n}"), OPENED))
+            .collect::<Vec<_>>();
+        rows.extend(vec![ended("test", OPENED); 10]);
+        rows.push(ended("test", OPENED - DAY_MS));
+        rows.push(record("test", Some("/work"), 0));
+        let mut state = session_picker(4, rows);
+        state.opened_at_ms = Some(OPENED);
+        state.set_query("@exit:1 @age:<1d @count:1");
+        assert_eq!(state.match_count(), MAX_RESULTS + 1);
+        state.select_last();
+        let stale = Arc::clone(state.page_records().next().unwrap());
+        assert!(state.push_query_text("0"));
+        assert_eq!(state.match_count(), 10);
+        assert_eq!(state.selected_recall(), Some((4, "test".into())));
+        assert!(state.page_rows().all(|(_, _, count)| count == 10));
+        let mut picker = Some(state);
+        assert!(accept_clicked_record(&mut picker, &stale).is_none());
+        let state = picker.as_mut().unwrap();
+        state.set_query("@count:>=12");
+        assert_eq!(state.match_count(), 12);
+        state.apply_action(HistoryAction::ToggleRecent);
+        assert_eq!(state.match_count(), 0);
+        state.set_query("@count:0");
+        assert!(state.query_error().is_none());
+        assert!(state.selected_recall().is_none());
+    }
+
+    #[test]
     fn age_filters_precede_grouping_frequency_and_pagination() {
         let mut rows = vec![
             ended("job-0", OPENED - DAY_MS),
@@ -1361,6 +1445,7 @@ mod tests {
             let mut full = make_picker();
             for input in [
                 "@exit:10 @cwd:/work 编译 src",
+                "@count:>=2 @exit:10 编译 src",
                 "@@exit:10",
                 "@目录树：/work 编译",
             ] {
@@ -1420,7 +1505,13 @@ mod tests {
         let clicked = state.page_records().next().unwrap().clone();
         let copy = state.copy_request(CopyPart::Command).unwrap();
         let mut picker = Some(state);
-        for invalid in ["@exit:", "@tree:relative", "@tree:/work @cwd:/work"] {
+        for invalid in [
+            "@exit:",
+            "@tree:relative",
+            "@tree:/work @cwd:/work",
+            "@count:3..2",
+            "@count:1 @次数:2",
+        ] {
             let state = picker.as_mut().unwrap();
             state.set_query(invalid);
             assert!(state.query_error().is_some());

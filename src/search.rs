@@ -49,6 +49,26 @@ pub struct SearchMatch {
     pub col_end: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindMove {
+    Next,
+    Previous,
+    NextRow,
+    PreviousRow,
+    First,
+    Last,
+}
+
+impl FindMove {
+    pub(crate) fn step(previous: bool) -> Self {
+        if previous {
+            Self::Previous
+        } else {
+            Self::Next
+        }
+    }
+}
+
 pub(crate) struct FindFeedback<'a> {
     pub status: String,
     pub error: Option<&'a str>,
@@ -75,6 +95,8 @@ pub struct SearchState {
 
     /// 所有匹配项的列表
     pub matches: Vec<SearchMatch>,
+    /// Distinct physical rows represented in this bounded result set.
+    pub(crate) matching_rows: usize,
 
     /// 当前选中的匹配项索引
     pub current_match_index: usize,
@@ -172,7 +194,9 @@ impl SearchState {
             found.line = window.end - 1 - found.line;
         }
         matches.reverse();
+        self.matching_rows = 0;
         for row in matches.chunk_by_mut(|left, right| left.line == right.line) {
+            self.matching_rows += 1;
             row.reverse();
         }
         self.coverage = (!self.query.is_empty() && (error.is_none() || window.rows_visited != 0))
@@ -222,7 +246,7 @@ impl SearchState {
         terminal: &TerminalState,
         dirty: &mut bool,
         session_id: usize,
-        previous: bool,
+        movement: FindMove,
     ) {
         if self.query_suspended() {
             return;
@@ -237,19 +261,44 @@ impl SearchState {
         if self.matches.is_empty() {
             return;
         }
-        if self.navigation_pending {
-            self.current_match_index = if previous {
-                self.matches.len().saturating_sub(1)
-            } else {
-                0
-            };
-            self.navigation_pending = false;
-        } else if previous {
-            self.prev_match();
-        } else {
-            self.next_match();
+        use FindMove::*;
+        match movement {
+            First => self.current_match_index = 0,
+            Last => self.current_match_index = self.matches.len() - 1,
+            Next | NextRow if self.navigation_pending => self.current_match_index = 0,
+            Previous if self.navigation_pending => {
+                self.current_match_index = self.matches.len() - 1
+            }
+            Next => self.next_match(),
+            Previous => self.prev_match(),
+            NextRow | PreviousRow => {
+                self.current_match_index = self.adjacent_row_start(movement == PreviousRow);
+            }
         }
+        self.navigation_pending = false;
         self.remember_current_match(terminal);
+    }
+
+    /// Both directions land on the first occurrence of a physical row.
+    /// The sorted hit list already indexes rows, even for very dense regexes.
+    fn adjacent_row_start(&self, previous: bool) -> usize {
+        if self.matching_rows == 1 && !self.navigation_pending {
+            return self.current_match_index;
+        }
+        let hits = &self.matches;
+        let line = hits[self.current_match_index].line;
+        if !previous {
+            return hits.partition_point(|hit| hit.line <= line) % hits.len();
+        }
+        // A hidden preview has no active row yet. Start at the last row,
+        // just as we do when wrapping past the first one.
+        let end = if self.navigation_pending {
+            hits.len()
+        } else {
+            hits.partition_point(|hit| hit.line < line)
+        };
+        let target = hits[end.checked_sub(1).unwrap_or(hits.len() - 1)].line;
+        hits.partition_point(|hit| hit.line < target)
     }
 
     fn remember_current_match(&mut self, terminal: &TerminalState) {
@@ -278,6 +327,7 @@ impl SearchState {
     pub(crate) fn invalidate_results(&mut self) {
         self.retire_copy();
         self.matches.clear();
+        self.matching_rows = 0;
         self.coverage = None;
         self.results_session_id = None;
         self.results_criteria = None;
@@ -346,6 +396,12 @@ impl SearchState {
         if self.matches.len() == MAX_SEARCH_MATCHES {
             ordinary.push_str(" (limit)");
         }
+        if self.matching_rows > 0 && self.matching_rows < self.matches.len() {
+            use std::fmt::Write;
+            let rows = self.matching_rows;
+            let unit = if rows == 1 { "row" } else { "rows" };
+            let _ = write!(ordinary, " · {rows} {unit}");
+        }
         let Some(coverage) = self
             .coverage
             .as_ref()
@@ -376,6 +432,7 @@ impl SearchState {
             case_sensitive: false,
             whole_word: false,
             matches: Vec::new(),
+            matching_rows: 0,
             current_match_index: 0,
             results_session_id: None,
             current_match_anchor: None,
@@ -1622,7 +1679,7 @@ mod tests {
             assert!(limited.partial());
             terminal.process_batch("乙界\r\n丙界".as_bytes());
             let mut dirty = true;
-            state.navigate(&terminal, &mut dirty, 1, true);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::Previous);
             assert_eq!(state.matches.len(), 2);
             let hit = state.current_match().unwrap();
             assert_eq!((hit.line, hit.col_start, hit.col_end), (base + 1, 2, 4));
@@ -1659,7 +1716,7 @@ mod tests {
             assert_eq!(
                 feedback.status,
                 format!(
-                    "1/20000 (limit) · Partial: latest {} of {} rows",
+                    "1/20000 (limit) · 2223 rows · Partial: latest {} of {} rows",
                     coverage.rows_visited, coverage.total_rows
                 )
             );
@@ -1684,11 +1741,90 @@ mod tests {
             );
             state.preview_without_navigation();
             let mut dirty = false;
-            state.navigate(&terminal, &mut dirty, 1, true);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::Previous);
             assert_eq!(state.current_match().as_ref(), state.matches.last());
-            state.navigate(&terminal, &mut dirty, 1, false);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::Next);
             assert_eq!(state.current_match().as_ref(), state.matches.first());
         }
+    }
+
+    #[test]
+    fn row_jumps_wrap_at_distinct_rows_and_edges_preserve_original_text() {
+        use FindMove::*;
+        let mut terminal = TerminalState::new(32, 6);
+        terminal.process_input("中Foo foo\r\nskip\r\nFOO\r\nfoo Foo FOO".as_bytes());
+        let mut state = SearchState::new();
+        state.toggle();
+        state.set_query("foo");
+        let mut dirty = false;
+        for (movement, index, text) in [
+            (PreviousRow, 3, "foo"),
+            (PreviousRow, 2, "FOO"),
+            (NextRow, 3, "foo"),
+            (Last, 5, "FOO"),
+            (NextRow, 0, "Foo"),
+            (Next, 1, "foo"),
+            (NextRow, 2, "FOO"),
+            (First, 0, "Foo"),
+            (Previous, 5, "FOO"),
+            (PreviousRow, 2, "FOO"),
+            (PreviousRow, 0, "Foo"),
+        ] {
+            state.navigate(&terminal, &mut dirty, 7, movement);
+            assert_eq!(state.matching_rows, 3);
+            assert_eq!(state.current_match_index, index, "{movement:?}");
+            assert_eq!(
+                state
+                    .copy_text(&terminal, 7, dirty, FindCopy::Match)
+                    .unwrap(),
+                text
+            );
+        }
+        state.preview_without_navigation();
+        state.navigate(&terminal, &mut dirty, 7, NextRow);
+        assert_eq!(state.current_match_index, 0);
+        state.preview_without_navigation();
+        state.navigate(&terminal, &mut dirty, 7, PreviousRow);
+        assert_eq!(state.current_match_index, 3);
+
+        terminal.process_input(b"\r\nFOo");
+        dirty = true;
+        state.navigate(&terminal, &mut dirty, 7, NextRow);
+        assert!(!dirty);
+        assert_eq!(state.matching_rows, 4);
+        assert_eq!(
+            state
+                .copy_text(&terminal, 7, dirty, FindCopy::Line)
+                .unwrap(),
+            "FOo"
+        );
+        assert!(!state.set_query("fo\no"));
+        for movement in [First, Last, NextRow, PreviousRow] {
+            state.navigate(&terminal, &mut dirty, 7, movement);
+            assert_eq!(state.current_match_index, 6);
+        }
+        state.invalidate_results();
+        assert_eq!(state.matching_rows, 0);
+    }
+
+    #[test]
+    fn row_jump_never_changes_occurrence_within_the_only_matching_row() {
+        let mut terminal = TerminalState::new(24, 3);
+        terminal.process_input(b"foo foo FOO");
+        let mut state = SearchState::new();
+        state.set_query("foo");
+        let mut dirty = false;
+        state.navigate(&terminal, &mut dirty, 1, FindMove::Last);
+        assert_eq!(state.feedback(false, false).status, "3/3 · 1 row");
+        assert_eq!(state.feedback(true, false).status, "Updating…");
+        for movement in [FindMove::NextRow, FindMove::PreviousRow] {
+            state.navigate(&terminal, &mut dirty, 1, movement);
+            assert_eq!(state.current_match_index, 2);
+        }
+        state.set_query("absent");
+        state.navigate(&terminal, &mut dirty, 1, FindMove::PreviousRow);
+        assert!(state.current_match().is_none());
+        assert_eq!(state.matching_rows, 0);
     }
 
     #[test]
@@ -1709,12 +1845,12 @@ mod tests {
         state.set_query("two");
         assert!(!state.can_present(7, false));
         let mut dirty = false;
-        state.navigate(&terminal, &mut dirty, 7, true);
+        state.navigate(&terminal, &mut dirty, 7, FindMove::Previous);
         assert_eq!(state.current_match().unwrap().line, 2);
         assert!(state.can_present(7, false));
         state.toggle_case_sensitive();
         assert!(!state.can_present(7, false));
-        state.navigate(&terminal, &mut dirty, 7, false);
+        state.navigate(&terminal, &mut dirty, 7, FindMove::Next);
         assert_eq!(state.current_match().unwrap().line, 1);
         assert_eq!(state.matches.len(), 1);
         state.close();
@@ -1732,7 +1868,7 @@ mod tests {
         terminal.process_input(b"needle");
         assert!(search.feedback(true, false).can_navigate);
         let mut dirty = true;
-        search.navigate(&terminal, &mut dirty, 7, false);
+        search.navigate(&terminal, &mut dirty, 7, FindMove::Next);
         assert_eq!(search.feedback(dirty, false).status, "1/1");
 
         search.set_query("[");
@@ -1759,7 +1895,7 @@ mod tests {
             terminal.process_input(b"\x1b[1;1H\x1b[2Kgone");
             assert_eq!(state.matches.len(), 3, "no timer/frame refreshed yet");
             let mut dirty = true;
-            state.navigate(&terminal, &mut dirty, 1, previous);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::step(previous));
             assert!(!dirty);
             assert_eq!(state.matches.len(), 2);
             assert_eq!(
@@ -1781,7 +1917,7 @@ mod tests {
             state.refresh_matches(&terminal, 1, false);
             terminal.process_input(b"\r\nneedle C");
             let mut dirty = true;
-            state.navigate(&terminal, &mut dirty, 1, previous);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::step(previous));
             assert!(!dirty);
             assert_eq!(state.matches.len(), 3);
             assert_eq!(
@@ -1794,7 +1930,7 @@ mod tests {
             other.process_input(b"needle X\r\nneedle Y");
             // The other session deliberately reuses the same raw row/column IDs.
             let mut dirty = false;
-            state.navigate(&other, &mut dirty, 2, previous);
+            state.navigate(&other, &mut dirty, 2, FindMove::step(previous));
             assert_eq!(state.matches.len(), 2);
             assert_eq!(state.current_match_index, usize::from(previous));
         }
@@ -1813,7 +1949,7 @@ mod tests {
             state.refresh_matches(&terminal, 1, false);
             assert_eq!(state.matches.len(), 3);
             let mut dirty = false;
-            state.navigate(&terminal, &mut dirty, 1, false);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::Next);
             assert_eq!(state.current_match_index, 1);
             let bravo = terminal.raw_row_id_at_absolute(1).unwrap();
             let charlie = terminal.raw_row_id_at_absolute(2).unwrap();
@@ -1828,7 +1964,7 @@ mod tests {
                 assert_eq!(state.current_match_index, 0, "the same hit is now first");
                 dirty = false;
             }
-            state.navigate(&terminal, &mut dirty, 1, false);
+            state.navigate(&terminal, &mut dirty, 1, FindMove::Next);
             assert!(!dirty);
             assert_eq!(state.matches.len(), 2);
             assert_eq!(
@@ -1857,7 +1993,7 @@ mod tests {
             assert_eq!(state.matches.len(), 2);
             let mut dirty = false;
             for expected in [usize::from(previous), usize::from(!previous)] {
-                state.navigate(&terminal, &mut dirty, 1, previous);
+                state.navigate(&terminal, &mut dirty, 1, FindMove::step(previous));
                 let found = state.current_match().unwrap();
                 assert_eq!(
                     terminal.raw_row_id_at_absolute(found.line),
@@ -1877,7 +2013,7 @@ mod tests {
         terminal.process_input(b"\r\x1b[2Kgone");
         let previous = false;
         let mut dirty = true;
-        state.navigate(&terminal, &mut dirty, 1, previous);
+        state.navigate(&terminal, &mut dirty, 1, FindMove::step(previous));
         assert!(!dirty);
         assert!(state.matches.is_empty());
         assert_eq!(state.current_match(), None);
@@ -1886,7 +2022,7 @@ mod tests {
         state.refresh_matches(&terminal, 1, false);
         terminal.on_resize(16, 6);
         let mut dirty = true;
-        state.navigate(&terminal, &mut dirty, 1, previous);
+        state.navigate(&terminal, &mut dirty, 1, FindMove::step(previous));
         assert!(!dirty);
         assert_eq!(state.matches.len(), 1);
         assert!(state.current_match().is_some());
@@ -1960,12 +2096,12 @@ mod tests {
             })
         );
         let mut dirty = false;
-        state.navigate(&terminal, &mut dirty, 1, false);
+        state.navigate(&terminal, &mut dirty, 1, FindMove::Next);
         assert_eq!(state.current_match().unwrap().col_start, 1);
         terminal.process_input(b"\r\n\r\n");
         assert!(state.refresh_matches(&terminal, 1, true));
         assert_eq!(state.current_match().unwrap().col_start, 1);
-        state.navigate(&terminal, &mut dirty, 1, false);
+        state.navigate(&terminal, &mut dirty, 1, FindMove::Next);
         assert_eq!(state.current_match().unwrap().col_start, 3);
         state.whole_word = true;
         for regex in [false, true] {

@@ -19,6 +19,8 @@ pub(crate) struct Occurrence {
 #[derive(Default)]
 pub(crate) struct SourceMatches {
     hits: Vec<Occurrence>,
+    line_count: usize,
+    unsafe_line: bool,
     current: Option<usize>,
     truncated: bool,
     scan_limited: bool,
@@ -66,6 +68,8 @@ impl SourceMatches {
     ) {
         let previous = self.active();
         self.hits.clear();
+        self.line_count = 0;
+        self.unsafe_line = false;
         self.clear_active();
         self.truncated = false;
         self.scan_limited = false;
@@ -136,11 +140,14 @@ impl SourceMatches {
                     self.truncated = true;
                     return;
                 }
-                self.hits.push(Occurrence {
-                    line: row + 1,
-                    start: hit.start(),
-                    end: hit.end(),
-                });
+                self.record_hit(
+                    line,
+                    Occurrence {
+                        line: row + 1,
+                        start: hit.start(),
+                        end: hit.end(),
+                    },
+                );
             }
         }
     }
@@ -198,13 +205,44 @@ impl SourceMatches {
                     self.truncated = true;
                     break 'source;
                 }
-                self.hits.push(Occurrence {
-                    line: row + 1,
-                    start,
-                    end,
-                });
+                self.record_hit(
+                    line,
+                    Occurrence {
+                        line: row + 1,
+                        start,
+                        end,
+                    },
+                );
             }
         }
+    }
+
+    fn record_hit(&mut self, text: &str, hit: Occurrence) {
+        // Hits arrive in source order. Check each matching line only once,
+        // never on redraw. The line excludes LF/CRLF, but keeps source tabs.
+        if self.hits.last().is_none_or(|last| last.line != hit.line) {
+            self.line_count += 1;
+            self.unsafe_line |= crate::review_text::message_is_unsafe(text);
+        }
+        self.hits.push(hit);
+    }
+
+    pub fn copyable_line_count(&self) -> Result<usize, &'static str> {
+        if self.scan_limited || self.truncated {
+            Err("Narrow the search to copy all matching lines.")
+        } else if self.unsafe_line {
+            Err("A matching line contains unsafe characters.")
+        } else if self.error.is_some() || self.hits.is_empty() {
+            Err("No matching lines to copy.")
+        } else {
+            Ok(self.line_count)
+        }
+    }
+
+    pub fn matching_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.hits
+            .chunk_by(|a, b| a.line == b.line)
+            .map(|group| group[0].line)
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -593,6 +631,24 @@ mod tests {
         m.index("a [", "", true, true, true);
         assert!(m.error().is_none());
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn matching_lines_are_copyable_only_for_complete_indexes() {
+        let mut m = SourceMatches::default();
+        let exact = "x x\r\n".repeat(MATCH_LIMIT / 2);
+        m.update(&exact, "x", true);
+        assert_eq!(m.copyable_line_count(), Ok(MATCH_LIMIT / 2));
+        assert!(m.matching_lines().eq(1..=MATCH_LIMIT / 2));
+        m.update(&format!("{exact}x"), "x", true);
+        assert!(m.copyable_line_count().is_err());
+        m.update("a\nx\tx\nx\n", "x", true);
+        assert_eq!(m.copyable_line_count(), Ok(2));
+        assert!(m.matching_lines().eq([2, 3]));
+        for unsafe_row in ["x\rhidden", "x\u{202e}", "x\u{fffd}", "x\x1b"] {
+            m.update(unsafe_row, "x", true);
+            assert!(m.copyable_line_count().is_err());
+        }
     }
 
     #[test]

@@ -2623,7 +2623,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 }
 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Try @exit:1 @time:>=2s @tree:/work @id:0..9 error. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h, unknown for missing values and @@ for a literal @.";
-const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @@ for a literal @.";
+const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @.";
 const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args for templates with parameters, has:required for required input, or -has:args for no parameters. Prefix a literal field with \."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
@@ -5757,8 +5757,7 @@ enum Message {
     SearchToggleCase,
     SearchToggleWholeWord,
     SearchInput(String),
-    SearchPrevMatch,
-    SearchNextMatch,
+    SearchNavigate(search::FindMove),
     SearchDismiss,
     SearchCopy(find_copy::Request),
     SearchOpeningPaste(usize, std::sync::Arc<()>, Option<String>),
@@ -13969,14 +13968,14 @@ impl Frost {
                 if !self.search.is_open {
                     return None;
                 }
-                self.navigate_search(false);
+                self.navigate_search(search::FindMove::Next);
                 Task::none()
             }
             C::SearchPrev => {
                 if !self.search.is_open {
                     return None;
                 }
-                self.navigate_search(true);
+                self.navigate_search(search::FindMove::Previous);
                 Task::none()
             }
             C::SearchHistoryPrev => {
@@ -17891,7 +17890,7 @@ impl Frost {
             .refresh_matches(&sess.terminal, sess.id, preserve_match);
     }
 
-    fn navigate_search(&mut self, previous: bool) {
+    fn navigate_search(&mut self, movement: search::FindMove) {
         if self.search.query_rejected()
             || self.search.opening_paste_pending()
             || !self.active_projection_interaction_allowed()
@@ -17903,7 +17902,7 @@ impl Frost {
                 &session.terminal,
                 &mut self.search_dirty,
                 session.id,
-                previous,
+                movement,
             );
         } else {
             self.search.invalidate_results();
@@ -18027,7 +18026,7 @@ impl Frost {
                 return true;
             }
             Key::Named(Named::Enter) => {
-                self.navigate_search(mods.shift());
+                self.navigate_search(search::FindMove::step(mods.shift()));
                 return true;
             }
             Key::Named(Named::Backspace) => {
@@ -24165,7 +24164,9 @@ impl Frost {
                     if let Some(task) = self.handle_search_replace_key(&key, modifiers) {
                         return task;
                     }
-                    if let Some(task) = self.find_command_key(&key, physical_key, modifiers, repeat)
+                    let find_key = find_focus::shortcut_key(&key, &modified_key, location);
+                    if let Some(task) =
+                        self.find_command_key(find_key, physical_key, modifiers, repeat)
                     {
                         return task;
                     }
@@ -25943,15 +25944,9 @@ impl Frost {
                     self.recompute_search();
                 }
             }
-            Message::SearchPrevMatch => {
+            Message::SearchNavigate(movement) => {
                 if self.search.is_open {
-                    self.navigate_search(true);
-                    post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
-                }
-            }
-            Message::SearchNextMatch => {
-                if self.search.is_open {
-                    self.navigate_search(false);
+                    self.navigate_search(movement);
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
             }
@@ -29814,7 +29809,7 @@ impl Frost {
                 .on_press(Message::HistoryPickerAction(HistoryAction::ToggleHelp))
                 .padding([4, 7])
                 .style(self.picker_control_style(state.filter_help)),
-            "Show directory, age and exit code examples (F1)",
+            "Show directory, age, exit code and run count examples (F1)",
             tooltip::Position::Bottom,
         )
         .style(self.popup_style());
@@ -29992,16 +29987,17 @@ impl Frost {
                     .spacing(10)
                     .align_y(iced::Alignment::Center);
                 if runs > 1 {
-                    info =
-                        info.push(tooltip(
-                            self.popup_text(format!("×{runs}")).color(self.c_text()),
-                            container(self.popup_text(format!(
-                                "{runs} matching runs · latest exit code shown"
-                            )))
-                            .padding(6)
-                            .style(container::rounded_box),
-                            tooltip::Position::Top,
-                        ));
+                    info = info.push(tooltip(
+                        self.popup_text(format!("×{runs}")).color(self.c_text()),
+                        container(self.popup_text(if state.unique() {
+                            format!("{runs} matching runs · latest exit code shown")
+                        } else {
+                            format!("{runs} matching runs · exit code for this run")
+                        }))
+                        .padding(6)
+                        .style(container::rounded_box),
+                        tooltip::Position::Top,
+                    ));
                 }
                 let info = info.push(exit_pill);
                 let age = state.age_label(record);
@@ -35108,38 +35104,57 @@ impl Frost {
             },
             iced::widget::tooltip::Position::Bottom,
         );
-        let f3_available = |modifiers| {
+        use keyboard::{key::Named, Modifiers};
+        use search::FindMove;
+        let available = |key, modifiers| {
             search_workspace_navigation_command(
                 &self.keybindings,
-                &keyboard::Key::Named(keyboard::key::Named::F3),
+                &keyboard::Key::Named(key),
                 modifiers,
             )
             .is_none()
         };
-        let prev_btn = iced::widget::tooltip(
-            button(text("↑").size(self.effective_font_size()))
-                .on_press_maybe(can_navigate.then_some(Message::SearchPrevMatch))
-                .padding([3, 7])
-                .style(button::secondary),
-            if f3_available(keyboard::Modifiers::SHIFT) {
-                "Previous match (Shift+F3 / Shift+Enter)"
+        let nav_button = |movement, label: &'static str, hint: String| {
+            iced::widget::tooltip(
+                button(text(label).size(self.effective_font_size()))
+                    .on_press_maybe(can_navigate.then_some(Message::SearchNavigate(movement)))
+                    .padding([3, 7])
+                    .style(button::secondary),
+                text(hint).size(self.effective_font_size()),
+                iced::widget::tooltip::Position::Bottom,
+            )
+            .style(self.popup_style())
+        };
+        let mut prev = if available(Named::F3, Modifiers::SHIFT) {
+            String::from("Previous match (Shift+F3 / Shift+Enter)")
+        } else {
+            String::from("Previous match (Shift+Enter)")
+        };
+        if available(Named::ArrowUp, Modifiers::CTRL) {
+            prev.push_str("\nPrevious matching row (Ctrl+↑)");
+        }
+        let mut next = if available(Named::F3, Modifiers::NONE) {
+            String::from("Next match (F3 / Enter)")
+        } else {
+            String::from("Next match (Enter)")
+        };
+        if available(Named::ArrowDown, Modifiers::CTRL) {
+            next.push_str("\nNext matching row (Ctrl+↓)");
+        }
+        let edge = |key, name: &str, shortcut: &str| {
+            if available(key, Modifiers::CTRL) {
+                format!("{name} match (Ctrl+{shortcut})")
             } else {
-                "Previous match (Shift+Enter)"
-            },
-            iced::widget::tooltip::Position::Bottom,
-        );
-        let next_btn = iced::widget::tooltip(
-            button(text("↓").size(self.effective_font_size()))
-                .on_press_maybe(can_navigate.then_some(Message::SearchNextMatch))
-                .padding([3, 7])
-                .style(button::secondary),
-            if f3_available(keyboard::Modifiers::empty()) {
-                "Next match (F3 / Enter)"
-            } else {
-                "Next match (Enter)"
-            },
-            iced::widget::tooltip::Position::Bottom,
-        );
+                format!("{name} match")
+            }
+        };
+        let navigation = row![
+            nav_button(FindMove::First, "First", edge(Named::Home, "First", "Home")),
+            nav_button(FindMove::Previous, "↑", prev),
+            nav_button(FindMove::Next, "↓", next),
+            nav_button(FindMove::Last, "Last", edge(Named::End, "Last", "End")),
+        ]
+        .spacing(4);
         let close_btn = button(text("✕").size(self.effective_font_size()))
             .on_press(Message::SearchDismiss)
             .padding([3, 7])
@@ -35170,8 +35185,7 @@ impl Frost {
             regex_btn,
             case_btn,
             word_btn,
-            prev_btn,
-            next_btn,
+            navigation,
             self.find_copy_buttons(),
             close_btn,
         ]
@@ -35496,7 +35510,7 @@ impl Frost {
         let snapshot = self.palette.quick_epoch();
         let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
-            "Filter, e.g. dir:src ext:rs col:3…"
+            "Filter, e.g. glob:**/src/*.rs line:8…"
         } else {
             "Search words or ID, e.g. json export or pane:…"
         };
@@ -43679,9 +43693,17 @@ fn focused_find_shortcut(
         return reveal
             .map(|target| Message::SearchRevealKey(Box::new(target.clone()), event.clone()));
     }
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        location,
+        modifiers,
+        ..
+    } = event
+    else {
         return None;
     };
+    let key = find_focus::shortcut_key(key, modified_key, *location);
     if let Some(command) = search_workspace_navigation_command(bindings, key, *modifiers) {
         return Some(Message::SearchWorkspaceNavigation(command));
     }
@@ -43690,7 +43712,7 @@ fn focused_find_shortcut(
     {
         return Some(Message::SearchToggleWholeWord);
     }
-    // Unbound F3 and copy go through WindowKey in physical press order.
+    // Unbound Find navigation and copy go through WindowKey in physical press order.
     None
 }
 
@@ -49971,7 +49993,7 @@ expect(b'.')
             assert_eq!(search.matches.len(), search::MAX_SEARCH_MATCHES);
             search.preview_without_navigation();
             let mut dirty = false;
-            search.navigate(&terminal, &mut dirty, 7, true);
+            search.navigate(&terminal, &mut dirty, 7, search::FindMove::Previous);
             let target = search_reveal_target(&search, false, 7, &terminal, &projection, &policy)
                 .expect("most recent hit is in the collapsed output");
 
@@ -50159,7 +50181,7 @@ expect(b'.')
                 set_search_preview(&mut state, &terminal, &projection);
                 assert_eq!(state.current_match_index, 0);
                 let mut dirty = false;
-                state.navigate(&terminal, &mut dirty, 7, previous);
+                state.navigate(&terminal, &mut dirty, 7, search::FindMove::step(previous));
                 assert_eq!(
                     state.current_match_index,
                     if previous { 2 } else { expected_next }

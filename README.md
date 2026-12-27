@@ -323,6 +323,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 拖动普通单-pane tab 到目标 pane 的四边即可无损并入分屏；拖动分屏标题栏回 tab 栏即可恢复为普通 tab。拖动悬停标签约半秒会预览目标页，中心释放安全取消，现有 PTY 不会重启或复制
 - 可搜索当前屏幕与近期回滚。点击 **W** 或在查找框内按 `Ctrl+W` 切换整词匹配，可与大小写及正则模式组合。查找 `C++`、`--help` 或中文词时，两侧都不能紧邻 Unicode 单词字符。自定义窗格或标签导航快捷键优先。按 ↑ 或 ↓ 召回历史查询及其匹配模式，返回时保留输入草稿。
 - 输入查询时保持当前滚动位置。若首项已在屏幕上高亮，第一次按 `F3` 会前进到下一项。若首项位于屏幕外或折叠块中，第一次按 `F3` 仍从首项开始。按 `Shift+F3` 可反向查找。
+- 同一行有多处命中时，查找栏会显示命中行数。例如 `1/5 · 3 rows` 表示 5 处命中分布在 3 个物理行。按 `Ctrl+↓` 或 `Ctrl+↑` 跳到下一行或上一行的首个匹配，首尾循环。若只有一个命中行，当前匹配保持不变。
+- 按 `Ctrl+Home` / `Ctrl+End` 或点击 **First** / **Last**，直达当前搜索范围内的首个或末个匹配。导航不会扩大扫描范围。
 - 在 Vim 等全屏应用使用备用屏幕时，查找范围仅包含当前网格。退出备用屏幕后，可再次搜索主屏历史。
 - 默认字素模式下，`Ctrl+Shift+F` 能在屏幕和回滚中查找带组合音标的文字和带肤色的表情。匹配到其中一部分也会高亮整个字素，正则 `.` 在同一列范围内只停一次。查找保留原始字符序列，预组合的 `é` 和 `e` 加组合重音仍是两种写法。
 - 查找从最新输出向前扫描，最多读取 8,192 行，最多显示 20,000 个匹配。8 MiB 扫描预算对普通纯文本历史按存储的 UTF-8 字节数计费，其他行按每格 4 字节估算，另计原始字素标注的字节数。出现 **Partial** 时，较早的输出未全部搜索。
@@ -340,6 +342,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
   勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
   查询最多 256 个字符。无效表达式会显示错误，零长度匹配会跳过。最多索引 4,096 处匹配。正则编译上限为 2 MiB，按每次搜索剩余行长累计的扫描预算为 16 MiB。若显示 **Partial scan**，仍可在已找到的结果间跳转。
+  点击 **Copy N lines**，或在查找框有焦点且快捷键未自定义时按 `Ctrl+Shift+Y`，按文件顺序复制所有命中行。同一行只取一次，保留缩进、制表符和行间原有的 LF 或 CRLF，省去最后一行的行尾符。
+  结果不完整、命中行含不安全字符或文件重载失败时，批量复制不可用。可以缩小搜索范围，或重新加载文件。
   输入 `8-12`、`#L8-L12` 或 `#L8-12` 可选中第 8 至 12 行。**Copy lines** 保留中间的原始换行符，省去最后一行的行尾符。
   也可以单击一行，再按住 Shift 单击另一行。继续按住 Shift 单击可从原来的起点向上或向下调整范围，复制时按文件顺序排列。
   相对跳转以首行为准。刷新时保留所选范围，若文件变短导致范围越界，复制按钮会禁用。
@@ -637,6 +641,9 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 仅复制所选命令块的输出 | `Alt+复制快捷键`（默认 `Ctrl+Alt+Shift+C`；显式绑定优先；可见终端文本选区优先） |
 | 查找屏幕与近期回滚 | `Ctrl+Shift+F`（查找框内 `Ctrl+W` 切换整词匹配） |
 | 查找框内的下一个 / 上一个匹配 | `F3` / `Shift+F3`，也可用 `Enter` / `Shift+Enter`。自定义的标签或窗格导航快捷键优先 |
+| 跳到上一个 / 下一个命中行 | 终端查找框内按 `Ctrl+↑` / `Ctrl+↓` |
+| 跳到首个 / 末个匹配 | 终端查找框内按 `Ctrl+Home` / `Ctrl+End` |
+| 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
 | 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制命中所在行 |
 | 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序，Enter 只回填） |
 | 复制命令历史中的当前记录 | `Ctrl+Y` 复制完整命令，`Ctrl+Shift+Y` 复制执行时的完整目录路径 |
@@ -778,6 +785,16 @@ JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 多个目录下有同名文件时，用 `dir:src name:main.rs -dir:generated` 查找位于 `src` 下且不在 `generated` 下的 `main.rs`。
 目录按完整名称匹配，忽略大小写，`src` 不会匹配 `src-old`。可连写相邻目录，如 `dir:ui/src`，
 或用引号保留空格，如 `目录：“My Project\src”`。文件名、网址主机名和查询参数都不参与目录匹配。
+
+用 `glob:` 或 `通配：` 按完整路径筛选，忽略大小写。每一段中的 `*` 匹配零个或多个字符，
+`?` 匹配一个字符。单独一段 `**` 可跨越零层或多层目录。支持 `/` 和 `\` 分隔符。
+
+- `glob:src/*.rs` 匹配 `src/main.rs:7:2`、`./src/main.rs` 和网址中的 `/src/main.rs`。子目录下的文件可用 `glob:src/**/*.rs` 查找。
+- `glob:**/src/**/*.rs -glob:**/generated/**` 查找任意层级的 `src` 目录中的 Rust 文件，排除 `generated` 目录。可继续加 `line:8` 限定行号。
+- `通配：“C:\My Files\src\??.rs”` 可匹配 `C:\My Files\src\入口.rs(42,2)`。
+
+网址的主机、参数和片段以及文件行列号不参与通配匹配，普通复制仍保留原文。
+空路径段、嵌在名称中的 `**` 或过于复杂的模式会暂停复制。简化条件后可以重试。
 
 相邻的 Markdown 链接会分开列出。例如，屏幕上出现 `[源码](./src/示例 1.rs#L2-L5)` 时，
 输入 `type:path 示例`，选中该项后按 `Enter`，即可复制完整的 `./src/示例 1.rs#L2-L5`。
@@ -928,6 +945,11 @@ Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败�
 
 列表简写时间，筛选按毫秒比较。支持 `ms`、`s`、`m`、`h`、`d` 和对应的毫秒、秒、分钟、小时、天。
 仅秒可以带小数，最多三位。
+
+用 `@count:>=3` 查找同一目录下执行过至少 3 次的相同命令。次数按已加载记录计算，先应用目录、时间和退出状态等条件。
+例如 `@age:<24h @exit:1 @次数：2..4 build` 查找过去 24 小时内退出码为 1 的记录中，重复 2 至 4 次且匹配 `build` 的命令。
+普通列表保留每次执行及其退出码，`×3` 表示其中有 3 次符合条件。开启 **Unique** 或 **Frequent** 可按命令和目录合并。
+要匹配以 `@count:` 开头的命令正文，可输入 `@@count:`。
 
 点击 **Literal** 或按 `Ctrl+F`，在命令正文中逐字查找筛选条件之后的文字，区分大小写。例如 `Target*` 会保留星号的字面含义。
 匹配结果按最近执行顺序排列，可叠加目录、退出状态和去重筛选。列表高亮每条命令中首次匹配的文字。
@@ -1596,6 +1618,12 @@ horizontally. Queries accept up to 256 characters. Invalid expressions show
 an inline error. The preview indexes up to 4,096 matches and adds a plus sign
 when more exist. **Partial scan** indicates that the regex scan budget ran
 out. You can still navigate the matches already indexed. Ctrl+R reloads the file.
+
+Click **Copy N lines** to copy each matching source line once in file order.
+With focus in **Find**, Ctrl+Shift+Y does the same if the shortcut is unassigned.
+The copy keeps indentation, tabs and each included line’s LF or CRLF separator
+except for the last terminator. A partial scan, truncated results, an unsafe
+matching line or a failed reload disables this action.
 
 Reload reads
 the resolved filename and keeps the last preview available during a read or

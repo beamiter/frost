@@ -341,7 +341,7 @@ fn run_child(root: &Path) {
         assert!(app.resize_session(0, cols, rows + 1).is_none());
         assert!(app.search_dirty);
         assert!(!app.search.can_present(original.0, app.search_dirty));
-        let _ = app.update(Message::SearchNextMatch);
+        let _ = app.update(Message::SearchNavigate(search::FindMove::Next));
         assert!(!app.search_dirty);
         assert!(app.search.can_present(original.0, app.search_dirty));
         let _ = app.dispatch_command(keybindings::Command::SearchClose);
@@ -473,7 +473,7 @@ fn check_find_copy(app: &mut Frost) {
     assert!(!app.clipboard_key_hold.consumes_repeat(&held));
     assert_eq!(app.search.query, "needle");
     let pending = app.search.begin_opening_paste();
-    let _ = app.update(Message::SearchNextMatch);
+    let _ = app.update(Message::SearchNavigate(search::FindMove::Next));
     assert_eq!(app.search.current_match(), hit);
     let _ = app.update(Message::SearchOpeningPaste(
         session_id.wrapping_add(1),
@@ -517,6 +517,32 @@ fn check_find_copy(app: &mut Frost) {
     );
     let _ = app.update(step(Modifiers::NONE, false));
     assert_eq!(app.search.current_match(), hit);
+    use keyboard::key::{Code, Named};
+    let first = hit.unwrap().line;
+    let last = app.search.matches.last().unwrap().line;
+    let next = app
+        .search
+        .matches
+        .iter()
+        .find(|m| m.line > first)
+        .unwrap()
+        .line;
+    for (key, code, line) in [
+        (Named::End, Code::End, last),
+        (Named::Home, Code::Home, first),
+        (Named::ArrowDown, Code::ArrowDown, next),
+        (Named::ArrowUp, Code::ArrowUp, first),
+        (Named::ArrowUp, Code::ArrowUp, last),
+        (Named::ArrowDown, Code::ArrowDown, first),
+    ] {
+        let _ = app.update(named_press(key, code, Modifiers::CTRL, false));
+        assert_eq!(app.search.current_match().unwrap().line, line);
+        let identity = app.search.copy_identity();
+        let _ = app.update(named_press(key, code, Modifiers::NONE, true));
+        assert!(Arc::ptr_eq(&identity, &app.search.copy_identity()));
+        assert_eq!(app.search.query, "needle");
+    }
+    assert_eq!(app.search.current_match(), hit);
     let copy = request(app);
     let _ = app.update(Message::SearchCopy(copy.clone()));
     assert!(app.toasts.last().is_some_and(|t| t.text == "Copied match"));
@@ -549,7 +575,7 @@ fn check_find_copy(app: &mut Frost) {
         .is_some_and(|t| t.text == "Copied terminal row"));
 
     let _ = app.update(Message::SearchInput("nee\ndle".into()));
-    let _ = app.update(Message::SearchNextMatch);
+    let _ = app.update(Message::SearchNavigate(search::FindMove::Next));
     assert_eq!(app.search.current_match(), hit);
     assert!(app.search.query_rejected());
     assert!(!app

@@ -91,6 +91,8 @@ enum FilterError {
     Extension,
     Filename,
     Directory,
+    Glob,
+    GlobLimit,
     Host,
     Port,
     Line,
@@ -493,7 +495,137 @@ fn filename_matches(leaf: &str, pattern: &str) -> bool {
     true
 }
 
-// Standalone phrases and quoted name:/dir: values consume one entire term.
+// Use the same wildcard walk for path components (**) and Unicode scalars
+// within a component (*). Anchor the suffix first. After a mismatch only the
+// most recent star needs to absorb another value, never an earlier one.
+// Charge retries at both levels to one budget shared by the entire snapshot.
+const GLOB_STEPS: usize = MAX_BYTES * 32;
+
+fn glob_sequence<T: Eq>(
+    mut pattern: impl DoubleEndedIterator<Item = T> + Clone,
+    mut text: impl DoubleEndedIterator<Item = T> + Clone,
+    star: T,
+    steps: &mut usize,
+    matches: impl Fn(T, T, &mut usize) -> bool,
+) -> bool {
+    while *steps > 0 {
+        *steps -= 1;
+        let Some(last) = pattern.clone().next_back() else {
+            return text.next().is_none();
+        };
+        if last == star {
+            break;
+        }
+        if !text.next_back().is_some_and(|ch| matches(last, ch, steps)) {
+            return false;
+        }
+        pattern.next_back();
+    }
+
+    let mut retry = None;
+    while *steps > 0 {
+        *steps -= 1;
+        let Some(next) = pattern.next() else {
+            return true; // the remaining pattern ended in a star
+        };
+        if next == star {
+            retry = Some((pattern.clone(), text.clone()));
+        } else if !text.next().is_some_and(|ch| matches(next, ch, steps)) {
+            let Some((after_star, start)) = &mut retry else {
+                return false;
+            };
+            if start.next().is_none() {
+                return false;
+            }
+            pattern = after_star.clone();
+            text = start.clone();
+        }
+    }
+    false
+}
+
+fn glob_root(path: &str) -> (usize, &str) {
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        (2, unc)
+    } else if let Some(rooted) = path.strip_prefix(['/', '\\']) {
+        (1, rooted)
+    } else {
+        (
+            0,
+            path.strip_prefix("./")
+                .or_else(|| path.strip_prefix(".\\"))
+                .unwrap_or(path),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PathGlob<'a> {
+    root: usize,
+    parts: Vec<&'a str>,
+    exclude: bool,
+}
+
+impl<'a> PathGlob<'a> {
+    fn parse(pattern: &'a str, exclude: bool) -> Option<Self> {
+        let (root, pattern) = glob_root(pattern);
+        let mut parts = Vec::new();
+        for part in pattern.split(['/', '\\']) {
+            if part.trim().is_empty() || (part != "**" && part.contains("**")) {
+                return None;
+            }
+            parts.push(part);
+        }
+        // A trailing ** consumes directories plus a filename. src/** must
+        // not also select a file named src in its parent directory.
+        if parts.last() == Some(&"**") {
+            parts.push("*");
+        }
+        Some(Self {
+            root,
+            parts,
+            exclude,
+        })
+    }
+
+    fn matches(&self, kind: &str, value: &str, file: &FileParts, steps: &mut usize) -> bool {
+        if file.name.is_empty() {
+            return false;
+        }
+        // FileParts indexes the lowercased key, before any source position,
+        // URL query, or fragment. Never map these offsets onto copied text.
+        let path = &value[..file.name.end];
+        let path = if kind == "URL" {
+            path.split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+                .unwrap_or_default()
+        } else if path.starts_with(crate::artifact_uri::PREFIX) {
+            &path["sandbox:".len()..]
+        } else {
+            path
+        };
+        let (root, path) = glob_root(path);
+        (self.root == 0 || root == self.root)
+            && glob_sequence(
+                self.parts.iter().copied(),
+                path.split(['/', '\\']),
+                "**",
+                steps,
+                |pattern, part, steps| {
+                    !part.is_empty()
+                        && glob_sequence(
+                            pattern.chars(),
+                            part.chars(),
+                            '*',
+                            steps,
+                            |token, ch, _| token == '?' || token == ch,
+                        )
+                },
+            )
+    }
+}
+
+// Standalone phrases and quoted path filters consume one entire term.
 fn quoted_term(text: &str) -> Option<(&str, &str)> {
     let first = text.chars().next()?;
     let close = crate::artifact_uri::closing_bracket(first).unwrap_or(first);
@@ -507,6 +639,8 @@ fn path_filter(field: &str) -> Option<FilterError> {
         Some(FilterError::Filename)
     } else if field.eq_ignore_ascii_case("dir") || field == "目录" {
         Some(FilterError::Directory)
+    } else if field.eq_ignore_ascii_case("glob") || field == "通配" {
+        Some(FilterError::Glob)
     } else {
         None
     }
@@ -776,6 +910,7 @@ impl QuickSelect {
         let mut extensions = Vec::new();
         let mut names = Vec::new();
         let mut directories = Vec::new();
+        let mut globs = Vec::new();
         let mut hosts = Vec::new();
         let mut ports = Vec::new();
         let mut lines = Vec::new();
@@ -820,7 +955,13 @@ impl QuickSelect {
                     self.error = Some(error);
                     return;
                 }
-                if error == FilterError::Directory {
+                if error == FilterError::Glob {
+                    let Some(pattern) = PathGlob::parse(pattern, exclude) else {
+                        self.error = Some(error);
+                        return;
+                    };
+                    globs.push(pattern);
+                } else if error == FilterError::Directory {
                     let Some(pattern) = directory_pattern(pattern) else {
                         self.error = Some(error);
                         return;
@@ -889,6 +1030,9 @@ impl QuickSelect {
             };
             allowed &= mask;
         }
+        globs.sort_unstable();
+        globs.dedup();
+        let mut glob_steps = GLOB_STEPS;
         if allowed == 0 || origins == 0 {
             return;
         }
@@ -923,6 +1067,7 @@ impl QuickSelect {
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !directories.is_empty()
+                    || !globs.is_empty()
                     || !lines.is_empty()
                     || !columns.is_empty()
                 {
@@ -941,6 +1086,11 @@ impl QuickSelect {
                     {
                         return None;
                     }
+                    if globs.iter().any(|glob| {
+                        glob.matches(item.kind, value, file, &mut glob_steps) == glob.exclude
+                    }) {
+                        return None;
+                    }
                     if !directories.is_empty() {
                         let key = file.directory.get_or_insert_with(|| {
                             directory_key(item.kind, &value[..file.name.start])
@@ -957,6 +1107,12 @@ impl QuickSelect {
                     && phrases.iter().all(|phrase| value.contains(*phrase)))
                 .then_some(id)
             }));
+        if glob_steps == 0 {
+            // A partial result, particularly from a negative clause, must
+            // never reach the clipboard or unblock a hidden marked batch.
+            self.visible.clear();
+            self.error = Some(FilterError::GlobLimit);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1045,6 +1201,8 @@ impl QuickSelect {
             FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::Glob => Some("Invalid glob"),
+            FilterError::GlobLimit => Some("Glob too complex"),
             FilterError::Host => Some("Invalid host"),
             FilterError::Port => Some("Invalid port"),
             FilterError::Type => Some("Invalid type"),
@@ -1065,6 +1223,10 @@ impl QuickSelect {
             FilterError::Column => Some("Try line:8 col:3 or -列号：5-9"),
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
+            }
+            FilterError::GlobLimit => Some("Simplify the glob pattern or use fewer wildcards to resume copying."),
+            FilterError::Glob => {
+                Some("Try glob:**/src/*.rs · Use ** as a whole path segment")
             }
             FilterError::Directory => {
                 Some("Try dir:ui/src or -目录：“My Files” · Use complete folder names")
@@ -2771,6 +2933,120 @@ mod tests {
             picker.copy_paths().as_deref(),
             Some("./Other Project/src/Release Notes.md")
         );
+    }
+
+    #[test]
+    fn glob_filters_match_complete_paths_and_preserve_positions() {
+        let mut picker = QuickSelect::new();
+        let paths = [
+            "src/Main.RS:7:2",
+            "./src/sub/lib.rs(8,3)",
+            "/src/入口.rs",
+            "./foo/src/nested/left.rs",
+            r"C:\My Files\src\入口.rs(42,2)",
+            "https://example.org/src/api.rs?file=other.rs#L7",
+        ];
+        picker.scan(&format!(
+            "“{}” ./src-old/not.rs README.md#L2-L7 https://src/api.rs?file=/src/other.rs https://src?file=/src/main.rs sandbox:/mnt/data/report.md#ref/other.rs 127.0.0.1",
+            paths.join("” “")
+        ));
+        for (query, expected) in [
+            ("GLOB:**/src/**/*.rs", paths.join("\n")),
+            ("glob:src/*.rs", [paths[0], paths[2], paths[5]].join("\n")),
+            ("glob:./src/*/*.rs", paths[1].to_owned()),
+            ("glob:/src/*.rs type:path", paths[2].to_owned()),
+            (
+                "glob:**/src/??.rs -通配：**/My*",
+                [paths[2], paths[4]].join("\n"),
+            ),
+            (r"通配：“C:\My Files\src\??.rs”", paths[4].to_owned()),
+            (
+                "glob:**/src/**/*.rs -glob:src/** -glob:**/入口.rs",
+                paths[3].to_owned(),
+            ),
+            (
+                "glob:**/*.rs glob:**/api.?s host:example.org",
+                paths[5].to_owned(),
+            ),
+            ("glob:**/readme.*", "README.md#L2-L7".to_owned()),
+            ("glob:**/s*c/**/l*f*.rs", paths[3].to_owned()),
+            (
+                "glob:mnt/**/report.?d",
+                "sandbox:/mnt/data/report.md#ref/other.rs".to_owned(),
+            ),
+            ("type:address -glob:**", "127.0.0.1".to_owned()),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), Some(expected), "{query}");
+        }
+        for query in [
+            "glob:src/?.rs",
+            "glob:**/other.rs",
+            "glob:src/** type:url -host:example.org",
+            "glob:**/src/** -glob:**/src/**",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all(), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn glob_treats_regexp_operators_as_literals_and_invalid_filters_block_hidden_marks() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./My Project/src/File.+.rs:8" "./My Project/src/Filexxx.rs:2""#);
+        picker.filter(r#"glob:"My Project/**/File.+.rs""#);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./My Project/src/File.+.rs:8")
+        );
+        assert!(picker.toggle_visible());
+        for query in [
+            "glob:",
+            "-通配：“”",
+            "glob:src//file",
+            "glob:src/",
+            "glob:**x",
+            "-glob:src/ab***c",
+            "glob:「src/*.rs”",
+            "type:path -type:path -glob:***",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid glob"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("glob:"));
+            assert!(!picker.has_paths());
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("glob:**/Filexxx.rs");
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./My Project/src/File.+.rs")
+        );
+    }
+
+    #[test]
+    fn expensive_glob_exclusion_never_returns_a_partial_batch() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./marked.rs");
+        assert!(picker.toggle_visible());
+        for i in 0..8 {
+            picker.scan(&format!("./{}{}.rs", "a".repeat(1800), i));
+        }
+        // Repeated, almost-matching fragments exercise the shared limit.
+        picker.filter(&format!("-glob:*{}z*", "?".repeat(900)));
+        assert_eq!(picker.filter_error(), Some("Glob too complex"));
+        assert_eq!(picker.len(), 0);
+        assert_eq!(picker.copy_all(), None);
+        assert_eq!(picker.copy_json(), None);
+        assert_eq!(picker.copy_paths(), None);
+        picker.filter("glob:*.rs");
+        assert_eq!(picker.len(), 9);
+        assert_eq!(picker.copy_all().as_deref(), Some("./marked.rs"));
     }
 
     #[test]

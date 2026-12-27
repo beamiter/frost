@@ -116,9 +116,16 @@ pub(crate) fn parse_age(value: &str) -> Result<NumberFilter, &'static str> {
         .ok_or("Invalid age filter. Try <24h, 1d..7d or unknown.")
 }
 
-pub(crate) fn parse_id(value: &str) -> Result<NumberFilter, &'static str> {
+fn unsigned_filter(value: &str) -> Option<NumberFilter> {
     parse(value, |s| unsigned(s).map(i128::from), 0, u64::MAX.into())
-        .ok_or("Invalid ID filter. Try 0, >=10 or 3..7.")
+}
+
+pub(crate) fn parse_id(value: &str) -> Result<NumberFilter, &'static str> {
+    unsigned_filter(value).ok_or("Invalid ID filter. Try 0, >=10 or 3..7.")
+}
+
+pub(crate) fn parse_count(value: &str) -> Result<NumberFilter, &'static str> {
+    unsigned_filter(value).ok_or("Invalid count filter. Try 1, >=3 or 2..4.")
 }
 
 #[cfg(test)]

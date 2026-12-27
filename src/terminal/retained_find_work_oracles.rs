@@ -135,7 +135,7 @@ fn preview_keeps_reading_and_first_explicit_navigation_selects_an_edge() {
         state.preview_without_navigation();
         assert_eq!(before, t.viewport_absolute_start());
         let mut dirty = false;
-        state.navigate(&t, &mut dirty, 7, previous);
+        state.navigate(&t, &mut dirty, 7, crate::search::FindMove::step(previous));
         assert_eq!(
             state.current_match_index,
             if previous { state.matches.len() - 1 } else { 0 }
@@ -147,6 +147,37 @@ fn preview_keeps_reading_and_first_explicit_navigation_selects_an_edge() {
         );
     }
 }
+#[test]
+fn row_navigation_at_the_match_limit_never_rescans_clean_sources() {
+    use crate::search::{FindMove, MAX_SEARCH_MATCHES};
+    let t = filled(512, 96);
+    let mut state = SearchState::new();
+    state.set_query("x");
+    state.refresh_matches(&t, 7, false);
+    assert_eq!(state.matches.len(), MAX_SEARCH_MATCHES);
+    let mut starts = Vec::new();
+    for (i, hit) in state.matches.iter().enumerate() {
+        if i == 0 || state.matches[i - 1].line != hit.line {
+            starts.push(i);
+        }
+    }
+    assert_eq!(state.matching_rows, starts.len());
+    FIND_SOURCE_ROWS.with(|c| c.set(0));
+    let mut dirty = false;
+    state.navigate(&t, &mut dirty, 7, FindMove::Last);
+    assert_eq!(state.current_match_index, MAX_SEARCH_MATCHES - 1);
+    for &i in &starts {
+        state.navigate(&t, &mut dirty, 7, FindMove::NextRow);
+        assert_eq!(state.current_match_index, i);
+    }
+    state.navigate(&t, &mut dirty, 7, FindMove::First);
+    for &i in starts.iter().rev() {
+        state.navigate(&t, &mut dirty, 7, FindMove::PreviousRow);
+        assert_eq!(state.current_match_index, i);
+    }
+    assert_eq!(FIND_SOURCE_ROWS.with(|c| c.get()), 0);
+}
+
 #[test]
 fn empty_invalid_query_and_other_session_do_not_adopt_old_source() {
     let t = filled(1024, 8);
@@ -169,6 +200,6 @@ fn empty_invalid_query_and_other_session_do_not_adopt_old_source() {
     assert_eq!(state.matches.len(), 1);
     assert!(state.matches[0].line < 3);
     let mut dirty = false;
-    state.navigate(&t, &mut dirty, 1, false);
+    state.navigate(&t, &mut dirty, 1, crate::search::FindMove::Next);
     assert!(state.matches.is_empty());
 }

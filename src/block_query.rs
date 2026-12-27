@@ -1,7 +1,9 @@
 //! Metadata prefixes shared by command blocks and history. Borrow the search
 //! suffix verbatim so literal, fuzzy and regex matching keep their semantics.
 
-use crate::block_numbers::{parse_age, parse_exit, parse_id, parse_time, NumberFilter};
+use crate::block_numbers::{
+    parse_age, parse_count, parse_exit, parse_id, parse_time, NumberFilter,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Directory<'a> {
@@ -41,6 +43,8 @@ pub(crate) struct Query<'a> {
     exit: Option<NumberFilter>,
     time: Option<NumberFilter>,
     age: Option<NumberFilter>,
+    /// Applied by the history picker after per-run predicates.
+    pub(crate) count: Option<NumberFilter>,
     cwd: Option<Directory<'a>>,
 }
 
@@ -54,6 +58,7 @@ impl Query<'_> {
             || self.exit.is_some()
             || self.time.is_some()
             || self.age.is_some()
+            || self.count.is_some()
             || self.cwd.is_some()
     }
 
@@ -225,6 +230,7 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
                 "id" | "编号" if blocks => set_once(&mut query.id, parse_id(value)?)?,
                 "exit" | "退出码" => set_once(&mut query.exit, parse_exit(value)?)?,
                 "time" | "耗时" if blocks => set_once(&mut query.time, parse_time(value)?)?,
+                "count" | "次数" if !blocks => set_once(&mut query.count, parse_count(value)?)?,
                 "age" | "距今" if !blocks => set_once(&mut query.age, parse_age(value)?)?,
                 _ => break,
             }
@@ -431,6 +437,33 @@ mod tests {
         assert!(!parse_history("@exit:unknown")
             .unwrap()
             .matches_history(0, None, None));
+    }
+
+    #[test]
+    fn count_is_history_only_and_requires_one_unsigned_predicate() {
+        let query = parse_history("@次数：>=3　@exit:1 @@count:4").unwrap();
+        assert_eq!(query.text, "@count:4");
+        let count = query.count.unwrap();
+        assert!(count.matches(Some(3)));
+        assert!(!count.matches(Some(2)));
+        assert!(parse_history("@count:0").unwrap().has_filters());
+        assert!(!parse_history("@@count:2").unwrap().has_filters());
+        for literal in ["@count:2 @exit:1", "@次数：3..1"] {
+            assert_eq!(parse(literal).unwrap().text, literal);
+        }
+        assert_eq!(parse("@exit:1 @count:2").unwrap().text, "@count:2");
+        for invalid in [
+            "@count:",
+            "@count:unknown",
+            "@count:-1",
+            "@count:+1",
+            "@count:1.5",
+            "@count:3..2",
+            "@count:18446744073709551616",
+            "@count:2 @次数:1",
+        ] {
+            assert!(parse_history(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

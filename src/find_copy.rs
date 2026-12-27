@@ -49,8 +49,8 @@ impl Frost {
         let paste = modifiers == Modifiers::CTRL && find_focus::is_editor_paste(key, modifiers);
         // While a button is pressed the field can temporarily lose focus.
         // Preserve F3 navigation so moving away also retires the old button.
-        let step = find_focus::is_find_step(key, modifiers);
-        if !step && !paste && !find_focus::is_picker_copy_chord(key, modifiers) {
+        let step = find_focus::find_move(key, modifiers);
+        if step.is_none() && !paste && !find_focus::is_picker_copy_chord(key, modifiers) {
             return None;
         }
         if repeat || !self.focused || !self.terminal_mouse_active() {
@@ -59,16 +59,14 @@ impl Frost {
         if self.native_enter_ownership.lock().ime_composing() {
             return Some(Task::none());
         }
-        if !step {
-            self.clipboard_key_hold.claim(physical);
-        }
+        self.clipboard_key_hold.claim(physical);
         if let Some(command) =
             search_workspace_navigation_command(&self.keybindings, key, modifiers)
         {
             return Some(self.dispatch_command(command).unwrap_or_else(Task::none));
         }
-        if step {
-            self.navigate_search(modifiers.shift());
+        if let Some(movement) = step {
+            self.navigate_search(movement);
             return Some(find_focus::refocus(SEARCH_INPUT_ID.clone()));
         }
         let session_id = self.sessions.get(self.active)?.id;

@@ -17,6 +17,7 @@ use jterm_protocol::terminal::Attachment;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 const BYTE_LIMIT: u64 = 2 * 1024 * 1024;
 const PIXEL_LIMIT: u64 = 4 * 1024 * 1024;
@@ -674,6 +675,7 @@ pub(crate) enum Action {
     CopyPath,
     CopyText,
     CopyLine(LineSelection),
+    CopyMatchingLines(Arc<()>),
     CopySnippet(String),
     EditLine(String),
     Jump,
@@ -726,6 +728,8 @@ struct Page {
     whole_word: bool,
     use_regex: bool,
     matches: SourceMatches,
+    match_identity: Arc<()>,
+    snapshot_current: bool,
     line_states: Vec<LineLexState>,
     markdown_blocks: Vec<MdBlock>,
     outline: Vec<OutlineItem>,
@@ -768,6 +772,8 @@ impl Page {
             whole_word: false,
             use_regex: false,
             matches: SourceMatches::default(),
+            match_identity: Arc::new(()),
+            snapshot_current: false,
             line_states: Vec::new(),
             markdown_blocks: Vec::new(),
             outline: Vec::new(),
@@ -795,6 +801,49 @@ impl Page {
         self.selection?.text(text, lines)
     }
 
+    fn set_find_open(&mut self, open: bool) {
+        if self.find_open != open {
+            self.match_identity = Arc::new(());
+            self.find_open = open;
+        }
+    }
+
+    fn copyable_line_count(&self) -> Result<usize, &'static str> {
+        if !self.snapshot_current {
+            return Err("Reload the file before copying matching lines.");
+        }
+        self.matches.copyable_line_count()
+    }
+
+    fn matching_text(&self, identity: &Arc<()>) -> Option<String> {
+        if !self.find_open || self.markdown_rendered || !Arc::ptr_eq(identity, &self.match_identity)
+        {
+            return None;
+        }
+        let count = self.copyable_line_count().ok()?;
+        let Phase::Ready(Preview {
+            content: Content::Text(text),
+            lines,
+            ..
+        }) = &self.phase
+        else {
+            return None;
+        };
+        // Keep each included line's own separator, even across skipped rows.
+        // As with Copy line, omit only the final included line's terminator.
+        let mut copied = String::new();
+        for (i, line) in self.matches.matching_lines().enumerate() {
+            let start = *lines.get(line - 1)?;
+            let end = if i + 1 == count {
+                start + source_line(text, lines, line - 1).len()
+            } else {
+                *lines.get(line)?
+            };
+            copied.push_str(text.get(start..end)?);
+        }
+        Some(copied)
+    }
+
     fn edit_find(&mut self, query: &str) {
         // Keep one extra character to distinguish a rejected paste from
         // a valid expression of exactly QUERY_LIMIT characters. Never run a
@@ -817,6 +866,7 @@ impl Page {
     }
 
     fn update_matches(&mut self) {
+        self.match_identity = Arc::new(());
         self.matches.clear_active();
         if let Phase::Ready(Preview {
             content: Content::Text(text),
@@ -961,6 +1011,10 @@ impl Page {
     /// Publish a new snapshot after the worker finishes. A failed reload leaves
     /// the existing content, scroll position and search results usable.
     fn finish_read(&mut self, result: Result<Preview, String>) -> bool {
+        // A failed reload can leave the previous snapshot visible for
+        // navigation. Bulk copy only uses a successfully refreshed snapshot.
+        self.snapshot_current = result.is_ok();
+        self.match_identity = Arc::new(());
         let preview = match result {
             Ok(preview) => preview,
             Err(error) => {
@@ -1242,7 +1296,7 @@ impl Frost {
                     .as_mut()
                     .filter(|page| page.find_open)
                 {
-                    page.find_open = false;
+                    page.set_find_open(false);
                     return Some(Task::none());
                 }
                 return Some(self.close_file_preview_from_input());
@@ -1290,7 +1344,7 @@ impl Frost {
                     "f" if has_text => {
                         if let Some(page) = self.file_preview.page.as_mut() {
                             page.markdown_rendered = false;
-                            page.find_open = true;
+                            page.set_find_open(true);
                         }
                         return Some(iced::widget::operation::focus(find_input_id(view_token)));
                     }
@@ -1534,6 +1588,7 @@ impl Frost {
         let session = page.session;
         let target = page.target.clone();
         page.token = token;
+        page.snapshot_current = false;
         if !matches!(page.phase, Phase::Ready(_)) {
             page.phase = Phase::Reading;
         }
@@ -1574,6 +1629,15 @@ impl Frost {
     }
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
+        if matches!(action, Action::CopyMatchingLines(_))
+            && (!self.focused
+                || self.overlay_owns_escape()
+                || !self.reference_inspector_visible()
+                || self.reference_inspector_tab != InspectorTab::Files
+                || self.native_enter_ownership.lock().ime_composing())
+        {
+            return Task::none();
+        }
         let active = self.sessions.get(self.active);
         let reading = self.file_preview.reader.is_some_and(|(_, id)| id == token);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
@@ -1642,6 +1706,13 @@ impl Frost {
                     return iced::clipboard::write(copied);
                 }
             }
+            Action::CopyMatchingLines(identity) if !reading => {
+                if let Some(copied) = page.matching_text(&identity) {
+                    let focus = crate::find_focus::refocus(find_input_id(page.view_token));
+                    self.push_toast("Copied matching lines", ToastKind::Info);
+                    return Task::batch([iced::clipboard::write(copied), focus]);
+                }
+            }
             Action::CopySnippet(snippet) => {
                 self.push_toast("Copied code block", ToastKind::Info);
                 return iced::clipboard::write(snippet);
@@ -1678,14 +1749,14 @@ impl Frost {
             Action::ToggleMarkdown => {
                 page.markdown_rendered = !page.markdown_rendered;
                 if page.markdown_rendered {
-                    page.find_open = false;
+                    page.set_find_open(false);
                 }
             }
             Action::ToggleOutline => {
                 page.outline_open = !page.outline_open;
             }
             Action::ToggleFind => {
-                page.find_open = !page.find_open;
+                page.set_find_open(!page.find_open);
                 if page.find_open {
                     page.markdown_rendered = false;
                     return iced::widget::operation::focus(find_input_id(page.view_token));
@@ -1886,11 +1957,15 @@ impl Frost {
             |remote| format!("Remote · {}", remote.label),
         );
         let header = row![
-            text(filename)
-                .size(chrome_size + 1.5)
-                .color(heading_fg)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(filename)
+                    .size(chrome_size + 1.5)
+                    .color(heading_fg)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Length::Fill)
+            .clip(true),
             preview_chip(source_pill, true, light, chrome_size - 2.0),
             control("Close", false).on_press(event(Action::Close)),
         ]
@@ -2101,6 +2176,10 @@ impl Frost {
                         if page.find_open {
                             let available = !page.matches.is_empty();
                             let regex_key = self.keybindings.get_command("alt+r").is_none();
+                            let copy_key = self.keybindings.get_command("ctrl+shift+y").is_none();
+                            let copy_matches = move || {
+                                event(Action::CopyMatchingLines(page.match_identity.clone()))
+                            };
                             let query = crate::find_focus::query_input(
                                 find_input_id(page.view_token),
                                 &page.find_query,
@@ -2126,6 +2205,15 @@ impl Frost {
                                         && ch.eq_ignore_ascii_case("r") =>
                                     {
                                         Some(event(Action::SetRegex(!page.use_regex)))
+                                    }
+                                    keyboard::Event::KeyPressed { key, modifiers, .. }
+                                        if copy_key
+                                            && *modifiers
+                                                == (keyboard::Modifiers::CTRL
+                                                    | keyboard::Modifiers::SHIFT)
+                                            && crate::find_focus::is_copy_key(key) =>
+                                    {
+                                        Some(copy_matches())
                                     }
                                     _ => None,
                                 })),
@@ -2184,11 +2272,39 @@ impl Frost {
                                     chrome_size - 1.5,
                                 ));
                             } else if !page.find_query.is_empty() {
-                                search = search.push(
-                                    text(page.matches.status())
-                                        .size(chrome_size - 1.5)
-                                        .color(muted_fg),
-                                );
+                                let mut results = row![text(page.matches.status())
+                                    .size(chrome_size - 1.5)
+                                    .color(muted_fg),]
+                                .spacing(8)
+                                .align_y(iced::Alignment::Center);
+                                if available {
+                                    let count = page.copyable_line_count();
+                                    let label = match count {
+                                        Ok(1) => "Copy 1 line".to_owned(),
+                                        Ok(n) => format!("Copy {n} lines"),
+                                        Err(_) => "Copy".to_owned(),
+                                    };
+                                    let hint = match count {
+                                        Err(reason) => reason,
+                                        Ok(_) if copy_key => {
+                                            "Copy matching lines (Ctrl+Shift+Y in Find)"
+                                        }
+                                        Ok(_) => "Copy matching lines",
+                                    };
+                                    let copy = button(text(label).size(chrome_size - 1.5))
+                                        .padding([1, 6])
+                                        .style(preview_button_style(false))
+                                        .on_press_maybe(count.ok().map(|_| copy_matches()));
+                                    results = results.push(crate::widget_identity_scope::scope(
+                                        page.match_identity.clone(),
+                                        iced::widget::tooltip(
+                                            copy,
+                                            text(hint).size(chrome_size - 1.5),
+                                            iced::widget::tooltip::Position::Bottom,
+                                        ),
+                                    ));
+                                }
+                                search = search.push(results.wrap());
                             }
                         }
                         body.push(search)
@@ -3705,6 +3821,94 @@ mod tests {
         assert!(page.matches.error().is_some());
         assert!(!page.step_find(false));
         assert_eq!(page.selected_text(), Some("R5"));
+    }
+
+    #[test]
+    fn copy_matching_lines_keeps_each_source_row_once_without_moving_the_selection() {
+        let mut page = text_page("雪\tR1 R2  \r\nskip\nR3\nskip\r\nR3\r\n");
+        page.set_find_open(true);
+        page.use_regex = true;
+        page.edit_find(r"R\d+");
+        assert!(page.step_find(false));
+        assert!(page.step_find(false));
+        let active = page.matches.active();
+        assert_eq!(page.matches.status(), "Match 2 of 4");
+        assert_eq!(page.copyable_line_count(), Ok(3));
+        assert_eq!(
+            page.matching_text(&page.match_identity).as_deref(),
+            Some("雪\tR1 R2  \r\nR3\nR3")
+        );
+        assert_eq!(page.selected_text(), Some("雪\tR1 R2  "));
+        assert_eq!(page.matches.active(), active);
+        page.edit_find("R1");
+        assert_eq!(page.copyable_line_count(), Ok(1));
+        assert_eq!(
+            page.matching_text(&page.match_identity).as_deref(),
+            Some("雪\tR1 R2  ")
+        );
+    }
+
+    #[test]
+    fn copy_matching_lines_rejects_held_requests_and_stale_snapshots() {
+        let mut page = text_page("foo\nbar");
+        page.set_find_open(true);
+        page.edit_find("foo");
+        let old = page.match_identity.clone();
+        page.edit_find("bar");
+        page.edit_find("foo");
+        assert!(page.matching_text(&old).is_none());
+        let old = page.match_identity.clone();
+        page.set_find_open(false);
+        assert!(page.matching_text(&old).is_none());
+        page.set_find_open(true);
+        assert!(page.matching_text(&old).is_none());
+        let old = page.match_identity.clone();
+        page.snapshot_current = false;
+        assert!(page.matching_text(&old).is_none());
+        page.finish_read(Err("unavailable".into()));
+        page.edit_find("foo");
+        assert_eq!(page.matches.status(), "1 match");
+        assert!(page.matching_text(&page.match_identity).is_none());
+        let failed = page.match_identity.clone();
+        page.finish_read(decode_preview(
+            b"new foo".to_vec(),
+            "/tmp/sample.txt".into(),
+            None,
+            false,
+        ));
+        assert!(page.matching_text(&failed).is_none());
+        assert_eq!(
+            page.matching_text(&page.match_identity).as_deref(),
+            Some("new foo")
+        );
+    }
+
+    #[test]
+    fn copy_matching_lines_requires_complete_safe_results() {
+        let mut page = text_page("good hit\nhit\u{fffd}\nhit\rhidden\n");
+        page.set_find_open(true);
+        for query in ["", "absent", "hit", "hidden", "["] {
+            page.use_regex = query == "[";
+            page.edit_find(query);
+            assert!(
+                page.matching_text(&page.match_identity).is_none(),
+                "{query}"
+            );
+        }
+        page.edit_find("^good");
+        assert_eq!(
+            page.matching_text(&page.match_identity).as_deref(),
+            Some("good hit")
+        );
+        let mut page = text_page(&"x".repeat(64 * 1024));
+        page.set_find_open(true);
+        page.edit_find("x");
+        assert!(!page.matches.is_empty());
+        assert!(page.matching_text(&page.match_identity).is_none());
+        page.use_regex = true;
+        page.update_matches();
+        assert!(page.matches.status().starts_with("Partial scan"));
+        assert!(page.matching_text(&page.match_identity).is_none());
     }
 
     #[test]

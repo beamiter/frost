@@ -64,9 +64,39 @@ pub(crate) fn is_editor_paste(key: &keyboard::Key, modifiers: keyboard::Modifier
         && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
 }
 
-pub(crate) fn is_find_step(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
-    matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
-        && (modifiers.is_empty() || modifiers == keyboard::Modifiers::SHIFT)
+/// Before native NumLock metadata is available, Home/End and the arrows
+/// can already be digits. Preserve base letters for Ctrl+Y and Ctrl+V.
+pub(crate) fn shortcut_key<'a>(
+    key: &'a keyboard::Key,
+    modified: &'a keyboard::Key,
+    location: keyboard::Location,
+) -> &'a keyboard::Key {
+    if location == keyboard::Location::Numpad {
+        modified
+    } else {
+        key
+    }
+}
+
+pub(crate) fn find_move(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<crate::search::FindMove> {
+    use crate::search::FindMove;
+    use keyboard::{key::Named, Key, Modifiers};
+    match key {
+        Key::Named(Named::F3) if modifiers.is_empty() || modifiers == Modifiers::SHIFT => {
+            Some(FindMove::step(modifiers.shift()))
+        }
+        Key::Named(named) if modifiers == Modifiers::CTRL => match named {
+            Named::Home => Some(FindMove::First),
+            Named::End => Some(FindMove::Last),
+            Named::ArrowUp => Some(FindMove::PreviousRow),
+            Named::ArrowDown => Some(FindMove::NextRow),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
@@ -534,7 +564,9 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 }
                 if let keyboard::Event::KeyPressed {
                     key,
+                    modified_key,
                     physical_key,
+                    location,
                     modifiers,
                     repeat,
                     ..
@@ -556,7 +588,12 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                         // Keep copying in order with Enter and history navigation.
                         // Explicit pane bindings stay with the shortcut handler.
                         PickerKeys::TerminalFind => {
-                            (is_picker_copy_chord(key, *modifiers) || is_find_step(key, *modifiers))
+                            (is_picker_copy_chord(key, *modifiers)
+                                || find_move(
+                                    shortcut_key(key, modified_key, *location),
+                                    *modifiers,
+                                )
+                                .is_some())
                                 && self
                                     .shortcut
                                     .as_ref()
