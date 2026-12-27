@@ -40,6 +40,7 @@ mod renderer_policy;
 pub use renderer_policy::enable_local_software_fallback;
 mod error;
 mod event_budget;
+mod pointer_batch;
 mod proxy;
 mod surface_recovery;
 mod window;
@@ -635,7 +636,10 @@ impl ControlReceiver {
 }
 
 type QueuedEvent = (
-    window::Id, core::Event, Option<crate::futures::event::KeyboardMetadata>,
+    window::Id,
+    core::Event,
+    Option<crate::futures::event::KeyboardMetadata>,
+    Option<mouse::Cursor>,
 );
 
 async fn compositor_for_window<C: Compositor>(
@@ -954,6 +958,7 @@ async fn run_instance<P>(
                         size: window.logical_size(),
                     }),
                     None,
+                    None,
                 ));
 
                 if clipboard.window_id().is_none() {
@@ -1067,7 +1072,7 @@ async fn run_instance<P>(
                         let waiting = (resizing || slow)
                             && physical_size.width > 0 && physical_size.height > 0
                             && !subscription::Event::input_overloaded()
-                            && (!messages.is_empty() || events.iter().any(|(target, event, _)| {
+                            && (!messages.is_empty() || events.iter().any(|(target, event, ..)| {
                                 *target == id && matches!(event,
                                     core::Event::Window(window::Event::Resized(_))
                                     | core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. }))
@@ -1540,7 +1545,9 @@ async fn run_instance<P>(
                                 window.state.scale_factor(),
                                 window.state.modifiers(),
                             ) {
-                                events.push((id, event, keyboard));
+                                let pointer = pointer_batch::needs_position(&event)
+                                    .then(|| window.state.cursor());
+                                events.push((id, event, keyboard, pointer));
                             }
                         }
                     }
@@ -1589,15 +1596,19 @@ async fn run_instance<P>(
                             let mut key_snapshots =
                                 smallvec::SmallVec::<[(usize, crate::futures::event::KeyboardMetadata); 8]>::new();
 
+                            let mut pointer_batches = pointer_batch::Batches::default();
                             let mut remaining = Vec::new();
-                            for (window_id, event, keyboard) in events.drain(..) {
+                            for (window_id, event, keyboard, pointer) in events.drain(..) {
                                 if window_id == id {
                                     if let Some(snapshot) = keyboard {
                                         key_snapshots.push((window_events.len(), snapshot));
                                     }
                                     window_events.push(event);
+                                    if let Some(cursor) = pointer {
+                                        pointer_batches.record(window_events.len(), cursor);
+                                    }
                                 } else {
-                                    remaining.push((window_id, event, keyboard));
+                                    remaining.push((window_id, event, keyboard, pointer));
                                 }
                             }
                             events = remaining;
@@ -1610,16 +1621,22 @@ async fn run_instance<P>(
 
                             let (ui_state, statuses) = user_interfaces
                                 .get_mut(&id)
-                                .expect("Get user interface")
-                                .update(
+                                .map(|ui| pointer_batches.dispatch(
                                     &window_events,
                                     window.state.cursor(),
-                                    &mut window.renderer,
-                                    &mut clipboard,
-                                    &mut messages,
-                                );
-
-                            enforce_message_batch(&mut messages);
+                                    |batch, cursor| {
+                                        let result = ui.update(
+                                            batch,
+                                            cursor,
+                                            &mut window.renderer,
+                                            &mut clipboard,
+                                            &mut messages,
+                                        );
+                                        enforce_message_batch(&mut messages);
+                                        result
+                                    },
+                                ))
+                                .expect("Get user interface");
 
                             #[cfg(feature = "unconditional-rendering")]
                             window.request_redraw(window::RedrawRequest::NextFrame);
@@ -1662,7 +1679,7 @@ async fn run_instance<P>(
                             interact_span.finish();
                         }
 
-                        for (id, event, keyboard) in events.drain(..) {
+                        for (id, event, keyboard, _) in events.drain(..) {
                             runtime.broadcast(subscription::Event::Interaction {
                                 window: id,
                                 event,
@@ -2000,7 +2017,7 @@ fn run_action<'a, P, C>(
                             .unwrap_or_else(Clipboard::unconnected);
                     }
 
-                    events.push((id, core::Event::Window(core::window::Event::Closed), None));
+                    events.push((id, core::Event::Window(core::window::Event::Closed), None, None));
                 }
 
                 if window_manager.is_empty() {

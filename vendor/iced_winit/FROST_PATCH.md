@@ -86,3 +86,18 @@ compositor events pass the unchanged admission code. It is a controlled-stall
 regression, not a natural-load flood claim. Production code has no fixture file
 trigger or overload reset. See docs/NATIVE_EVENT_BUDGET_DESIGN.md for acceptance
 scope and outstanding validation.
+
+## Pointer coordinates within a native event batch
+
+The window adapter records the logical cursor at each mouse button, wheel and
+touch event. Iced takes one cursor per UI update. When a click and a later move
+share a native batch, the click must reach the original control even if the
+pointer has since left the window.
+
+`src/pointer_batch.rs` groups consecutive actions at the same position and
+keeps motion-only batches on a single update. Each window retains its event
+order and keyboard metadata. A short status list from a disappearing overlay
+ends dispatch at that prefix. The earliest redraw and any layout invalidation
+survive across groups. The native admission limits still apply to the batch.
+
+Run `cargo test --locked -p iced_winit --lib pointer_batch` for the focused tests.
