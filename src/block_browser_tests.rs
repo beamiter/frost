@@ -7,6 +7,9 @@ fn hit(id: u64) -> block_mode::BlockSearchHit {
         line_no: 0,
         is_output_line: false,
         line_text: "command".into(),
+        source_bytes: 0..7,
+        matched_bytes: None,
+        preview_match: None,
         command_preview: "command".into(),
         match_span: None,
     }
@@ -160,11 +163,14 @@ fn metadata_changes_refresh_settled_filters_without_acknowledging_input_errors()
             filter,
             filter_context: Some(old),
             hits: vec![hit(3)],
+            copy_feedback: Some(block_result::Feedback::Command),
             ..Default::default()
         };
         state.observe_filter_context(old);
         assert!(!state.busy(), "ordinary redraws must stay free");
+        assert_eq!(state.copy_feedback, Some(block_result::Feedback::Command));
         state.observe_filter_context(new);
+        assert!(state.copy_feedback.is_none());
         assert!(state.match_pending);
         assert!(!state.accepts_hit(&hit(3), state.session_id, state.zone_version));
         assert_eq!(

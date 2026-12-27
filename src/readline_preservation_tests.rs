@@ -229,7 +229,11 @@ fn run_child(root: &Path) {
             );
 
             check_block_query_recovery(&mut app);
-            assert_eq!(snapshot(&mut app, 0, root), before);
+            assert_eq!(
+                snapshot(&mut app, 0, root),
+                before,
+                "block browsing and copy shortcuts preserved the readline draft and cursor"
+            );
         }
 
         let _ = app
@@ -519,7 +523,40 @@ fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
 }
 
 fn check_block_query_recovery(app: &mut Frost) {
-    use keyboard::{key::Named, Key, Modifiers};
+    use block_result::Feedback;
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Location, Modifiers,
+    };
+
+    let press_y = |modifiers, repeat| {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: Key::Character("y".into()),
+                modified_key: Key::Character("y".into()),
+                physical_key: Physical::Code(Code::KeyY),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            },
+            None,
+        )
+    };
+    let release_y = || {
+        Message::Key(
+            keyboard::Event::KeyReleased {
+                key: Key::Character("y".into()),
+                modified_key: Key::Character("y".into()),
+                physical_key: Physical::Code(Code::KeyY),
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+            },
+            None,
+        )
+    };
+    let command = Modifiers::CTRL;
+    let matched = command | Modifiers::SHIFT;
 
     let _ = app.update(Message::BlockBrowse);
     let _ = app.update(Message::BlockSearchInput("needle".into()));
@@ -552,8 +589,39 @@ fn check_block_query_recovery(app: &mut Frost) {
         assert!(!open.busy());
     }
 
-    // A late key must neither change the query nor reveal a hit after blur.
+    // The fixture drops clipboard tasks, so verify the reducer's chosen
+    // payload and the physical key lifetime without a window system.
+    assert!(!hit.is_output_line);
+    let _ = app.update(press_y(command, false));
+    let copied = app.block_search.as_ref().unwrap();
+    assert_eq!(copied.copy_feedback, Some(Feedback::Command));
+    assert!(copied.copy_key_claimed);
+    let _ = app.update(press_y(matched, true));
+    // A text widget can report plain y after Ctrl is released before Y.
+    let _ = app.update(Message::BlockSearchInput(format!("{}y", valid.query)));
+    let held = app.block_search.as_ref().unwrap();
+    assert_eq!(held.intent(), valid);
+    assert_eq!(held.copy_feedback, Some(Feedback::Command));
+    let _ = app.update(release_y());
+    let _ = app.update(press_y(matched, true));
+    let released = app.block_search.as_ref().unwrap();
+    assert!(!released.copy_key_claimed);
+    assert_eq!(released.copy_feedback, Some(Feedback::Command));
+    let _ = app.update(press_y(matched, false));
+    let copied = app.block_search.as_ref().unwrap();
+    assert_eq!(copied.copy_feedback, Some(Feedback::Match));
+    assert_eq!(copied.intent(), valid);
+    assert!(!copied.busy());
+
+    // Blur releases the latch even when the window misses Y-up. A late
+    // copy key must not replace the previous feedback or claim a new press.
     let _ = app.update(Message::Focus(false));
+    let feedback = app.block_search.as_ref().unwrap().copy_feedback;
+    let _ = app.update(press_y(command, false));
+    let blurred = app.block_search.as_ref().unwrap();
+    assert!(!blurred.copy_key_claimed);
+    assert_eq!(blurred.copy_feedback, feedback);
+    let _ = app.update(release_y());
     for key in [Named::Enter, Named::Backspace, Named::Tab, Named::Escape] {
         assert!(app
             .handle_block_search_key(&Key::Named(key), Modifiers::NONE, None, false)
@@ -570,8 +638,11 @@ fn check_block_query_recovery(app: &mut Frost) {
     // An invalid prefix blocks queued activation. Escape must remember the
     // last matched intent even though the edit remains visible until close.
     let _ = app.update(Message::BlockSearchInput("@time:".into()));
+    let _ = app.update(press_y(command, false));
+    let _ = app.update(release_y());
     let _ = app.update(Message::BlockSearchAccept(hit.clone()));
     let invalid = app.block_search.as_ref().unwrap();
+    assert_eq!(invalid.copy_feedback, None);
     assert_eq!(invalid.query, "@time:");
     assert!(invalid.query_error.is_some());
     assert!(!invalid.busy());

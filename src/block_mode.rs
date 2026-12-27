@@ -4,6 +4,7 @@
 //! code in `terminal_view` and the per-frame builder in `main` stay thin.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 pub(crate) use crate::review_text::{
     line_is_unsafe as command_text_is_unsafe, output_is_unsafe as clipboard_multiline_is_unsafe,
@@ -1584,7 +1585,15 @@ pub struct BlockSearchHit {
     /// line. The range is 0-based, end-exclusive, and counts Unicode scalar
     /// values from the original-case text (not bytes in its lowercase cache).
     /// Filter-only browse rows carry `None` because no query was matched.
-    pub match_span: Option<std::ops::Range<usize>>,
+    pub match_span: Option<Range<usize>>,
+    /// Byte offsets in the cached original command or output. Commands include
+    /// all their lines. Output rows omit the line terminator.
+    pub source_bytes: Range<usize>,
+    /// Absolute bytes of the original match in that same cache field. A
+    /// zero-width regex has an empty range, and a browse row has no match.
+    pub matched_bytes: Option<Range<usize>>,
+    /// Visible match bytes in `line_text`, excluding clipping ellipses.
+    pub preview_match: Option<Range<usize>>,
     /// The matching line, clipped to [`BLOCK_SEARCH_LINE_CHARS`].
     pub line_text: String,
     /// The zone's command line, clipped to [`BLOCK_SEARCH_COMMAND_CHARS`]
@@ -1781,6 +1790,23 @@ impl CachedBlockSearchZone {
         }
     }
 
+    /// Output rows are slices yielded by this cache entry's `output.lines()`.
+    /// Resolve the exact occurrence in O(1), even with repeated identical rows
+    /// or mixed LF and CRLF. A command browse preview may show only one line.
+    fn source_bytes(&self, is_output_line: bool, line: &str) -> Range<usize> {
+        if is_output_line {
+            let output = self.output.as_deref().expect("output hit has a source");
+            let start = line.as_ptr() as usize - output.as_ptr() as usize;
+            start..start + line.len()
+        } else {
+            0..self
+                .command
+                .as_ref()
+                .expect("command hit has a source")
+                .len()
+        }
+    }
+
     fn payload_bytes(&self) -> usize {
         self.command.as_ref().map_or(0, String::capacity)
             + self.command_lowercase.as_ref().map_or(0, String::capacity)
@@ -1922,6 +1948,9 @@ fn metadata_block_search_hit_cancellable<F: FnMut() -> bool>(
         is_output_line,
         line_no,
         match_span: None,
+        source_bytes: zone.source_bytes(is_output_line, line_text),
+        matched_bytes: None,
+        preview_match: None,
         line_text: clipped(line_text, BLOCK_SEARCH_LINE_CHARS),
         command_preview: clipped(
             zone.command.as_deref().unwrap_or_default(),
@@ -1930,13 +1959,21 @@ fn metadata_block_search_hit_cancellable<F: FnMut() -> bool>(
     })
 }
 
-/// Convert a UTF-8 byte range returned by `regex` into the character-space
-/// range the renderer and reveal path expose. Regex boundaries are always
-/// valid UTF-8 boundaries, including a zero-width match.
-fn byte_match_span(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let start = text[..range.start].chars().count();
-    let end = start + text[range].chars().count();
-    start..end
+/// Both offsets refer to the same original text, before preview clipping.
+struct LineMatch {
+    chars: Range<usize>,
+    bytes: Range<usize>,
+}
+
+impl LineMatch {
+    fn from_bytes(text: &str, bytes: Range<usize>) -> Self {
+        let start = text[..bytes.start].chars().count();
+        let end = start + text[bytes.clone()].chars().count();
+        Self {
+            chars: start..end,
+            bytes,
+        }
+    }
 }
 
 enum BlockSearchEngine {
@@ -1997,11 +2034,11 @@ impl BlockSearchMatcher {
         }))
     }
 
-    fn find(&self, text: &str, lowercase: Option<&str>) -> Option<std::ops::Range<usize>> {
+    fn find(&self, text: &str, lowercase: Option<&str>) -> Option<LineMatch> {
         match &self.engine {
             BlockSearchEngine::LiteralSensitive(needle) => text
                 .find(needle)
-                .map(|start| byte_match_span(text, start..start + needle.len())),
+                .map(|start| LineMatch::from_bytes(text, start..start + needle.len())),
             BlockSearchEngine::LiteralInsensitive(needle) => {
                 let lowercase = lowercase?;
                 lowercase
@@ -2013,7 +2050,7 @@ impl BlockSearchMatcher {
             }
             BlockSearchEngine::Regex(regex) => regex
                 .find(text)
-                .map(|matched| byte_match_span(text, matched.range())),
+                .map(|matched| LineMatch::from_bytes(text, matched.range())),
         }
     }
 }
@@ -2021,48 +2058,53 @@ impl BlockSearchMatcher {
 /// Map a byte range in a precomputed lowercase string back to the original
 /// line. Unicode lowercasing can expand one scalar, so the range cannot be
 /// copied directly.
-fn original_match_span_at(
-    text: &str,
-    lowercase_range: std::ops::Range<usize>,
-) -> Option<std::ops::Range<usize>> {
+fn original_match_span_at(text: &str, lowercase_range: Range<usize>) -> Option<LineMatch> {
     let mut lower_cursor = 0usize;
     let mut original_start = None;
-    let mut original_end = 0usize;
-    for (index, character) in text.chars().enumerate() {
+    for (index, (byte, character)) in text.char_indices().enumerate() {
         let expanded_bytes: usize = character.to_lowercase().map(char::len_utf8).sum();
-        let next = lower_cursor.saturating_add(expanded_bytes);
-        if next > lowercase_range.start && lower_cursor < lowercase_range.end {
-            original_start.get_or_insert(index);
-            original_end = index + 1;
-        }
-        lower_cursor = next;
-        if lower_cursor >= lowercase_range.end && original_start.is_some() {
-            break;
+        lower_cursor = lower_cursor.saturating_add(expanded_bytes);
+        if lower_cursor > lowercase_range.start {
+            let (char_start, byte_start) = *original_start.get_or_insert((index, byte));
+            if lower_cursor >= lowercase_range.end {
+                return Some(LineMatch {
+                    chars: char_start..index + 1,
+                    bytes: byte_start..byte + character.len_utf8(),
+                });
+            }
         }
     }
-    original_start.map(|start| start..original_end)
+    None
 }
 
-/// Clip a matching line around the match instead of blindly keeping its
-/// prefix. This guarantees a long-line result actually shows why it matched.
+/// Clip around the original match. Offsets for highlighting and copying
+/// come from the same occurrence, even with repeated text in the preview.
 fn clipped_around_match(
     text: &str,
-    match_span: &std::ops::Range<usize>,
+    matched: &LineMatch,
     max_chars: usize,
-) -> String {
-    let total = text.chars().count();
+) -> (String, Option<Range<usize>>) {
+    let match_start = matched.chars.start;
+    // No suffix beyond one preview width can affect the window.
+    let total = match_start
+        + text[matched.bytes.start..]
+            .chars()
+            .take(max_chars + 1)
+            .count();
     if total <= max_chars {
-        return text.to_string();
+        return (
+            text.to_string(),
+            (!matched.bytes.is_empty()).then(|| matched.bytes.clone()),
+        );
     }
     if max_chars == 0 {
-        return String::new();
+        return (String::new(), None);
     }
     if max_chars <= 2 {
-        return "…".to_string();
+        return ("…".to_string(), None);
     }
     let inner = max_chars - 2;
-    let match_start = match_span.start.min(total);
-    let match_end = match_span.end.max(match_start).min(total);
+    let match_end = matched.chars.end;
     let visible_match = match_end.saturating_sub(match_start).min(inner);
     let context = inner.saturating_sub(visible_match);
     let mut start = match_start
@@ -2082,15 +2124,31 @@ fn clipped_around_match(
     } else if end == total {
         start = start.saturating_sub(1);
     }
+    // Walk from the known match boundary. A hit near the end of a long
+    // line must not rescan its entire prefix to assemble a short preview.
+    let left_bytes: usize = text[..matched.bytes.start]
+        .chars()
+        .rev()
+        .take(match_start - start)
+        .map(char::len_utf8)
+        .sum();
+    let right_bytes: usize = text[matched.bytes.start..]
+        .chars()
+        .take(end - match_start)
+        .map(char::len_utf8)
+        .sum();
     let mut clipped = String::new();
     if start > 0 {
         clipped.push('…');
     }
-    clipped.extend(text.chars().skip(start).take(end - start));
+    let visible_start = clipped.len() + left_bytes;
+    let visible_len = matched.bytes.len().min(right_bytes);
+    let visible = (visible_len > 0).then_some(visible_start..visible_start + visible_len);
+    clipped.push_str(&text[matched.bytes.start - left_bytes..matched.bytes.start + right_bytes]);
     if end < total {
         clipped.push('…');
     }
-    clipped
+    (clipped, visible)
 }
 
 /// Case-insensitive substring search across every cached zone's command
@@ -2307,18 +2365,26 @@ fn search_blocks_with_matcher_cancellable(
                     .find(line, Some(lowercase))
                     .map(|span| (true, index + 1, line, span))
             });
-        for (is_output_line, line_no, line, match_span) in command_hit.chain(output_hits) {
+        for (is_output_line, line_no, line, matched) in command_hit.chain(output_hits) {
             if results.hits.len() >= BLOCK_SEARCH_HIT_CAP {
                 results.capped = true;
                 break 'zones;
             }
             let command_preview = preview(zone.command.as_deref());
+            let source_bytes = zone.source_bytes(is_output_line, line);
+            let matched_bytes =
+                source_bytes.start + matched.bytes.start..source_bytes.start + matched.bytes.end;
+            let (line_text, preview_match) =
+                clipped_around_match(line, &matched, BLOCK_SEARCH_LINE_CHARS);
             results.hits.push(BlockSearchHit {
                 zone_id: zone.zone_id,
                 is_output_line,
                 line_no,
-                line_text: clipped_around_match(line, &match_span, BLOCK_SEARCH_LINE_CHARS),
-                match_span: Some(match_span),
+                line_text,
+                match_span: Some(matched.chars),
+                source_bytes,
+                matched_bytes: Some(matched_bytes),
+                preview_match,
                 command_preview,
             });
             if matcher.one_per_block {
@@ -4022,6 +4088,65 @@ mod tests {
     }
 
     #[test]
+    fn hit_offsets_preserve_multiline_commands_and_repeated_crlf_output() {
+        let command = "\nmake check\n界İY";
+        let output = "\r\n界İY\r\n界İY\n";
+        let zone = source(5, Some(command), Some(output));
+        let browse = metadata_block_search_hit(&zone, BlockSearchScope::Command).unwrap();
+        assert_eq!(browse.line_text, "make check");
+        assert_eq!(browse.source_bytes, 0..command.len());
+        assert!(browse.matched_bytes.is_none() && browse.preview_match.is_none());
+        let row = metadata_block_search_hit(&zone, BlockSearchScope::Output).unwrap();
+        assert_eq!(row.source_bytes, 2..8);
+        assert!(row.matched_bytes.is_none() && row.preview_match.is_none());
+
+        // Lowercase 'i' is only part of the expansion of the original 'İ'.
+        let results = search_blocks(&[zone], "i");
+        assert_eq!(results.hits.len(), 3);
+        let cmd = &results.hits[0];
+        assert_eq!(cmd.source_bytes, 0..command.len());
+        assert_eq!(&command[cmd.matched_bytes.clone().unwrap()], "İ");
+        for (hit, start) in results.hits[1..].iter().zip([2, 10]) {
+            assert_eq!(hit.source_bytes, start..start + 6);
+            assert_eq!(hit.matched_bytes, Some(start + 3..start + 5));
+            assert_eq!(&output[hit.source_bytes.clone()], "界İY");
+            assert_eq!(&hit.line_text[hit.preview_match.clone().unwrap()], "İ");
+        }
+    }
+
+    #[test]
+    fn clipped_match_highlights_only_the_visible_original_bytes() {
+        let needle = "界".repeat(250);
+        let line = format!("{}{}{}", "α".repeat(300), needle, "x".repeat(400));
+        let cache = [source(7, None, Some(&line))];
+        let results = search_blocks(&cache, &needle);
+        let hit = &results.hits[0];
+        assert_eq!(&line[hit.matched_bytes.clone().unwrap()], needle);
+        let visible = &hit.line_text[hit.preview_match.clone().unwrap()];
+        assert_eq!(visible, "界".repeat(BLOCK_SEARCH_LINE_CHARS - 2));
+        assert_eq!(hit.line_text, format!("…{visible}…"));
+    }
+
+    #[test]
+    fn zero_width_matches_have_an_absolute_position_without_a_highlight() {
+        let cache = [source(1, None, Some("界\r\n\r\nlast"))];
+        let results = search_blocks_with_options(
+            &cache,
+            "$",
+            BlockSearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(results.hits.len(), 3);
+        for (hit, end) in results.hits.iter().zip([3, 5, 11]) {
+            assert_eq!(hit.matched_bytes, Some(end..end));
+            assert!(hit.preview_match.is_none());
+        }
+    }
+
+    #[test]
     fn search_preview_centers_a_match_beyond_the_long_line_prefix() {
         let line = format!("{}VISIBLE-NEEDLE{}", "x".repeat(300), "y".repeat(300));
         let cache = [CachedBlockSearchZone::new(7, None, Some(line))];
@@ -4029,6 +4154,10 @@ mod tests {
         let hit = &results.hits[0];
         assert_eq!(hit.match_span, Some(300..314));
         let preview = &hit.line_text;
+        assert_eq!(
+            &preview[hit.preview_match.clone().unwrap()],
+            "VISIBLE-NEEDLE"
+        );
         assert!(preview.contains("VISIBLE-NEEDLE"));
         assert!(preview.starts_with('…'));
         assert!(preview.ends_with('…'));

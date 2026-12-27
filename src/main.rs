@@ -25,9 +25,11 @@ mod ai_command;
 mod ansi;
 mod block_compare;
 mod block_export;
+mod block_hit_copy;
 mod block_mode;
 mod block_numbers;
 mod block_query;
+mod block_result;
 mod block_review;
 mod block_search_layout;
 mod chat_mode;
@@ -2772,6 +2774,10 @@ struct BlockSearchState {
     /// Whether the first press in the current physical-B lifetime was the
     /// exact picker bookmark chord. Later modifier changes cannot alter it.
     bookmark_key_claimed: bool,
+    /// Ctrl+Y / Ctrl+Shift+Y belong to the picker until Y is released.
+    copy_key_claimed: bool,
+    /// Shown inline with the selected result, even in a compact scroller.
+    copy_feedback: Option<block_result::Feedback>,
 }
 
 impl block_query::Query<'_> {
@@ -2827,6 +2833,8 @@ impl BlockSearchState {
         if self.filter_context == Some(context) {
             return;
         }
+        // The selected rank can now resolve to a different block.
+        self.copy_feedback = None;
         self.filter_context = Some(context);
         if self.query_error.is_some() {
             self.match_pending = false;
@@ -2986,7 +2994,7 @@ impl BlockSearchState {
     }
 
     fn apply_query_input(&mut self, query: String) -> bool {
-        if self.bookmark_key_claimed {
+        if self.bookmark_key_claimed || self.copy_key_claimed {
             return false;
         }
         let query = block_mode::bounded_block_search_query(query);
@@ -3042,6 +3050,7 @@ impl BlockSearchState {
     }
 
     fn release_index_for_rebuild(&mut self) {
+        self.copy_feedback = None;
         // Assignment drops Vec allocations as well as their elements. Query,
         // filter and matching controls intentionally survive the rebuild.
         //
@@ -3062,6 +3071,7 @@ impl BlockSearchState {
     }
 
     fn select_next(&mut self) {
+        self.copy_feedback = None;
         let len = self.hits.len();
         self.selected = if len == 0 {
             0
@@ -3071,6 +3081,7 @@ impl BlockSearchState {
     }
 
     fn select_prev(&mut self) {
+        self.copy_feedback = None;
         let len = self.hits.len();
         if len == 0 {
             self.selected = 0;
@@ -3081,14 +3092,17 @@ impl BlockSearchState {
     }
 
     fn select_first(&mut self) {
+        self.copy_feedback = None;
         self.selected = 0;
     }
 
     fn select_last(&mut self) {
+        self.copy_feedback = None;
         self.selected = self.hits.len().saturating_sub(1);
     }
 
     fn select_page(&mut self, forward: bool) {
+        self.copy_feedback = None;
         let len = self.hits.len();
         if len == 0 {
             self.selected = 0;
@@ -5872,6 +5886,7 @@ enum Message {
     /// Toggle one result's block bookmark without selecting/revealing it or
     /// closing the picker.
     BlockSearchToggleBookmark(block_mode::BlockSearchHit),
+    BlockSearchCopy(block_result::Request),
     /// An Escape press a focused overlay text input consumed for itself.
     /// Carries the original event so the ordinary key path can re-handle it.
     OverlayEscape(keyboard::Event),
@@ -15538,6 +15553,7 @@ impl Frost {
             return;
         };
         state.bookmark_notice = None;
+        state.copy_feedback = None;
         // Report incomplete prefixes immediately, even when a worker owns
         // the cache. Regex compilation still belongs to the worker.
         state.query_error = parsed_block_query(&state.query).err();
@@ -15841,6 +15857,7 @@ impl Frost {
             self.block_search_recompute_with_anchor(selection_anchor);
         }
         if let Some(state) = self.block_search.as_mut() {
+            state.copy_feedback = None;
             state.bookmark_notice = Some(if bookmarked {
                 BlockSearchBookmarkNotice::Bookmarked
             } else {
@@ -15895,6 +15912,9 @@ impl Frost {
         }
         if manual_refresh_key(key, mods, repeat) {
             return Some(self.force_block_search_rebuild());
+        }
+        if let Some(task) = self.block_result_copy_key(key, mods, repeat) {
+            return Some(task);
         }
         let bookmark_route = {
             let state = self.block_search.as_mut()?;
@@ -23542,6 +23562,10 @@ impl Frost {
                 } = &event
                 {
                     if self.block_search.as_mut().is_some_and(|state| {
+                        if block_result::is_copy_key(key) {
+                            state.copy_key_claimed = false;
+                            return true;
+                        }
                         block_search_bookmark_key_release(
                             key,
                             &mut state.bookmark_key_held,
@@ -24753,6 +24777,7 @@ impl Frost {
                     if let Some(state) = self.block_search.as_mut() {
                         state.bookmark_key_held = false;
                         state.bookmark_key_claimed = false;
+                        state.copy_key_claimed = false;
                     }
                 }
                 let resumed = f && !self.focused;
@@ -26695,6 +26720,7 @@ impl Frost {
                     self.reveal_block_search_hit(&hit);
                 }
             }
+            Message::BlockSearchCopy(request) => return self.copy_block_result(request),
             Message::BlockSearchToggleBookmark(hit) => {
                 return self.toggle_block_search_hit_bookmark(Some(hit));
             }
@@ -29882,15 +29908,7 @@ impl Frost {
             // A rebuild in flight leaves the previous hits on screen so the
             // picker does not blank out, but they must be unmistakably stale:
             // every path that acts on one is refused until the rebuild lands.
-            body = body.push(
-                text(state.count_label(&query))
-                    .size(self.effective_font_size())
-                    .style(if state.busy() {
-                        text::warning
-                    } else {
-                        text::secondary
-                    }),
-            );
+            body = body.push(self.block_result_controls(state, state.count_label(&query)));
             let stale = state.busy();
             let window = block_mode::block_search_view_window(
                 state.hits.len(),
@@ -29948,20 +29966,27 @@ impl Frost {
                     context.push_str(" · ");
                     context.push_str(badge);
                 }
-                let context = format!("#{} · {context}", hit.zone_id);
+                let feedback = state.copy_feedback.filter(|_| selected && !stale);
+                let context = match feedback {
+                    Some(status) => format!("{} · #{} · {context}", status.label(), hit.zone_id),
+                    None => format!("#{} · {context}", hit.zone_id),
+                };
                 let info = column![
-                    text(block_mode::display_block_search_text(&hit.line_text))
-                        .size(self.effective_font_size())
-                        .wrapping(text::Wrapping::None)
-                        .style(if stale {
-                            text::secondary
-                        } else {
-                            text::default
-                        }),
+                    block_result::line(
+                        hit,
+                        stale,
+                        self.effective_font_size(),
+                        panel_size.width,
+                        self.c_panel()
+                    ),
                     text(block_mode::display_block_search_text(&context))
                         .size(self.effective_font_size())
                         .wrapping(text::Wrapping::None)
-                        .style(text::secondary),
+                        .style(match feedback {
+                            Some(block_result::Feedback::Failed(_)) => text::warning,
+                            Some(_) => text::success,
+                            None => text::secondary,
+                        }),
                 ]
                 .spacing(1)
                 .width(Length::Fill);
@@ -41588,7 +41613,7 @@ impl Frost {
                             || matches!(
                                 &event,
                                 keyboard::Event::KeyReleased { key, .. }
-                                    if block_search_is_bookmark_key(key)
+                                    if block_search_is_bookmark_key(key) || block_result::is_copy_key(key)
                             )
                         {
                             // A focused widget may capture a release owned by history
@@ -53661,6 +53686,9 @@ expect(b'.')
             is_output_line: false,
             line_no: 0,
             match_span: None,
+            source_bytes: 0..0,
+            matched_bytes: None,
+            preview_match: None,
             line_text: String::new(),
             command_preview: String::new(),
         }
@@ -55059,6 +55087,9 @@ expect(b'.')
                 line_text: "needle".into(),
                 is_output_line: true,
                 match_span: Some(0..6),
+                source_bytes: 0..6,
+                matched_bytes: Some(0..6),
+                preview_match: Some(0..6),
                 command_preview: "first".into(),
             };
             match invalid {
