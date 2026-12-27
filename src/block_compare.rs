@@ -5,22 +5,91 @@ use block_export::{SessionExportFormat, SessionExportSnapshot};
 use iced::Task;
 use jterm_core::output_compare::{compare, OutputSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 static COMPARISON_BUSY: AtomicBool = AtomicBool::new(false);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComparisonSource {
+    Selected,
+    Previous,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ComparisonState {
     pub request_id: u64,
-    pub ready: bool,
+    pub source: ComparisonSource,
+    phase: ComparisonPhase,
+}
+
+#[derive(Clone, Debug)]
+enum ComparisonPhase {
+    Pending,
+    Failed,
+    Ready {
+        compact: Option<Arc<str>>,
+        focused: bool,
+    },
+}
+
+impl ComparisonState {
+    pub fn ready(&self) -> bool {
+        matches!(self.phase, ComparisonPhase::Ready { .. })
+    }
+
+    pub fn context_toggle(&self) -> Option<&'static str> {
+        match self.phase {
+            ComparisonPhase::Ready {
+                compact: Some(_),
+                focused,
+            } => Some(if focused {
+                "Show all lines"
+            } else {
+                "Focus changes"
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn focused_text(&self) -> Option<&str> {
+        match &self.phase {
+            ComparisonPhase::Ready {
+                compact: Some(text),
+                focused: true,
+            } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn toggle_context(&mut self, request_id: u64) -> bool {
+        if self.request_id != request_id {
+            return false;
+        }
+        if let ComparisonPhase::Ready {
+            compact: Some(_),
+            focused,
+        } = &mut self.phase
+        {
+            *focused = !*focused;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ComparisonReport {
+    full: String,
+    compact: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ComparisonResult {
-    pub session_id: usize,
-    pub ids: Vec<u64>,
-    pub request_id: u64,
-    pub body: Result<String, String>,
+    session_id: usize,
+    ids: Vec<u64>,
+    request_id: u64,
+    body: Result<ComparisonReport, String>,
 }
 
 struct ComparisonPermit;
@@ -40,7 +109,7 @@ impl Drop for ComparisonPermit {
     }
 }
 
-fn comparison_body(snapshot: &SessionExportSnapshot) -> Result<String, String> {
+fn comparison_report(snapshot: &SessionExportSnapshot) -> Result<ComparisonReport, String> {
     if snapshot.blocks.len() != 2 || snapshot.blocks[0].id == snapshot.blocks[1].id {
         return Err("Select exactly two different retained blocks to compare.".into());
     }
@@ -94,8 +163,15 @@ fn comparison_body(snapshot: &SessionExportSnapshot) -> Result<String, String> {
     }
     body.push_str(&comparison.summary());
     body.push_str("\n\n");
+    // Only the engine's escaped diff is eligible for folding. Keep source
+    // metadata, warnings and the original report independent of presentation.
+    let compact = crate::comparison_context::compact_diff(&comparison.text)
+        .map(|diff| Arc::from(format!("{body}{diff}")));
     body.push_str(&comparison.text);
-    Ok(body)
+    Ok(ComparisonReport {
+        full: body,
+        compact,
+    })
 }
 
 impl Frost {
@@ -106,6 +182,10 @@ impl Frost {
             if session.id != review.session_id
                 || !self.config.supports_command_navigation()
                 || session.terminal.is_alt_buffer_active()
+                || review
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|state| state.source == ComparisonSource::Previous)
                 || review.ids.is_empty()
                 || review.ids.len() > block_export::MAX_SELECTED_BLOCKS
                 || session.block_selection.len() != review.ids.len()
@@ -123,12 +203,9 @@ impl Frost {
         })
     }
 
-    fn selection_export_snapshot(
-        &self,
-        from_review: bool,
-    ) -> Result<SessionExportSnapshot, String> {
+    fn review_source_ids(&self, from_review: bool) -> Result<Vec<u64>, String> {
         let session = self.sessions.get(self.active).ok_or("No active pane.")?;
-        let ids = if from_review {
+        if from_review {
             let review = self
                 .block_review
                 .as_ref()
@@ -136,7 +213,7 @@ impl Frost {
             if !self.block_review_sources_current(review) {
                 return Err("Selection changed or a source was evicted. Review the complete selection again.".into());
             }
-            review.ids.clone()
+            Ok(review.ids.clone())
         } else {
             let ids: Vec<_> = session
                 .terminal
@@ -150,9 +227,35 @@ impl Frost {
                     "A selected block was evicted. Select the retained blocks again.".into(),
                 );
             }
-            ids
-        };
+            Ok(ids)
+        }
+    }
+
+    fn selection_export_snapshot(
+        &self,
+        from_review: bool,
+    ) -> Result<SessionExportSnapshot, String> {
+        let ids = self.review_source_ids(from_review)?;
+        let session = self.sessions.get(self.active).ok_or("No active pane.")?;
         block_export::snapshot_selected(&session.terminal, session.id, &ids)
+            .map_err(|error| error.to_string())
+    }
+
+    fn comparison_snapshot(
+        &self,
+        source: ComparisonSource,
+        from_review: bool,
+    ) -> Result<SessionExportSnapshot, String> {
+        let session = self.sessions.get(self.active).ok_or("No active pane.")?;
+        let ids = self.review_source_ids(from_review)?;
+        let pair = match source {
+            ComparisonSource::Selected => <[u64; 2]>::try_from(ids)
+                .map_err(|_| "Select exactly two completed blocks to compare their output.")?,
+            ComparisonSource::Previous => {
+                crate::previous_run::previous_pair(&session.terminal, &ids)?
+            }
+        };
+        block_export::snapshot_selected(&session.terminal, session.id, &pair)
             .map_err(|error| error.to_string())
     }
 
@@ -180,19 +283,12 @@ impl Frost {
         }
     }
 
-    pub(crate) fn block_compare_selected_task(&mut self, from_review: bool) -> Task<Message> {
-        if !self.ensure_block_action_available("Compare selected output") {
-            return Task::none();
-        }
-        if self
-            .sessions
-            .get(self.active)
-            .is_none_or(|session| session.block_selection.len() != 2)
-        {
-            self.push_toast(
-                "Select exactly two completed blocks to compare their output.",
-                ToastKind::Info,
-            );
+    pub(crate) fn block_compare_task(
+        &mut self,
+        source: ComparisonSource,
+        from_review: bool,
+    ) -> Task<Message> {
+        if !self.ensure_block_action_available("Compare output") {
             return Task::none();
         }
         let Some(permit) = ComparisonPermit::acquire() else {
@@ -202,11 +298,11 @@ impl Frost {
             );
             return Task::none();
         };
-        let snapshot = match self.selection_export_snapshot(from_review) {
+        let snapshot = match self.comparison_snapshot(source, from_review) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.push_toast(
-                    format!("Could not compare selection: {error}"),
+                    format!("Could not compare output: {error}"),
                     ToastKind::Warning,
                 );
                 return Task::none();
@@ -215,25 +311,12 @@ impl Frost {
         let session_id = snapshot.pane_session_id;
         let ids: Vec<_> = snapshot.blocks.iter().map(|block| block.id).collect();
         let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.block_review = Some(BlockReview {
-            session_id,
-            ids: ids.clone(),
-            title: format!("Compare output · #{} → #{}", ids[0], ids[1]),
-            body: "Comparing the two retained output snapshots…".into(),
-            annotations: None,
-            commands: None,
-            command_error: None,
-            bracketed: false,
-            comparison: Some(ComparisonState {
-                request_id,
-                ready: false,
-            }),
-        });
-        Task::perform(
+        self.block_review = Some(BlockReview::comparing(session_id, &ids, request_id, source));
+        let compare = Task::perform(
             async move {
                 let body = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    comparison_body(&snapshot)
+                    comparison_report(&snapshot)
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Comparison worker failed: {error}")));
@@ -245,37 +328,91 @@ impl Frost {
                 }
             },
             Message::BlockComparisonFinished,
-        )
+        );
+        Task::batch([
+            compare,
+            iced::widget::operation::snap_to(
+                crate::BLOCK_REVIEW_SCROLL_ID,
+                iced::widget::operation::RelativeOffset::START,
+            ),
+        ])
     }
 
     pub(crate) fn finish_block_comparison(&mut self, result: ComparisonResult) {
-        let Some(review) = self.block_review.as_mut() else {
-            return;
+        if let Some(review) = &mut self.block_review {
+            review.accept_comparison(result);
+        }
+    }
+
+    pub(crate) fn copy_block_comparison(&self, request_id: u64) -> Task<Message> {
+        self.block_review
+            .as_ref()
+            .and_then(|review| review.comparison_copy(request_id))
+            .map_or_else(Task::none, iced::clipboard::write)
+    }
+}
+
+impl BlockReview {
+    fn comparing(
+        session_id: usize,
+        ids: &[u64],
+        request_id: u64,
+        source: ComparisonSource,
+    ) -> Self {
+        let title = match source {
+            ComparisonSource::Selected => "Compare output",
+            ComparisonSource::Previous => "Compare with previous run",
         };
-        let Some(state) = review.comparison.as_mut() else {
+        Self {
+            action_scope: Arc::new(()),
+            session_id,
+            ids: ids.to_vec(),
+            title: format!("{title} · #{} → #{}", ids[0], ids[1]),
+            body: "Comparing the two retained output snapshots…".into(),
+            annotations: None,
+            commands: None,
+            command_error: None,
+            bracketed: false,
+            comparison: Some(ComparisonState {
+                request_id,
+                source,
+                phase: ComparisonPhase::Pending,
+            }),
+        }
+    }
+
+    fn accept_comparison(&mut self, result: ComparisonResult) {
+        let Some(state) = self.comparison.as_mut() else {
             return;
         };
         if state.request_id != result.request_id
-            || review.session_id != result.session_id
-            || review.ids != result.ids
+            || self.session_id != result.session_id
+            || self.ids != result.ids
+            || !matches!(state.phase, ComparisonPhase::Pending)
         {
             return;
         }
-        state.ready = result.body.is_ok();
-        review.body = result.body.unwrap_or_else(|error| error);
+        self.action_scope = Arc::new(());
+        match result.body {
+            Ok(report) => {
+                self.body = report.full;
+                state.phase = ComparisonPhase::Ready {
+                    focused: report.compact.is_some(),
+                    compact: report.compact,
+                };
+            }
+            Err(error) => {
+                self.body = error;
+                state.phase = ComparisonPhase::Failed;
+            }
+        }
     }
 
-    pub(crate) fn copy_block_comparison(&self) -> Task<Message> {
-        let Some(review) = self
-            .block_review
-            .as_ref()
-            .filter(|review| review.comparison.as_ref().is_some_and(|state| state.ready))
-        else {
-            return Task::none();
-        };
-        // This is an immutable, display-safe report. No current terminal state
-        // is read and no terminal input path is entered by the copy action.
-        iced::clipboard::write(format!("{}\n\n{}", review.title, review.body))
+    fn comparison_copy(&self, request_id: u64) -> Option<String> {
+        let state = self.comparison.as_ref()?;
+        // Copy always uses the full bounded snapshot, even in the focused view.
+        (state.request_id == request_id && state.ready())
+            .then(|| format!("{}\n\n{}", self.title, self.body))
     }
 }
 
@@ -283,6 +420,10 @@ impl Frost {
 mod tests {
     use super::*;
     use crate::terminal::TerminalState;
+
+    fn comparison_body(snapshot: &SessionExportSnapshot) -> Result<String, String> {
+        comparison_report(snapshot).map(|report| report.full)
+    }
 
     fn terminal_pair() -> TerminalState {
         let mut terminal = TerminalState::new(80, 12);
@@ -295,6 +436,86 @@ mod tests {
             b"\x1b]133;C;cmdline_url=check\x07new\r\n\x1b]133;D;exit_code=0;cwd_url=%2Fwork\x07",
         );
         terminal
+    }
+
+    #[test]
+    fn focus_is_reversible_and_never_changes_clipboard_contents() {
+        let terminal = terminal_pair();
+        let mut snapshot = block_export::snapshot_selected(&terminal, 42, &[0, 1]).unwrap();
+        let prefix = "same line\n".repeat(30);
+        snapshot.blocks[0].output = format!("{prefix}old\n");
+        snapshot.blocks[1].output = format!("{prefix}new\n");
+        snapshot.blocks[0].output_truncated = true;
+        let mut review = BlockReview::comparing(42, &[0, 1], 9, ComparisonSource::Previous);
+        assert!(review.comparison_copy(9).is_none());
+        review.accept_comparison(ComparisonResult {
+            session_id: 42,
+            ids: vec![0, 1],
+            request_id: 9,
+            body: comparison_report(&snapshot),
+        });
+        let state = review.comparison.as_ref().unwrap();
+        let compact = state.focused_text().unwrap();
+        assert!(compact.contains("[27 unchanged lines omitted]"));
+        assert!(compact.contains("partial captured output"));
+        assert!(compact.contains("-old\n+new\n"));
+        assert_eq!(compact.matches("same line").count(), 3);
+        let full = review.comparison_copy(9).unwrap();
+        assert_eq!(full.matches("same line").count(), 30);
+        assert!(full.contains("Directory: /work"));
+        assert!(full.contains("partial captured output"));
+        assert!(review.comparison_copy(8).is_none());
+        let state = review.comparison.as_mut().unwrap();
+        assert!(!state.toggle_context(8));
+        assert!(state.focused_text().is_some());
+        assert!(state.toggle_context(9));
+        assert!(state.focused_text().is_none());
+        assert_eq!(review.comparison_copy(9).as_deref(), Some(full.as_str()));
+        assert!(review.comparison.as_mut().unwrap().toggle_context(9));
+        assert!(review.comparison.as_ref().unwrap().focused_text().is_some());
+    }
+
+    #[test]
+    fn stale_or_duplicate_workers_cannot_replace_the_current_report() {
+        let mut review = BlockReview::comparing(42, &[0, 1], 9, ComparisonSource::Selected);
+        let result = ComparisonResult {
+            session_id: 42,
+            ids: vec![0, 1],
+            request_id: 9,
+            body: Err("unavailable".into()),
+        };
+        let scope = Arc::clone(&review.action_scope);
+        for stale in [
+            ComparisonResult {
+                request_id: 8,
+                ..result.clone()
+            },
+            ComparisonResult {
+                session_id: 3,
+                ..result.clone()
+            },
+            ComparisonResult {
+                ids: vec![1, 0],
+                ..result.clone()
+            },
+        ] {
+            review.accept_comparison(stale);
+            assert_ne!(review.body, "unavailable");
+        }
+        assert!(Arc::ptr_eq(&scope, &review.action_scope));
+        review.accept_comparison(result.clone());
+        assert!(!Arc::ptr_eq(&scope, &review.action_scope));
+        assert_eq!(review.body, "unavailable");
+        review.accept_comparison(ComparisonResult {
+            body: Ok(ComparisonReport {
+                full: "late".into(),
+                compact: None,
+            }),
+            ..result
+        });
+        assert_eq!(review.body, "unavailable");
+        assert!(review.comparison_copy(9).is_none());
+        assert!(!review.comparison.as_mut().unwrap().toggle_context(9));
     }
 
     #[test]

@@ -197,29 +197,40 @@ ascii_organism_care_enabled = false
 
 ## 比较两次命令输出与导出所选记录
 
-在 Block 模式选中两个已完成命令块后，打开阅读栏的 **Review selection**（窄窗口位于
-**Actions** 菜单内），点击
-**Compare output**。也可在命令面板选择 **Compare Selected Block Output**。
-`Shift` 点击扩展连续选择，`Ctrl+Shift` 点击可逐个切换选择，适合比较相隔多次运行的结果。
+在 Block 或 Unified 模式按 `Ctrl+Shift+P`，搜索“对比上次输出”，选择
+**Compare Output with Previous Run**。选中一个块时从该块向前查找，未选中时从最近完成的
+命令开始。也可选中一个命令块，按 `Ctrl+Shift+I` 打开 **Review selection**，点击
+**Compare previous**。
 
-比较按终端的先后顺序展示 Before / After，附带块 ID、原命令、工作目录、退出结果、耗时
-与完成来源。`-` 表示较早输出，`+` 表示较晚输出；**Copy comparison** 复制完整的当前报告
-及限制说明。计算在后台进行，结果是只读快照，不向终端输入命令；关闭或重开 Review 后，
-旧计算不能覆盖新的界面。
+Frost 在同一窗格的保留记录中查找最近一次匹配。原始命令文本和记录的工作目录必须分别
+完全相同。命令被截断、Shell 未上报原文或缺少有效的绝对路径时，无法自动配对。
+如果 Shell 未上报启动目录，记录的可能是命令结束时的目录。路径相同也不能证明两次运行
+在同一台远端主机上。如果最近一次匹配的输出已被回收，比较会停止，不会跳过它去比较
+更早的结果。比较在后台读取快照，不重跑命令，也不改变原选区。自动配对的报告不提供选区导出。
 
-Review 页脚的 **Export selection MD / JSON** 以及同名命令面板动作只导出当前选中的
-记录，支持不连续选择；保存为 `selection-*.md/json`，完成提示显示实际路径。默认最多
-128 个块，源文本仍遵守 16 MiB 上限；缺失或失效的块会拒绝整个选择，不会退回整会话
+要手动比较，选中两个已完成的命令块，在 **Review selection** 中点击 **Compare output**，
+或在命令面板选择 **Compare Selected Block Output**。按住 `Shift` 点击可扩展连续选择，
+按住 `Ctrl+Shift` 点击可逐个选择不相邻的块。窄窗口的 **Review selection** 在 **Actions** 菜单内。
+
+报告按终端顺序展示 Before / After，附带块 ID、原命令、工作目录、退出结果、耗时与完成来源。
+`-` 表示较早输出，`+` 表示较晚输出。有较长的相同片段时，默认折叠并标出省略行数，
+每处变化前后保留三行上下文。按 `Ctrl+G` 在 **Show all lines** 和 **Focus changes** 之间切换。
+**Copy comparison** 始终复制未折叠的完整报告，包含来源和限制说明。关闭或重开 Review 后，
+旧计算不能覆盖新报告。
+
+审阅选区时，**Export selection MD / JSON** 和同名命令面板动作只导出当前选中的记录，
+支持不连续选择。文件保存为 `selection-*.md/json`，完成提示显示实际路径。默认最多
+128 个块，源文本仍遵守 16 MiB 上限。任一块缺失或失效都会取消整次导出，不会退回整会话
 或只导出剩余部分。选择改变后需重新打开 Review。
 
 Markdown 会话和选择导出会汇总成功、失败、退出状态未知和后台输出的块数。报告开头最多列出 8 个失败块的文内链接与退出码，另有失败时显示剩余数量。若命令或输出被截断，或输出已不可用，**Capture limits** 会列出相应数量。JSON 保持原有 v1 格式。
 
 比较和所选导出都使用完成时保留的输出快照。输出已被回收时明确显示 unavailable，
-不会用当前屏幕行代替；已有截断、每侧 256 KiB / 4096 行比较上限、较大差异的粗略对齐
+不会用当前屏幕行代替。已有截断、每侧 256 KiB / 4096 行比较上限、较大差异的粗略对齐
 以及显示裁剪都会提示。相同的部分输出不能证明完整运行结果相同。原有全会话导出入口
 继续可用。
 
-新增可配置动作 `block:compare_selected`、`block:export_selected_markdown`、
+可配置动作包括 `block:compare_previous`、`block:compare_selected`、`block:export_selected_markdown`、
 `block:export_selected_json`，默认不占用额外快捷键。
 
 ## 远端文件操作的安全依赖
@@ -567,6 +578,8 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 清空已完成命令块 | `Ctrl+Shift+K`（显示块数并要求确认；保留一次有界撤销快照；保留当前提示符或运行中命令） |
 | 撤销最近一次清空 | 命令面板 **Undo Clear Blocks**（可配置 `block:undo_clear`；不恢复书签或选区） |
 | 审阅所选命令 | `Ctrl+Shift+I`（先打开只读审阅；显式点击 Insert 才回填，不执行） |
+| 滚动审阅或比较报告 | `↑` / `↓` 逐行滚动，`PageUp` / `PageDown` 翻页，`Home` / `End` 跳到开头或末尾，`Esc` 关闭 |
+| 展开或折叠比较报告中的相同行 | `Ctrl+G`（仅在有可折叠内容时可用） |
 | 历史命令选择器 | `Ctrl+Shift+H`（Enter 回填到提示符不执行；`Ctrl+R` 留给 shell 自身） |
 | Workflow 选择器 | `Ctrl+Shift+M`（带参数的模板进入逐参数表单；未声明 `default` 的参数必填，留空时 Insert 拒绝渲染；渲染结果只回填到提示符不执行） |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
@@ -1480,8 +1493,22 @@ selection, command text, paste mode and prompt safety are checked again before
 insertion. A changed or evicted selection fails closed. Without bracketed paste,
 only the first logical line is inserted, and the review says so. Escape closes the
 review without writing to the PTY. Review controls pause in alternate-screen apps.
-In short or narrow windows, the heading and status scroll with the preview while
-Close, Copy and Insert stay outside that scroll area and remain reachable.
+Use ↑ / ↓, Page Up / Page Down or Home / End to scroll. In compact layouts the
+heading, status and actions scroll with the preview.
+
+Choose **Compare Output with Previous Run** in the command palette or click
+**Compare previous** when reviewing one block. Frost looks back from the selected command
+or the latest completed command in this pane. Both the exact command and the
+recorded absolute directory must match. When the shell omits the starting
+directory, Frost may have only the directory at completion. A path alone cannot
+identify a remote host. If the nearest match has lost its output, comparison stops there. To pick
+the pair yourself, select two finished commands and choose **Compare output**.
+Neither action reruns commands or changes the selection. Automatically paired
+reports omit the selection export buttons.
+
+Long unchanged sections fold by default, leaving three lines of context around
+each change. Ctrl+G toggles the full view. **Copy comparison** always copies the
+unfolded report, including source details and any capture or comparison limits.
 
 Clear Blocks retains the existing single-level undo, subject to scrollback and
 capture budgets. Undo does not restore cleared bookmarks or block selection.

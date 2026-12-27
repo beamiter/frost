@@ -219,6 +219,15 @@ fn run_child(root: &Path) {
         assert_eq!(snapshot(&mut app, 0, root), before);
 
         if config.is_block_mode() {
+            let cursor = app.sessions[0].terminal.get_cursor_pos();
+            check_comparison_keys(&mut app);
+            assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
+            assert_eq!(
+                snapshot(&mut app, 0, root),
+                before,
+                "review keys stayed out of readline"
+            );
+
             let _ = app.update(Message::BlockBrowse);
             let _ = app.update(Message::BlockSearchInput("needle".into()));
             check_block_group_shortcut(&mut app);
@@ -401,6 +410,60 @@ fn run_child(root: &Path) {
         check_tab_menu_retirement(&mut app);
         check_tab_switcher_batch(&mut app, root);
     }
+}
+
+fn check_comparison_keys(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Named, Physical},
+        Key, Location, Modifiers,
+    };
+    let original = app.sessions[0].block_selection.clone();
+    let runs: Vec<_> = app.sessions[0]
+        .terminal
+        .command_zones
+        .iter()
+        .filter(|zone| zone.command.as_deref() == Some("check"))
+        .map(|zone| zone.id)
+        .collect();
+    assert_eq!(runs.len(), 3);
+    for (target, expected) in [(None, &runs[1..]), (Some(runs[1]), &runs[..2])] {
+        app.sessions[0].block_selection.replace(target);
+        let selection = app.sessions[0].block_selection.clone();
+        // Dropping the task keeps this deterministic at the pending stage.
+        let _ = app.block_compare_task(ComparisonSource::Previous, false);
+        let review = app.block_review.as_ref().unwrap_or_else(|| {
+            panic!(
+                "previous run review for {target:?}: {:?}",
+                app.toasts.last().map(|toast| &toast.text)
+            )
+        });
+        assert_eq!(review.ids, expected);
+        assert!(review.commands.is_none());
+        for (named, code) in [
+            (Named::PageUp, Code::PageUp),
+            (Named::PageDown, Code::PageDown),
+            (Named::Home, Code::Home),
+            (Named::End, Code::End),
+            (Named::Enter, Code::Enter),
+            (Named::Escape, Code::Escape),
+        ] {
+            let _ = app.update(Message::Key(
+                keyboard::Event::KeyPressed {
+                    key: Key::Named(named),
+                    modified_key: Key::Named(named),
+                    physical_key: Physical::Code(code),
+                    location: Location::Standard,
+                    modifiers: Modifiers::NONE,
+                    text: None,
+                    repeat: false,
+                },
+                None,
+            ));
+            assert_eq!(app.block_review.is_none(), named == Named::Escape);
+            assert_eq!(app.sessions[0].block_selection, selection);
+        }
+    }
+    app.sessions[0].block_selection = original;
 }
 
 fn check_history_frequency_shortcut(app: &mut Frost) {
@@ -769,7 +832,7 @@ fn wait_prompt(app: &mut Frost, index: usize) {
     loop {
         pump(app);
         let terminal = &app.sessions[index].terminal;
-        if !terminal.command_zones.is_empty() && terminal.live_prompt_row().is_some() {
+        if terminal.command_zones.len() >= 4 && terminal.live_prompt_row().is_some() {
             return;
         }
         assert!(Instant::now() < deadline, "Bash OSC prompt did not arrive");

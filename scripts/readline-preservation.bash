@@ -17,3 +17,8 @@ PROMPT_COMMAND=
 printf '\033]133;A\007$ \033]133;B\007printf needle\r\n\033]133;C\007'
 for ((i=0; i<80; i++)); do printf 'needle history %03d: a long retained line for width normalization after a real split\r\n' "$i"; done
 printf '\033]133;D;0\007'
+# Three completed runs let Review compare both the latest and an older selection.
+for run in 1 2 3; do
+    printf '\033]133;A\007$ \033]133;B\007check\r\n\033]133;C;cmdline_url=check;cwd_url=%%2Fwork\007'
+    printf 'check result %d\r\n\033]133;D;0\007' "$run"
+done

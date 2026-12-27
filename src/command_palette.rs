@@ -80,6 +80,7 @@ pub enum PaletteAction {
     BlockExportSessionMarkdown,
     BlockExportSessionJson,
     BlockCompareSelected,
+    BlockComparePrevious,
     BlockExportSelectedMarkdown,
     BlockExportSelectedJson,
     BlockSearch,
@@ -203,6 +204,9 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
         "下一个书签" | "下一书签" => Some(PaletteAction::BlockJumpNextBookmark),
         "比较命令块" | "对比命令块" | "对比选中输出" => {
             Some(PaletteAction::BlockCompareSelected)
+        }
+        "对比上次输出" | "比较上次输出" | "与上次运行对比" | "与上次运行比较" => {
+            Some(PaletteAction::BlockComparePrevious)
         }
         "工作流" | "打开工作流" => Some(PaletteAction::OpenWorkflows),
         "快捷键" | "键盘快捷键" | "快捷键列表" => Some(PaletteAction::OpenHelp),
@@ -776,6 +780,13 @@ impl PaletteState {
                 binding: Some("block:compare_selected"),
                 shortcut: "",
                 action: PaletteAction::BlockCompareSelected,
+            },
+            PaletteItem {
+                name: "Compare Output with Previous Run",
+                description: "Compare the selected or latest command with its previous run in the same recorded directory",
+                binding: Some("block:compare_previous"),
+                shortcut: "",
+                action: PaletteAction::BlockComparePrevious,
             },
             PaletteItem {
                 name: "Export Selected Blocks as Markdown",
@@ -1465,6 +1476,8 @@ mod tests {
             ("上一个书签", PaletteAction::BlockJumpPrevBookmark),
             ("下一个书签", PaletteAction::BlockJumpNextBookmark),
             ("对比选中输出", PaletteAction::BlockCompareSelected),
+            ("对比上次输出", PaletteAction::BlockComparePrevious),
+            ("> 与上次　运行比较", PaletteAction::BlockComparePrevious),
             ("工作流", PaletteAction::OpenWorkflows),
             ("键盘快捷键", PaletteAction::OpenHelp),
             ("切换标签页", PaletteAction::QuickTabSwitch),
@@ -2039,6 +2052,39 @@ mod tests {
         for (action, expected) in cases {
             assert_eq!(shortcut(action).as_deref(), Some(expected), "{action:?}");
         }
+    }
+
+    #[test]
+    fn previous_run_comparison_is_discoverable_and_independently_bindable() {
+        use crate::keybindings::{Command, KeyBindings};
+        let mut palette = PaletteState::new();
+        palette.open();
+        for query in [
+            "Compare Output with Previous Run",
+            "block: previous compare",
+        ] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.selected_action(),
+                Some(PaletteAction::BlockComparePrevious)
+            );
+        }
+        let item = palette.filtered()[0].1;
+        assert_eq!(item.binding, Some("block:compare_previous"));
+        assert_eq!(item.shortcut_label(&KeyBindings::default_bindings()), None);
+        let loaded =
+            KeyBindings::from_toml_with_diagnostics("\"F8\" = \"block:compare_previous\"\n")
+                .unwrap();
+        assert!(loaded.diagnostics.is_empty());
+        assert_eq!(
+            loaded.bindings.get_command("f8"),
+            Some(Command::BlockComparePrevious)
+        );
+        assert_eq!(item.shortcut_label(&loaded.bindings).as_deref(), Some("F8"));
+        assert_eq!(
+            loaded.bindings.shortcut_label("block:compare_selected"),
+            None
+        );
     }
 
     #[test]

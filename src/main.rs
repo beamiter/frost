@@ -38,6 +38,7 @@ mod codex_workspace;
 mod color;
 mod command_correction;
 mod command_palette;
+mod comparison_context;
 mod completed_history;
 mod config;
 mod config_retry;
@@ -107,6 +108,7 @@ mod persistence;
 mod pixel_mouse;
 mod preview_navigation;
 mod preview_syntax;
+mod previous_run;
 mod pty;
 #[cfg(test)]
 mod pty_output_tests;
@@ -166,6 +168,7 @@ use std::hash::Hash;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 
+use block_compare::ComparisonSource;
 use config::Config;
 use iced::widget::{
     button, checkbox, column, container, mouse_area, pick_list, row, scrollable, slider, stack,
@@ -274,8 +277,7 @@ where
     }
 }
 
-/// Keep block review inside the available window; compact layouts scroll the
-/// heading and status together with the preview so explicit actions stay visible.
+/// Keep block review inside the window. Compact layouts scroll the entire sheet.
 fn block_review_panel_size(window: Size) -> Size {
     Size::new(
         (window.width - 32.0).clamp(1.0, 880.0),
@@ -284,7 +286,7 @@ fn block_review_panel_size(window: Size) -> Size {
 }
 
 fn block_review_scrolls_heading(panel: Size) -> bool {
-    panel.width < 360.0 || panel.height < 300.0
+    panel.width < 520.0 || panel.height < 390.0
 }
 
 /// Must stay equal to the installed entry's basename
@@ -1698,6 +1700,7 @@ fn command_requires_block_context(command: &keybindings::Command) -> bool {
             | C::BlockExportSessionMarkdown
             | C::BlockExportSessionJson
             | C::BlockCompareSelected
+            | C::BlockComparePrevious
             | C::BlockExportSelectedMarkdown
             | C::BlockExportSelectedJson
             | C::BlockSearch
@@ -3181,10 +3184,19 @@ struct BlockMenuState {
     chat_read_only: bool,
 }
 
+#[derive(Clone, Debug)]
+enum BlockReviewAction {
+    Insert,
+    Copy,
+    Compare,
+    Export(block_export::SessionExportFormat),
+}
+
 /// Review snapshots never own executable actions. Insert revalidates the live pane,
 /// exact selection and safe payload; ordinary Enter only stays in review.
 #[derive(Clone, Debug)]
 struct BlockReview {
+    action_scope: Arc<()>,
     session_id: usize,
     ids: Vec<u64>,
     title: String,
@@ -4286,13 +4298,15 @@ fn chrome_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Optio
 }
 
 const HELP_SCROLL_ID: &str = "keyboard-shortcuts-list";
+const BLOCK_REVIEW_SCROLL_ID: &str = "block-review-report";
 
-struct ScrollHelpPage {
+struct ScrollOverlayPage {
+    scroll_id: &'static str,
     direction: f32,
     line_height: f32,
 }
 
-impl<T> iced::advanced::widget::Operation<T> for ScrollHelpPage {
+impl<T> iced::advanced::widget::Operation<T> for ScrollOverlayPage {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>)) {
         operate(self);
     }
@@ -4305,7 +4319,7 @@ impl<T> iced::advanced::widget::Operation<T> for ScrollHelpPage {
         _translation: iced::Vector,
         state: &mut dyn iced::advanced::widget::operation::Scrollable,
     ) {
-        if id == Some(&iced::widget::Id::new(HELP_SCROLL_ID)) {
+        if id == Some(&iced::widget::Id::new(self.scroll_id)) {
             let overlap = self.line_height.min(bounds.height * 0.5);
             let page = bounds.height - overlap;
             state.scroll_by(
@@ -5744,12 +5758,10 @@ enum Message {
     BlockReviewOpen,
     BlockReviewClose,
     BlockReviewKeepOpen,
-    BlockReviewInsert,
-    BlockReviewCopy,
-    BlockReviewCompare,
-    BlockReviewExport(block_export::SessionExportFormat),
+    BlockReviewAction(Arc<()>, BlockReviewAction),
     BlockComparisonFinished(block_compare::ComparisonResult),
-    BlockComparisonCopy,
+    BlockComparisonCopy(u64),
+    BlockComparisonToggle(u64),
     BlockReadingNavigate(bool),
     ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
     BlockGoLive,
@@ -13818,7 +13830,8 @@ impl Frost {
             C::BlockExportSessionJson => {
                 self.block_export_session_task(block_export::SessionExportFormat::Json)
             }
-            C::BlockCompareSelected => self.block_compare_selected_task(false),
+            C::BlockCompareSelected => self.block_compare_task(ComparisonSource::Selected, false),
+            C::BlockComparePrevious => self.block_compare_task(ComparisonSource::Previous, false),
             C::BlockExportSelectedMarkdown => {
                 self.block_export_selected_task(block_export::SessionExportFormat::Markdown, false)
             }
@@ -17921,7 +17934,10 @@ impl Frost {
         let dispatch = action
             .map(|action| self.execute_palette_action(action, greeting_target))
             .unwrap_or_else(Task::none);
-        if previous.is_some() && previous == self.eva_palette_composer_revision() {
+        if self.block_review.is_none()
+            && previous.is_some()
+            && previous == self.eva_palette_composer_revision()
+        {
             // Actions that deliberately focus another control run afterward.
             return iced::widget::operation::focus(iced::widget::Id::new(
                 eva_companion::COMPOSER_ID,
@@ -18128,6 +18144,7 @@ impl Frost {
                 | PaletteAction::ResumeCodex
                 | PaletteAction::ResumeAgy
                 | PaletteAction::BlockCompareSelected
+                | PaletteAction::BlockComparePrevious
                 | PaletteAction::BlockExportSelectedMarkdown
                 | PaletteAction::BlockExportSelectedJson
                 | PaletteAction::EvaExplainSelection
@@ -18372,7 +18389,12 @@ impl Frost {
             PaletteAction::BlockExportSessionJson => {
                 self.block_export_session_task(block_export::SessionExportFormat::Json)
             }
-            PaletteAction::BlockCompareSelected => self.block_compare_selected_task(false),
+            PaletteAction::BlockCompareSelected => {
+                self.block_compare_task(ComparisonSource::Selected, false)
+            }
+            PaletteAction::BlockComparePrevious => {
+                self.block_compare_task(ComparisonSource::Previous, false)
+            }
             PaletteAction::BlockExportSelectedMarkdown => {
                 self.block_export_selected_task(block_export::SessionExportFormat::Markdown, false)
             }
@@ -20402,11 +20424,9 @@ impl Frost {
             | Message::BlockReviewSelected
             | Message::BlockBrowse
             | Message::BlockReviewOpen
-            | Message::BlockReviewInsert
-            | Message::BlockReviewCopy
-            | Message::BlockReviewCompare
-            | Message::BlockReviewExport(..)
-            | Message::BlockComparisonCopy
+            | Message::BlockReviewAction(..)
+            | Message::BlockComparisonCopy(..)
+            | Message::BlockComparisonToggle(..)
             | Message::BlockReadingNavigate(..)
             | Message::BlockGoLive => self.sessions.get(self.active).map(|s| s.id),
             _ => None,
@@ -23022,7 +23042,11 @@ impl Frost {
                     return task;
                 }
                 if let Some(panel) = &self.codex_ide {
-                    if !self.config_panel_open && !self.palette.is_open && !self.help_open {
+                    if !self.config_panel_open
+                        && !self.palette.is_open
+                        && !self.help_open
+                        && self.block_review.is_none()
+                    {
                         if let keyboard::Event::KeyReleased { physical_key, .. } = event {
                             self.keyboard_reports.discard(physical_key);
                         } else if matches!(
@@ -23126,7 +23150,11 @@ impl Frost {
                     return task;
                 }
                 if let Some(panel) = &self.codex_ide {
-                    if !self.config_panel_open && !self.palette.is_open && !self.help_open {
+                    if !self.config_panel_open
+                        && !self.palette.is_open
+                        && !self.help_open
+                        && self.block_review.is_none()
+                    {
                         match &event {
                             keyboard::Event::KeyReleased { physical_key, .. } => {
                                 self.keyboard_reports.discard(*physical_key);
@@ -23336,10 +23364,10 @@ impl Frost {
                     }
                     return Task::none();
                 }
-                // An open palette is above the full-width Eva card. Let
-                // the normal palette route own its keys before the terminal.
+                // Both the palette and Review sit above the full-width Eva card.
                 if !self.config_panel_open
                     && !self.palette.is_open
+                    && self.block_review.is_none()
                     && self.reference_eva_full_width()
                 {
                     if let keyboard::Event::KeyPressed {
@@ -23566,9 +23594,19 @@ impl Frost {
                         }
                         return Task::none();
                     }
-                    if self.block_review.is_some() {
+                    if let Some(review) = &self.block_review {
                         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                             self.block_review = None;
+                        } else if modifiers.is_empty() {
+                            return self.scroll_overlay(BLOCK_REVIEW_SCROLL_ID, &key);
+                        } else if !repeat
+                            && modifiers == keyboard::Modifiers::CTRL
+                            && matches!(&key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("g"))
+                        {
+                            if let Some(state) = &review.comparison {
+                                return self
+                                    .update(Message::BlockComparisonToggle(state.request_id));
+                            }
                         }
                         return Task::none();
                     }
@@ -23742,7 +23780,7 @@ impl Frost {
                             self.help_open = false;
                             self.debug_open = false;
                         } else if self.help_open && modifiers.is_empty() {
-                            return self.scroll_shortcut_help(&key);
+                            return self.scroll_overlay(HELP_SCROLL_ID, &key);
                         }
                         return Task::none();
                     }
@@ -26537,14 +26575,45 @@ impl Frost {
             Message::BlockReviewOpen => return self.open_block_review(None),
             Message::BlockReviewClose => self.block_review = None,
             Message::BlockReviewKeepOpen => {}
-            Message::BlockReviewInsert => return self.confirm_block_review(),
-            Message::BlockReviewCopy => return self.copy_block_review(),
-            Message::BlockReviewCompare => return self.block_compare_selected_task(true),
-            Message::BlockReviewExport(format) => {
-                return self.block_export_selected_task(format, true);
+            Message::BlockReviewAction(scope, action) => {
+                let Some(review) = self
+                    .block_review
+                    .as_ref()
+                    .filter(|review| Arc::ptr_eq(&review.action_scope, &scope))
+                else {
+                    return Task::none();
+                };
+                return match action {
+                    BlockReviewAction::Insert => self.confirm_block_review(),
+                    BlockReviewAction::Copy => self.copy_block_review(),
+                    BlockReviewAction::Export(format) => {
+                        self.block_export_selected_task(format, true)
+                    }
+                    BlockReviewAction::Compare => {
+                        let source = match review.ids.len() {
+                            1 if review.comparison.is_none() => ComparisonSource::Previous,
+                            2 if review.comparison.is_none() => ComparisonSource::Selected,
+                            _ => return Task::none(),
+                        };
+                        self.block_compare_task(source, true)
+                    }
+                };
             }
             Message::BlockComparisonFinished(result) => self.finish_block_comparison(result),
-            Message::BlockComparisonCopy => return self.copy_block_comparison(),
+            Message::BlockComparisonCopy(id) => return self.copy_block_comparison(id),
+            Message::BlockComparisonToggle(id) => {
+                if self
+                    .block_review
+                    .as_mut()
+                    .and_then(|review| review.comparison.as_mut())
+                    .is_some_and(|state| state.toggle_context(id))
+                {
+                    return iced::widget::operation::snap_to(
+                        BLOCK_REVIEW_SCROLL_ID,
+                        iced::widget::operation::RelativeOffset::START,
+                    );
+                }
+            }
             Message::BlockReadingNavigate(older) => {
                 if self.ensure_block_action_available("Reading history") {
                     let target = self.sessions.get_mut(self.active).and_then(|sess| {
@@ -30252,6 +30321,7 @@ impl Frost {
             attributes
         });
         Some(BlockReview {
+            action_scope: Arc::new(()),
             session_id,
             ids: vec![id],
             title: format!("Block #{id} · details"),
@@ -30399,6 +30469,7 @@ impl Frost {
             preview
         );
         self.block_review = Some(BlockReview {
+            action_scope: Arc::new(()),
             session_id: sess.id,
             ids,
             title: "Review selected commands".into(),
@@ -30509,56 +30580,79 @@ impl Frost {
                 .sessions
                 .get(self.active)
                 .is_some_and(|sess| sess.terminal.is_bracketed_paste_enabled() == review.bracketed);
+        let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
         let accent = self.c_accent();
         let border_color = self.c_border();
+        let on_action =
+            |action| Message::BlockReviewAction(Arc::clone(&review.action_scope), action);
         let mut actions = row![button(text("Close · Esc").size(self.effective_font_size()))
             .on_press(Message::BlockReviewClose)
             .style(self.ghost_btn_style())]
         .spacing(8);
         let current_sources = self.block_review_sources_current(review);
-        if review.comparison.is_some() {
+        let previous = review
+            .comparison
+            .as_ref()
+            .is_some_and(|state| state.source == ComparisonSource::Previous);
+        if let Some(state) = &review.comparison {
+            if let Some(label) = state.context_toggle() {
+                actions = actions.push(tooltip(
+                    button(text(label).size(self.effective_font_size()))
+                        .style(button::secondary)
+                        .on_press(Message::BlockComparisonToggle(state.request_id)),
+                    "Toggle three lines of context around each change (Ctrl+G)",
+                    tooltip::Position::Top,
+                ));
+            }
             actions = actions.push(
                 button(text("Copy comparison").size(self.effective_font_size()))
                     .style(button::secondary)
                     .on_press_maybe(
-                        review
-                            .comparison
-                            .as_ref()
-                            .is_some_and(|state| state.ready)
-                            .then_some(Message::BlockComparisonCopy),
+                        state
+                            .ready()
+                            .then_some(Message::BlockComparisonCopy(state.request_id)),
                     ),
             );
-        } else if review.ids.len() == 2 {
-            actions = actions.push(
-                button(text("Compare output").size(self.effective_font_size()))
-                    .style(button::secondary)
-                    .on_press_maybe(current_sources.then_some(Message::BlockReviewCompare)),
-            );
-        }
-        for (label, format) in [
-            (
-                "Export selection MD",
-                block_export::SessionExportFormat::Markdown,
-            ),
-            (
-                "Export selection JSON",
-                block_export::SessionExportFormat::Json,
-            ),
-        ] {
+        } else if self.config.supports_command_navigation() && matches!(review.ids.len(), 1 | 2) {
+            let label = if review.ids.len() == 1 {
+                "Compare previous"
+            } else {
+                "Compare output"
+            };
             actions = actions.push(
                 button(text(label).size(self.effective_font_size()))
-                    .style(self.ghost_btn_style())
-                    .on_press_maybe(
-                        (current_sources && !self.block_export_in_flight)
-                            .then_some(Message::BlockReviewExport(format)),
-                    ),
+                    .style(button::secondary)
+                    .on_press_maybe(current_sources.then(|| on_action(BlockReviewAction::Compare))),
             );
+        }
+        // An automatically paired snapshot is independent of the user's
+        // selection. Keep the selected-export actions on explicit reviews.
+        if !previous {
+            for (label, format) in [
+                (
+                    "Export selection MD",
+                    block_export::SessionExportFormat::Markdown,
+                ),
+                (
+                    "Export selection JSON",
+                    block_export::SessionExportFormat::Json,
+                ),
+            ] {
+                actions = actions.push(
+                    button(text(label).size(self.effective_font_size()))
+                        .style(self.ghost_btn_style())
+                        .on_press_maybe(
+                            (current_sources && !self.block_export_in_flight)
+                                .then_some(on_action(BlockReviewAction::Export(format))),
+                        ),
+                );
+            }
         }
         if review.commands.is_some() || review.command_error.is_some() {
             actions = actions.push(
                 button(text("Copy commands").size(self.effective_font_size()))
                     .style(button::secondary)
-                    .on_press_maybe(valid_commands.then_some(Message::BlockReviewCopy)),
+                    .on_press_maybe(valid_commands.then_some(on_action(BlockReviewAction::Copy))),
             );
             let blocker = self
                 .sessions
@@ -30573,15 +30667,25 @@ impl Frost {
                         button::secondary
                     });
             if can_insert {
-                insert = insert.on_press(Message::BlockReviewInsert);
+                insert = insert.on_press(on_action(BlockReviewAction::Insert));
             }
             actions = actions.push(insert);
         }
-        let status = if review.comparison.is_some() {
-            if current_sources {
-                "Read-only comparison of the two captured outputs. Copy includes source details and any limits."
+        let focused = review
+            .comparison
+            .as_ref()
+            .and_then(|state| state.focused_text());
+        let status = if let Some(state) = &review.comparison {
+            if !state.ready() {
+                "Read-only comparison of retained output snapshots."
+            } else if !previous && !current_sources {
+                "Selection changed. Copy retains the full report. Reopen Review to export."
+            } else if focused.is_some() {
+                "Three lines of context · Ctrl+G shows all lines · Copy includes the full report and limits."
+            } else if state.context_toggle().is_some() {
+                "Full report · Ctrl+G focuses changes · Copy includes source details and limits."
             } else {
-                "Original comparison snapshot. Selection changed; reopen Review before exporting."
+                "Read-only comparison. Copy includes source details and any limits."
             }
         } else if let Some(reason) = review.command_error.as_deref() {
             reason
@@ -30600,7 +30704,6 @@ impl Frost {
             "Read-only snapshot. Copy/export actions remain available from the block menu."
         };
         let panel_size = block_review_panel_size(self.win_size);
-        let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
         let pill_text = self.c_text();
         let title = row![
             text("◫").size(self.effective_font_size()).color(accent),
@@ -30644,10 +30747,10 @@ impl Frost {
             .width(Length::Fill)
             .into()
         } else {
-            text(&review.body)
+            text(focused.unwrap_or(&review.body))
                 .size(self.effective_font_size())
                 .font(iced::Font::MONOSPACE)
-                .wrapping(text::Wrapping::Word)
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .into()
         };
@@ -30670,21 +30773,39 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        // A short/narrow window cannot reserve a wrapped heading, status and
-        // actions as well as a useful preview. Let the heading scroll in that
-        // case; the action row still owns its measured height outside the
-        // single reading scroll area, so no controls overlap or disappear.
-        let reading: Element<'_, Message> = if block_review_scrolls_heading(panel_size) {
-            scrollable(column![title, status, preview].spacing(10))
+        let scale = (self.effective_font_size() / 14.0).max(1.0);
+        let compact = block_review_scrolls_heading(Size::new(
+            panel_size.width / scale,
+            panel_size.height / scale,
+        ));
+        // The worker can insert a toggle before the export buttons during
+        // a mouse press. Retire button state together with queued callbacks.
+        let actions =
+            widget_identity_scope::scope(Arc::clone(&review.action_scope), actions.wrap());
+        // In a short window scrolling the whole sheet keeps both the report
+        // and every action reachable, even if buttons wrap onto several rows.
+        let body: Element<'_, Message> = if compact {
+            scrollable(column![title, status, actions, divider, preview].spacing(10))
+                .id(BLOCK_REVIEW_SCROLL_ID)
+                .spacing(4)
                 .height(Length::Fill)
                 .into()
         } else {
-            column![title, status, scrollable(preview).height(Length::Fill)]
-                .spacing(10)
-                .height(Length::Fill)
-                .into()
+            column![
+                title,
+                status,
+                scrollable(preview)
+                    .id(BLOCK_REVIEW_SCROLL_ID)
+                    .spacing(4)
+                    .height(Length::Fill),
+                divider,
+                actions,
+            ]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
         };
-        let panel = container(column![reading, divider, actions.wrap()].spacing(10))
+        let panel = container(body)
             .padding(16)
             .width(Length::Fixed(panel_size.width))
             .height(Length::Fixed(panel_size.height))
@@ -35989,7 +36110,7 @@ impl Frost {
             .into()
     }
 
-    fn scroll_shortcut_help(&self, key: &keyboard::Key) -> Task<Message> {
+    fn scroll_overlay(&self, scroll_id: &'static str, key: &keyboard::Key) -> Task<Message> {
         use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
         use keyboard::key::Named;
 
@@ -35999,7 +36120,7 @@ impl Frost {
         let line_height = self.effective_font_size() * 1.5;
         let scroll_line = |direction| {
             operation::scroll_by(
-                HELP_SCROLL_ID,
+                scroll_id,
                 AbsoluteOffset {
                     x: 0.0,
                     y: line_height * direction,
@@ -36007,7 +36128,8 @@ impl Frost {
             )
         };
         let scroll_page = |direction| {
-            iced::advanced::widget::operate(ScrollHelpPage {
+            iced::advanced::widget::operate(ScrollOverlayPage {
+                scroll_id,
                 direction,
                 line_height,
             })
@@ -36017,8 +36139,8 @@ impl Frost {
             Named::ArrowDown => scroll_line(1.0),
             Named::PageUp => scroll_page(-1.0),
             Named::PageDown => scroll_page(1.0),
-            Named::Home => operation::snap_to(HELP_SCROLL_ID, RelativeOffset::START),
-            Named::End => operation::snap_to_end(HELP_SCROLL_ID),
+            Named::Home => operation::snap_to(scroll_id, RelativeOffset::START),
+            Named::End => operation::snap_to_end(scroll_id),
             _ => Task::none(),
         }
     }
@@ -46936,6 +47058,7 @@ expect(b'.')
     #[test]
     fn review_insertion_can_reuse_current_command_validation_without_weakening_snapshot_checks() {
         let review = BlockReview {
+            action_scope: Arc::new(()),
             session_id: 7,
             ids: vec![1, 2],
             title: String::new(),
@@ -47065,6 +47188,7 @@ expect(b'.')
     #[test]
     fn block_review_identity_and_payload_fail_closed() {
         let review = BlockReview {
+            action_scope: Arc::new(()),
             session_id: 7,
             ids: vec![4, 9],
             title: String::new(),
@@ -57170,7 +57294,7 @@ expect(b'.')
             .1;
         assert!(review_gate[..review_gate.len().min(320)]
             .contains("self.config.supports_command_navigation()"));
-        for fn_head in ["    fn block_review_view(", "    fn block_menu_view("] {
+        for fn_head in ["    fn block_review_view<'a>(", "    fn block_menu_view("] {
             let body = main_src
                 .split_once(fn_head)
                 .unwrap_or_else(|| panic!("missing {fn_head}"))
