@@ -787,7 +787,9 @@ impl Frost {
         let collected = matches!(target, Some(Target::Collect(_)));
         match target {
             Some(Target::System(path)) => {
-                if let Err(error) = codex_preview::open_system(&path) {
+                if let Err(error) =
+                    codex_preview::open_system(&path, codex_preview::ZoomProfile::Steps)
+                {
                     self.push_toast(format!("Cannot open file: {error}"), ToastKind::Warning);
                 }
             }

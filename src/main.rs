@@ -34,7 +34,7 @@ mod block_review;
 mod block_search_layout;
 mod chat_mode;
 mod close_diagnostics;
-mod codex_preview;
+use jterm_core::codex_preview;
 mod codex_preview_input;
 mod codex_wheel;
 mod codex_wheel_input;
