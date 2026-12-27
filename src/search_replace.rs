@@ -355,7 +355,7 @@ fn is_word_char(c: char) -> bool {
 
 /// True when `text[start..end]` is bounded by non-word characters (or the ends
 /// of the string), i.e. it forms a whole word.
-fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
+pub(crate) fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
     let before_ok = text[..start]
         .chars()
         .next_back()

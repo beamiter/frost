@@ -15,6 +15,13 @@ const MATCH_LIMIT_MESSAGE: &str = "Showing 20,000 matches (limit)";
 /// so a paste cannot compile an unbounded regex against scrollback.
 pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindMode {
+    use_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+}
+
 /// Compiled-regex cache slot. Held by `SearchState` so consecutive
 /// `recompute_search` calls with the same pattern reuse the same `Regex`
 /// instead of paying a fresh `RegexBuilder::build()` per keypress / PTY chunk.
@@ -22,7 +29,7 @@ pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICK
 #[derive(Clone, Debug)]
 pub struct RegexCache {
     pattern: String,
-    case_sensitive: bool,
+    mode: FindMode,
     compiled: Result<Regex, String>,
 }
 
@@ -58,6 +65,9 @@ pub struct SearchState {
     /// 是否大小写敏感
     pub case_sensitive: bool,
 
+    /// 只匹配前后都不紧邻 Unicode 单词字符的文本
+    pub whole_word: bool,
+
     /// 所有匹配项的列表
     pub matches: Vec<SearchMatch>,
 
@@ -76,15 +86,15 @@ pub struct SearchState {
     pub history_nav_index: Option<usize>,
 
     /// Draft and mode flags to restore after navigating back out of history.
-    history_draft: Option<(String, bool, bool)>,
+    history_draft: Option<(String, FindMode)>,
 
     /// 搜索错误消息（正则表达式编译错误等）
     pub error_message: Option<String>,
 
-    /// Cached compiled regex; reused while pattern + case-sensitive flag are unchanged.
+    /// Cached compiled regex; reused while pattern and matching mode are unchanged.
     pub regex_cache: Option<RegexCache>,
     pub(crate) coverage: Option<crate::terminal::RetainedFindWindow>,
-    results_criteria: Option<(String, bool, bool)>,
+    results_criteria: Option<(String, FindMode)>,
     navigation_pending: bool,
 }
 
@@ -93,6 +103,8 @@ pub struct SearchHistoryEntry {
     pub query: String,
     pub is_regex: bool,
     pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
     pub timestamp: String,
 }
 
@@ -103,14 +115,20 @@ impl Default for SearchState {
 }
 
 impl SearchState {
+    fn mode(&self) -> FindMode {
+        FindMode {
+            use_regex: self.use_regex,
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+        }
+    }
+
     fn results_for(&self, session_id: usize) -> bool {
         self.results_session_id == Some(session_id)
             && self
                 .results_criteria
                 .as_ref()
-                .is_some_and(|(query, regex, case)| {
-                    query == &self.query && *regex == self.use_regex && *case == self.case_sensitive
-                })
+                .is_some_and(|(query, mode)| query == &self.query && *mode == self.mode())
     }
 
     /// Coordinates from before a PTY batch or pane switch can point at
@@ -135,24 +153,17 @@ impl SearchState {
         });
         let visited = std::cell::Cell::new(0usize);
         let (mut matches, error) = if let Some(window) = &window {
-            SearchEngine::search_lines(
+            SearchEngine::search_with_mode(
                 terminal
                     .retained_find_lines(window)
                     .rev()
                     .inspect(|_| visited.set(visited.get() + 1)),
                 &self.query,
-                self.use_regex,
-                self.case_sensitive,
+                self.mode(),
                 &mut self.regex_cache,
             )
         } else {
-            SearchEngine::search_lines(
-                std::iter::empty(),
-                &self.query,
-                self.use_regex,
-                self.case_sensitive,
-                &mut self.regex_cache,
-            )
+            (Vec::new(), None)
         };
         if let Some(window) = &mut window {
             // Spend the match budget on recent rows first, then present hits
@@ -168,7 +179,7 @@ impl SearchState {
         }
         self.coverage = window;
         if criteria_changed {
-            self.results_criteria = Some((self.query.clone(), self.use_regex, self.case_sensitive));
+            self.results_criteria = Some((self.query.clone(), self.mode()));
         }
         self.matches = matches;
         self.results_session_id = Some(session_id);
@@ -344,6 +355,7 @@ impl SearchState {
             query: String::new(),
             use_regex: false,
             case_sensitive: false,
+            whole_word: false,
             matches: Vec::new(),
             current_match_index: 0,
             results_session_id: None,
@@ -448,14 +460,21 @@ impl SearchState {
     /// 切换大小写敏感
     pub fn toggle_case_sensitive(&mut self) {
         self.case_sensitive = !self.case_sensitive;
-        self.history_nav_index = None;
-        self.history_draft = None;
-        self.current_match_index = 0;
+        self.mode_changed();
+    }
+
+    pub fn toggle_whole_word(&mut self) {
+        self.whole_word = !self.whole_word;
+        self.mode_changed();
     }
 
     /// 切换正则表达式模式
     pub fn toggle_regex(&mut self) {
         self.use_regex = !self.use_regex;
+        self.mode_changed();
+    }
+
+    fn mode_changed(&mut self) {
         self.history_nav_index = None;
         self.history_draft = None;
         self.current_match_index = 0;
@@ -478,6 +497,7 @@ impl SearchState {
             entry.query == self.query
                 && entry.is_regex == self.use_regex
                 && entry.case_sensitive == self.case_sensitive
+                && entry.whole_word == self.whole_word
         }) {
             return;
         }
@@ -486,6 +506,7 @@ impl SearchState {
             query: self.query.clone(),
             is_regex: self.use_regex,
             case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| format!("{}", d.as_secs()))
@@ -519,10 +540,11 @@ impl SearchState {
                 self.restore_history_entry(idx - 1);
             } else {
                 self.history_nav_index = None;
-                if let Some((query, use_regex, case_sensitive)) = self.history_draft.take() {
+                if let Some((query, mode)) = self.history_draft.take() {
                     self.query = query;
-                    self.use_regex = use_regex;
-                    self.case_sensitive = case_sensitive;
+                    self.use_regex = mode.use_regex;
+                    self.case_sensitive = mode.case_sensitive;
+                    self.whole_word = mode.whole_word;
                 } else {
                     self.query.clear();
                 }
@@ -539,6 +561,7 @@ impl SearchState {
         let query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
         let use_regex = entry.is_regex;
         let case_sensitive = entry.case_sensitive;
+        let whole_word = entry.whole_word;
         if contains_spoofing_or_replacement(&query) {
             self.error_message = Some(crate::review_text::bound_query_error(
                 "Query contains control or visual-spoofing characters and was not restored",
@@ -546,11 +569,12 @@ impl SearchState {
             return;
         }
         if self.history_nav_index.is_none() {
-            self.history_draft = Some((self.query.clone(), self.use_regex, self.case_sensitive));
+            self.history_draft = Some((self.query.clone(), self.mode()));
         }
         self.query = query;
         self.use_regex = use_regex;
         self.case_sensitive = case_sensitive;
+        self.whole_word = whole_word;
         self.history_nav_index = Some(idx);
         self.current_match_index = 0;
         self.error_message = None;
@@ -569,6 +593,22 @@ struct SearchScratch {
     columns: Vec<(usize, usize)>,
     meaningful_text_len: usize,
     meaningful_columns_len: usize,
+}
+
+/// Plain, narrow text only needs an explicit map when a fold expands.
+struct SearchRow<'a> {
+    text: &'a str,
+    columns: &'a [(usize, usize)],
+}
+
+impl SearchRow<'_> {
+    fn span_at(&self, index: usize) -> Option<(usize, usize)> {
+        if self.columns.is_empty() {
+            Some((index, index + 1))
+        } else {
+            self.columns.get(index).copied()
+        }
+    }
 }
 
 // Observe actual capacities without a global allocator or cross-test interference.
@@ -656,16 +696,40 @@ impl SearchScratch {
                 self.columns.push((column, end));
             }
         }
-        // Keep exactly line_text_and_columns' trim policy. In particular,
-        // style-only and hyperlink-only trailing spaces remain unsearchable.
-        if cell.character != ' '
+    }
+
+    // Style-only and hyperlink-only trailing spaces are unsearchable.
+    fn meaningful(cell: &TerminalCell) -> bool {
+        cell.character != ' '
             || cell.background != Color::Default
             || cell.foreground != Color::Default
             || cell.flags.wide()
             || cell.flags.wide_continuation()
-        {
-            self.meaningful_text_len = self.text.len();
-            self.meaningful_columns_len = self.columns.len();
+    }
+
+    fn row<'a>(&'a mut self, line: &'a SearchLine<'_>, fold_case: bool) -> SearchRow<'a> {
+        match line {
+            SearchLine::Text(text) if !fold_case => return SearchRow { text, columns: &[] },
+            SearchLine::Text(text) => self.fold_plain_text(text),
+            SearchLine::Scrollback(line) => self.scrollback(line, fold_case),
+            SearchLine::Cells(cells) => {
+                // Reuse the same bounded buffers for live and bulk-decoded rows.
+                // Trim first so a wide, nearly empty grid stays cheap.
+                self.clear();
+                let len = cells
+                    .iter()
+                    .rposition(Self::meaningful)
+                    .map_or(0, |i| i + 1);
+                self.text.reserve(len);
+                self.columns.reserve(len);
+                for (column, &cell) in cells[..len].iter().enumerate() {
+                    self.push(column, cell, fold_case);
+                }
+            }
+        }
+        SearchRow {
+            text: &self.text,
+            columns: &self.columns,
         }
     }
 
@@ -676,7 +740,13 @@ impl SearchScratch {
         let columns = line.columns();
         self.text.reserve(columns);
         self.columns.reserve(columns);
-        line.visit_search_cells(|column, cell| self.push(column, cell, fold_case));
+        line.visit_search_cells(|column, cell| {
+            self.push(column, cell, fold_case);
+            if Self::meaningful(&cell) {
+                self.meaningful_text_len = self.text.len();
+                self.meaningful_columns_len = self.columns.len();
+            }
+        });
         self.text.truncate(self.meaningful_text_len);
         self.columns.truncate(self.meaningful_columns_len);
         #[cfg(test)]
@@ -753,16 +823,35 @@ impl SearchEngine {
         )
     }
 
-    /// Search an arbitrary terminal buffer without first cloning every row.
-    /// Plain scrollback rows arrive as borrowed text with an identity
-    /// character→column map; budget-eligible styled history is streamed, wider
-    /// history uses bulk decoding, and live rows borrow their cells. Match row
-    /// indices follow iterator order.
+    #[cfg(test)]
     pub fn search_lines<'a>(
         lines: impl IntoIterator<Item = SearchLine<'a>>,
         query: &str,
         use_regex: bool,
         case_sensitive: bool,
+        regex_cache: &mut Option<RegexCache>,
+    ) -> (Vec<SearchMatch>, Option<String>) {
+        Self::search_with_mode(
+            lines,
+            query,
+            FindMode {
+                use_regex,
+                case_sensitive,
+                whole_word: false,
+            },
+            regex_cache,
+        )
+    }
+
+    /// Search an arbitrary terminal buffer without first cloning every row.
+    /// Plain scrollback rows arrive as borrowed text with an identity
+    /// character→column map; budget-eligible styled history is streamed, wider
+    /// history uses bulk decoding, and live rows borrow their cells. Match row
+    /// indices follow iterator order.
+    fn search_with_mode<'a>(
+        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        query: &str,
+        mode: FindMode,
         regex_cache: &mut Option<RegexCache>,
     ) -> (Vec<SearchMatch>, Option<String>) {
         if query.is_empty() {
@@ -777,10 +866,10 @@ impl SearchEngine {
             );
         }
 
-        if use_regex {
-            Self::search_regex(lines, query, case_sensitive, regex_cache)
+        if mode.use_regex {
+            Self::search_regex(lines, query, mode, regex_cache)
         } else {
-            let (matches, truncated) = Self::search_plaintext(lines, query, case_sensitive);
+            let (matches, truncated) = Self::search_plaintext(lines, query, mode);
             (matches, truncated.then(|| MATCH_LIMIT_MESSAGE.to_string()))
         }
     }
@@ -789,12 +878,12 @@ impl SearchEngine {
     fn search_plaintext<'a>(
         lines: impl IntoIterator<Item = SearchLine<'a>>,
         query: &str,
-        case_sensitive: bool,
+        mode: FindMode,
     ) -> (Vec<SearchMatch>, bool) {
         let mut matches = Vec::new();
         let mut truncated = false;
 
-        let search_query = if case_sensitive {
+        let search_query = if mode.case_sensitive {
             query.to_string()
         } else {
             // Match the per-scalar folding used by live cells and history.
@@ -806,56 +895,14 @@ impl SearchEngine {
         let query_chars = search_query.chars().count();
         let mut scratch = SearchScratch::default();
         'lines: for (line_idx, line) in lines.into_iter().enumerate() {
-            let hit_cap = match line {
-                SearchLine::Text(text) if case_sensitive => Self::collect_plaintext_line(
-                    line_idx,
-                    text,
-                    &search_query,
-                    query_chars,
-                    Self::identity_span,
-                    &mut matches,
-                ),
-                SearchLine::Text(text) => {
-                    scratch.fold_plain_text(text);
-                    Self::collect_plaintext_line(
-                        line_idx,
-                        &scratch.text,
-                        &search_query,
-                        query_chars,
-                        |char_index| {
-                            if scratch.columns.is_empty() {
-                                Self::identity_span(char_index)
-                            } else {
-                                scratch.columns.get(char_index).copied()
-                            }
-                        },
-                        &mut matches,
-                    )
-                }
-                SearchLine::Scrollback(line) => {
-                    scratch.scrollback(line, !case_sensitive);
-                    Self::collect_plaintext_line(
-                        line_idx,
-                        &scratch.text,
-                        &search_query,
-                        query_chars,
-                        |char_index| scratch.columns.get(char_index).copied(),
-                        &mut matches,
-                    )
-                }
-                SearchLine::Cells(cells) => {
-                    let (search_line, columns) =
-                        Self::line_text_and_columns(&cells, !case_sensitive);
-                    Self::collect_plaintext_line(
-                        line_idx,
-                        &search_line,
-                        &search_query,
-                        query_chars,
-                        |char_index| columns.get(char_index).copied(),
-                        &mut matches,
-                    )
-                }
-            };
+            let hit_cap = Self::collect_plaintext_line(
+                line_idx,
+                scratch.row(&line, !mode.case_sensitive),
+                &search_query,
+                query_chars,
+                mode.whole_word,
+                &mut matches,
+            );
             // Release large rows even when the next row is plain or live.
             scratch.release_oversized();
             if hit_cap {
@@ -872,12 +919,13 @@ impl SearchEngine {
     /// Returns true when the match cap stopped the scan inside this row.
     fn collect_plaintext_line(
         line_idx: usize,
-        search_line: &str,
+        row: SearchRow<'_>,
         search_query: &str,
         query_chars: usize,
-        mut span_at: impl FnMut(usize) -> Option<(usize, usize)>,
+        whole_word: bool,
         matches: &mut Vec<SearchMatch>,
     ) -> bool {
+        let search_line = row.text;
         // Both inputs are already folded in case-insensitive mode.
         if !may_contain_literal_bytes(search_line, search_query) {
             return false;
@@ -891,13 +939,25 @@ impl SearchEngine {
                 Some(start..start + search_query.len())
             },
             |match_byte| {
+                // Reject before counting against the hit cap. A later overlapping
+                // candidate may still have valid boundaries (e.g. "--" in "x---").
+                if whole_word
+                    && !crate::search_replace::is_whole_word(
+                        search_line,
+                        match_byte,
+                        match_byte + search_query.len(),
+                    )
+                {
+                    return false;
+                }
                 // Count only the new gap. Recounting the whole prefix for every
                 // match makes column mapping quadratic on densely matching rows.
                 let char_start = start_char + search_line[start_byte..match_byte].chars().count();
                 let char_end = char_start + query_chars;
-                if let (Some((col_start, _)), Some((_, col_end))) =
-                    (span_at(char_start), span_at(char_end.saturating_sub(1)))
-                {
+                if let (Some((col_start, _)), Some((_, col_end))) = (
+                    row.span_at(char_start),
+                    row.span_at(char_end.saturating_sub(1)),
+                ) {
                     matches.push(SearchMatch {
                         line: line_idx,
                         col_start,
@@ -914,32 +974,49 @@ impl SearchEngine {
         )
     }
 
+    fn compile_regex(pattern: &str, mode: FindMode) -> Result<Regex, regex::Error> {
+        let build = |expr: &str| {
+            RegexBuilder::new(expr)
+                .case_insensitive(!mode.case_sensitive)
+                .build()
+        };
+        if !mode.whole_word {
+            return build(pattern);
+        }
+
+        // Keep grouping errors in the draft from closing our wrapper. The
+        // boundaries belong inside the matcher so alternatives can backtrack
+        // and rejected candidates cannot consume a later valid match.
+        if pattern.contains(')') {
+            build(pattern)?;
+        }
+        let wrapped =
+            |ending: &str| format!(r"\b{{start-half}}(?:{pattern}{ending})\b{{end-half}}");
+        match build(&wrapped("")) {
+            // A trailing free-spacing comment can swallow the closing group.
+            Err(regex::Error::Syntax(_)) if pattern.contains('#') => {
+                build(pattern)?;
+                build(&wrapped("\n"))
+            }
+            result => result,
+        }
+    }
+
     /// 正则表达式搜索
     fn search_regex<'a>(
         lines: impl IntoIterator<Item = SearchLine<'a>>,
         pattern: &str,
-        case_sensitive: bool,
+        mode: FindMode,
         cache: &mut Option<RegexCache>,
     ) -> (Vec<SearchMatch>, Option<String>) {
-        let mut matches = Vec::new();
-
-        // Reuse the cached regex when the pattern + case flag are unchanged;
-        // otherwise (re)build and store. `RegexBuilder::build` is what we want
-        // to avoid on every keystroke.
-        let stale = match cache.as_ref() {
-            Some(c) => c.pattern != pattern || c.case_sensitive != case_sensitive,
-            None => true,
-        };
-        if stale {
-            let mut builder = RegexBuilder::new(pattern);
-            if !case_sensitive {
-                builder.case_insensitive(true);
-            }
+        if cache
+            .as_ref()
+            .is_none_or(|c| c.pattern != pattern || c.mode != mode)
+        {
             *cache = Some(RegexCache {
                 pattern: pattern.to_string(),
-                case_sensitive,
-                compiled: builder
-                    .build()
+                mode,
+                compiled: Self::compile_regex(pattern, mode)
                     .map_err(crate::review_text::safe_regex_error),
             });
         }
@@ -949,39 +1026,13 @@ impl SearchEngine {
             Ok(regex) => regex,
             Err(error) => return (Vec::new(), Some(error.clone())),
         };
+        let mut matches = Vec::new();
         let mut truncated = false;
 
         let mut scratch = SearchScratch::default();
         'lines: for (line_idx, line) in lines.into_iter().enumerate() {
-            let hit_cap = match line {
-                SearchLine::Text(text) => Self::collect_regex_line(
-                    line_idx,
-                    text,
-                    regex,
-                    Self::identity_span,
-                    &mut matches,
-                ),
-                SearchLine::Scrollback(line) => {
-                    scratch.scrollback(line, false);
-                    Self::collect_regex_line(
-                        line_idx,
-                        &scratch.text,
-                        regex,
-                        |char_index| scratch.columns.get(char_index).copied(),
-                        &mut matches,
-                    )
-                }
-                SearchLine::Cells(cells) => {
-                    let (line_str, columns) = Self::line_text_and_columns(&cells, false);
-                    Self::collect_regex_line(
-                        line_idx,
-                        &line_str,
-                        regex,
-                        |char_index| columns.get(char_index).copied(),
-                        &mut matches,
-                    )
-                }
-            };
+            let hit_cap =
+                Self::collect_regex_line(line_idx, scratch.row(&line, false), regex, &mut matches);
             // Release large rows even when the next row is plain or live.
             scratch.release_oversized();
             if hit_cap {
@@ -998,11 +1049,11 @@ impl SearchEngine {
     /// when the match cap stopped the scan inside this row.
     fn collect_regex_line(
         line_idx: usize,
-        line_str: &str,
+        row: SearchRow<'_>,
         regex: &Regex,
-        mut span_at: impl FnMut(usize) -> Option<(usize, usize)>,
         matches: &mut Vec<SearchMatch>,
     ) -> bool {
+        let line_str = row.text;
         let mut previous_byte = 0;
         let mut previous_char = 0;
         for mat in regex.find_iter(line_str) {
@@ -1015,9 +1066,10 @@ impl SearchEngine {
             let char_end = char_start + mat.as_str().chars().count();
             previous_byte = mat.end();
             previous_char = char_end;
-            if let (Some((col_start, _)), Some((_, col_end))) =
-                (span_at(char_start), span_at(char_end.saturating_sub(1)))
-            {
+            if let (Some((col_start, _)), Some((_, col_end))) = (
+                row.span_at(char_start),
+                row.span_at(char_end.saturating_sub(1)),
+            ) {
                 matches.push(SearchMatch {
                     line: line_idx,
                     col_start,
@@ -1029,14 +1081,6 @@ impl SearchEngine {
             }
         }
         false
-    }
-
-    /// Character→cell span for borrowed plain rows. Their cells are narrow
-    /// by construction (see `SearchLine::from_retained`), so the character
-    /// index is the terminal column; match-derived indices are always in
-    /// range, keeping this equivalent to the explicit column vectors below.
-    fn identity_span(char_index: usize) -> Option<(usize, usize)> {
-        Some((char_index, char_index + 1))
     }
 
     /// Case-fold borrowed plain text, keeping the identity character→column
@@ -1055,6 +1099,7 @@ impl SearchEngine {
         (folded, columns)
     }
 
+    #[cfg(test)] // Independent reference for streamed and live rows.
     /// Build searchable text and a character-to-cell mapping. Wide-character
     /// continuation placeholders are skipped so adjacent CJK text stays
     /// searchable. Case-fold expansions retain the source cell span.
@@ -1126,6 +1171,196 @@ mod tests {
             // Two probes per run and one final miss.
             assert_eq!(probes, 5);
         }
+    }
+
+    #[test]
+    fn whole_words_respect_unicode_punctuation_and_overlapping_candidates() {
+        for (line, query, start, end) in [
+            ("x---", "--", 2, 4),
+            ("x--help --help2 --help", "--help", 16, 22),
+            ("C++v C++", "C++", 5, 8),
+            ("界2 界_ _界 [界]", "界", 10, 11),
+            ("cafe\u{301} cafe", "cafe", 6, 10),
+            ("e\u{203f} ٣e Ée e", "e", 9, 10),
+        ] {
+            for use_regex in [false, true] {
+                let query = if use_regex {
+                    regex::escape(query)
+                } else {
+                    query.to_owned()
+                };
+                let (matches, error) = SearchEngine::search_with_mode(
+                    [SearchLine::Text(line)],
+                    &query,
+                    FindMode {
+                        use_regex,
+                        case_sensitive: false,
+                        whole_word: true,
+                    },
+                    &mut None,
+                );
+                assert!(error.is_none());
+                assert_eq!(
+                    matches,
+                    [SearchMatch {
+                        line: 0,
+                        col_start: start,
+                        col_end: end
+                    }],
+                    "{line:?}, regex={use_regex}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_words_keep_live_and_retained_cell_columns_and_regex_cache_in_sync() {
+        let mut terminal = TerminalState::new(32, 3);
+        terminal.process_input("界中 中! İ x".as_bytes());
+        let mut state = SearchState::new();
+        state.toggle();
+        for history in [false, true] {
+            if history {
+                terminal.process_input(b"\r\n\r\n\r\n");
+                assert!(matches!(
+                    terminal.search_lines().next(),
+                    Some(SearchLine::Scrollback(_))
+                ));
+            }
+            for regex in [false, true] {
+                state.use_regex = regex;
+                state.set_query("中");
+                state.refresh_matches(&terminal, 1, false);
+                assert_eq!(state.matches.len(), 2);
+                state.toggle_whole_word();
+                assert!(!state.can_present(1, false));
+                state.refresh_matches(&terminal, 1, false);
+                assert_eq!(
+                    state.matches,
+                    [SearchMatch {
+                        line: 0,
+                        col_start: 5,
+                        col_end: 7
+                    }]
+                );
+                if regex {
+                    let memo = state.regex_memo_identity();
+                    state.refresh_matches(&terminal, 1, true);
+                    assert_eq!(memo, state.regex_memo_identity());
+                } else {
+                    state.set_query("i");
+                    state.refresh_matches(&terminal, 1, false);
+                    assert!(
+                        state.matches.is_empty(),
+                        "do not split an expanding lowercase mapping"
+                    );
+                    state.set_query("i\u{307}");
+                    state.refresh_matches(&terminal, 1, false);
+                    assert_eq!(
+                        state.matches,
+                        [SearchMatch {
+                            line: 0,
+                            col_start: 9,
+                            col_end: 10
+                        }]
+                    );
+                }
+                state.toggle_whole_word();
+            }
+        }
+    }
+
+    #[test]
+    fn whole_word_regex_retries_alternatives_and_preserves_draft_errors() {
+        let mode = FindMode {
+            use_regex: true,
+            case_sensitive: true,
+            whole_word: true,
+        };
+        for pattern in ["err|error", "(?x) err | error # comment"] {
+            let (matches, error) = SearchEngine::search_with_mode(
+                [SearchLine::Text("errors error")],
+                pattern,
+                mode,
+                &mut None,
+            );
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(
+                matches,
+                [SearchMatch {
+                    line: 0,
+                    col_start: 7,
+                    col_end: 12
+                }]
+            );
+        }
+        assert!(SearchEngine::compile_regex("err)|(?:or", mode).is_err());
+    }
+
+    #[test]
+    fn rejected_whole_word_candidates_do_not_exhaust_the_match_limit() {
+        let text = format!("{} x", "x".repeat(MAX_SEARCH_MATCHES + 1));
+        for use_regex in [false, true] {
+            let (hits, warning) = SearchEngine::search_with_mode(
+                [SearchLine::Text(&text)],
+                "x",
+                FindMode {
+                    use_regex,
+                    case_sensitive: true,
+                    whole_word: true,
+                },
+                &mut None,
+            );
+            assert!(warning.is_none());
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].col_start, text.len() - 1);
+        }
+    }
+
+    #[test]
+    fn whole_word_history_restores_modes_and_keeps_legacy_entries_readable() {
+        let legacy: SearchHistoryEntry = serde_json::from_str(
+            r#"{"query":"foo","is_regex":false,"case_sensitive":false,"timestamp":"0"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.whole_word);
+        let mut state = SearchState::new();
+        state.history.push_front(legacy);
+        state.set_query("foo");
+        state.toggle_whole_word();
+        state.close();
+        assert_eq!(state.history.len(), 2);
+        state.toggle_whole_word();
+        state.set_query("draft");
+        state.history_prev();
+        assert!(state.whole_word);
+        state.history_next();
+        assert_eq!(state.query, "draft");
+        assert!(!state.whole_word);
+        state.history_prev();
+        state.toggle_whole_word();
+        assert!(state.history_nav_index.is_none());
+    }
+
+    #[test]
+    fn live_and_decoded_rows_reuse_scratch_and_trim_before_allocating() {
+        let mut cells = vec![TerminalCell::default(); 16_384];
+        cells[0].character = 'İ';
+        let mut scratch = SearchScratch::default();
+        let live = SearchLine::Cells(Cow::Borrowed(&cells));
+        let row = scratch.row(&live, true);
+        assert_eq!(row.text, "i\u{307}");
+        assert_eq!(row.columns, [(0, 1), (0, 1)]);
+        assert!(scratch.columns.capacity() < cells.len());
+        let allocations = (scratch.text.as_ptr(), scratch.columns.as_ptr());
+        let decoded = SearchLine::Cells(Cow::Owned(cells));
+        let row = scratch.row(&decoded, false);
+        assert_eq!(row.text, "İ");
+        assert_eq!(row.columns, [(0, 1)]);
+        assert_eq!(
+            (scratch.text.as_ptr(), scratch.columns.as_ptr()),
+            allocations
+        );
     }
 
     #[test]
@@ -1769,7 +2004,7 @@ mod tests {
             SearchEngine::search_lines([SearchLine::Text("A")], "a", true, false, &mut cache);
         assert_eq!(matches.len(), 1);
         assert!(error.is_none());
-        assert!(!cache.as_ref().unwrap().case_sensitive);
+        assert!(!cache.as_ref().unwrap().mode.case_sensitive);
         let (matches, error) =
             SearchEngine::search_lines([SearchLine::Text("A")], "[", true, false, &mut cache);
         assert!(matches.is_empty());
@@ -2111,6 +2346,7 @@ mod tests {
             query: format!("{}!", "x".repeat(MAX_SEARCH_QUERY_BYTES + 8)),
             is_regex: false,
             case_sensitive: false,
+            whole_word: false,
             timestamp: "0".into(),
         });
         state.history_prev();
@@ -2145,6 +2381,7 @@ mod tests {
             query: "err\u{202e}or".into(),
             is_regex: false,
             case_sensitive: false,
+            whole_word: false,
             timestamp: "0".into(),
         });
         state.history_prev();

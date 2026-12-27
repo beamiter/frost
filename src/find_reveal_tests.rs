@@ -197,6 +197,58 @@ fn recent_tab_shortcut_keeps_repeats_out_of_find_after_modifiers_lift() {
 }
 
 #[test]
+fn ctrl_w_toggles_whole_words_only_in_focused_find() {
+    use iced::advanced::input_method::Event as Ime;
+    use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
+    let press = |modifiers, repeat| {
+        let key = Key::Character("w".into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyW),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        })
+    };
+    let ctrl_w = press(Modifiers::CTRL, false);
+    let mut widget = FindWidget::new(None, true);
+    let (messages, captured) = widget.event(ctrl_w.clone());
+    assert!(captured && matches!(messages.as_slice(), [Message::SearchToggleWholeWord]));
+    for modifiers in [Modifiers::CTRL, Modifiers::NONE] {
+        let (messages, captured) = widget.event(press(modifiers, true));
+        assert!(captured && messages.is_empty());
+    }
+    for extra in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::LOGO] {
+        assert!(widget
+            .event(press(Modifiers::CTRL | extra, false))
+            .0
+            .is_empty());
+    }
+    widget.event(Event::InputMethod(Ime::Opened));
+    widget.event(Event::InputMethod(Ime::Preedit("候选".into(), None)));
+    let (messages, captured) = widget.event(ctrl_w.clone());
+    assert!(captured && messages.is_empty());
+    let mut unfocused = FindWidget::new(None, false);
+    assert!(unfocused.event(ctrl_w.clone()).0.is_empty());
+
+    let mut bindings = keybindings::KeyBindings::default_bindings();
+    bindings
+        .bindings
+        .insert("ctrl+w".into(), "session:next".into());
+    let Event::Keyboard(event) = ctrl_w else {
+        unreachable!()
+    };
+    assert!(matches!(
+        focused_find_shortcut(&bindings, &event, None),
+        Some(Message::SearchWorkspaceNavigation(
+            keybindings::Command::SessionNext
+        ))
+    ));
+}
+
+#[test]
 fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
     use iced::advanced::input_method::Event as Ime;
     let f3 = |modifiers, repeat| {

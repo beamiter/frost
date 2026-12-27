@@ -1378,6 +1378,7 @@ struct SearchRevealTarget {
     query: String,
     use_regex: bool,
     case_sensitive: bool,
+    whole_word: bool,
     found: search::SearchMatch,
     origin: terminal::RawCellOrigin,
     zone_id: u64,
@@ -1409,6 +1410,7 @@ fn search_reveal_target(
         query: search.query.clone(),
         use_regex: search.use_regex,
         case_sensitive: search.case_sensitive,
+        whole_word: search.whole_word,
         found,
         origin,
         zone_id,
@@ -5543,6 +5545,7 @@ enum Message {
     /// Release a split pane on tab chrome, optionally after a specific tab.
     SearchToggleRegex,
     SearchToggleCase,
+    SearchToggleWholeWord,
     SearchInput(String),
     SearchPrevMatch,
     SearchNextMatch,
@@ -25397,6 +25400,13 @@ impl Frost {
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
             }
+            Message::SearchToggleWholeWord => {
+                if self.search.is_open && self.terminal_mouse_active() {
+                    self.search.toggle_whole_word();
+                    self.recompute_search();
+                    post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
+                }
+            }
             Message::SearchRevealMatch(target) => return self.reveal_hidden_search_match(&target),
             Message::SearchRevealKey(target, event) => {
                 // Widget actions precede captured-key subscription messages.
@@ -33888,7 +33898,7 @@ impl Frost {
         } = self.search.feedback(self.search_dirty, reveal.is_some());
         let has_error = error.is_some();
 
-        // Clickable mode toggles (also bound to Ctrl+R / Ctrl+I).
+        // Clickable mode toggles (also bound to Ctrl+R / Ctrl+I / Ctrl+W).
         let regex_btn = button(text(".*").size(self.effective_font_size()))
             .on_press(Message::SearchToggleRegex)
             .padding([3, 7])
@@ -33905,6 +33915,28 @@ impl Frost {
             } else {
                 button::secondary
             });
+        let word_btn = iced::widget::tooltip(
+            button(text("W").size(self.effective_font_size()))
+                .on_press(Message::SearchToggleWholeWord)
+                .padding([3, 7])
+                .style(if self.search.whole_word {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
+            if search_workspace_navigation_command(
+                &self.keybindings,
+                &keyboard::Key::Character("w".into()),
+                keyboard::Modifiers::CTRL,
+            )
+            .is_none()
+            {
+                "Whole word (Ctrl+W)"
+            } else {
+                "Whole word"
+            },
+            iced::widget::tooltip::Position::Bottom,
+        );
         let f3_available = |modifiers| {
             search_workspace_navigation_command(
                 &self.keybindings,
@@ -33959,7 +33991,7 @@ impl Frost {
             Some(Box::new(shortcuts)),
             self.terminal_mouse_active(),
         );
-        let mut bar = row![input, regex_btn, case_btn, prev_btn, next_btn, close_btn,]
+        let mut bar = row![input, regex_btn, case_btn, word_btn, prev_btn, next_btn, close_btn,]
             .spacing(6)
             .align_y(iced::Alignment::Center);
         if !status.is_empty() {
@@ -42474,6 +42506,11 @@ fn focused_find_shortcut(
     if let Some(command) = search_workspace_navigation_command(bindings, key, *modifiers) {
         return Some(Message::SearchWorkspaceNavigation(command));
     }
+    if *modifiers == keyboard::Modifiers::CTRL
+        && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("w"))
+    {
+        return Some(Message::SearchToggleWholeWord);
+    }
     if !matches!(key, keyboard::Key::Named(keyboard::key::Named::F3)) {
         return None;
     }
@@ -48725,6 +48762,7 @@ expect(b'.')
             "lost_match",
             "mode",
             "case",
+            "whole_word",
             "closed",
             "dirty",
             "policy",
@@ -48740,6 +48778,12 @@ expect(b'.')
                 "lost_match" => fixture.search.matches.clear(),
                 "mode" => fixture.search.use_regex = true,
                 "case" => fixture.search.case_sensitive = true,
+                "whole_word" => {
+                    // Same coordinates after a fresh search, different criteria.
+                    fixture.search.toggle_whole_word();
+                    fixture.search.refresh_matches(&fixture.terminal, 7, false);
+                    assert_eq!(fixture.search.current_match(), Some(fixture.target.found));
+                }
                 "closed" => fixture.search.close(),
                 "dirty" => dirty = true,
                 "policy" => {

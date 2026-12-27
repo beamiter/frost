@@ -874,7 +874,11 @@ mod tests {
     #[test]
     fn only_find_control_handlers_request_cursor_preserving_refocus() {
         let source = include_str!("main.rs");
-        for message in ["SearchToggleRegex", "SearchToggleCase"] {
+        for message in [
+            "SearchToggleRegex",
+            "SearchToggleCase",
+            "SearchToggleWholeWord",
+        ] {
             let handler = source
                 .split_once(&format!("            Message::{message} => {{"))
                 .unwrap()
@@ -899,7 +903,7 @@ mod tests {
         let compact: String = update.split_whitespace().collect();
         assert!(compact.contains("self.refresh_kitty_handles();"));
         // Links follow the final pane geometry, including early returns from
-        // update_message. Both Find toggles must still reach that refresh.
+        // update_message. All Find toggles must still reach that refresh.
         let owner = source
             .split_once("    fn update_owner(")
             .unwrap()
