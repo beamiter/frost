@@ -15,15 +15,19 @@ pub struct ReplaceOptions {
     pub replace_all: bool,
 }
 
-/// Shared prompt/clipboard replacement result envelope. Fail rather than
-/// truncate when expansion exceeds the same budget as prompt insertion.
+/// A clipboard or prompt replacement must fit the prompt insertion budget.
+/// Return an error if the complete result would exceed that limit.
 pub(crate) const MAX_REPLACEMENT_RESULT_BYTES: usize = crate::review_text::MAX_PROMPT_INSERT_BYTES;
+
+fn replacement_limit_error(limit: usize) -> String {
+    format!("replacement result exceeds the {limit}-byte limit")
+}
 
 fn replacement_growth(current: usize, additional: usize, limit: usize) -> Result<usize, String> {
     current
         .checked_add(additional)
         .filter(|size| *size <= limit)
-        .ok_or_else(|| format!("replacement result exceeds the {limit}-byte limit"))
+        .ok_or_else(|| replacement_limit_error(limit))
 }
 
 fn append_replacement(result: &mut String, part: &str, limit: usize) -> Result<(), String> {
@@ -32,57 +36,114 @@ fn append_replacement(result: &mut String, part: &str, limit: usize) -> Result<(
     Ok(())
 }
 
-/// Count expansion bytes without creating an expanded temporary. Mirrors the
-/// pinned regex 1.13.1 capture interpolation grammar, with differential tests
-/// below: longest ASCII unbraced name, arbitrary braced name, $$ and malformed
-/// references. Numeric parse failure (including overflow) falls back to name.
-fn capture_expansion_len(
-    captures: &regex::Captures<'_>,
-    mut template: &str,
-    limit: usize,
-) -> Result<usize, String> {
-    let mut size = 0;
-    while let Some(dollar) = template.find('$') {
-        size = replacement_growth(size, dollar, limit)?;
-        template = &template[dollar..];
-        if template.as_bytes().get(1) == Some(&b'$') {
-            size = replacement_growth(size, 1, limit)?;
-            template = &template[2..];
-            continue;
+/// Parse regex replacement syntax once per action. References to the same
+/// capture share a list of (template order, literal byte offset) positions.
+/// Missing and empty captures emit nothing, even when repeated thousands of
+/// times. Keep only the nonempty insertions for the current match.
+#[derive(Default)]
+struct CaptureTemplate {
+    literal: String,
+    references: std::collections::BTreeMap<usize, Vec<(usize, usize)>>,
+    insertions: Vec<(usize, usize, usize)>,
+}
+
+impl CaptureTemplate {
+    fn parse(regex: &regex::Regex, mut template: &str) -> Self {
+        let names: std::collections::HashMap<_, _> = regex
+            .capture_names()
+            .enumerate()
+            .filter_map(|(index, name)| Some((name?, index)))
+            .collect();
+        let mut plan = Self::default();
+        let mut order = 0;
+        let mut may_close_brace = true;
+        while let Some(dollar) = template.find('$') {
+            plan.literal.push_str(&template[..dollar]);
+            template = &template[dollar + 1..];
+            if let Some(rest) = template.strip_prefix('$') {
+                plan.literal.push('$');
+                template = rest;
+                continue;
+            }
+
+            // In Captures::expand, braced names may contain Unicode and
+            // unbraced names consume the longest ASCII identifier.
+            let reference = if template.starts_with('{') && may_close_brace {
+                let close = template.find('}');
+                // No remaining brace can close a later reference either.
+                may_close_brace = close.is_some();
+                close.map(|end| (&template[1..end], end + 1))
+            } else {
+                let end = template
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count();
+                (end != 0).then(|| (&template[..end], end))
+            };
+            let Some((name, end)) = reference else {
+                plan.literal.push('$');
+                continue;
+            };
+            template = &template[end..];
+            let index = name
+                .parse::<usize>()
+                .ok()
+                .or_else(|| names.get(name).copied());
+            if let Some(index) = index.filter(|&index| index < regex.captures_len()) {
+                plan.references
+                    .entry(index)
+                    .or_default()
+                    .push((order, plan.literal.len()));
+                order += 1;
+            }
         }
-        let reference = if template.as_bytes().get(1) == Some(&b'{') {
-            template[2..]
-                .find('}')
-                .map(|end| (&template[2..2 + end], end + 3))
-        } else {
-            let end = 1 + template.as_bytes()[1..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-                .count();
-            (end > 1).then(|| (&template[1..end], end))
-        };
-        let Some((name, end)) = reference else {
-            size = replacement_growth(size, 1, limit)?;
-            template = &template[1..];
-            continue;
-        };
-        let capture = match name.parse::<usize>() {
-            Ok(index) => captures.get(index),
-            Err(_) => captures.name(name),
-        };
-        if let Some(value) = capture {
-            size = replacement_growth(size, value.len(), limit)?;
-        }
-        template = &template[end..];
+        plan.literal.push_str(template);
+        plan
     }
-    replacement_growth(size, template.len(), limit)
+
+    fn append(
+        &mut self,
+        captures: &regex::Captures<'_>,
+        result: &mut String,
+        limit: usize,
+    ) -> Result<(), String> {
+        let mut size = replacement_growth(result.len(), self.literal.len(), limit)?;
+        self.insertions.clear();
+        for (&index, positions) in &self.references {
+            let Some(value) = captures.get(index).filter(|m| !m.is_empty()) else {
+                continue;
+            };
+            let bytes = value
+                .len()
+                .checked_mul(positions.len())
+                .ok_or_else(|| replacement_limit_error(limit))?;
+            size = replacement_growth(size, bytes, limit)?;
+            self.insertions.extend(
+                positions
+                    .iter()
+                    .map(|&(order, offset)| (order, offset, index)),
+            );
+        }
+        // Every queued insertion contributes at least one result byte.
+        // Restore template order after grouping by source capture.
+        self.insertions.sort_unstable_by_key(|item| item.0);
+        let mut start = 0;
+        for &(_, offset, index) in &self.insertions {
+            result.push_str(&self.literal[start..offset]);
+            result.push_str(&captures[index]);
+            start = offset;
+        }
+        result.push_str(&self.literal[start..]);
+        debug_assert_eq!(result.len(), size);
+        Ok(())
+    }
 }
 
 /// 搜索和替换引擎
 pub struct SearchAndReplaceEngine;
 
 impl SearchAndReplaceEngine {
-    /// 执行搜索和替换
+    /// 执行搜索和替换。结果超过回填的字节上限时返回错误，保留原始选区。
     pub fn search_and_replace(
         text: &str,
         search_pattern: &str,
@@ -129,12 +190,6 @@ impl SearchAndReplaceEngine {
         options: &ReplaceOptions,
         limit: usize,
     ) -> Result<(String, usize), String> {
-        // Empty pattern would match endlessly; treat as a no-op.
-        if pattern.is_empty() {
-            replacement_growth(0, text.len(), limit)?;
-            return Ok((text.to_string(), 0));
-        }
-
         let mut result = String::with_capacity(text.len().min(limit));
         let mut count = 0;
         let needle = LiteralPattern::new(pattern, config.case_sensitive);
@@ -187,7 +242,9 @@ impl SearchAndReplaceEngine {
         use regex::RegexBuilder;
 
         let effective = if config.whole_word {
-            format!(r"\b(?:{pattern})\b")
+            // Test only the text outside the match, as is_whole_word does.
+            // A standalone --help or C++ can begin or end with punctuation.
+            format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
         } else {
             pattern.to_string()
         };
@@ -202,16 +259,16 @@ impl SearchAndReplaceEngine {
         let mut count = 0;
         let mut consumed = 0;
         if replacement.contains('$') {
+            // Defer parsing until the first hit. A missed query needs no template.
+            let mut template = None;
             for captures in regex.captures_iter(text) {
                 let matched = captures
                     .get(0)
                     .expect("regex captures include the full match");
                 append_replacement(&mut result, &text[consumed..matched.start()], limit)?;
-                let expansion = capture_expansion_len(&captures, replacement, limit)?;
-                replacement_growth(result.len(), expansion, limit)?;
-                // Exact preflight above covers every append made by expand;
-                // neither an oversized temporary nor a partial result escapes.
-                captures.expand(replacement, &mut result);
+                template
+                    .get_or_insert_with(|| CaptureTemplate::parse(&regex, replacement))
+                    .append(&captures, &mut result, limit)?;
                 consumed = matched.end();
                 count += 1;
                 if !options.replace_all {
@@ -333,9 +390,15 @@ impl LiteralPattern {
     fn advance(&self, mut matched: usize, ch: char) -> usize {
         loop {
             let expected = self.chars[matched];
-            if ch == expected
-                || (!self.case_sensitive && ch.to_lowercase().eq(expected.to_lowercase()))
-            {
+            let same = if self.case_sensitive {
+                ch == expected
+            } else if ch.is_ascii() && expected.is_ascii() {
+                ch.eq_ignore_ascii_case(&expected)
+            } else {
+                // Mixed pairs such as K and K still require Unicode folding.
+                ch == expected || ch.to_lowercase().eq(expected.to_lowercase())
+            };
+            if same {
                 return matched + 1;
             }
             if matched == 0 {
@@ -479,9 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn exact_capture_preflight_matches_pinned_regex_interpolation() {
-        let regex = regex::Regex::new(r"(?P<word>é+)(x)?").unwrap();
-        let captures = regex.captures("éé").unwrap();
+    fn exact_capture_plan_matches_pinned_regex_interpolation() {
+        let regex = regex::Regex::new(r"(?P<word>é+)(x)?(?P<字>界)?").unwrap();
         for template in [
             "",
             "$",
@@ -505,21 +567,51 @@ mod tests {
             "$é",
             "${é}",
             "${1}${2}$$",
+            "${字}($2)$1${字}$2$1$0",
+            "${a${b${c$2$$${",
         ] {
-            let mut expanded = String::new();
-            captures.expand(template, &mut expanded);
-            assert_eq!(
-                capture_expansion_len(&captures, template, expanded.len()).unwrap(),
-                expanded.len(),
-                "{template:?}"
-            );
-            if !expanded.is_empty() {
-                assert!(
-                    capture_expansion_len(&captures, template, expanded.len() - 1).is_err(),
-                    "{template:?}"
-                );
+            let mut plan = CaptureTemplate::parse(&regex, template);
+            for text in ["éé", "éx界", "é界", "éx", "é"] {
+                let captures = regex.captures(text).unwrap();
+                let mut expected = String::from("前");
+                captures.expand(template, &mut expected);
+                let mut result = String::from("前");
+                plan.append(&captures, &mut result, expected.len()).unwrap();
+                assert_eq!(result, expected, "{template:?} on {text:?}");
+                let mut short = String::from("前");
+                assert!(plan
+                    .append(&captures, &mut short, expected.len() - 1)
+                    .is_err());
+                assert_eq!(short, "前");
             }
         }
+    }
+
+    #[test]
+    fn repeated_empty_captures_need_no_insertions_and_large_expansions_fail_before_copy() {
+        let regex = regex::Regex::new(r"界(a)?(b*)").unwrap();
+        let captures = regex.captures("界").unwrap();
+        let mut plan =
+            CaptureTemplate::parse(&regex, &format!("{}字", "$1$2$missing".repeat(4096)));
+        assert_eq!(plan.references.len(), 2);
+        let mut result = String::new();
+        for _ in 0..1024 {
+            plan.append(&captures, &mut result, MAX_REPLACEMENT_RESULT_BYTES)
+                .unwrap();
+        }
+        assert_eq!(result, "字".repeat(1024));
+        assert_eq!(plan.insertions.capacity(), 0);
+
+        let regex = regex::Regex::new(r"(.+)").unwrap();
+        let text = "界".repeat(1024);
+        let captures = regex.captures(&text).unwrap();
+        let mut plan = CaptureTemplate::parse(&regex, &"$1".repeat(4096));
+        let mut result = String::new();
+        assert!(plan
+            .append(&captures, &mut result, MAX_REPLACEMENT_RESULT_BYTES)
+            .is_err());
+        assert_eq!(result.capacity(), 0);
+        assert_eq!(plan.insertions.capacity(), 0);
     }
 
     #[test]
@@ -586,6 +678,7 @@ mod tests {
             ("界界界界界", "界界", false, "XX界", 2),
             ("aaaaaaa", "aaa", false, "XXa", 2),
             ("AaAaB", "aab", false, "AaX", 1),
+            ("kKKAkKa", "KkA", false, "kXX", 2),
             ("abc", "ABCDEFG", false, "abc", 0),
         ] {
             let result = SearchAndReplaceEngine::search_and_replace(
@@ -629,8 +722,24 @@ mod tests {
     }
 
     #[test]
-    fn whole_word_literal_uses_unicode_regex_boundaries() {
+    fn whole_word_modes_agree_on_unicode_and_punctuation() {
         for (text, pattern, expected, count) in [
+            (
+                "--help x--help --help2 --help",
+                "--help",
+                "X x--help --help2 X",
+                2,
+            ),
+            ("C++ C++v C++", "C++", "X C++v X", 2),
+            (
+                "#标签 文#标签 #标签2 #标签",
+                "#标签",
+                "X 文#标签 #标签2 X",
+                2,
+            ),
+            ("x--- -- !--!", "--", "x-X X !X!", 3),
+            ("[中文] a[中文] [中文]b", "[中文]", "X a[中文] [中文]b", 1),
+            ("🎉 🎉版 x🎉x", "🎉", "X 🎉版 x🎉x", 1),
             ("cafe\u{301} cafe", "cafe", "cafe\u{301} X", 1),
             ("a\u{301}\u{327} a", "a", "a\u{301}\u{327} X", 1),
             (
@@ -644,6 +753,7 @@ mod tests {
             ("a_ _ _٣ _界", "_", "a_ X _٣ _界", 1),
             ("a\u{203f} a \u{203f}a", "a", "a\u{203f} X \u{203f}a", 1),
         ] {
+            let escaped = regex::escape(pattern);
             for use_regex in [false, true] {
                 let config = SearchConfig {
                     use_regex,
@@ -653,7 +763,7 @@ mod tests {
                 };
                 let actual = SearchAndReplaceEngine::search_and_replace(
                     text,
-                    pattern,
+                    if use_regex { &escaped } else { pattern },
                     "X",
                     &config,
                     &ReplaceOptions { replace_all: true },

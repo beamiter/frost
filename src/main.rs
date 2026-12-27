@@ -108,6 +108,8 @@ mod pixel_mouse;
 mod preview_navigation;
 mod preview_syntax;
 mod pty;
+#[cfg(test)]
+mod pty_output_tests;
 mod quick_select;
 mod quick_select_screen;
 #[cfg(all(test, unix))]
@@ -520,14 +522,10 @@ fn captured_key_is_enter_release(event: &keyboard::Event) -> bool {
     )
 }
 
-/// The Block Search refresh shortcut is deliberately the unmodified F5 key.
+/// The manual refresh shortcut is deliberately the unmodified F5 key.
 /// Modified or auto-repeated function-key events remain ordinary overlay-owned
 /// no-ops instead of silently forcing a potentially expensive index rebuild.
-fn block_search_manual_refresh_key(
-    key: &keyboard::Key,
-    modifiers: keyboard::Modifiers,
-    repeat: bool,
-) -> bool {
+fn manual_refresh_key(key: &keyboard::Key, modifiers: keyboard::Modifiers, repeat: bool) -> bool {
     matches!(key, keyboard::Key::Named(keyboard::key::Named::F5))
         && !repeat
         && !modifiers.shift()
@@ -545,7 +543,7 @@ fn sidebar_files_manual_refresh_key(
     repeat: bool,
     files_scope: bool,
 ) -> bool {
-    files_scope && block_search_manual_refresh_key(key, modifiers, repeat)
+    files_scope && manual_refresh_key(key, modifiers, repeat)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5365,7 +5363,12 @@ enum Message {
     SetAiKeyDraft(String),
     StoreAiKey,
     SetAgentMaxTurns(u32),
-    PtyOutput(usize, RawFd, Vec<u8>, Option<organism_watch::SourceStamp>),
+    PtyOutput(
+        usize,
+        RawFd,
+        Arc<PtyOutput>,
+        Option<organism_watch::SourceStamp>,
+    ),
     PtyExited(usize, RawFd, i32),
     PtyExitTail(usize, RawFd, jterm_core::exit_status::ExitTail),
     PtyIoError(usize, RawFd, String),
@@ -5563,6 +5566,7 @@ enum Message {
     PaletteInput(std::sync::Arc<()>, String),
     PaletteOpeningPaste(std::sync::Arc<()>, Option<String>),
     PaletteExecute(std::sync::Arc<()>, usize),
+    QuickSelectRefresh(std::sync::Arc<()>),
     QuickSelectCopy(std::sync::Arc<()>, usize),
     QuickSelectSlot(std::sync::Arc<()>, usize),
     QuickSelectMatches(std::sync::Arc<()>, String, command_palette::MatchFormat),
@@ -15708,7 +15712,7 @@ impl Frost {
             BlockSearchToggleKeyRoute::SuppressRepeat => return Some(Task::none()),
             BlockSearchToggleKeyRoute::NotToggle => {}
         }
-        if block_search_manual_refresh_key(key, mods, repeat) {
+        if manual_refresh_key(key, mods, repeat) {
             return Some(self.force_block_search_rebuild());
         }
         let bookmark_route = {
@@ -17587,6 +17591,11 @@ impl Frost {
         if !self.search.is_open {
             return false;
         }
+        // A retained Find editor yields keys to WindowKey during blur.
+        // Do not turn a late key into a search edit or navigation.
+        if !self.focused {
+            return true;
+        }
         if mods.control() && mods.shift() {
             if let Key::Character(c) = key {
                 if c.eq_ignore_ascii_case("f") {
@@ -17665,6 +17674,9 @@ impl Frost {
         if !self.search_replace.is_open {
             return None;
         }
+        if !self.focused {
+            return Some(Task::none());
+        }
         let toggle_chord = key_to_binding_string(key, mods).is_some_and(|binding| {
             self.keybindings.get_command(&binding)
                 == Some(keybindings::Command::SearchReplaceToggle)
@@ -17684,7 +17696,7 @@ impl Frost {
         &mut self,
         action: search_replace_panel::SearchReplaceAction,
     ) -> Task<Message> {
-        if !self.search_replace.is_open {
+        if !self.search_replace.can_apply() {
             return Task::none();
         }
         let selection = self
@@ -17793,13 +17805,40 @@ impl Frost {
         focus
     }
 
+    fn quick_select_source_is_current(&self) -> bool {
+        self.sessions.get(self.active).is_some_and(|session| {
+            session.view_attachment.attached() && Some(session.id) == self.palette.greeting_target()
+        })
+    }
+
+    fn refresh_quick_select(&mut self) -> Task<Message> {
+        if self.palette.quick_select.is_none() || self.native_enter_ownership.lock().ime_composing()
+        {
+            return Task::none();
+        }
+        if !self.quick_select_source_is_current() {
+            self.push_toast(
+                "The source pane changed. Reopen Quick Select.",
+                ToastKind::Warning,
+            );
+            return self.finish_command_palette(None);
+        }
+        let picker = if self.active_projection_interaction_allowed() {
+            let session = &self.sessions[self.active];
+            quick_select::QuickSelect::from_frame(&session.projection, &session.terminal)
+        } else {
+            quick_select::QuickSelect::unavailable()
+        };
+        self.palette.set_quick_select(picker);
+        iced::widget::operation::focus(PALETTE_INPUT_ID.clone())
+            .chain(self.reveal_palette_selection())
+    }
+
     fn finish_quick_select(&mut self, value: Option<String>) -> Task<Message> {
         let Some(value) = value else {
             return Task::none();
         };
-        let current = self.sessions.get(self.active).is_some_and(|session| {
-            session.view_attachment.attached() && Some(session.id) == self.palette.greeting_target()
-        });
+        let current = self.quick_select_source_is_current();
         let close = self.finish_command_palette(None);
         if !current {
             self.push_toast(
@@ -17866,6 +17905,9 @@ impl Frost {
             && self.native_enter_ownership.lock().ime_composing()
         {
             return Some(Task::none());
+        }
+        if self.palette.quick_select.is_some() && manual_refresh_key(key, mods, repeat) {
+            return Some(self.refresh_quick_select());
         }
         if mods.control() && mods.shift() {
             if let Key::Character(c) = key {
@@ -25450,8 +25492,13 @@ impl Frost {
                     return self.reveal_palette_selection();
                 }
             }
+            Message::QuickSelectRefresh(epoch) => {
+                if self.palette.accepts_quick_epoch(&epoch) {
+                    return self.refresh_quick_select();
+                }
+            }
             Message::QuickSelectSlot(epoch, position) => {
-                if self.palette.accepts_epoch(&epoch)
+                if self.palette.accepts_quick_epoch(&epoch)
                     && !self.native_enter_ownership.lock().ime_composing()
                 {
                     let value = self
@@ -34112,6 +34159,7 @@ impl Frost {
         } else {
             line_height + 10.0
         };
+        let can_apply = self.search_replace.can_apply();
         let copy = button(
             text(copy_label)
                 .size(font_size)
@@ -34119,9 +34167,9 @@ impl Frost {
         )
         .padding([5.0, ACTION_PADDING])
         .style(button::primary)
-        .on_press(Message::SearchReplaceApply(
+        .on_press_maybe(can_apply.then_some(Message::SearchReplaceApply(
             search_replace_panel::SearchReplaceAction::ReplaceToClipboard,
-        ));
+        )));
         let type_into = button(
             text(type_label)
                 .size(font_size)
@@ -34129,9 +34177,9 @@ impl Frost {
         )
         .padding([5.0, ACTION_PADDING])
         .style(button::secondary)
-        .on_press(Message::SearchReplaceApply(
+        .on_press_maybe(can_apply.then_some(Message::SearchReplaceApply(
             search_replace_panel::SearchReplaceAction::TypeIntoTerminal,
-        ));
+        )));
         let actions: Element<'_, Message> = if stacked {
             column![copy, type_into]
                 .spacing(GAP)
@@ -34230,8 +34278,9 @@ impl Frost {
         let accent = self.c_accent();
         let border_color = self.c_border();
         let picker = self.palette.quick_select.as_ref();
+        let snapshot = self.palette.quick_epoch();
         let placeholder = if picker.is_some() {
-            "Filter, e.g. ext:rs -name:*test*…"
+            "Filter, e.g. ext:rs line:7-20…"
         } else {
             "Type to filter…"
         };
@@ -34244,7 +34293,7 @@ impl Frost {
             })
             .size(font_size);
         let query: Element<'_, Message> = if picker.is_some() {
-            let epoch = std::sync::Arc::clone(&epoch);
+            let epoch = std::sync::Arc::clone(&snapshot);
             widget_identity_scope::alt_digit_shortcuts(
                 move |index| Message::QuickSelectSlot(epoch.clone(), index),
                 query,
@@ -34302,7 +34351,10 @@ impl Frost {
                     )
                 };
                 let copy = button(content)
-                    .on_press(Message::QuickSelectCopy(std::sync::Arc::clone(&epoch), id))
+                    .on_press(Message::QuickSelectCopy(
+                        std::sync::Arc::clone(&snapshot),
+                        id,
+                    ))
                     .width(Length::Fill)
                     .padding([7, 9])
                     .style(self.overlay_row_button_style(selected));
@@ -34401,7 +34453,7 @@ impl Frost {
             });
         let hints = self
             .popup_text(if picker.is_some() {
-                "↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Shift+Enter JSON · Esc close"
+                "F5 refresh · ↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Shift+Enter JSON · Esc close"
             } else {
                 "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close"
             })
@@ -34419,7 +34471,7 @@ impl Frost {
                 button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
                     .on_press_maybe((picker.len() > 0).then(|| {
                         Message::QuickSelectMatches(
-                            epoch.clone(),
+                            snapshot.clone(),
                             self.palette.query().to_owned(),
                             format,
                         )
@@ -34444,8 +34496,16 @@ impl Frost {
                     .align_y(iced::Alignment::Center)
                     .into()
             };
+            let refresh = button(
+                self.popup_text(if compact { "F5" } else { "Refresh" })
+                    .size((font_size - 1.0).max(9.0)),
+            )
+            .on_press(Message::QuickSelectRefresh(snapshot.clone()))
+            .padding([5, 10])
+            .style(self.ghost_btn_style());
             let header = row![
                 title,
+                refresh,
                 copy(
                     if compact { "JSON" } else { "Copy JSON" },
                     MatchFormat::Json
@@ -34457,6 +34517,7 @@ impl Frost {
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center);
+            let header = widget_identity_scope::scope(snapshot.clone(), header);
             let mut body = column![header, query_line];
             if !compact {
                 body = body.push(hints);
@@ -34464,7 +34525,10 @@ impl Frost {
             // Let the list claim only the space needed by the filtered rows.
             // Keeping it last reserves the controls even with a very long URL.
             (
-                body.push(results.spacing(4).height(Length::Shrink)),
+                body.push(widget_identity_scope::scope(
+                    snapshot,
+                    results.spacing(4).height(Length::Shrink),
+                )),
                 Length::Shrink,
             )
         } else {
@@ -42202,6 +42266,27 @@ fn pty_subscription(key: PtySubscriptionKey) -> Subscription<Message> {
     Subscription::run_with(key, |key: &PtySubscriptionKey| pty_stream(key.clone()))
 }
 
+// The Iced proxy is shared by keyboard events and every session. Limiting
+// just the stream channel still lets the proxy queue a whole burst ahead of
+// the next keystroke. Keep a slot for each batch until the UI drops it.
+// Eight 128 KiB batches keep up to 1 MiB per PTY in transit to the GUI,
+// leaving room to group updates without queuing an entire transcript.
+const PTY_OUTPUT_IN_FLIGHT: usize = 8;
+
+#[derive(Debug)]
+struct PtyOutput {
+    bytes: Vec<u8>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for PtyOutput {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 fn pty_stream(key: PtySubscriptionKey) -> impl iced::futures::Stream<Item = Message> {
     use iced::futures::SinkExt;
 
@@ -42210,10 +42295,16 @@ fn pty_stream(key: PtySubscriptionKey) -> impl iced::futures::Stream<Item = Mess
         move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
             let id = key.id;
             let fd = key.master_fd;
+            let slots = Arc::new(tokio::sync::Semaphore::new(PTY_OUTPUT_IN_FLIGHT));
             loop {
+                // Leave queued data in the bounded actor while the UI is busy.
+                let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+                    break;
+                };
                 let message = match key.events.try_recv() {
-                    Ok(event) => pty_event_message(id, fd, event),
+                    Ok(event) => pty_event_message(id, fd, event, slot),
                     Err(crossbeam_channel::TryRecvError::Empty) => {
+                        drop(slot);
                         key.wake.notified().await;
                         continue;
                     }
@@ -42228,7 +42319,12 @@ fn pty_stream(key: PtySubscriptionKey) -> impl iced::futures::Stream<Item = Mess
     )
 }
 
-fn pty_event_message(id: usize, fd: RawFd, event: SessionEvent) -> Message {
+fn pty_event_message(
+    id: usize,
+    fd: RawFd,
+    event: SessionEvent,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Message {
     match event {
         SessionEvent::Output(batch) => {
             let stamp = batch
@@ -42236,7 +42332,11 @@ fn pty_event_message(id: usize, fd: RawFd, event: SessionEvent) -> Message {
                 .next()
                 .and_then(|part| part.origin)
                 .map(organism_watch::SourceStamp::from_runtime);
-            Message::PtyOutput(id, fd, batch.into_bytes(), stamp)
+            let data = Arc::new(PtyOutput {
+                bytes: batch.into_bytes(),
+                _slot: slot,
+            });
+            Message::PtyOutput(id, fd, data, stamp)
         }
         SessionEvent::Exit(code) => Message::PtyExited(id, fd, code),
         SessionEvent::ExitTail(tail) => Message::PtyExitTail(id, fd, tail),
@@ -45598,7 +45698,9 @@ expect(b'.')
         assert!(palette.contains("widget_identity_scope::scope(identity, row_btn)"));
         assert!(palette.contains("widget_identity_scope::scope(\n            epoch,"));
         assert!(!palette.contains("Arc::new"));
-        assert_eq!(palette.matches("widget_identity_scope::scope(").count(), 2);
+        assert!(palette.contains("widget_identity_scope::scope(snapshot.clone(), header)"));
+        assert!(palette.contains("self.palette.quick_epoch()"));
+        assert_eq!(palette.matches("widget_identity_scope::scope(").count(), 4);
     }
 
     #[test]
@@ -46584,7 +46686,8 @@ expect(b'.')
         assert!(stream.contains("key.events.try_recv()"));
         assert!(stream.contains("SessionEvent::Output(batch)"));
         assert!(stream.contains("SourceStamp::from_runtime"));
-        assert!(stream.contains("Message::PtyOutput(id, fd, batch.into_bytes(), stamp)"));
+        assert!(stream.contains("bytes: batch.into_bytes()"));
+        assert!(stream.contains("Message::PtyOutput(id, fd, data, stamp)"));
         assert!(!stream.contains("Instant::now"));
     }
 
@@ -53144,7 +53247,7 @@ expect(b'.')
     }
 
     #[test]
-    fn block_search_manual_refresh_key_accepts_only_bare_f5() {
+    fn manual_refresh_key_accepts_only_bare_f5() {
         let f5 = keyboard::Key::Named(Named::F5);
         let flags = [
             keyboard::Modifiers::SHIFT,
@@ -53161,14 +53264,14 @@ expect(b'.')
                     .filter(|(index, _)| mask & (1 << index) != 0)
                     .fold(keyboard::Modifiers::NONE, |mods, (_, flag)| mods | *flag);
                 assert_eq!(
-                    block_search_manual_refresh_key(&f5, modifiers, repeat),
+                    manual_refresh_key(&f5, modifiers, repeat),
                     mask == 0 && !repeat,
                     "unexpected F5 decision for modifiers {modifiers:?}, repeat={repeat}",
                 );
             }
         }
 
-        assert!(!block_search_manual_refresh_key(
+        assert!(!manual_refresh_key(
             &keyboard::Key::Named(Named::F6),
             keyboard::Modifiers::NONE,
             false,

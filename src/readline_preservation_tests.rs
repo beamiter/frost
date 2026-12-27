@@ -180,6 +180,24 @@ fn run_child(root: &Path) {
             .unwrap();
         let _ = app.update(Message::SearchInput("needle".into()));
         assert!(!app.search.matches.is_empty());
+        // A retained Find field yields keys to this fallback on blur.
+        // Neither the search nor the shell may act on a late press.
+        {
+            use keyboard::{key::Named, Key, Modifiers};
+            let selected = app.search.current_match();
+            let _ = app.update(Message::Focus(false));
+            for (key, modifiers) in [
+                (Named::Enter, Modifiers::CTRL),
+                (Named::Backspace, Modifiers::NONE),
+                (Named::Escape, Modifiers::NONE),
+            ] {
+                assert!(app.handle_search_key(&Key::Named(key), modifiers, None));
+                assert!(app.search.is_open);
+                assert_eq!(app.search.query, "needle");
+                assert_eq!(app.search.current_match(), selected);
+            }
+            let _ = app.update(Message::Focus(true));
+        }
         let _ = app
             .dispatch_command(keybindings::Command::SearchNext)
             .unwrap();
@@ -609,11 +627,16 @@ fn pump(app: &mut Frost) {
         .sessions
         .iter()
         .flat_map(|session| {
+            let slots = Arc::new(tokio::sync::Semaphore::new(PTY_OUTPUT_IN_FLIGHT));
             session
                 .pty
                 .events()
                 .try_iter()
-                .map(move |event| pty_event_message(session.id, session.master_fd, event))
+                .take(PTY_OUTPUT_IN_FLIGHT)
+                .map(move |event| {
+                    let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+                    pty_event_message(session.id, session.master_fd, event, slot)
+                })
         })
         .collect();
     for message in messages {

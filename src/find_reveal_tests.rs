@@ -715,6 +715,51 @@ fn empty_preedit_start_and_cancel_keep_one_candidate_key_then_recover() {
 }
 
 #[test]
+fn covered_or_unfocused_find_preserves_its_selection_until_input_resumes() {
+    use iced::advanced::input_method::Event as Ime;
+    use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
+    for covered in [true, false] {
+        let mut widget = FindWidget::new(None, true);
+        widget.tree.children[0]
+            .state
+            .downcast_mut::<InputState>()
+            .select_range(4, 1);
+        if covered {
+            widget.rebuild(false);
+        } else {
+            widget.event(Event::Window(iced::window::Event::Unfocused));
+        }
+        let key = Key::Character("x".into());
+        for event in [
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(Code::KeyX),
+                location: Location::Standard,
+                modifiers: Modifiers::NONE,
+                text: Some("x".into()),
+                repeat: false,
+            }),
+            Event::InputMethod(Ime::Preedit("候选".into(), None)),
+            Event::InputMethod(Ime::Commit("迟".into())),
+        ] {
+            let ime = matches!(event, Event::InputMethod(_));
+            let (messages, captured) = widget.event(event);
+            assert!(messages.is_empty());
+            assert_eq!(captured, !covered && ime);
+        }
+        if covered {
+            widget.rebuild(true);
+        } else {
+            widget.event(Event::Window(iced::window::Event::Focused));
+        }
+        let (messages, captured) = widget.event(Event::InputMethod(Ime::Commit("新".into())));
+        assert!(captured);
+        assert!(matches!(&messages[..], [Message::SearchInput(value)] if value == "n新le"));
+    }
+}
+
+#[test]
 fn lost_find_ownership_retires_preedit_across_pointer_operation_window_and_modal() {
     use iced::advanced::input_method::Event as Ime;
     for transition in ["pointer", "operation", "window", "modal"] {

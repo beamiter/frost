@@ -107,13 +107,7 @@ pub fn display_command(command: &str) -> String {
     if command.len() > MAX_SHARED_HISTORY_COMMAND_BYTES {
         return "(command omitted: exceeds review limit)".to_string();
     }
-    let visible = crate::review_text::visible_bounded(command, 4 * 1024);
-    if visible.chars().count() <= MAX_DISPLAY_CHARS {
-        return visible;
-    }
-    let mut shortened: String = visible.chars().take(MAX_DISPLAY_CHARS - 1).collect();
-    shortened.push('…');
-    shortened
+    crate::review_text::visible_bounded_chars(command, 4 * 1024, MAX_DISPLAY_CHARS)
 }
 
 /// Compact cwd chrome for picker rows. The index may store 16 KiB paths; the
@@ -123,13 +117,7 @@ pub fn display_cwd(cwd: &str) -> String {
     if cwd.len() > MAX_HISTORY_CWD_BYTES {
         return "(cwd omitted: exceeds history limit)".to_string();
     }
-    let visible = crate::review_text::visible_bounded(cwd, 256);
-    if visible.chars().count() <= MAX_DISPLAY_CHARS {
-        return visible;
-    }
-    let mut shortened: String = visible.chars().take(MAX_DISPLAY_CHARS - 1).collect();
-    shortened.push('…');
-    shortened
+    crate::review_text::visible_bounded_chars(cwd, 256, MAX_DISPLAY_CHARS)
 }
 
 /// Exit-status filter for the persisted command snapshot.
@@ -764,6 +752,30 @@ mod tests {
     }
 
     #[test]
+    fn command_labels_truncate_at_complete_escape_boundaries() {
+        let prefix = "界".repeat(116);
+        assert_eq!(
+            display_command(&format!("{prefix}\u{202e}tail")),
+            format!("{prefix}…")
+        );
+        let exact = "界".repeat(112);
+        assert_eq!(
+            display_command(&format!("{exact}\u{202e}")),
+            format!("{exact}\\u{{202E}}")
+        );
+        assert_eq!(
+            display_command(&format!("{exact}\u{202e}x")),
+            format!("{exact}…")
+        );
+        let long = "🙂".repeat(120);
+        assert_eq!(display_command(&long), long);
+        assert_eq!(
+            display_command(&format!("{long}x")),
+            format!("{}…", "🙂".repeat(119))
+        );
+    }
+
+    #[test]
     fn display_cwd_escapes_spoofing_and_truncates() {
         assert_eq!(display_cwd("/tmp/frost"), "/tmp/frost");
         assert_eq!(display_cwd("/tmp/\u{202e}spoof"), "/tmp/\\u{202E}spoof");
@@ -772,6 +784,14 @@ mod tests {
         assert_eq!(shown.chars().count(), 80);
         assert!(shown.ends_with('…'));
         assert!(!shown.contains('\u{202e}'));
+        let prefix = format!("/{}", "界".repeat(75));
+        assert_eq!(
+            display_cwd(&format!("{prefix}\u{202e}tail")),
+            format!("{prefix}…")
+        );
+        let wide = display_cwd(&format!("/{}", "🙂".repeat(80)));
+        assert_eq!(wide, format!("/{}…", "🙂".repeat(63)));
+        assert_eq!(wide.len(), 256);
     }
 
     #[test]

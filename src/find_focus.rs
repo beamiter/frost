@@ -253,11 +253,14 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
-        if sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled) {
-            let state = tree.state.downcast_mut::<InputState>();
-            if state.window_focused {
-                operation.custom(Some(&self.id), layout.bounds(), &mut state.composition);
-            }
+        let owns_input =
+            sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
+        let state = tree.state.downcast_mut::<InputState>();
+        if !self.interaction_enabled || !state.window_focused {
+            return;
+        }
+        if owns_input {
+            operation.custom(Some(&self.id), layout.bounds(), &mut state.composition);
         }
         let mut request = RestoreFocus(false);
         operation.custom(Some(&self.id), layout.bounds(), &mut request);
@@ -283,17 +286,30 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         let owns_input =
             sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
         let state = tree.state.downcast_mut::<InputState>();
+        if matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
+        ) {
+            // Iced keeps the caret when a modal covers the field or the
+            // window loses focus. The child editor can still replace the
+            // selection on a queued key or IME commit in either state.
+            if !self.interaction_enabled {
+                return; // Leave the event to the covering surface.
+            }
+            if !state.window_focused {
+                // Find leaves keys (including Ctrl+Enter) to WindowKey, which
+                // owns the native key latch and rejects unfocused Find actions.
+                // The switcher must still consume its queued Return. A late
+                // IME commit should never fall through to the terminal.
+                if self.switcher.is_some() || matches!(event, Event::InputMethod(_)) {
+                    shell.capture_event();
+                }
+                return;
+            }
+        }
         if let Some(keys) = &self.switcher {
             use keyboard::{key::Named, Key, Modifiers};
             match event {
-                Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
-                    if !state.window_focused =>
-                {
-                    // The field can retain its caret while the window has
-                    // lost focus. Never let a queued press accept a tab.
-                    shell.capture_event();
-                    return;
-                }
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -428,20 +444,51 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
 struct RestoreFocus(bool);
 
 pub(crate) fn refocus<T: Send + 'static>(id: Id) -> iced::Task<T> {
-    iced::advanced::widget::operate(Refocus(id))
+    iced::advanced::widget::operate(Refocus::new(id))
 }
 
-struct Refocus(Id);
+struct Refocus {
+    target: Id,
+    restored: bool,
+}
+
+impl Refocus {
+    fn new(target: Id) -> Self {
+        Self {
+            target,
+            restored: false,
+        }
+    }
+}
+
 impl<T> Operation<T> for Refocus {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
         visit(self);
     }
     fn custom(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Any) {
-        if id == Some(&self.0) {
+        if id == Some(&self.target) {
             if let Some(request) = state.downcast_mut::<RestoreFocus>() {
                 request.0 = true;
+                self.restored = true;
             }
         }
+    }
+    fn finish(&self) -> operation::Outcome<T> {
+        // A queued operation can outlive Find. Only release other editors
+        // after a visible, enabled Find has actually accepted focus.
+        if self.restored {
+            operation::Outcome::Chain(Box::new(UnfocusOthers(self.target.clone())))
+        } else {
+            operation::Outcome::None
+        }
+    }
+}
+
+struct UnfocusOthers(Id);
+
+impl<T> Operation<T> for UnfocusOthers {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        visit(self);
     }
     fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn operation::Focusable) {
         if id != Some(&self.0) {
@@ -684,7 +731,7 @@ mod tests {
                             &mut tree,
                             Layout::new(&node),
                             &renderer,
-                            &mut Refocus(id.clone()),
+                            &mut Refocus::new(id.clone()),
                         );
                         assert!(state(&mut tree).is_focused());
                         assert_eq!(state(&mut tree).cursor().state(&value), before);
@@ -704,6 +751,72 @@ mod tests {
                     assert_eq!(messages, [Message::Toggle, Message::Input(expected.into())]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stale_refocus_leaves_another_editor_alone_when_find_is_covered_or_closed() {
+        let renderer = software_renderer();
+        let viewport = Rectangle::with_size(Size::new(430.0, 48.0));
+        for (enabled, focused, target, expected) in [
+            (true, true, "find", true),
+            (false, true, "find", false),
+            (true, false, "find", false),
+            (true, true, "missing", false),
+        ] {
+            let editor: Element<'_, Message, iced::Theme, HeadlessRenderer> = input(
+                Id::new("find"),
+                "old",
+                text_input("", "old").on_input(Message::Input),
+                None,
+                enabled,
+            );
+            let other = text_input("", "modal")
+                .on_input(Message::Input)
+                .id(Id::new("modal"));
+            let mut fields: Element<'_, Message, iced::Theme, HeadlessRenderer> =
+                row![editor, other].into();
+            let mut tree = Tree::new(fields.as_widget());
+            let node = fields.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            if !focused {
+                fields.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(iced::window::Event::Unfocused),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut Vec::new()),
+                    &viewport,
+                );
+            }
+            tree.children[1].state.downcast_mut::<InputState>().focus();
+            let mut op: Box<dyn Operation> = Box::new(Refocus::new(Id::new(target)));
+            loop {
+                fields.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    op.as_mut(),
+                );
+                if let operation::Outcome::Chain(next) = op.finish() {
+                    op = next;
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(state(&mut tree).is_focused(), expected);
+            assert_eq!(
+                tree.children[1]
+                    .state
+                    .downcast_ref::<InputState>()
+                    .is_focused(),
+                !expected
+            );
         }
     }
 
@@ -753,7 +866,7 @@ mod tests {
             &mut tree,
             Layout::new(&node),
             &renderer,
-            &mut Refocus(Id::new("missing")),
+            &mut Refocus::new(Id::new("missing")),
         );
         assert!(!input_state(&mut tree));
     }
@@ -880,7 +993,7 @@ mod keyboard_cursor_tests {
                 &mut tree,
                 Layout::new(&node),
                 &renderer,
-                &mut Refocus(id),
+                &mut Refocus::new(id),
             );
             let state = tree.children[0].state.downcast_mut::<InputState>();
             assert!(state.is_focused());

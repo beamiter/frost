@@ -684,6 +684,52 @@ impl SearchScratch {
     }
 }
 
+/// Consecutive byte-identical overlaps or adjacent hits give a period.
+/// If the next suffix repeats, the whole interval is identical, including
+/// the lack of an earlier hit. Fall back to the matcher at any gap.
+/// Only nonempty literals have this property. In particular, a folded
+/// equivalent with different bytes must go through the ordinary matcher.
+fn visit_overlapping_literals(
+    text: &str,
+    mut find: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
+    mut visit: impl FnMut(usize) -> bool,
+) -> bool {
+    let mut previous = 0..0;
+    let mut offset = 0;
+    while let Some(mut found) = find(offset) {
+        debug_assert!(!found.is_empty());
+        if visit(found.start) {
+            return true;
+        }
+        if found.start <= previous.end && text[previous.clone()] == text[found.clone()] {
+            let period = found.start - previous.start;
+            while text[found.end..].starts_with(&text[found.end - period..found.end]) {
+                found.start += period;
+                found.end += period;
+                if visit(found.start) {
+                    return true;
+                }
+            }
+        }
+        offset = text.ceil_char_boundary(found.start + 1);
+        previous = found;
+    }
+    false
+}
+
+/// On long rows, rule out exact matches cheaply if their last byte
+/// never occurs. Short rows generally cost less to search directly.
+fn may_contain_literal_bytes(text: &str, query: &str) -> bool {
+    const PREFILTER_BYTES: usize = 256;
+    let Some(last) = query.as_bytes().last() else {
+        return false;
+    };
+    text.len() >= query.len()
+        && (text.len() < PREFILTER_BYTES
+            || query.len() == 1
+            || text.as_bytes()[query.len() - 1..].contains(last))
+}
+
 /// 搜索引擎（用于在可见网格中进行搜索）
 pub struct SearchEngine;
 
@@ -832,37 +878,40 @@ impl SearchEngine {
         mut span_at: impl FnMut(usize) -> Option<(usize, usize)>,
         matches: &mut Vec<SearchMatch>,
     ) -> bool {
+        // Both inputs are already folded in case-insensitive mode.
+        if !may_contain_literal_bytes(search_line, search_query) {
+            return false;
+        }
         let mut start_byte = 0;
         let mut start_char = 0;
-        while let Some(rel) = search_line[start_byte..].find(search_query) {
-            let match_byte = start_byte + rel;
-            // Count only the new gap. Recounting the whole prefix for every
-            // match makes column mapping quadratic on densely matching rows.
-            let char_start = start_char + search_line[start_byte..match_byte].chars().count();
-            let char_end = char_start + query_chars;
-            if let (Some((col_start, _)), Some((_, col_end))) =
-                (span_at(char_start), span_at(char_end.saturating_sub(1)))
-            {
-                matches.push(SearchMatch {
-                    line: line_idx,
-                    col_start,
-                    col_end,
-                });
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    return true;
+        visit_overlapping_literals(
+            search_line,
+            |offset| {
+                let start = offset + search_line[offset..].find(search_query)?;
+                Some(start..start + search_query.len())
+            },
+            |match_byte| {
+                // Count only the new gap. Recounting the whole prefix for every
+                // match makes column mapping quadratic on densely matching rows.
+                let char_start = start_char + search_line[start_byte..match_byte].chars().count();
+                let char_end = char_start + query_chars;
+                if let (Some((col_start, _)), Some((_, col_end))) =
+                    (span_at(char_start), span_at(char_end.saturating_sub(1)))
+                {
+                    matches.push(SearchMatch {
+                        line: line_idx,
+                        col_start,
+                        col_end,
+                    });
+                    if matches.len() >= MAX_SEARCH_MATCHES {
+                        return true;
+                    }
                 }
-            }
-            // Advance one char past the match start, staying on a UTF-8
-            // boundary (a raw +1 would panic inside a multi-byte char).
-            let step = search_line[match_byte..]
-                .chars()
-                .next()
-                .map(|c| c.len_utf8())
-                .unwrap_or(1);
-            start_byte = match_byte + step;
-            start_char = char_start + 1;
-        }
-        false
+                start_byte = search_line.ceil_char_boundary(match_byte + 1);
+                start_char = char_start + 1;
+                false
+            },
+        )
     }
 
     /// 正则表达式搜索
@@ -1049,6 +1098,35 @@ impl SearchEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dense_overlaps_reuse_the_suffix_and_resume_after_a_gap() {
+        for (unit, repeats) in [("界", 1), ("ab", 1), ("界", 64), ("ab", 64), ("🙂x", 64)] {
+            let text = format!("{}◇{}", unit.repeat(256), unit.repeat(256));
+            let query = unit.repeat(repeats);
+            let mut probes = 0;
+            let mut starts = Vec::new();
+            let stopped = visit_overlapping_literals(
+                &text,
+                |offset| {
+                    probes += 1;
+                    let start = offset + text[offset..].find(&query)?;
+                    Some(start..start + query.len())
+                },
+                |start| {
+                    starts.push(start);
+                    false
+                },
+            );
+            assert!(!stopped);
+            let expected: Vec<_> = text
+                .char_indices()
+                .filter_map(|(byte, _)| text[byte..].starts_with(&query).then_some(byte))
+                .collect();
+            assert_eq!(starts, expected);
+            // Two probes per run and one final miss.
+            assert_eq!(probes, 5);
+        }
+    }
 
     #[test]
     fn parsed_sigma_queries_match_themselves_in_live_and_history_rows() {
@@ -1535,7 +1613,7 @@ mod tests {
             "AAAAA",
             "aBaBa",
             "ééé-éaé",
-            "İB İİB",
+            "İB İİİİİİB",
             "αβ ααβ",
             "",
             "--x--x",
@@ -1555,6 +1633,7 @@ mod tests {
                 "é",
                 "i",
                 "i\u{307}b",
+                "i\u{307}i\u{307}",
                 "αβ",
                 "x",
                 "missing",

@@ -65,6 +65,12 @@ impl SearchReplacePanelState {
         self.is_open = !self.is_open;
     }
 
+    /// Recheck at dispatch as well as paint. Enter can follow an edit or a
+    /// close in the same event batch. A blank replacement is a valid deletion.
+    pub(crate) fn can_apply(&self) -> bool {
+        self.is_open && !self.search_input.is_empty()
+    }
+
     pub fn set_search_input(&mut self, text: impl Into<String>) {
         let text = bound_input_line(&text.into(), crate::search::MAX_SEARCH_QUERY_BYTES);
         if output_is_unsafe(&text) {
@@ -123,6 +129,47 @@ impl SearchReplacePanelState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_actions_require_an_open_panel_and_a_nonempty_find_field() {
+        let mut panel = SearchReplacePanelState::new();
+        panel.toggle();
+        assert!(!panel.can_apply());
+        panel.set_search_input("测试");
+        assert!(panel.can_apply());
+        assert_eq!(panel.apply("测试结果").as_deref(), Some("结果"));
+        panel.toggle();
+        assert!(!panel.can_apply());
+        panel.toggle();
+        assert!(panel.can_apply());
+        panel.set_search_input("\n");
+        assert!(!panel.can_apply());
+        panel.set_search_input("  ");
+        assert!(panel.can_apply());
+        assert_eq!(panel.apply("甲  乙 丙").as_deref(), Some("甲乙 丙"));
+        panel.config.use_regex = true;
+        panel.set_search_input(r"\t");
+        assert!(panel.can_apply());
+        assert_eq!(panel.apply("甲\t乙").as_deref(), Some("甲乙"));
+    }
+
+    #[test]
+    fn oversized_results_preserve_both_fields_and_allow_a_smaller_retry() {
+        let mut panel = SearchReplacePanelState::new();
+        panel.options.replace_all = true;
+        panel.set_search_input("中");
+        panel.set_replace_input("x".repeat(crate::review_text::MAX_PROMPT_INSERT_BYTES / 2 + 1));
+        for use_regex in [false, true] {
+            panel.config.use_regex = use_regex;
+            let before = panel.replace_input.clone();
+            assert!(panel.apply("中中").is_none());
+            assert!(panel.status.contains("limit"));
+            assert_eq!(panel.search_input, "中");
+            assert_eq!(panel.replace_input, before);
+            assert_eq!(panel.apply("中"), Some(before));
+            assert_eq!(panel.status, "1 replacement(s)");
+        }
+    }
 
     #[test]
     fn terminal_insert_preserves_multiline_text_only_with_bracketed_paste() {

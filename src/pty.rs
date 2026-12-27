@@ -670,6 +670,12 @@ mod unix_pty {
     }
 
     impl jterm_core::session_actor::SessionTransport for Pty {
+        // One dispatch is processed synchronously on the Iced thread.
+        // Leave the next slice of a large write behind the actor's queue.
+        fn read_batch_bytes(&self) -> Option<usize> {
+            Some(128 * 1024)
+        }
+
         fn read(
             &mut self,
             buffer: &mut [u8],
