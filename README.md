@@ -71,6 +71,12 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 ## Agent Workspace
 
+在托管的 CLI 会话中按 `Ctrl+]` 可分离当前视图，让进程继续运行。在同一台机器、同一用户
+和同一 Workspace 状态目录下，运行 `frost --jterm-live-sessions --table` 查看会话，
+或运行 `frost --jterm-reattach --pick` 按编号接回已分离的终端。输入编号再按回车，
+按 `Esc` 或 `q` 可取消。Anvil、Forge、Ember、Frost 和 Aether 都支持这两个选项。
+如果原进程已经重启或被其他视图接回，请重新打开列表选择。
+
 展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
 也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
 项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
@@ -488,7 +494,7 @@ sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   fonts-noto-color-emoji ffmpeg
 ```
 
-Cargo 从 `jterm_core` 的同一提交 `8c5ae2ab654ff72df348a1b8ff71dcdf72f7e02f` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
+Cargo 从 `jterm_core` 的同一提交 `6a157a40c24f9c3052334b75f84e0ea0cf29ad85` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -811,6 +817,12 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 以免选中普通函数调用。也支持 `C:/src/Main.cpp(42)` 和 `\\server\share\Main.cpp`。
 含空格的 Windows 绝对路径可在诊断行开头直接识别，例如
 `C:\My Project\Main.cpp(42): error`。在其他位置请用引号括住完整路径。
+
+报错路径中的空格会保留。例如，对于 `File "/work/我的项目/main.py", line 14`，
+输入 `ext:py line:14` 可复制 `/work/我的项目/main.py:14`。对于
+`at parse (/work/a b.ts:14:2)`，输入 `行号：14 列号：2` 可复制 `/work/a b.ts:14:2`。
+也支持 Rust 的源码箭头、Java 和 Go 调用栈、.NET 源文件行号，以及带引号的编译器路径。
+用 `name:` 筛选文件名时，按键表情 `*️⃣` 按原文匹配，普通星号 `*` 才是通配符。
 
 对于 `src/lib.rs:8:2:let value = 1;` 这样的搜索结果，快速选择会提取
 `src/lib.rs:8:2`，并继续扫描后面的内容。也支持 `rg -n` 不带列号的输出。

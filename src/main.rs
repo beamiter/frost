@@ -1,5 +1,4 @@
 mod agent_cli;
-mod artifact_uri;
 mod cli_tab;
 mod image_budget;
 use crate::theme::ThemeExt as _;

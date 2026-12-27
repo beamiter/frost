@@ -1,15 +1,18 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
+use jterm_core::quick_select::WildcardPattern;
+#[cfg(test)]
+use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
+use jterm_core::quick_select::{
+    matches_location, Candidate, FileReference, GridLine, PositionGroup, PositionRange, Scanner,
+    SourceSpan, MAX_BYTES,
+};
 use std::{
     borrow::Cow,
     collections::HashSet,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr},
     sync::Arc,
 };
-
-pub(crate) const MAX_BYTES: usize = 128 * 1024;
-const MAX_ITEMS: usize = 128;
-const MAX_VALUE: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
@@ -40,7 +43,7 @@ impl Item {
             parsed = file_parts(self.kind, key);
             &parsed
         };
-        if file.lines.is_none() {
+        if file.span.is_none() {
             return &self.value;
         }
         // The location suffix is ASCII. Count from the end because Unicode
@@ -59,25 +62,6 @@ impl Item {
         } else {
             format!("{}{suffix}", self.kind)
         }
-    }
-}
-
-/// One logical line. Counting bytes while reading the cells also bounds
-/// memory when a wrapped row contains thousands of multi-scalar clusters.
-pub(crate) struct GridLine {
-    text: String,
-    remaining: usize,
-}
-
-impl GridLine {
-    pub fn push(&mut self, text: &str) -> Option<()> {
-        let Some(left) = self.remaining.checked_sub(text.len()) else {
-            self.remaining = 0;
-            return None;
-        };
-        self.remaining = left;
-        self.text.push_str(text);
-        Some(())
     }
 }
 
@@ -261,135 +245,21 @@ impl<'a> ExtensionGroup<'a> {
     }
 }
 
-fn position(value: &str) -> Option<u32> {
-    value
-        .parse()
-        .ok()
-        .filter(|&n| n > 0 && !value.starts_with('+'))
-}
-
-#[derive(Clone, Copy)]
-struct PositionRange {
-    first: u32,
-    last: u32,
-}
-
-impl PositionRange {
-    fn single(number: u32) -> Self {
-        Self {
-            first: number,
-            last: number,
-        }
-    }
-
-    fn parse(text: &str, anchor_marker: Option<char>) -> Option<Self> {
-        Self::parse_with(text, anchor_marker, position)
-    }
-
-    fn parse_with(
-        text: &str,
-        anchor_marker: Option<char>,
-        number: impl Fn(&str) -> Option<u32>,
-    ) -> Option<Self> {
-        let Some((first, last)) = text.split_once('-') else {
-            return number(text).map(Self::single);
-        };
-        // GitHub repeats the L in #L2-L5, GitLab uses #L2-5. Query
-        // ranges never accept a letter, even in an exclusion.
-        let last = anchor_marker
-            .and_then(|marker| last.strip_prefix(marker))
-            .unwrap_or(last);
-        let (first, last) = (number(first)?, number(last)?);
-        (first <= last).then_some(Self { first, last })
-    }
-}
-
-struct PositionGroup {
-    exclude: bool,
-    ranges: Vec<PositionRange>,
-}
-
-impl PositionGroup {
-    fn parse(list: &str, exclude: bool, number: impl Fn(&str) -> Option<u32>) -> Option<Self> {
-        let mut ranges = list
-            .split([',', '，', '、'])
-            .map(|part| PositionRange::parse_with(part, None, &number))
-            .collect::<Option<Vec<_>>>()?;
-        // Normalize each comma-separated union once. Separate terms still
-        // intersect, and even a final malformed exclusion must fail above.
-        ranges.sort_unstable_by_key(|range| range.first);
-        ranges.dedup_by(|next, prev| {
-            if next.first > prev.last.saturating_add(1) {
-                return false;
-            }
-            prev.last = prev.last.max(next.last);
-            true
-        });
-        Some(Self { exclude, ranges })
-    }
-
-    fn matches(&self, span: Option<PositionRange>) -> bool {
-        span.is_some_and(|span| {
-            // Both ends are increasing after merging. Only the first
-            // range ending at or beyond the start can decide the match.
-            let i = self.ranges.partition_point(|range| range.last < span.first);
-            self.ranges
-                .get(i)
-                .is_some_and(|range| range.first <= span.last)
-        }) != self.exclude
-    }
-}
-
 // Byte offsets refer only to the lowercased search key.
 #[derive(Default)]
 struct FileParts {
     name: std::ops::Range<usize>,
     // Materialize only for dir: queries, then reuse across edits.
     directory: Option<String>,
-    lines: Option<PositionRange>,
-    column: Option<u32>,
+    span: Option<SourceSpan>,
 }
 
 fn file_parts(kind: &str, value: &str) -> FileParts {
-    if kind == "URL" || (kind == "Path" && value.starts_with(crate::artifact_uri::PREFIX)) {
-        // Only a complete fragment on a nonempty filename can supply a
-        // location. Ports and numbers inside a query are not diagnostics.
-        let (path, fragment) = value.split_once('#').unwrap_or((value, ""));
-        let path = if kind == "URL" {
-            let path = path.split_once('?').map_or(path, |(path, _)| path);
-            if !path
-                .split_once("://")
-                .is_some_and(|(_, rest)| rest.contains('/'))
-            {
-                return FileParts::default();
-            }
-            path
-        } else {
-            path
-        };
-        let start = path.rfind('/').map_or(0, |slash| slash + 1);
-        let lines = fragment
-            .strip_prefix('l')
-            .filter(|_| start < path.len())
-            .and_then(|range| PositionRange::parse(range, Some('l')));
-        return FileParts {
-            name: start..path.len(),
-            directory: None,
-            lines,
-            column: None,
-        };
-    }
-    if kind != "Path" {
-        return FileParts::default();
-    }
-    let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
-    let start = value.len() - leaf.len();
-    let (name, lines, column) = local_file_parts(leaf);
+    let FileReference { name, span, .. } = FileReference::parse(kind, value);
     FileParts {
-        name: start..start + name.len(),
+        name,
+        span,
         directory: None,
-        lines,
-        column,
     }
 }
 
@@ -406,7 +276,7 @@ fn directory_key(kind: &str, parent: &str) -> String {
             .and_then(|(_, authority)| authority.split_once('/'))
             .map_or("", |(_, path)| path);
         (path, false)
-    } else if parent.starts_with(crate::artifact_uri::PREFIX) {
+    } else if parent.starts_with(jterm_core::artifact_uri::PREFIX) {
         (&parent["sandbox:".len()..], false)
     } else if let Some(unc) = parent.strip_prefix(r"\\") {
         // Like a URL authority, a UNC server is not a directory.
@@ -436,68 +306,6 @@ fn directory_pattern(pattern: &str) -> Option<String> {
         return None;
     }
     Some(format!("/{}/", pattern.replace('\\', "/")))
-}
-
-fn local_file_parts(mut leaf: &str) -> (&str, Option<PositionRange>, Option<u32>) {
-    if let Some((name, fragment)) = leaf.rsplit_once("#l") {
-        if let Some(lines) = PositionRange::parse(fragment, Some('l')) {
-            return (
-                name,
-                (!name.is_empty() && !name.contains('#')).then_some(lines),
-                None,
-            );
-        }
-    }
-    if let Some((name, line, column)) = diagnostic_location(leaf) {
-        return (name, Some(PositionRange::single(line)), column);
-    }
-    // Preserve the filename filter's treatment of numeric suffixes, even
-    // for tools that report zero. Only complete, positive coordinates supply
-    // a line. Never reinterpret a malformed column as the line number.
-    let mut line = None;
-    let mut column = None;
-    let mut valid = true;
-    for _ in 0..2 {
-        let Some((name, number)) = leaf.rsplit_once(':') else {
-            break;
-        };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            break;
-        }
-        column = line;
-        line = position(number);
-        valid &= line.is_some();
-        leaf = name;
-    }
-    if !valid || leaf.is_empty() || leaf.contains([':', '#', '?']) {
-        return (leaf, None, None);
-    }
-    (leaf, line.map(PositionRange::single), column)
-}
-
-// Anchor both ends before consuming the middle fragments from left to
-// right. '*' is the only metacharacter. No regex or backtracking is needed.
-fn filename_matches(leaf: &str, pattern: &str) -> bool {
-    if leaf.is_empty() {
-        return false;
-    }
-    let Some((prefix, rest)) = pattern.split_once('*') else {
-        return leaf == pattern;
-    };
-    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
-    let Some(mut text) = leaf
-        .strip_prefix(prefix)
-        .and_then(|s| s.strip_suffix(suffix))
-    else {
-        return false;
-    };
-    for fragment in middle.split('*').filter(|part| !part.is_empty()) {
-        let Some((_, after)) = text.split_once(fragment) else {
-            return false;
-        };
-        text = after;
-    }
-    true
 }
 
 // Use the same wildcard walk for path components (**) and Unicode scalars
@@ -604,7 +412,7 @@ impl<'a> PathGlob<'a> {
             path.split_once("://")
                 .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
                 .unwrap_or_default()
-        } else if path.starts_with(crate::artifact_uri::PREFIX) {
+        } else if path.starts_with(jterm_core::artifact_uri::PREFIX) {
             &path["sandbox:".len()..]
         } else {
             path
@@ -633,7 +441,7 @@ impl<'a> PathGlob<'a> {
 // Standalone phrases and quoted path filters consume one entire term.
 fn quoted_term(text: &str) -> Option<(&str, &str)> {
     let first = text.chars().next()?;
-    let close = crate::artifact_uri::closing_bracket(first).unwrap_or(first);
+    let close = jterm_core::artifact_uri::closing_bracket(first).unwrap_or(first);
     let (phrase, after) = text[first.len_utf8()..].split_once(close)?;
     (!phrase.trim().is_empty() && (after.is_empty() || after.starts_with(char::is_whitespace)))
         .then_some((phrase, after.trim_start()))
@@ -721,7 +529,9 @@ impl ValueRegex {
                 if out.len() >= REGEX_COUNT {
                     return Err(FilterError::RegexCount);
                 }
-                if pattern.is_empty() || pattern.contains(['"', '“', '”', '「', '」', '『', '』'])
+                if pattern.is_empty()
+                    || jterm_core::quick_select::unsafe_path_text(pattern)
+                    || pattern.contains(['"', '“', '”', '「', '」', '『', '』'])
                 {
                     return Err(FilterError::Regex);
                 }
@@ -772,7 +582,7 @@ impl ValueRegex {
 
 pub(crate) struct QuickSelect {
     items: Vec<Item>,
-    seen: HashSet<Arc<str>>,
+    scanner: Scanner,
     visible: Vec<usize>,
     // Both lists contain unique snapshot indices in ascending order. Filtering
     // changes only visible, so marks can span several disjoint searches.
@@ -780,8 +590,6 @@ pub(crate) struct QuickSelect {
     // Reviewing marks temporarily substitutes the sorted mark index for
     // the filtered index. Keep the original highlight for a no-rescan return.
     review_origin: Option<usize>,
-    remaining: usize,
-    limited: bool,
     error: Option<FilterError>,
 }
 
@@ -789,12 +597,10 @@ impl QuickSelect {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
-            seen: HashSet::new(),
+            scanner: Scanner::default(),
             visible: Vec::new(),
             marked: Vec::new(),
             review_origin: None,
-            remaining: MAX_BYTES,
-            limited: false,
             error: None,
         }
     }
@@ -804,164 +610,56 @@ impl QuickSelect {
     pub fn unavailable() -> Self {
         Self {
             error: Some(FilterError::Unavailable),
-            remaining: 0,
+            scanner: Scanner::with_budget(0),
             ..Self::new()
         }
     }
 
     pub fn mark_limited(&mut self) {
-        self.limited = true;
+        self.scanner.mark_limited();
     }
 
-    /// Visit complete logical lines, newest first. If part of a line is
-    /// hidden or missing, discard the entire line, never a partial address.
-    /// The grid and all later text sources share one byte budget.
+    /// Freeze each item in display order. Filters and marks refer to the
+    /// resulting stable row ID, never a later occurrence in history.
+    fn capture(&mut self, origin: Origin) -> (&mut Scanner, impl FnMut(Candidate) + '_) {
+        let (items, visible) = (&mut self.items, &mut self.visible);
+        (&mut self.scanner, move |candidate: Candidate| {
+            let search = candidate.search_key();
+            let Candidate { kind, value } = candidate;
+            visible.push(items.len());
+            items.push(Item {
+                kind,
+                origin,
+                search,
+                file: None,
+                value,
+            });
+        })
+    }
+
     pub fn scan_grid(
         &mut self,
         rows: usize,
         wrapped: impl Fn(usize) -> bool,
-        mut read: impl FnMut(usize, &mut GridLine) -> Option<()>,
+        read: impl FnMut(usize, &mut GridLine) -> Option<()>,
     ) {
-        let mut line = GridLine {
-            text: String::new(),
-            remaining: self.remaining,
-        };
-        let mut start = rows;
-        while start > 0 {
-            if line.remaining == 0 || self.items.len() == MAX_ITEMS {
-                self.mark_limited();
-                break;
-            }
-            let end = start;
-            start -= 1;
-            while start > 0 && wrapped(start - 1) {
-                start -= 1;
-            }
-            line.text.clear();
-            if wrapped(end - 1) || !(start..end).all(|row| read(row, &mut line).is_some()) {
-                self.mark_limited();
-                continue;
-            }
-            self.scan(&line.text);
-        }
-        self.remaining = line.remaining;
+        let (scanner, emit) = self.capture(Origin::Grid);
+        scanner.scan_grid(rows, wrapped, read, emit);
     }
 
-    /// Sources are delivered most recent first. Never join separate commands,
-    /// or offer a suffix of a value bisected by our snapshot budget.
+    #[cfg(test)]
     pub fn scan(&mut self, text: &str) {
-        self.scan_source(text, std::iter::empty(), Origin::Grid);
+        let (scanner, emit) = self.capture(Origin::Grid);
+        scanner.scan(text, std::iter::empty(), emit);
     }
 
-    /// The archive keeps styles in ascending UTF-8 byte order. Walk them
-    /// backwards with the logical lines, in the original byte coordinates.
-    /// Omitting an entire affected line also prevents matching either side of
-    /// hidden text as a standalone path.
     pub fn scan_archive(
         &mut self,
         text: &str,
         hidden: impl DoubleEndedIterator<Item = std::ops::Range<usize>>,
     ) {
-        self.scan_source(text, hidden, Origin::History);
-    }
-
-    // Visit the displayed grid first. When a value is repeated in older
-    // output, the first admitted occurrence keeps its origin and position.
-    fn scan_source(
-        &mut self,
-        text: &str,
-        hidden: impl DoubleEndedIterator<Item = std::ops::Range<usize>>,
-        origin: Origin,
-    ) {
-        let mut hidden = hidden.rev().peekable();
-        let mut line_end = text.strip_suffix('\n').unwrap_or(text).len();
-        if self.remaining == 0 || self.items.len() == MAX_ITEMS {
-            self.limited |= !text.is_empty();
-            return;
-        }
-        let start = text.len().saturating_sub(self.remaining);
-        let text = if start == 0 {
-            text
-        } else {
-            self.limited = true;
-            let start = text.ceil_char_boundary(start);
-            if text.as_bytes()[start - 1] == b'\n' {
-                &text[start..]
-            } else {
-                text[start..].split_once('\n').map_or("", |(_, tail)| tail)
-            }
-        };
-        self.remaining = if start == 0 {
-            self.remaining - text.len()
-        } else {
-            0
-        };
-        for line in text.rsplit_terminator('\n') {
-            let line_start = line_end - line.len();
-            while hidden.next_if(|span| span.start >= line_end).is_some() {}
-            line_end = line_start.saturating_sub(1);
-            if hidden.peek().is_some_and(|span| span.end > line_start) {
-                self.mark_limited();
-                continue;
-            }
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let mut rest = line;
-            while !rest.is_empty() {
-                if self.items.len() == MAX_ITEMS {
-                    self.limited = true;
-                    return;
-                }
-                let before = rest;
-                rest = rest.trim_start_matches(separator);
-                let Some(first) = rest.chars().next() else {
-                    break;
-                };
-                if let Some(after) = skip_log_word(rest) {
-                    rest = after;
-                    continue;
-                }
-                // Preserve punctuation within visible artifacts. Generic word
-                // splitting would truncate a name at e.g. a full-width '('.
-                let prev = before[..before.len() - rest.len()].chars().next_back();
-                let Some((value, kind, after)) =
-                    next_token(rest, first, prev, before.len() == line.len())
-                else {
-                    break;
-                };
-                rest = after;
-                if value.is_empty() || value.len() > MAX_VALUE {
-                    self.limited |= value.len() > MAX_VALUE;
-                    continue;
-                }
-                let Some(kind) = kind.or_else(|| classify(value)) else {
-                    continue;
-                };
-                if self.seen.contains(value) || has_invisible_text(value) {
-                    continue;
-                }
-                // Allocate the complete key once for ASCII paths and URLs.
-                // Unicode lowercase mappings can expand, e.g. dotted I.
-                let mut search = String::with_capacity(kind.len() + 1 + value.len());
-                search.push_str(kind);
-                search.push(' ');
-                search.push_str(value);
-                if search.is_ascii() {
-                    search.make_ascii_lowercase();
-                } else {
-                    search = search.to_lowercase();
-                }
-                let value: Arc<str> = value.into();
-                self.seen.insert(value.clone());
-                self.visible.push(self.items.len());
-                self.items.push(Item {
-                    kind,
-                    origin,
-                    search,
-                    file: None,
-                    value,
-                });
-            }
-        }
+        let (scanner, emit) = self.capture(Origin::History);
+        scanner.scan(text, hidden, emit);
     }
 
     pub(crate) fn wait_for_paste(&mut self) {
@@ -1059,7 +757,9 @@ impl QuickSelect {
                 } else {
                     list
                 };
-                if pattern.is_empty() || pattern.contains(['"', '“', '”', '「', '」', '『', '』'])
+                if pattern.is_empty()
+                    || jterm_core::quick_select::unsafe_path_text(pattern)
+                    || pattern.contains(['"', '“', '”', '「', '」', '『', '』'])
                 {
                     self.error = Some(error);
                     return;
@@ -1080,7 +780,7 @@ impl QuickSelect {
                     self.error = Some(error);
                     return;
                 } else {
-                    names.push((pattern, exclude));
+                    names.push(WildcardPattern::new(pattern, exclude));
                 }
                 continue;
             }
@@ -1094,9 +794,11 @@ impl QuickSelect {
                 // The literal port 0 is distinct from an absent port. File
                 // coordinates remain one-based, even in exclusions.
                 let group = if error == FilterError::Port {
-                    PositionGroup::parse(list, exclude, |text| explicit_port(text).map(u32::from))
+                    PositionGroup::parse_with(list, exclude, |text| {
+                        explicit_port(text).map(u32::from)
+                    })
                 } else {
-                    PositionGroup::parse(list, exclude, position)
+                    PositionGroup::parse(list, exclude)
                 };
                 let Some(group) = group else {
                     self.error = Some(error);
@@ -1184,14 +886,9 @@ impl QuickSelect {
                         .file
                         .get_or_insert_with(|| file_parts(item.kind, value));
                     let leaf = &value[file.name.clone()];
-                    if !lines.iter().all(|group| group.matches(file.lines))
-                        || !columns
-                            .iter()
-                            .all(|group| group.matches(file.column.map(PositionRange::single)))
+                    if !matches_location(file.span, &lines, &columns)
                         || !extensions.iter().all(|group| group.matches(leaf))
-                        || names
-                            .iter()
-                            .any(|&(pattern, exclude)| filename_matches(leaf, pattern) == exclude)
+                        || !WildcardPattern::accepts(&names, leaf)
                     {
                         return None;
                     }
@@ -1414,7 +1111,7 @@ impl QuickSelect {
     }
 
     pub fn status(&self) -> String {
-        let scope = if self.limited {
+        let scope = if self.scanner.limited() {
             " · Limited snapshot"
         } else {
             ""
@@ -1550,466 +1247,30 @@ fn kind_bit(label: &str) -> Option<u8> {
     }
 }
 
-fn separator(ch: char) -> bool {
-    matches!(
-        ch,
-        ' ' | '\t'
-            | '<'
-            | '>'
-            | '|'
-            | '，'
-            | '。'
-            | '；'
-            | '、'
-            | '：'
-            | '（'
-            | '）'
-            | '【'
-            | '】'
-            | '“'
-            | '”'
-            | '「'
-            | '」'
-            | '《'
-            | '》'
-            | '『'
-            | '』'
-    )
-}
-
-fn quote(ch: char) -> bool {
-    matches!(ch, '"' | '\'' | '\x60')
-}
-
-// A token that failed artifact validation must still consume its whole
-// wrapper. The classifier below rejects the full invalid URI, without
-// offering an apparent path from the middle of the destination.
-fn next_token(
-    text: &str,
-    first: char,
-    prev: Option<char>,
-    line_start: bool,
-) -> Option<(&str, Option<&'static str>, &str)> {
-    use crate::artifact_uri::{take, visible_uri, wrapped_body};
-    let diagnostic = line_start && prev.is_none_or(char::is_whitespace);
-    if diagnostic {
-        if let Some((path, after)) = windows_diagnostic(text) {
-            return Some((path, Some("Path"), after));
-        }
-    }
-    if let Some((uri, after)) = take(text, prev) {
-        return Some((uri, Some("Path"), after));
-    }
-    if let Some((left, right, body)) = wrapped_body(text, prev) {
-        let (target, after) = wrapped_target(body, left, right, true)?;
-        let target = crate::artifact_uri::markdown_destination(target);
-        if let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            let kind = (visible_uri(&body[1..], Some('<'), false) == Some(inner)).then_some("Path");
-            return Some((inner, kind, after));
-        }
-        return Some((target, None, after));
-    }
-    if quote(first) {
-        // An unterminated quote must not turn a prefix into a match.
-        let (token, after) = text[first.len_utf8()..].split_once(first)?;
-        let kind = diagnostic_kind(token, followed_by_colon(after));
-        return Some((token, kind, after));
-    }
-    // The generic separator pass consumed an opening CJK quote. Treat
-    // only path-led text as a single filename, leaving quoted prose and
-    // Markdown to the normal tokenizer. Never fall back to a clipped name.
-    if let Some(left @ ('“' | '「' | '『')) = prev {
-        let right = crate::artifact_uri::closing_bracket(left)?;
-        let head = text.split(separator).next()?;
-        let windows = windows_path(head);
-        if windows || path_tail(head).is_some() {
-            // A Windows directory can end with a backslash before the quote.
-            let (token, after) = wrapped_target(text, left, right, !windows)?;
-            return Some((token, None, after));
-        }
-    }
-    let (token, after) = text.split_at(word_end(text));
-    if diagnostic {
-        if let Some(location) = grep_location(token) {
-            return Some((location, Some("Path"), &text[location.len() + 1..]));
-        }
-    }
-    let value = unquote(token);
-    let kind = diagnostic_kind(value, token.ends_with("):") || followed_by_colon(after));
-    Some((value, kind, after))
-}
-
-fn followed_by_colon(after: &str) -> bool {
-    after.trim_start().starts_with([':', '：'])
-}
-
-// A bare dotted call like console.log(1) is ambiguous. Require a diagnostic
-// colon for sibling files. Leave absolute paths and URIs to classify.
-fn diagnostic_kind(value: &str, colon: bool) -> Option<&'static str> {
-    (value.ends_with(')')
-        && !value.starts_with(r"\\")
-        && !value.contains(['/', ':', '='])
-        && (colon || value.contains('\\'))
-        && diagnostic_location(value.rsplit('\\').next()?).is_some())
-    .then_some("Path")
-}
-
-// Compilers often leave Windows paths with spaces unquoted. Only look
-// ahead once, at the beginning of a line, up to the diagnostic colon.
-fn windows_diagnostic(text: &str) -> Option<(&str, &str)> {
-    // Parallel MSBuild jobs prefix each diagnostic with e.g. "12>".
-    let text = text
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .strip_prefix('>')
-        .map_or(text, str::trim_start);
-    if !windows_path(text) {
-        return None;
-    }
-    let rest = text.get(2..)?;
-    let (path, after) = text.split_at(2 + rest.find([':', '：'])?);
-    let path = path.trim_end();
-    // Prefer separate entries when the first word is already a file
-    // or a complete location followed by a second diagnostic.
-    if let Some((first, _)) = path.split_once(' ') {
-        let leaf = first.rsplit(['/', '\\']).next()?;
-        if leaf
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
-        {
-            return None;
-        }
-    }
-    if path.contains(['\t', '|', '"', '<', '>', '*', '?'])
-        || [" /", " \\", " ./", " .\\", " ../", " ..\\", "\\ ", "/ "]
-            .iter()
-            .any(|s| path.contains(s))
-    {
-        return None;
-    }
-    diagnostic_location(path.rsplit(['/', '\\']).next()?)?;
-    Some((path, after.strip_prefix([':', '：'])?))
-}
-
-// Consume one complete destination, leaving any adjacent link for the
-// next iteration. Balanced parentheses and escaped delimiters are data.
-fn wrapped_target(
-    body: &str,
-    left: char,
-    right: char,
-    backslash_escapes: bool,
-) -> Option<(&str, &str)> {
-    let mut depth = 0;
-    let mut escaped = false;
-    for (i, c) in body.char_indices() {
-        if !escaped {
-            if c == right {
-                if depth == 0 {
-                    return Some((&body[..i], &body[i + c.len_utf8()..]));
-                }
-                depth -= 1;
-            } else if c == left {
-                depth += 1;
-            }
-        }
-        escaped = backslash_escapes && c == '\\' && !escaped;
-    }
-    None
-}
-
-/// Shell quoting is recognized at token boundaries. An apostrophe in
-/// "can't open" or in a filename must not swallow the rest of the line.
-fn word_end(text: &str) -> usize {
-    let mut previous = '\0';
-    let mut escaped = false;
-    let mut path = false;
-    let mut nested = Vec::new();
-    for (offset, ch) in text.char_indices() {
-        // Only scan a potential label at an unescaped opening bracket.
-        // This keeps runs of escaped brackets linear in the input size.
-        if offset > 0
-            && !escaped
-            && matches!(ch, '[' | '(')
-            && (text[offset + 1..].starts_with(crate::artifact_uri::PREFIX)
-                || (!path
-                    && ch == '['
-                    && crate::artifact_uri::markdown_body(&text[offset..]).is_some()))
-        {
-            return offset;
-        }
-        let in_word = ch == '\'' && !matches!(previous, '=' | ':' | '(' | '[' | '{' | ',');
-        // After a directory separator, CJK brackets can be part of the
-        // filename. Keep paired delimiters but stop at the outer prose wrapper.
-        if path && !ch.is_ascii() && separator(ch) {
-            if nested.last() == Some(&ch) {
-                nested.pop();
-            } else if let Some(close) = crate::artifact_uri::closing_bracket(ch) {
-                if text[offset + ch.len_utf8()..].starts_with(crate::artifact_uri::PREFIX) {
-                    return offset;
-                }
-                nested.push(close);
-            } else {
-                return offset;
-            }
-        } else if (separator(ch) && !(escaped && ch == ' ' && !windows_path(text)))
-            || (quote(ch) && !in_word)
-        {
-            return offset;
-        }
-        path |= matches!(ch, '/' | '\\');
-        escaped = ch == '\\' && !escaped;
-        previous = ch;
-    }
-    text.len()
-}
-
-/// Strip prose and shell punctuation only at the boundary. An internal
-/// query, anchor, balanced URL parentheses or IPv6 brackets are data.
-fn unquote(token: &str) -> &str {
-    let mut value = token.trim_start_matches(['(', '{']);
-    if let Some((key, rhs)) = value.split_once('=') {
-        if key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            value = rhs;
-        }
-    }
-    value = value.trim_end_matches([',', ';', '}', '!']);
-    if !value.ends_with("/..") && !value.ends_with("/.") {
-        value = value.trim_end_matches('.');
-    }
-    if !value.ends_with("::") {
-        value = value.strip_suffix(':').unwrap_or(value);
-    }
-    if value.ends_with(')') {
-        let opens = value.matches('(').count();
-        let closes = value.matches(')').count();
-        let trim = closes
-            .saturating_sub(opens)
-            .min(value.len() - value.trim_end_matches(')').len());
-        value = &value[..value.len() - trim];
-    }
-    if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-        if inner.parse::<Ipv6Addr>().is_err() {
-            return inner;
-        }
-    }
-    value
-}
-
-fn has_invisible_text(text: &str) -> bool {
-    text.chars().any(|ch| {
-        ch.is_control()
-            || ch == '\u{fffd}'
-            || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
-    })
-}
-
-fn diagnostic_file(name: &str) -> bool {
-    let Some((stem, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && !name.contains([':', '#', '?', '='])
-        && extension.bytes().any(|b| b.is_ascii_alphabetic())
-        && extension
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
-}
-
-// rg -n and git grep can attach the match directly to the coordinates.
-// Only separate an unquoted, line-leading path with a directory component:
-// a dotted hostname and a port are otherwise indistinguishable from a file.
-fn grep_location(token: &str) -> Option<&str> {
-    let local = if token.as_bytes().get(1) == Some(&b':') && windows_path(token) {
-        &token[2..]
-    } else {
-        token
-    };
-    let (path, fields) = local.split_once(':')?;
-    let (line, body) = fields.split_once(':')?;
-    position(line)?;
-    let body = match body.split_once(':') {
-        Some((column, rest)) if column.bytes().all(|b| b.is_ascii_digit()) => {
-            // A bare IPv6 address may start with a plausible column. Never
-            // split it into two different, independently copyable values.
-            if body.parse::<std::net::Ipv6Addr>().is_ok() {
-                return None;
-            }
-            position(column)?;
-            rest
-        }
-        _ => body,
-    };
-    let first = *body.as_bytes().first()?;
-    // Only accept a digit-led match when the entire payload can stand on
-    // its own. Extra coordinates and invalid ports stay ambiguous.
-    if (first.is_ascii_digit()
-        && body.parse::<std::net::Ipv4Addr>().is_err()
-        && body.parse::<std::net::SocketAddrV4>().is_err()
-        && !(body.len() == 36 && uuid::Uuid::try_parse(body).is_ok()))
-        || matches!(first, b':' | b'+' | b'-')
-        || path.starts_with(['(', '[', '{'])
-        || (path.starts_with(r"\\") && !windows_path(path))
-        || path.contains(['=', '#', '?'])
-        || !diagnostic_file(path.rsplit_once(['/', '\\'])?.1)
-        // Do not turn either side of an inadmissible token into a match.
-        || has_invisible_text(token)
-    {
-        return None;
-    }
-    Some(&token[..token.len() - body.len() - 1])
-}
-
-// MSVC, Roslyn and tsc print file.ext(line[,column]). Reject malformed
-// positions as a whole so filename filters never strip a partial suffix.
-fn diagnostic_location(leaf: &str) -> Option<(&str, u32, Option<u32>)> {
-    let (name, location) = leaf.strip_suffix(')')?.rsplit_once('(')?;
-    if !diagnostic_file(name) {
-        return None;
-    }
-    let (line, column) = match location.split_once(',') {
-        Some((line, column)) => (line, Some(position(column)?)),
-        None => (location, None),
-    };
-    Some((name, position(line)?, column))
-}
-
-fn windows_path(value: &str) -> bool {
-    if let Some(unc) = value.strip_prefix(r"\\") {
-        return unc.split_once('\\').is_some_and(|(host, share)| {
-            !host.is_empty()
-                && !host.contains(['/', ':', ' ', '\t'])
-                && !matches!(host, "?" | ".")
-                && !share.is_empty()
-                && !share.starts_with('\\')
-        });
-    }
-    matches!(
-        value.as_bytes(),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
-    ) && value.as_bytes().get(1..4) != Some(b"://")
-}
-
-// Dates and fractions in prose are not path prefixes. A quoted directory
-// prefix may end at the slash when the filename starts with a space.
-fn path_tail(value: &str) -> Option<&str> {
-    let (dir, tail) = value.split_once('/')?;
-    (!dir.contains(['=', ':']) && !value.bytes().all(|b| b.is_ascii_digit() || b == b'/'))
-        .then_some(tail)
-}
-
-// These whitespace-delimited log words lack the punctuation needed
-// for paths, URLs or addresses. A hash or UUID can still be surrounded
-// by parentheses or prose punctuation. Check its normal spelling before
-// skipping it, and leave all oversized words to the regular limit check.
-fn skip_log_word(text: &str) -> Option<&str> {
-    let mut end = 0;
-    let mut decorated = false;
-    for byte in text.bytes().take(MAX_VALUE + 1) {
-        match byte {
-            b' ' | b'\t' => break,
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => {}
-            b'+' | b'#' | b'!' | b';' | b',' | b'(' | b')' | b'{' | b'}' => decorated = true,
-            _ => return None,
-        }
-        end += 1;
-    }
-    if end == 0 || end > MAX_VALUE {
-        return None;
-    }
-    let word = &text[..end];
-    if end >= 7 && identifier(if decorated { unquote(word) } else { word }).is_some() {
-        return None;
-    }
-    Some(&text[end..])
-}
-
-fn identifier(value: &str) -> Option<&'static str> {
-    if matches!(value.len(), 7..=40 | 64)
-        && value.bytes().all(|b| b.is_ascii_hexdigit())
-        && (value.len() >= 40 || value.bytes().any(|b| b.is_ascii_alphabetic()))
-    {
-        return Some("Hash");
-    }
-    if value.len() == 36 && uuid::Uuid::try_parse(value).is_ok() {
-        return Some("UUID");
-    }
-    None
-}
-
-fn classify(value: &str) -> Option<&'static str> {
-    // Device namespaces are not UNC file shares.
-    if value.starts_with(r"\\.\") || value.starts_with(r"\\?\") {
-        return None;
-    }
-    // Only the bounded URI parser above can admit an artifact. A broken
-    // wrapper or invalid escape must never fall back to a shorter token.
-    if value.starts_with(crate::artifact_uri::PREFIX) {
-        return None;
-    }
-    if let Some((scheme, rest)) = value.split_once("://") {
-        return (!rest.is_empty()
-            && !value.contains(' ')
-            && (!rest.starts_with('/') || scheme.eq_ignore_ascii_case("file"))
-            && [
-                "https", "http", "ws", "wss", "ssh", "git", "git+ssh", "ftp", "sftp", "file",
-            ]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s)))
-        .then_some("URL");
-    }
-    if let Some(kind) = identifier(value) {
-        return Some(kind);
-    }
-    if (value.contains('.') || value.contains(':'))
-        && (value.parse::<IpAddr>().is_ok()
-            || value.parse::<SocketAddr>().is_ok()
-            || bracketed_ipv6(value).is_some()
-            || value.split_once(':').is_some_and(|(host, port)| {
-                host.eq_ignore_ascii_case("localhost") && explicit_port(port).is_some()
-            }))
-    {
-        return Some("Address");
-    }
-    // Markdown source links often omit the directory for sibling files.
-    // Keep the complete line anchor, without treating a bare #L42 as a path.
-    if let Some((name, range)) = value.split_once("#L") {
-        if std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| !ext.is_empty())
-            && !name.contains([':', '=', '#'])
-            && name.parse::<IpAddr>().is_err()
-            && PositionRange::parse(range, Some('L')).is_some()
-        {
-            return Some("Path");
-        }
-    }
-    let base = value
-        .rsplit_once(':')
-        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
-    if base.is_some_and(|(path, _)| {
-        path.parse::<IpAddr>().is_ok()
-            || bracketed_ipv6(path).is_some()
-            || path
-                .split_once(':')
-                .is_some_and(|(host, _)| host.parse::<std::net::Ipv4Addr>().is_ok())
-    }) {
-        // Neither an invalid port nor a second port on an IP is a file location.
-        return None;
-    }
-    if base.is_some_and(|(path, _)| path.contains('.') && !path.starts_with(':'))
-        || path_tail(value).is_some_and(|name| !name.is_empty())
-        || windows_path(value)
-    {
-        return Some("Path");
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_locations_are_copied_with_their_original_paths() {
+        let text = concat!(
+            "  File \"/work/项目 甲/code.py\", line 14, in run\n",
+            "    at parse (/work/a b.ts:14:2)\n",
+            "  --> src/子 文件.rs:18:6\n",
+            "./*️⃣.rs:8:7 ./1️⃣.rs:8:7\n",
+        );
+        let mut picker = QuickSelect::new();
+        picker.scan(text);
+        for (query, expected) in [
+            ("ext:py line:14", "/work/项目 甲/code.py:14"),
+            ("line:14 col:2", "/work/a b.ts:14:2"),
+            ("name:\"子 文件.rs\" line:18 col:6", "src/子 文件.rs:18:6"),
+            ("name:*️⃣.rs 行号：8 列号：7", "./*️⃣.rs:8:7"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+    }
 
     #[test]
     fn host_groups_match_the_complete_authority_and_preserve_visible_values() {
@@ -2515,7 +1776,7 @@ mod tests {
     fn unordered_position_unions_cover_adjacent_overlapping_and_sparse_ranges() {
         let list = "4294967295,10-15，2-6,3-4、5-8,12-17,8,4294967294-4294967295";
         for exclude in [false, true] {
-            let group = PositionGroup::parse(list, exclude, position).unwrap();
+            let group = PositionGroup::parse(list, exclude).unwrap();
             for first in 1..=19 {
                 for last in first..=19 {
                     let span = PositionRange { first, last };
@@ -2605,7 +1866,7 @@ mod tests {
             picker.copy_all(),
             Some(format!("abcdef0\n{uuid}\n{hash}\n./ok"))
         );
-        assert!(picker.limited);
+        assert!(picker.scanner.limited());
     }
 
     #[test]
@@ -3736,7 +2997,8 @@ mod tests {
         for target in ["./intro.md", "sandbox:/mnt/data/intro.md"] {
             let link = format!("[说明]({target})");
             // The old label window ended inside 中, making "./src" copyable.
-            let padding = " ".repeat(crate::artifact_uri::MAX_URI - link.len() - "./src".len());
+            let padding =
+                " ".repeat(jterm_core::artifact_uri::MAX_URI - link.len() - "./src".len());
             let line = format!("{link}{padding}./src中文.rs ./last");
             let mut picker = QuickSelect::new();
             picker.scan(&line);
@@ -3744,7 +3006,7 @@ mod tests {
                 picker.copy_all().unwrap(),
                 format!("{target}\n./src中文.rs\n./last")
             );
-            assert!(!picker.limited);
+            assert!(!picker.scanner.limited());
         }
     }
 
@@ -3913,10 +3175,10 @@ mod tests {
             let a = text.find("one").unwrap();
             let b = text.find("two").unwrap();
             let mut picker = QuickSelect::new();
-            picker.remaining = text.len() - 3;
+            picker.scanner = Scanner::with_budget(text.len() - 3);
             picker.scan_archive(&text, std::iter::once(a..b + 3));
             assert_eq!(picker.copy_all().as_deref(), Some("./new\n./中文"));
-            assert_eq!(picker.remaining, 0);
+            assert_eq!(picker.scanner.remaining_bytes(), 0);
             let mut picker = QuickSelect::new();
             picker.scan_archive(&text, [a..a + 3, b..b + 3].into_iter());
             assert_eq!(picker.copy_all().as_deref(), Some("./new\n./中文\n./old"));
@@ -3942,7 +3204,7 @@ mod tests {
             },
         );
         assert_eq!(picker.copy_all().as_deref(), Some("./next\n./ok"));
-        assert!(picker.limited);
+        assert!(picker.scanner.limited());
         let mut picker = QuickSelect::new();
         let text = "a".repeat(MAX_BYTES - 1);
         picker.scan_grid(
@@ -3951,7 +3213,7 @@ mod tests {
             |row, line| line.push(if row == 0 { &text } else { "汉" }),
         );
         picker.scan("./out-of-budget");
-        assert!(picker.limited);
+        assert!(picker.scanner.limited());
         assert!(picker.copy_all().is_none());
     }
 
