@@ -3707,7 +3707,12 @@ mod tests {
                 whole_word: true,
                 ..Default::default()
             };
-            for (query, line_no, span) in [("--", 1, 2..4), ("e", 2, 3..4), ("test", 4, 3..7)] {
+            for (query, line_no, span) in [
+                ("--", 1, 2..4),
+                ("e", 2, 3..4),
+                ("test", 4, 3..7),
+                ("a", 5, if case_sensitive { 2..3 } else { 0..1 }),
+            ] {
                 let result = search_blocks_with_options(&cache, query, options).unwrap();
                 assert_eq!(result.hits.len(), 1, "{query}");
                 assert_eq!(result.hits[0].line_no, line_no);

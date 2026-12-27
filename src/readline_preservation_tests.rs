@@ -211,6 +211,7 @@ fn run_child(root: &Path) {
         if config.is_block_mode() {
             let _ = app.update(Message::BlockBrowse);
             let _ = app.update(Message::BlockSearchInput("needle".into()));
+            check_block_group_shortcut(&mut app);
             let open = app.block_search.as_ref().expect("Block search opened");
             let identity = BlockSearchBuildIdentity {
                 session_id: open.session_id,
@@ -278,6 +279,19 @@ fn run_child(root: &Path) {
             (0, String::new()),
             "new PTY must not inherit draft"
         );
+        if config.is_block_mode() {
+            // The new pane inherits the search options, but never the old hits.
+            let _ = app.update(Message::BlockBrowse);
+            let open = app.block_search.as_ref().unwrap();
+            assert_eq!(open.session_id, app.sessions[1].id);
+            assert_eq!(open.query, "needle");
+            assert!(open.one_per_block);
+            assert!(open.hits.is_empty());
+            let _ = app.update(Message::BlockSearchReset);
+            assert!(!app.block_search.as_ref().unwrap().one_per_block);
+            let _ = app.update(Message::BlockBrowse);
+            assert!(app.block_search.is_none());
+        }
         app.focus_prev_pane();
         assert_eq!(app.active, 0);
         let _ = app.update(Message::BlockGoLive);
@@ -376,6 +390,42 @@ fn run_child(root: &Path) {
         assert_eq!(snapshot(&mut app, 0, root), undone);
         check_tab_menu_retirement(&mut app);
         check_tab_switcher_batch(&mut app, root);
+    }
+}
+
+fn check_block_group_shortcut(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location, Modifiers,
+    };
+    let ctrl = Modifiers::CTRL;
+    assert!(!app.block_search.as_ref().unwrap().one_per_block);
+    for (modifiers, repeat, grouped) in [
+        (Modifiers::ALT, false, false),
+        (ctrl | Modifiers::SHIFT, false, false),
+        (ctrl | Modifiers::ALT, false, false),
+        (ctrl | Modifiers::LOGO, false, false),
+        (ctrl, false, true),
+        (ctrl, true, true),
+        (ctrl, false, false),
+        (ctrl, true, false),
+        (ctrl, false, true),
+    ] {
+        let _ = app.update(Message::Key(
+            keyboard::Event::KeyPressed {
+                key: Key::Character("g".into()),
+                modified_key: Key::Character("g".into()),
+                physical_key: Physical::Code(Code::KeyG),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            },
+            None,
+        ));
+        let open = app.block_search.as_ref().expect("picker stayed open");
+        assert_eq!(open.one_per_block, grouped, "{modifiers:?} repeat={repeat}");
+        assert_eq!(open.query, "needle");
     }
 }
 
