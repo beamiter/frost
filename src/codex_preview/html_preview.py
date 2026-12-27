@@ -278,6 +278,7 @@ class PageFind:
         self.controller = view.get_find_controller()
         self.query = ""
         self.selecting = False
+        self.waiting = False
         self.bar = Gtk.SearchBar()
         self.bar.set_show_close_button(True)
         row = Gtk.Box(spacing=6)
@@ -345,7 +346,8 @@ class PageFind:
             self.selecting = False
             self.controller.search_finish()
         pending = self.bar.get_search_mode() and self.entry.get_text()
-        self.status.set_text("Searching…" if pending else "")
+        progress = "Waiting…" if self.waiting else "Searching…"
+        self.status.set_text(progress if pending else "")
 
     def options_changed(self, _button):
         self.reset()
@@ -367,7 +369,7 @@ class PageFind:
         from gi.repository import WebKit2
 
         text = self.entry.get_text()
-        if not text or not self.bar.get_search_mode():
+        if self.waiting or not text or not self.bar.get_search_mode():
             self.reset()
             return
         if text == self.query or self.view.is_loading():
@@ -585,6 +587,8 @@ def preview(path):
                 header.set_title(path.name)
         elif event == WebKit2.LoadEvent.FINISHED:
             live.previous.clear()
+            # Keep accepting edits without searching the transient 404 text.
+            find.waiting = waiting_for_page
             find.search(count_only=True)
             # Do not replace a saved reading anchor with the 404 page origin.
             if not saved or waiting_for_page:

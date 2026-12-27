@@ -597,6 +597,78 @@ class HtmlPreview(unittest.TestCase):
         self.assertEqual(steps, ["opened", "case", "starts", "saved", "clicked", "edited", "cleared"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_find_edits_during_save_gap_apply_only_to_the_recovered_page(self):
+        from gi.repository import GLib
+
+        css = self.root / "main.css"
+        css.write_text("body { color: navy }")
+        self.page.write_text(
+            '<title>before</title><link rel="stylesheet" href="main.css">Alpha alpha xAlpha'
+        )
+        deadline = time.monotonic() + 15
+        steps, errors = [], []
+        entry = status = case = starts = edited = None
+
+        def check_page():
+            nonlocal entry, status, case, starts, edited
+            from gi.repository import Gdk, Gtk
+
+            window, view = next(previews())
+            now = time.monotonic()
+            if now >= deadline:
+                window.destroy()
+                return False
+            if view.is_loading():
+                return True
+            try:
+                stage = steps[-1] if steps else None
+                if not stage and view.get_title() == "before":
+                    ctrl = Gdk.ModifierType.CONTROL_MASK
+                    press(window, Gdk.KEY_f, ctrl)
+                    entry = window.get_focus()
+                    row = entry.get_parent().get_children()
+                    status = next(c for c in row if isinstance(c, Gtk.Label))
+                    case, starts = [c for c in row if isinstance(c, Gtk.ToggleButton)]
+                    press(window, Gdk.KEY_i, ctrl)
+                    press(window, Gdk.KEY_b, ctrl)
+                    entry.set_text("Alpha")
+                    steps.append("opened")
+                elif stage == "opened" and status.get_text() == "1 match":
+                    self.page.unlink()
+                    css.write_text("body { color: green }")
+                    steps.append("moved")
+                elif stage == "moved" and window.get_titlebar().get_subtitle().startswith("Waiting"):
+                    self.assertIs(window.get_focus(), entry)
+                    self.assertEqual(entry.get_text(), "Alpha")
+                    # "Local" also appears on the transient failure page.
+                    entry.set_text("Local")
+                    entry.emit("activate")
+                    edited = now
+                    steps.append("edited")
+                elif stage == "edited" and now - edited > 0.6:
+                    self.assertEqual(status.get_text(), "Waiting…")
+                    self.page.write_text("<title>after</title>Local local Locally xLocal")
+                    steps.append("restored")
+                elif stage == "restored" and view.get_title() == "after" and status.get_text() == "2 matches":
+                    self.assertIs(window.get_focus(), entry)
+                    self.assertEqual(entry.get_text(), "Local")
+                    self.assertTrue(case.get_active() and starts.get_active())
+                    steps.append("recounted")
+                    window.destroy()
+                    return False
+            except Exception as error:
+                errors.append(error)
+                window.destroy()
+                return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        if errors:
+            raise errors[0]
+        self.assertEqual(steps, ["opened", "moved", "edited", "restored", "recounted"])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_webkit_renders_local_styles_scripts_and_utf8(self):
         from gi.repository import GLib
 
