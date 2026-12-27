@@ -34358,7 +34358,7 @@ impl Frost {
         let picker = self.palette.quick_select.as_ref();
         let snapshot = self.palette.quick_epoch();
         let placeholder = if picker.is_some() {
-            "Filter, e.g. ext:rs line:7-20 col:3…"
+            "Filter, e.g. dir:src ext:rs col:3…"
         } else {
             "Filter by name or command ID, e.g. pane:…"
         };
