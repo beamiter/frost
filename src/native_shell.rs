@@ -3345,7 +3345,7 @@ mod panel_tests {
     fn workspace_picker_keeps_all_tabs_scrollable_within_the_window() {
         assert_eq!(
             tab_switcher_panel_size(Size::new(1280.0, 900.0)),
-            Size::new(420.0, 420.0)
+            Size::new(500.0, 420.0)
         );
         assert_eq!(
             tab_switcher_panel_size(Size::new(300.0, 240.0)),

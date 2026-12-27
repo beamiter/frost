@@ -199,7 +199,7 @@ fn history_picker_panel_size(window: Size, visible_results: usize) -> Size {
 
 fn tab_switcher_panel_size(window: Size) -> Size {
     Size::new(
-        (window.width - 32.0).clamp(1.0, 420.0),
+        (window.width - 32.0).clamp(1.0, 500.0),
         (window.height - 32.0).clamp(1.0, 420.0),
     )
 }
@@ -28319,39 +28319,49 @@ impl Frost {
             }
         }
 
-        let count_text = if filtered.len() == 1 {
-            "1 tab".to_owned()
-        } else {
-            format!("{} tabs", filtered.len())
+        let size = tab_switcher_panel_size(self.win_size);
+        let hint_size = (self.effective_font_size() - 2.0).max(9.0);
+        let count_text = match (filtered.len(), self.tabs.len()) {
+            (n, total) if n < total && total > 1 => format!("{n} of {total} tabs"),
+            (1, _) => "1 tab".to_owned(),
+            (n, _) => format!("{n} tabs"),
         };
         let hint = if filtered.is_empty() {
             "Edit the filter · Esc close"
         } else if selected_position.is_none() {
             "Selection unavailable · ↑↓ choose a tab · Esc close"
+        } else if size.width < 32.0 * hint_size {
+            "↑↓ select · Enter switch · Esc close"
         } else {
             "↑↓ navigate · PgUp/PgDn jump · Enter switch · Esc close"
         };
-        let footer = row![
-            self.popup_text(hint).color(self.c_text_dim()),
-            Space::new().width(Length::Fill),
-            self.popup_text(count_text).color(self.c_text_dim()),
+        let help = row![
+            self.popup_text(hint)
+                .width(Length::Fill)
+                .size(hint_size)
+                .color(self.c_text_dim()),
+            self.popup_text(count_text)
+                .size(hint_size)
+                .color(self.c_text_dim()),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
 
+        // Measure the controls first. Short lists shrink to their content,
+        // while the last child scrolls when the results exceed the budget.
         let body = column![
             query_line,
+            help,
             scrollable(list)
                 .id(TAB_SWITCHER_LIST_ID)
-                .height(Length::Fill),
-            footer
+                .spacing(4)
+                .height(Length::Shrink),
         ]
         .spacing(8);
-        let size = tab_switcher_panel_size(self.win_size);
         let panel = container(body)
             .id(TAB_SWITCHER_PANEL_ID)
             .width(size.width)
-            .height(size.height)
+            .max_height(size.height)
             .padding(12)
             .style(self.popup_style());
         let dismiss = mouse_area(
@@ -28361,7 +28371,9 @@ impl Frost {
                 .style(self.modal_scrim_style()),
         )
         .on_press(Message::TabSwitcherClose(Arc::clone(&state.identity)));
-        let centered = container(panel)
+        // Keep the input still as the list narrows or titles change.
+        let anchored = container(panel).align_top(Length::Fixed(size.height));
+        let centered = container(anchored)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
         widget_identity_scope::scope(
