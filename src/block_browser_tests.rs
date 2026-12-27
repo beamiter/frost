@@ -70,12 +70,13 @@ fn match_worker_returns_the_owned_cache_and_enables_only_current_results() {
 
 #[test]
 fn superseded_query_and_changed_filter_membership_request_only_the_latest_pass() {
-    for changed in ["query", "filter", "membership", "cancelled"] {
+    for changed in ["query", "filter", "group", "membership", "cancelled"] {
         let (mut state, identity, mut build) = pending_match();
         let mut eligible = build.eligible.clone();
         match changed {
             "query" => state.query = "latest".into(),
             "filter" => state.filter = BlockSearchFilter::Success,
+            "group" => state.one_per_block = true,
             "membership" => {
                 eligible.clear();
             }

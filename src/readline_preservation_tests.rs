@@ -238,11 +238,7 @@ fn run_child(root: &Path) {
             let result = block_mode::browse_or_search_blocks(
                 &cache,
                 &intent.query,
-                block_mode::BlockSearchOptions {
-                    case_sensitive: intent.case_sensitive,
-                    regex: intent.regex,
-                    whole_word: intent.whole_word,
-                },
+                intent.options,
                 intent.scope,
                 |zone_id| eligible.contains(&zone_id),
                 || true,

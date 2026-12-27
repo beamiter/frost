@@ -800,6 +800,34 @@ fn may_contain_literal_bytes(text: &str, query: &str) -> bool {
             || text.as_bytes()[query.len() - 1..].contains(last))
 }
 
+/// Share word boundaries between Find and command block search, while
+/// letting each caller keep its own case sensitivity and compiler budget.
+pub(crate) fn compile_search_regex(
+    pattern: &str,
+    whole_word: bool,
+    build: impl Fn(&str) -> Result<Regex, regex::Error>,
+) -> Result<Regex, regex::Error> {
+    if !whole_word {
+        return build(pattern);
+    }
+
+    // Keep grouping errors in the draft from closing our wrapper. The
+    // boundaries belong inside the matcher so alternatives can backtrack
+    // and rejected candidates cannot consume a later valid match.
+    if pattern.contains(')') {
+        build(pattern)?;
+    }
+    let wrapped = |ending: &str| format!(r"\b{{start-half}}(?:{pattern}{ending})\b{{end-half}}");
+    match build(&wrapped("")) {
+        // A trailing free-spacing comment can swallow the closing group.
+        Err(regex::Error::Syntax(_)) if pattern.contains('#') => {
+            build(pattern)?;
+            build(&wrapped("\n"))
+        }
+        result => result,
+    }
+}
+
 /// 搜索引擎（用于在可见网格中进行搜索）
 pub struct SearchEngine;
 
@@ -980,26 +1008,7 @@ impl SearchEngine {
                 .case_insensitive(!mode.case_sensitive)
                 .build()
         };
-        if !mode.whole_word {
-            return build(pattern);
-        }
-
-        // Keep grouping errors in the draft from closing our wrapper. The
-        // boundaries belong inside the matcher so alternatives can backtrack
-        // and rejected candidates cannot consume a later valid match.
-        if pattern.contains(')') {
-            build(pattern)?;
-        }
-        let wrapped =
-            |ending: &str| format!(r"\b{{start-half}}(?:{pattern}{ending})\b{{end-half}}");
-        match build(&wrapped("")) {
-            // A trailing free-spacing comment can swallow the closing group.
-            Err(regex::Error::Syntax(_)) if pattern.contains('#') => {
-                build(pattern)?;
-                build(&wrapped("\n"))
-            }
-            result => result,
-        }
+        compile_search_regex(pattern, mode.whole_word, build)
     }
 
     /// 正则表达式搜索

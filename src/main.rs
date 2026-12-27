@@ -2473,21 +2473,9 @@ fn block_search_activation(target_is_live: bool, continuous_review: bool) -> Blo
 /// cache generations, hits and selection, and is never part of session/config
 /// persistence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BlockSearchMemory {
-    query: String,
-    case_sensitive: bool,
-    regex: bool,
-    whole_word: bool,
-    scope: block_mode::BlockSearchScope,
-    filter: BlockSearchFilter,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct BlockSearchIntent {
     query: String,
-    case_sensitive: bool,
-    regex: bool,
-    whole_word: bool,
+    options: block_mode::BlockSearchOptions,
     scope: block_mode::BlockSearchScope,
     filter: BlockSearchFilter,
 }
@@ -2549,7 +2537,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · \
+const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
 
 fn block_search_bookmarks_have_indexed_text(
@@ -2612,30 +2600,24 @@ fn block_search_refresh_selection_index(
         .unwrap_or(0)
 }
 
-impl BlockSearchMemory {
+impl BlockSearchIntent {
     fn capture(&mut self, state: &BlockSearchState) {
-        self.query = if state.query.len() <= block_mode::BLOCK_SEARCH_QUERY_MAX_BYTES {
-            state.query.clone()
-        } else {
-            // The one-scalar sentinel exists only to show TooLong and support
-            // Backspace recovery while open; it must not become remembered
-            // state that immediately reopens on an error.
-            String::new()
-        };
-        self.case_sensitive = state.case_sensitive;
-        self.regex = state.regex;
-        self.whole_word = state.whole_word;
-        self.scope = state.scope;
-        self.filter = state.filter;
+        *self = state.intent();
+        if self.query.len() > block_mode::BLOCK_SEARCH_QUERY_MAX_BYTES {
+            // The over-limit sentinel is only for Backspace recovery while
+            // editing. Reopening should never restore an invalid query.
+            self.query.clear();
+        }
     }
 
     fn state_for(&self, session_id: usize) -> BlockSearchState {
         BlockSearchState {
             session_id,
             query: self.query.clone(),
-            case_sensitive: self.case_sensitive,
-            regex: self.regex,
-            whole_word: self.whole_word,
+            case_sensitive: self.options.case_sensitive,
+            regex: self.options.regex,
+            whole_word: self.options.whole_word,
+            one_per_block: self.options.one_per_block,
             scope: self.scope,
             filter: self.filter,
             ..BlockSearchState::default()
@@ -2673,6 +2655,8 @@ struct BlockSearchState {
     case_sensitive: bool,
     regex: bool,
     whole_word: bool,
+    /// Keep the first matching command or output line in each block.
+    one_per_block: bool,
     /// Command/output surface restriction. Applied before the 500-hit cap.
     scope: block_mode::BlockSearchScope,
     /// Invalid/oversized queries leave the last valid hits and bounded index
@@ -2816,9 +2800,12 @@ impl BlockSearchState {
     fn intent(&self) -> BlockSearchIntent {
         BlockSearchIntent {
             query: self.query.clone(),
-            case_sensitive: self.case_sensitive,
-            regex: self.regex,
-            whole_word: self.whole_word,
+            options: block_mode::BlockSearchOptions {
+                case_sensitive: self.case_sensitive,
+                regex: self.regex,
+                whole_word: self.whole_word,
+                one_per_block: self.one_per_block,
+            },
             scope: self.scope,
             filter: self.filter,
         }
@@ -2874,6 +2861,7 @@ impl BlockSearchState {
         self.case_sensitive = false;
         self.regex = false;
         self.whole_word = false;
+        self.one_per_block = false;
         self.scope = block_mode::BlockSearchScope::default();
         self.filter = BlockSearchFilter::default();
         self.query_error = None;
@@ -3004,7 +2992,10 @@ impl BlockSearchState {
     /// necessarily exist.
     fn count_label(&self) -> String {
         let count = self.hits.len();
-        let noun = match (self.query.trim().is_empty(), count == 1) {
+        let noun = match (
+            self.one_per_block || self.query.trim().is_empty(),
+            count == 1,
+        ) {
             (true, true) => "block",
             (true, false) => "blocks",
             (false, true) => "match",
@@ -5730,6 +5721,7 @@ enum Message {
     BlockSearchSetCaseSensitive(bool),
     BlockSearchSetRegex(bool),
     BlockSearchSetWholeWord(bool),
+    BlockSearchSetOnePerBlock(bool),
     BlockSearchSetScope(block_mode::BlockSearchScope),
     /// Force a fresh bounded block index while preserving matching intent.
     BlockSearchRefresh,
@@ -8725,7 +8717,7 @@ struct Frost {
     block_reading_menu_epoch: Arc<()>,
     /// Last matching intent for this window. Memory-only: cache/results and
     /// pane identity are rebuilt fresh whenever the picker opens.
-    block_search_memory: BlockSearchMemory,
+    block_search_memory: BlockSearchIntent,
     /// Window-wide monotonic source for async block-search build identities.
     /// It deliberately survives picker close/reopen within the same pane.
     next_block_search_epoch: u64,
@@ -9034,7 +9026,7 @@ impl Frost {
             block_bar_user_hidden: false,
             block_reading_menu: None,
             block_reading_menu_epoch: Arc::new(()),
-            block_search_memory: BlockSearchMemory::default(),
+            block_search_memory: BlockSearchIntent::default(),
             next_block_search_epoch: 0,
             block_search_job: None,
             block_menu: None,
@@ -15515,11 +15507,7 @@ impl Frost {
                     let result = block_mode::browse_or_search_blocks(
                         &cache,
                         &intent.query,
-                        block_mode::BlockSearchOptions {
-                            case_sensitive: intent.case_sensitive,
-                            regex: intent.regex,
-                            whole_word: intent.whole_word,
-                        },
+                        intent.options,
                         intent.scope,
                         |zone_id| eligible.contains(&zone_id),
                         || !cancelled.load(std::sync::atomic::Ordering::Relaxed),
@@ -15854,6 +15842,14 @@ impl Frost {
                     }
                     Some('w') => {
                         state.whole_word = !state.whole_word;
+                        self.block_search_recompute();
+                        return Some(self.block_search_snap_task());
+                    }
+                    Some('g') if mods == keyboard::Modifiers::CTRL => {
+                        if repeat {
+                            return Some(Task::none());
+                        }
+                        state.one_per_block = !state.one_per_block;
                         self.block_search_recompute();
                         return Some(self.block_search_snap_task());
                     }
@@ -26446,6 +26442,13 @@ impl Frost {
                 self.block_search_recompute();
                 return self.block_search_refocus_task();
             }
+            Message::BlockSearchSetOnePerBlock(enabled) => {
+                if let Some(state) = self.block_search.as_mut() {
+                    state.one_per_block = enabled;
+                }
+                self.block_search_recompute();
+                return self.block_search_refocus_task();
+            }
             Message::BlockSearchSetScope(scope) => {
                 if let Some(state) = self.block_search.as_mut() {
                     state.scope = scope;
@@ -29353,10 +29356,34 @@ impl Frost {
             .spacing(8)
             .align_y(iced::Alignment::Center)
         };
-        let matching_actions = row![case_toggle, regex_toggle, whole_word_toggle, refresh, reset]
-            .spacing(4)
-            .align_y(iced::Alignment::Center)
-            .wrap();
+        let group = tooltip(
+            button(text("1 per block").size(self.effective_font_size()))
+                .on_press(Message::BlockSearchSetOnePerBlock(!state.one_per_block))
+                .padding([3, 7])
+                .style(if state.one_per_block {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
+            container(
+                text("Show the first match in each block (Ctrl+G)")
+                    .size(self.effective_font_size()),
+            )
+            .padding(6)
+            .style(self.popup_style()),
+            tooltip::Position::Bottom,
+        );
+        let matching_actions = row![
+            case_toggle,
+            regex_toggle,
+            whole_word_toggle,
+            group,
+            refresh,
+            reset
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center)
+        .wrap();
         let scope_btn = |label: &str, scope: block_mode::BlockSearchScope| {
             button(text(label.to_string()).size(self.effective_font_size()))
                 .on_press(Message::BlockSearchSetScope(scope))
@@ -53159,18 +53186,20 @@ expect(b'.')
             case_sensitive: true,
             regex: true,
             whole_word: true,
+            one_per_block: true,
             scope: block_mode::BlockSearchScope::Output,
             filter: BlockSearchFilter::Bookmarked,
             selected: 4,
             hits: vec![block_search_hit(42)],
             ..BlockSearchState::default()
         };
-        let mut memory = BlockSearchMemory::default();
+        let mut memory = BlockSearchIntent::default();
         memory.capture(&state);
         let restored = memory.state_for(99);
         assert_eq!(restored.session_id, 99);
         assert_eq!(restored.query, "needle");
         assert!(restored.case_sensitive && restored.regex && restored.whole_word);
+        assert!(restored.one_per_block);
         assert_eq!(restored.scope, block_mode::BlockSearchScope::Output);
         assert_eq!(restored.filter, BlockSearchFilter::Bookmarked);
         assert_eq!(restored.epoch, 0);
@@ -53187,7 +53216,7 @@ expect(b'.')
         };
         memory.capture(&oversized);
         assert!(memory.query.is_empty());
-        assert!(memory.case_sensitive);
+        assert!(memory.options.case_sensitive);
         assert_eq!(memory.scope, block_mode::BlockSearchScope::Command);
         assert_eq!(memory.filter, BlockSearchFilter::Failed);
     }
@@ -53215,6 +53244,7 @@ expect(b'.')
             case_sensitive: true,
             regex: true,
             whole_word: true,
+            one_per_block: true,
             scope: block_mode::BlockSearchScope::Output,
             filter: BlockSearchFilter::Bookmarked,
             query_error: Some("old".to_string()),
@@ -53225,6 +53255,7 @@ expect(b'.')
         state.reset_intent();
         assert!(state.query.is_empty());
         assert!(!state.case_sensitive && !state.regex && !state.whole_word);
+        assert!(!state.one_per_block);
         assert_eq!(state.scope, block_mode::BlockSearchScope::All);
         assert_eq!(state.filter, BlockSearchFilter::All);
         assert!(state.query_error.is_none());
@@ -54616,6 +54647,12 @@ expect(b'.')
             state.count_label(),
             "2 of 2 matches · older blocks not searched · older blocks not indexed"
         );
+        state.one_per_block = true;
+        assert_eq!(
+            state.count_label(),
+            "2 of 2 blocks · older blocks not searched · older blocks not indexed"
+        );
+        state.one_per_block = false;
         // An empty result set has no position to report.
         state.hits.clear();
         state.capped = false;

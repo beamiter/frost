@@ -1509,9 +1509,10 @@ pub struct BlockSearchOptions {
     pub case_sensitive: bool,
     pub regex: bool,
     /// Require the complete match to be delimited by non-word characters or
-    /// a line edge. Word characters are Unicode alphanumeric scalars plus
-    /// underscore, matching the terminal's user-facing text semantics.
+    /// a line edge, using the same Unicode boundaries as terminal Find.
     pub whole_word: bool,
+    /// Stop at the first eligible match in each block, before the hit cap.
+    pub one_per_block: bool,
 }
 
 /// Text surfaces included in one block-search pass. Scope is applied before
@@ -1946,7 +1947,7 @@ enum BlockSearchEngine {
 
 struct BlockSearchMatcher {
     engine: BlockSearchEngine,
-    whole_word: bool,
+    one_per_block: bool,
 }
 
 impl BlockSearchMatcher {
@@ -1954,7 +1955,7 @@ impl BlockSearchMatcher {
         let query = query.trim();
         (!query.is_empty()).then(|| Self {
             engine: BlockSearchEngine::LiteralInsensitive(query.to_lowercase()),
-            whole_word: false,
+            one_per_block: false,
         })
     }
 
@@ -1966,48 +1967,41 @@ impl BlockSearchMatcher {
         if query.is_empty() {
             return Ok(None);
         }
-        if options.regex || (options.whole_word && !options.case_sensitive) {
+        let engine = if options.regex || options.whole_word {
             let pattern = if options.regex {
-                query.to_string()
+                std::borrow::Cow::Borrowed(query)
             } else {
-                regex::escape(query)
+                std::borrow::Cow::Owned(regex::escape(query))
             };
-            let regex = regex::RegexBuilder::new(&pattern)
-                .case_insensitive(!options.case_sensitive)
-                .size_limit(BLOCK_SEARCH_REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|error| {
-                    BlockSearchQueryError::InvalidRegex(
-                        jterm_core::review_input::safe_inline_display(
-                            &error.to_string(),
-                            crate::review_text::MAX_REGEX_ERROR_BYTES,
-                        ),
-                    )
-                })?;
-            Ok(Some(Self {
-                engine: BlockSearchEngine::Regex(regex),
-                whole_word: options.whole_word,
-            }))
+            let regex = crate::search::compile_search_regex(&pattern, options.whole_word, |expr| {
+                regex::RegexBuilder::new(expr)
+                    .case_insensitive(!options.case_sensitive)
+                    .size_limit(BLOCK_SEARCH_REGEX_SIZE_LIMIT)
+                    .build()
+            })
+            .map_err(|error| {
+                BlockSearchQueryError::InvalidRegex(jterm_core::review_input::safe_inline_display(
+                    &error.to_string(),
+                    crate::review_text::MAX_REGEX_ERROR_BYTES,
+                ))
+            })?;
+            BlockSearchEngine::Regex(regex)
         } else if options.case_sensitive {
-            Ok(Some(Self {
-                engine: BlockSearchEngine::LiteralSensitive(query.to_string()),
-                whole_word: options.whole_word,
-            }))
+            BlockSearchEngine::LiteralSensitive(query.to_string())
         } else {
-            Ok(Some(Self {
-                engine: BlockSearchEngine::LiteralInsensitive(query.to_lowercase()),
-                whole_word: options.whole_word,
-            }))
-        }
+            BlockSearchEngine::LiteralInsensitive(query.to_lowercase())
+        };
+        Ok(Some(Self {
+            engine,
+            one_per_block: options.one_per_block,
+        }))
     }
 
     fn find(&self, text: &str, lowercase: Option<&str>) -> Option<std::ops::Range<usize>> {
         match &self.engine {
             BlockSearchEngine::LiteralSensitive(needle) => text
-                .match_indices(needle)
-                .map(|(start, matched)| start..start + matched.len())
-                .find(|range| !self.whole_word || is_whole_word_byte_match(text, range))
-                .map(|range| byte_match_span(text, range)),
+                .find(needle)
+                .map(|start| byte_match_span(text, start..start + needle.len())),
             BlockSearchEngine::LiteralInsensitive(needle) => {
                 let lowercase = lowercase?;
                 lowercase
@@ -2018,10 +2012,8 @@ impl BlockSearchMatcher {
                     })
             }
             BlockSearchEngine::Regex(regex) => regex
-                .find_iter(text)
-                .map(|matched| matched.range())
-                .find(|range| !self.whole_word || is_whole_word_byte_match(text, range))
-                .map(|range| byte_match_span(text, range)),
+                .find(text)
+                .map(|matched| byte_match_span(text, matched.range())),
         }
     }
 }
@@ -2049,17 +2041,6 @@ fn original_match_span_at(
         }
     }
     original_start.map(|start| start..original_end)
-}
-
-fn is_word_character(character: char) -> bool {
-    character == '_' || character.is_alphanumeric()
-}
-
-fn is_whole_word_byte_match(text: &str, range: &std::ops::Range<usize>) -> bool {
-    let before = text[..range.start].chars().next_back();
-    let after = text[range.end..].chars().next();
-    before.is_none_or(|character| !is_word_character(character))
-        && after.is_none_or(|character| !is_word_character(character))
 }
 
 /// Clip a matching line around the match instead of blindly keeping its
@@ -2340,6 +2321,11 @@ fn search_blocks_with_matcher_cancellable(
                 match_span: Some(match_span),
                 command_preview,
             });
+            if matcher.one_per_block {
+                // Skip the remaining lines entirely. Post-filtering hits
+                // would wrongly let one verbose block consume all 500 slots.
+                break;
+            }
         }
     }
     keep_searching().then_some(results)
@@ -3634,6 +3620,112 @@ mod tests {
     }
 
     #[test]
+    fn one_per_block_skips_noisy_output_before_the_cap_and_respects_scope() {
+        let noisy = "noise\nerror: again\n".repeat(BLOCK_SEARCH_HIT_CAP + 1);
+        let cache = [
+            source(1, Some("make"), Some("ok\n旧 error")),
+            source(2, Some("error hidden"), Some("error")),
+            source(3, Some("report error"), Some(&noisy)),
+        ];
+        for (scope, expected, checkpoints) in [
+            (BlockSearchScope::All, vec![(3, 0), (1, 2)], 7),
+            (BlockSearchScope::Command, vec![(3, 0)], 5),
+            (BlockSearchScope::Output, vec![(3, 2), (1, 2)], 9),
+        ] {
+            let mut polls = 0;
+            let result = browse_or_search_blocks(
+                &cache,
+                "error",
+                BlockSearchOptions {
+                    one_per_block: true,
+                    ..Default::default()
+                },
+                scope,
+                |id| id != 2,
+                || {
+                    polls += 1;
+                    true
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!result.capped);
+            assert_eq!(
+                result
+                    .hits
+                    .iter()
+                    .map(|h| (h.zone_id, h.line_no))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            // Only the initial/final checks, three zones and the necessary
+            // output lines. In particular don't visit the rest of the log.
+            assert_eq!(polls, checkpoints);
+        }
+    }
+
+    #[test]
+    fn one_per_block_limits_distinct_blocks_and_preserves_cancellation() {
+        let cache: Vec<_> = (0..=BLOCK_SEARCH_HIT_CAP)
+            .map(|id| source(id as u64, None, Some("x\nx")))
+            .collect();
+        let options = BlockSearchOptions {
+            one_per_block: true,
+            ..Default::default()
+        };
+        for (input, capped) in [(&cache[..BLOCK_SEARCH_HIT_CAP], false), (&cache[..], true)] {
+            let results = search_blocks_with_options(input, "x", options).unwrap();
+            assert_eq!(results.hits.len(), BLOCK_SEARCH_HIT_CAP);
+            assert_eq!(results.capped, capped);
+            assert_eq!(results.hits.last().unwrap().zone_id, u64::from(capped));
+        }
+        let mut remaining = 10;
+        assert!(browse_or_search_blocks(
+            &cache,
+            "x",
+            options,
+            BlockSearchScope::All,
+            |_| true,
+            || {
+                remaining -= 1;
+                remaining > 0
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn whole_word_block_search_keeps_overlaps_unicode_and_regex_alternatives() {
+        let cache = [source(
+            1,
+            None,
+            Some("x---\ne\u{301} e\nerrors\nİa test\nA-a-A"),
+        )];
+        for case_sensitive in [true, false] {
+            let options = BlockSearchOptions {
+                case_sensitive,
+                whole_word: true,
+                ..Default::default()
+            };
+            for (query, line_no, span) in [("--", 1, 2..4), ("e", 2, 3..4), ("test", 4, 3..7)] {
+                let result = search_blocks_with_options(&cache, query, options).unwrap();
+                assert_eq!(result.hits.len(), 1, "{query}");
+                assert_eq!(result.hits[0].line_no, line_no);
+                assert_eq!(result.hits[0].match_span, Some(span));
+            }
+            let regex = BlockSearchOptions {
+                regex: true,
+                ..options
+            };
+            for query in ["err|errors", "(?x)err|errors # trailing comment"] {
+                let result = search_blocks_with_options(&cache, query, regex).unwrap();
+                assert_eq!(result.hits[0].match_span, Some(0..6));
+            }
+            assert!(search_blocks_with_options(&cache, "err)|(?:ors", regex).is_err());
+        }
+    }
+
+    #[test]
     fn browser_worker_matches_the_existing_search_engine_for_all_controls() {
         let cache = [
             source(1, Some("Cargo TEST"), Some("Test\ntester\n雪 test")),
@@ -3646,6 +3738,7 @@ mod tests {
                         regex,
                         case_sensitive,
                         whole_word,
+                        one_per_block: false,
                     };
                     for scope in [
                         BlockSearchScope::All,
@@ -3972,6 +4065,7 @@ mod tests {
                 case_sensitive: true,
                 regex: false,
                 whole_word: false,
+                one_per_block: false,
             },
         )
         .unwrap();
@@ -3984,6 +4078,7 @@ mod tests {
                 case_sensitive: true,
                 regex: false,
                 whole_word: false,
+                one_per_block: false,
             },
         )
         .unwrap()
@@ -3997,6 +4092,7 @@ mod tests {
                 case_sensitive: false,
                 regex: true,
                 whole_word: false,
+                one_per_block: false,
             },
         )
         .unwrap();
@@ -4127,6 +4223,7 @@ mod tests {
                 case_sensitive: true,
                 regex: true,
                 whole_word: false,
+                one_per_block: false,
             },
         )
         .unwrap();
@@ -4144,6 +4241,7 @@ mod tests {
                     case_sensitive: false,
                     regex: true,
                     whole_word: false,
+                    one_per_block: false,
                 },
             ),
             Err(BlockSearchQueryError::InvalidRegex(_))
@@ -4155,6 +4253,7 @@ mod tests {
                 case_sensitive: false,
                 regex: true,
                 whole_word: false,
+                one_per_block: false,
             },
         ) {
             Err(error) => error,
@@ -4174,6 +4273,7 @@ mod tests {
                     case_sensitive: false,
                     regex: true,
                     whole_word: false,
+                    one_per_block: false,
                 },
             ),
             Err(BlockSearchQueryError::TooLong)
