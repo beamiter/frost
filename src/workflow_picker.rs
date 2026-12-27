@@ -12,18 +12,21 @@
 //! identity, query and target survive a refresh, while individual row choices
 //! carry the library revision so delayed clicks cannot select a replacement.
 //!
-//! Iced wiring stays here; both pure state machines do not. The searchable
-//! list is [`jterm_core::workflows::WorkflowPicker`], and the form's value
-//! bookkeeping is [`ArgsForm`], because
-//! keeping "untouched and undefaulted" apart from "deliberately emptied" is
-//! what makes the family-wide missing-value guard reachable at all (see
-//! [`crate::workflows`]).
+//! The shared [`jterm_core::workflows::WorkflowPicker`] ranks the fuzzy text.
+//! This overlay filters its results and pages through library indices.
+//! [`ArgsForm`] distinguishes untouched required parameters from explicitly
+//! emptied inputs so the shared renderer can report missing values.
 
-use crate::review_text::{bound_input_line, contains_spoofing_or_replacement, line_is_unsafe};
+#[path = "workflow_picker/query.rs"]
+mod query;
+
+use crate::review_text::{bound_input_line, line_is_unsafe};
 #[cfg(test)]
 use crate::workflows;
 use crate::workflows::{ArgsForm, Workflow};
-use jterm_core::workflows::{PickerPolicy, RefreshSnapshot, WorkflowPicker, MAX_WORKFLOWS};
+use jterm_core::workflows::{
+    PickerPolicy, RefreshSnapshot, WorkflowPicker, MAX_PICKER_QUERY_BYTES, MAX_WORKFLOWS,
+};
 use std::sync::{Arc, OnceLock};
 
 /// One page of widgets. The shared picker's cached ranking covers the entire
@@ -68,32 +71,73 @@ pub(crate) struct WorkflowChoice {
     entry: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryState {
+    Text,
+    Filtered,
+    Invalid(&'static str),
+    Rejected,
+}
+
+// WorkflowPicker owns its entries. With search_command disabled it only
+// reads these three fields. Keep commands, paths and arguments in the
+// original shared library even across edits and refresh polls.
+fn search_picker(library: &[Workflow]) -> WorkflowPicker {
+    let entries = library
+        .iter()
+        .map(|workflow| Workflow {
+            name: workflow.name.clone(),
+            description: workflow.description.clone(),
+            tags: workflow.tags.clone(),
+            command: String::new(),
+            args: Vec::new(),
+            shell: None,
+            source_path: None,
+        })
+        .collect();
+    WorkflowPicker::new(entries, PICKER_POLICY)
+}
+
 pub(crate) struct WorkflowPickerState {
     target_session_id: usize,
     widget_identity: Arc<()>,
     page_identity: Arc<()>,
     picker: WorkflowPicker,
-    match_count: usize,
+    query: String,
+    query_state: QueryState,
+    pub(crate) filter_help: bool,
+    // Indices into the immutable original library in core rank order.
+    ranked: Vec<usize>,
+    selected: usize,
     snapshot: u64,
     refresh_revision: u64,
     library_revision: u64,
-    library_value: Option<Arc<Vec<Workflow>>>,
+    library: Arc<Vec<Workflow>>,
     loading: bool,
     load_error: Option<String>,
 }
 
 impl WorkflowPickerState {
+    #[cfg(test)]
     pub(crate) fn new(target_session_id: usize, entries: Vec<Workflow>) -> Self {
+        Self::from_library(target_session_id, Arc::new(entries))
+    }
+
+    fn from_library(target_session_id: usize, library: Arc<Vec<Workflow>>) -> Self {
         Self {
             target_session_id,
             widget_identity: Arc::new(()),
             page_identity: Arc::new(()),
-            match_count: entries.len().min(PICKER_POLICY.max_results()),
-            picker: WorkflowPicker::new(entries, PICKER_POLICY),
+            ranked: (0..library.len().min(PICKER_POLICY.max_results())).collect(),
+            selected: 0,
+            picker: search_picker(&library),
+            query: String::new(),
+            query_state: QueryState::Text,
+            filter_help: false,
             snapshot: NEXT_PICKER_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             refresh_revision: 0,
             library_revision: 0,
-            library_value: None,
+            library,
             loading: false,
             load_error: None,
         }
@@ -103,10 +147,9 @@ impl WorkflowPickerState {
         target_session_id: usize,
         snapshot: RefreshSnapshot<Vec<Workflow>>,
     ) -> Self {
-        let mut state = Self::new(target_session_id, snapshot.value.as_ref().clone());
+        let mut state = Self::from_library(target_session_id, snapshot.value);
         state.library_revision = snapshot.revision;
         state.refresh_revision = snapshot.revision;
-        state.library_value = Some(snapshot.value);
         state.loading = snapshot.loading;
         state.load_error = snapshot.error;
         state
@@ -125,21 +168,17 @@ impl WorkflowPickerState {
         if snapshot.loading || !changed {
             return false;
         }
-        if self.library_value.as_ref().is_some_and(|value| {
-            Arc::ptr_eq(value, &snapshot.value) || value.as_ref() == snapshot.value.as_ref()
-        }) {
-            self.library_value = Some(snapshot.value);
+        if Arc::ptr_eq(&self.library, &snapshot.value) || self.library == snapshot.value {
+            self.library = snapshot.value;
             return false;
         }
         let selected_path = self
             .selected_workflow()
             .and_then(|workflow| workflow.source_path.clone());
-        let query = self.query().to_owned();
-        self.picker = WorkflowPicker::new(snapshot.value.as_ref().clone(), PICKER_POLICY);
-        self.picker.set_query(query);
+        self.library = snapshot.value;
+        self.picker = search_picker(&self.library);
         self.refresh_page(selected_path.as_deref());
         self.library_revision = snapshot.revision;
-        self.library_value = Some(snapshot.value);
         true
     }
 
@@ -185,15 +224,25 @@ impl WorkflowPickerState {
     }
 
     pub(crate) fn query(&self) -> &str {
-        self.picker.query()
+        &self.query
+    }
+
+    pub(crate) fn query_error(&self) -> Option<&'static str> {
+        match self.query_state {
+            QueryState::Text | QueryState::Filtered => None,
+            QueryState::Invalid(error) => Some(error),
+            QueryState::Rejected => {
+                Some("Query too long or contains unsupported characters. Edit the query to resume.")
+            }
+        }
     }
 
     pub(crate) fn selected(&self) -> usize {
-        self.picker.selected()
+        self.selected
     }
 
     pub(crate) fn match_count(&self) -> usize {
-        self.match_count
+        self.ranked.len()
     }
 
     pub(crate) fn page_range(&self) -> std::ops::Range<usize> {
@@ -215,56 +264,99 @@ impl WorkflowPickerState {
         Arc::ptr_eq(&self.page_identity, identity)
     }
 
-    /// The core exposes its full ranked view as a Vec of references. Read
-    /// it only on query/library changes, never while rendering or navigating.
-    fn refresh_page(&mut self, selected_path: Option<&std::path::Path>) {
+    fn clear_page(&mut self) {
         self.page_identity = Arc::new(());
-        let ranked = self.picker.filtered();
-        self.match_count = ranked.len();
-        if let Some(path) = selected_path {
-            if let Some(rank) = ranked
-                .iter()
-                .position(|entry| entry.source_path.as_deref() == Some(path))
-            {
-                self.picker.select(rank);
+        self.ranked.clear();
+        self.selected = 0;
+    }
+
+    /// Walk the core ranking only on edits or library changes, before paging.
+    /// Its rows have the same offsets as the original templates. A name or
+    /// source path need not uniquely identify a borrowed entry.
+    fn refresh_page(&mut self, selected_path: Option<&std::path::Path>) {
+        self.clear_page();
+        if self.query_state == QueryState::Rejected {
+            return;
+        }
+        let query = match query::Query::parse(&self.query) {
+            Ok(query) => query,
+            Err(error) => {
+                self.query_state = QueryState::Invalid(error);
+                return;
             }
+        };
+        self.query_state = if query.has_filters() {
+            QueryState::Filtered
+        } else {
+            QueryState::Text
+        };
+        self.picker.set_query(query.text);
+        let entries = self.picker.entries();
+        for rank in 0..entries.len() {
+            let Some(row) = self.picker.workflow_at_filtered(rank) else {
+                break;
+            };
+            let entry = entries
+                .element_offset(row)
+                .expect("ranked row belongs to picker");
+            let workflow = &self.library[entry];
+            if !query.matches(workflow) {
+                continue;
+            }
+            self.ranked.push(entry);
+        }
+        if let Some(path) = selected_path {
+            self.selected = self
+                .ranked
+                .iter()
+                .position(|&index| self.library[index].source_path.as_deref() == Some(path))
+                .unwrap_or(0);
         }
     }
 
-    /// Iced `text_input` and accessibility/programmatic input both cross the
-    /// core's one-line and byte-budget boundary here.
+    /// Keep the previous text editable, but never select its results after
+    /// a rejected replacement or a silently truncated exclusion.
+    fn reject_input(&mut self) {
+        self.query_state = QueryState::Rejected;
+        self.clear_page();
+    }
+
     pub(crate) fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_input_line(&query.into(), jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
-        if contains_spoofing_or_replacement(&query) {
-            return;
+        let mut query = query.into();
+        if query.len() > MAX_PICKER_QUERY_BYTES {
+            return self.reject_input();
         }
-        if query == self.query() {
+        query::normalize_spaces(&mut query);
+        if line_is_unsafe(&query) {
+            return self.reject_input();
+        }
+        if self.query_state != QueryState::Rejected && query == self.query {
             return self.select_first();
         }
-        self.picker.set_query(query);
+        self.query = query;
+        self.query_state = QueryState::Text;
         self.refresh_page(None);
     }
 
     pub(crate) fn push_query_text(&mut self, text: &str) -> bool {
-        let text = bound_input_line(text, jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
-        if contains_spoofing_or_replacement(&text) || text.is_empty() {
+        if text.is_empty() {
             return false;
         }
-        // The core resets the highlight even when the byte limit prevents
-        // appending a scalar. Keep the page intact on a rejected keystroke.
-        let previous = self.selected();
-        if !self.picker.push_query_text(&text) {
-            self.picker.select(previous);
+        if text.len() > MAX_PICKER_QUERY_BYTES - self.query.len() {
+            self.reject_input();
             return false;
         }
-        self.refresh_page(None);
-        true
+        let mut next = self.query.clone();
+        next.push_str(text);
+        self.set_query(next);
+        self.query_state != QueryState::Rejected
     }
 
     pub(crate) fn backspace(&mut self) -> bool {
-        if !self.picker.backspace() {
+        if self.query.pop().is_none() && self.query_state != QueryState::Rejected {
             return false;
         }
+        self.query_state = QueryState::Text;
         self.refresh_page(None);
         true
     }
@@ -273,42 +365,37 @@ impl WorkflowPickerState {
     /// 模糊匹配分数降序，同分保持加载顺序（稳定排序）。名称、描述与标签一起
     /// 参与匹配，对应 anvil 面板对 tags 的检索。
     pub(crate) fn filtered(&self) -> Vec<&Workflow> {
-        if contains_spoofing_or_replacement(self.query()) {
-            return Vec::new();
-        }
-        self.page_range()
-            .filter_map(|index| self.picker.workflow_at_filtered(index))
+        self.ranked[self.page_range()]
+            .iter()
+            .map(|&entry| &self.library[entry])
             .collect()
     }
 
-    fn navigate(&mut self, change: impl FnOnce(&mut WorkflowPicker)) {
-        if self.match_count == 0 || contains_spoofing_or_replacement(self.query()) {
+    fn select(&mut self, rank: usize) {
+        if rank >= self.match_count() {
             return;
         }
-        let page = self.page_range();
-        change(&mut self.picker);
-        if !page.contains(&self.selected()) {
+        if !self.page_range().contains(&rank) {
             self.page_identity = Arc::new(());
         }
+        self.selected = rank;
     }
 
     pub(crate) fn select_next(&mut self) {
-        self.navigate(WorkflowPicker::select_next);
+        self.select((self.selected + 1) % self.match_count().max(1));
     }
 
     pub(crate) fn select_prev(&mut self) {
-        self.navigate(WorkflowPicker::select_prev);
-    }
-
-    fn select(&mut self, rank: usize) {
-        self.navigate(|picker| {
-            picker.select(rank);
-        });
+        self.select(
+            self.selected
+                .checked_sub(1)
+                .unwrap_or_else(|| self.match_count().saturating_sub(1)),
+        );
     }
 
     pub(crate) fn select_page(&mut self, forward: bool) {
         let target = if forward {
-            (self.selected() + MAX_RESULTS).min(self.match_count.saturating_sub(1))
+            (self.selected() + MAX_RESULTS).min(self.match_count().saturating_sub(1))
         } else {
             self.selected().saturating_sub(MAX_RESULTS)
         };
@@ -320,20 +407,22 @@ impl WorkflowPickerState {
     }
 
     pub(crate) fn select_last(&mut self) {
-        self.select(self.match_count.saturating_sub(1));
+        self.select(self.match_count().saturating_sub(1));
     }
 
     /// 当前高亮的 workflow（按过滤结果中的位置）。
     pub(crate) fn selected_workflow(&self) -> Option<&Workflow> {
-        if contains_spoofing_or_replacement(self.query()) {
-            return None;
-        }
-        self.picker.selected_workflow()
+        self.ranked
+            .get(self.selected)
+            .map(|&entry| &self.library[entry])
     }
 
     /// Resolve a borrowed row in constant time without cloning its template.
     pub(crate) fn choice_for(&self, workflow: &Workflow) -> Option<WorkflowChoice> {
-        let entry = self.picker.entries().element_offset(workflow)?;
+        if self.query_error().is_some() {
+            return None;
+        }
+        let entry = self.library.element_offset(workflow)?;
         Some(WorkflowChoice {
             snapshot: self.snapshot,
             library_revision: self.library_revision,
@@ -341,15 +430,17 @@ impl WorkflowPickerState {
         })
     }
 
-    /// A queued row action may survive a query edit, but not picker replacement.
+    /// A queued click can survive ordinary fuzzy edits. Explicit constraints
+    /// apply to clicks too, including one queued before a filter was entered.
     pub(crate) fn resolve_choice(&self, choice: WorkflowChoice) -> Option<&Workflow> {
         if choice.snapshot != self.snapshot
             || choice.library_revision != self.library_revision
-            || contains_spoofing_or_replacement(self.query())
+            || self.query_error().is_some()
+            || (self.query_state == QueryState::Filtered && !self.ranked.contains(&choice.entry))
         {
             return None;
         }
-        self.picker.entries().get(choice.entry)
+        self.library.get(choice.entry)
     }
 }
 
@@ -850,6 +941,206 @@ mod tests {
     }
 
     #[test]
+    fn workflow_prefixes_intersect_exact_tags_and_declared_arguments() {
+        let mut required = workflow("deploy", "", &["Git", "Code Review"]);
+        required.args.push(WorkflowArg {
+            name: "target".into(),
+            description: String::new(),
+            default: None,
+        });
+        let mut optional = required.clone();
+        optional.name = "preview".into();
+        optional.args[0].default = Some(String::new());
+        optional.tags.push("local".into());
+        let mut state = WorkflowPickerState::new(
+            7,
+            vec![
+                required,
+                optional,
+                workflow("commit", "", &["git"]),
+                workflow("git", "Code Review", &["github"]),
+            ],
+        );
+        assert!(!state.filter_help);
+        for (input, expected) in [
+            ("tag:git", vec!["deploy", "preview", "commit"]),
+            ("TAG:GIT has:args -has:required", vec!["preview"]),
+            ("标签：Git　有：必填参数", vec!["deploy"]),
+            ("有：参数 -有：必填", vec!["preview"]),
+            ("tag:git -has:args", vec!["commit"]),
+            (r#"tag:"Code Review" -tag:local"#, vec!["deploy"]),
+            ("标签：“code review” 标签：git", vec!["deploy", "preview"]),
+            ("-标签：「Code Review」", vec!["commit", "git"]),
+            // "pre" also spans the p in "deploy" and "Re" in its tag.
+            ("tag:『Code Review』 pre", vec!["preview", "deploy"]),
+            ("-tag:git", vec!["git"]),
+            ("tag:gi", vec![]),
+        ] {
+            state.set_query(input);
+            assert_eq!(state.query_error(), None, "{input}");
+            let names: Vec<_> = state
+                .filtered()
+                .into_iter()
+                .map(|row| row.name.as_str())
+                .collect();
+            assert_eq!(names, expected, "{input}");
+            assert_eq!(
+                state.selected_workflow().map(|w| w.name.as_str()),
+                expected.first().copied()
+            );
+        }
+        assert!(state.push_query_text("t"));
+        assert_eq!(state.match_count(), 3);
+        assert!(state.backspace());
+        assert_eq!(state.match_count(), 0);
+    }
+
+    #[test]
+    fn plain_and_escaped_workflow_text_reaches_the_core_unchanged() {
+        let mut state = WorkflowPickerState::new(
+            0,
+            vec![
+                workflow("tag:git", "", &["local"]),
+                workflow("other", "tag:git", &["git"]),
+            ],
+        );
+        for (input, suffix) in [
+            ("  tagger:git  ", "  tagger:git  "),
+            ("deploy tag:git", "deploy tag:git"),
+            (r"\logs", r"\logs"),
+            (r"\tag:git", "tag:git"),
+            (r"\-has:args", "-has:args"),
+            (r"tag:local \tag:git", "tag:git"),
+            ("标签：git　foo  bar ", "foo  bar "),
+        ] {
+            state.set_query(input);
+            assert_eq!(state.query_error(), None, "{input}");
+            assert_eq!(state.picker.query(), suffix);
+        }
+        state.set_query(r"\tag:git");
+        assert_eq!(state.match_count(), 2);
+        state.set_query(r"tag:local \tag:git");
+        assert_eq!(state.selected_workflow().unwrap().name, "tag:git");
+    }
+
+    #[test]
+    fn ranked_metadata_pages_borrow_original_templates_and_follow_source_refresh() {
+        let mut entries: Vec<_> = (0..MAX_WORKFLOWS)
+            .map(|i| {
+                let selected = i % 4 == 3;
+                let mut wf = workflow(
+                    if i % 5 == 0 { "deploy" } else { "job" },
+                    "deployment",
+                    &[if selected { "git" } else { "github" }],
+                );
+                wf.command = format!("echo {i}");
+                wf.source_path = Some(format!("/lib/{i}.yaml").into());
+                wf
+            })
+            .collect();
+        let mut reference = WorkflowPicker::new(entries.clone(), PICKER_POLICY);
+        reference.set_query("deploy");
+        let expected: Vec<_> = reference
+            .filtered()
+            .into_iter()
+            .filter(|wf| wf.tags[0] == "git")
+            .collect();
+        let original = Arc::new(entries.clone());
+        let mut state = WorkflowPickerState::from_snapshot(
+            41,
+            library_snapshot(original.clone(), 1, true, None),
+        );
+        for ch in "tag:git deploy".chars() {
+            assert!(state.push_query_text(&ch.to_string()));
+        }
+        assert_eq!(state.match_count(), MAX_WORKFLOWS / 4);
+        for page in expected.chunks(MAX_RESULTS) {
+            let rows = state.filtered();
+            assert_eq!(rows, page);
+            for row in rows {
+                let index = original
+                    .element_offset(row)
+                    .expect("original library reference");
+                assert!(state.picker.entries()[index].command.is_empty());
+                let choice = state.choice_for(row).unwrap();
+                assert_eq!(choice.entry, index);
+                assert_eq!(state.resolve_choice(choice), Some(row));
+            }
+            state.select_page(true);
+        }
+        let current = state.selected_workflow().unwrap();
+        let choice = state.choice_for(current).unwrap();
+        let source = current.source_path.clone();
+        entries[choice.entry].name = "deploy".into();
+        entries[choice.entry].command = "echo refreshed".into();
+        entries.swap(0, choice.entry);
+        assert!(state.apply_snapshot(library_snapshot(Arc::new(entries), 2, false, None)));
+        assert!(state.resolve_choice(choice).is_none());
+        let selected = state.selected_workflow().unwrap();
+        assert_eq!(selected.source_path, source);
+        assert_eq!(selected.command, "echo refreshed");
+        assert_eq!(state.selected(), 0);
+    }
+
+    #[test]
+    fn workflow_errors_and_new_constraints_block_stale_activation_until_repaired() {
+        let mut state = WorkflowPickerState::new(
+            7,
+            vec![
+                workflow("build", "", &["git"]),
+                workflow("test", "", &["local"]),
+            ],
+        );
+        let first = state.choice_for(state.filtered()[0]).unwrap();
+        state.set_query("-tag:git");
+        assert!(state.resolve_choice(first).is_none());
+        let second = state.choice_for(state.filtered()[0]).unwrap();
+        for invalid in [
+            "tag:",
+            "-标签：",
+            "tag:\"\"",
+            "tag:「  」",
+            "-tag:“broken",
+            "tag:\"a\"b",
+            "has:bad",
+            "-has:",
+            "tag:git -tag:GIT",
+            "has:args -has:args",
+            "-has:args has:required",
+        ] {
+            state.set_query(invalid);
+            assert_eq!(state.query(), invalid);
+            assert!(state.query_error().is_some(), "{invalid}");
+            assert!(state.resolve_choice(second).is_none());
+            state.select_next();
+            assert_eq!(state.page_range(), 0..0);
+            assert!(state.selected_workflow().is_none());
+        }
+        state.set_query("tag:");
+        assert!(state.push_query_text("git"));
+        assert_eq!(state.selected_workflow().unwrap().name, "build");
+        for rejected in [
+            "-tag:\u{fffd}git",
+            "tag:\"my　project\"",
+            "tag:git foo　bar",
+            "tag:g\nit",
+        ] {
+            state.set_query(rejected);
+            assert_eq!(state.query(), "tag:git");
+            assert!(state.query_error().is_some());
+            assert!(state.filtered().is_empty());
+            assert!(state.resolve_choice(first).is_none());
+        }
+        let next = Arc::new(vec![workflow("new", "", &["git"])]);
+        assert!(state.apply_snapshot(library_snapshot(next, 1, false, None)));
+        assert!(state.query_error().is_some());
+        assert!(state.selected_workflow().is_none());
+        state.set_query("tag:git");
+        assert_eq!(state.selected_workflow().unwrap().name, "new");
+        assert!(state.resolve_choice(first).is_none());
+    }
+
+    #[test]
     fn queued_choice_preserves_the_original_raw_workflow_across_query_changes() {
         let mut first = workflow("alpha", "original", &["one"]);
         first.command = "printf '%s' 'raw \"A\"'".into();
@@ -996,7 +1287,9 @@ mod tests {
         }
         let page = state.page_identity();
         assert!(!state.push_query_text("\u{202e}"));
-        assert!(state.accepts_page(&page));
+        // Rejected input must also retire the old page's actions.
+        assert!(!state.accepts_page(&page));
+        assert!(state.selected_workflow().is_none());
         assert!(state.push_query_text("!"));
         assert!(!state.accepts_page(&page));
         assert_eq!(state.page_range(), 0..0);
@@ -1083,6 +1376,14 @@ mod tests {
         ));
         assert!(state.query().len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
         assert!(!state.query().contains('\n'));
+        assert!(state.query_error().is_some());
+        let full = "x".repeat(MAX_PICKER_QUERY_BYTES);
+        state.set_query(&full);
+        assert!(state.query_error().is_none());
+        assert_eq!(state.picker.query(), full);
+        assert!(!state.push_query_text("界"));
+        assert_eq!(state.query(), full);
+        assert!(state.query_error().is_some());
         assert_eq!(state.selected(), 0);
         assert_eq!(state.picker.policy(), PICKER_POLICY);
         assert!(!state.picker.policy().search_command());
@@ -1091,9 +1392,14 @@ mod tests {
         assert_eq!(state.query(), "alpha");
         assert!(!state.query().contains('\u{202e}'));
         assert!(!state.query().contains('\u{fffd}'));
-        assert_eq!(state.filtered().len(), 1);
-        assert!(state.selected_workflow().is_some());
-        assert!(!state.filtered().is_empty());
+        // Retain the safe text, but never recall a previous selection after
+        // rejecting an editor replacement. Re-entering that text recovers.
+        assert!(state.query_error().is_some());
+        assert!(state.filtered().is_empty());
+        assert!(state.selected_workflow().is_none());
+        state.set_query("alpha");
+        assert!(state.query_error().is_none());
+        assert_eq!(state.selected_workflow().unwrap().name, "alpha");
     }
 
     #[test]

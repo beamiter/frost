@@ -21,7 +21,7 @@ pub(crate) fn transient_overlay<'a, Message: 'a, Theme: 'a, Renderer: renderer::
 struct Scope<'a, Message, Theme, Renderer, Key> {
     identity: Key,
     close_trace: bool,
-    quick_select_slot: Option<Box<dyn Fn(usize) -> Message + 'a>>,
+    quick_select_slot: Option<Box<dyn Fn(usize) -> Option<Message> + 'a>>,
     focus_pair: Option<FocusPair>,
     content: Element<'a, Message, Theme, Renderer>,
 }
@@ -104,7 +104,7 @@ pub(crate) fn scope_key<
 /// iced's TextInput would otherwise append the digit before the application
 /// can handle the shortcut. Keep this policy local to the requesting editor.
 pub(crate) fn quick_select_input<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
-    on_slot: impl Fn(usize) -> Message + 'a,
+    on_slot: impl Fn(usize) -> Option<Message> + 'a,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
@@ -252,7 +252,9 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
             if *modifiers == keyboard::Modifiers::ALT {
                 if let [digit @ b'1'..=b'9'] = value.as_bytes() {
                     if !repeat && !shell.is_event_captured() {
-                        shell.publish(on_slot(usize::from(*digit - b'1')));
+                        if let Some(message) = on_slot(usize::from(*digit - b'1')) {
+                            shell.publish(message);
+                        }
                     }
                     shell.capture_event();
                     return;
@@ -276,15 +278,6 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
             )
             });
         }
-        // Quick Select shares the history and block pickers' single-line
-        // filter rules. Leave ordinary scoped forms and rows untouched.
-        let mut query_clipboard;
-        let clipboard: &mut dyn Clipboard = if self.quick_select_slot.is_some() {
-            query_clipboard = crate::find_focus::QueryClipboard(clipboard);
-            &mut query_clipboard
-        } else {
-            clipboard
-        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,

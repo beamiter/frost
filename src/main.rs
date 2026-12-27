@@ -120,6 +120,7 @@ mod pty;
 #[cfg(test)]
 mod pty_output_tests;
 mod quick_select;
+mod quick_select_panel;
 mod quick_select_screen;
 #[cfg(all(test, unix))]
 mod readline_preservation_tests;
@@ -2621,7 +2622,8 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 }
 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Try @exit:1 @time:>=2s @tree:/work @id:0..9 error. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h, unknown for missing values and @@ for a literal @.";
-const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 build. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use @cwd:unknown for missing paths and @@ for a literal @.";
+const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @@ for a literal @.";
+const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args for templates with parameters, has:required for required input, or -has:args for no parameters. Prefix a literal field with \."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
@@ -5778,7 +5780,8 @@ enum Message {
     QuickSelectRefresh(std::sync::Arc<()>),
     QuickSelectCopy(std::sync::Arc<()>, usize),
     QuickSelectSlot(std::sync::Arc<()>, usize),
-    QuickSelectMatches(std::sync::Arc<()>, String, command_palette::MatchFormat),
+    QuickSelectMark(quick_select_panel::Batch, command_palette::MarkAction),
+    QuickSelectMatches(quick_select_panel::Batch, command_palette::MatchFormat),
     ToggleConfigPanel,
     SetTheme(String),
     SetFontSize(f32),
@@ -5882,6 +5885,7 @@ enum Message {
     HistoryPickerAccept(Arc<jterm_core::command_history::CommandHistoryRecord>),
     /// Filter text changed in the workflow picker.
     WorkflowPickerInput(u64, String),
+    WorkflowPickerHelp(u64),
     /// Move forward or back from the page that rendered this button.
     WorkflowPickerPage(Arc<()>, bool),
     /// Poll only while an open workflow picker is waiting for its library.
@@ -16468,37 +16472,20 @@ impl Frost {
         let state = self.history_picker.as_mut()?;
         if mods == keyboard::Modifiers::CTRL {
             if let Key::Character(character) = key {
-                match character.to_ascii_lowercase().as_str() {
-                    "n" => {
-                        state.select_next();
-                        return Some(self.history_picker_snap_task());
+                if character.eq_ignore_ascii_case("n") {
+                    state.select_next();
+                } else if character.eq_ignore_ascii_case("p") {
+                    state.select_prev();
+                } else if let Some(action) = history_picker::HistoryAction::ctrl_filter(character) {
+                    // Let navigation repeat, but only toggle a filter once.
+                    if repeat {
+                        return Some(Task::none());
                     }
-                    "p" => {
-                        state.select_prev();
-                        return Some(self.history_picker_snap_task());
-                    }
-                    other => {
-                        let action = match other {
-                            "f" => Some(history_picker::HistoryAction::ToggleLiteral),
-                            "d" => Some(history_picker::HistoryAction::ToggleDirectory),
-                            "o" => Some(history_picker::HistoryAction::SetStatus(
-                                state.status().next(),
-                            )),
-                            "u" => Some(history_picker::HistoryAction::ToggleUnique),
-                            "r" => Some(history_picker::HistoryAction::ToggleFrequent),
-                            _ => None,
-                        };
-                        if let Some(action) = action {
-                            // Avoid oscillating filters and rescanning the full
-                            // snapshot while still allowing held navigation.
-                            if repeat {
-                                return Some(Task::none());
-                            }
-                            state.apply_action(action);
-                            return Some(self.history_picker_snap_task());
-                        }
-                    }
+                    state.apply_action(action);
+                } else {
+                    return Some(Task::none());
                 }
+                return Some(self.history_picker_snap_task());
             }
         }
         match key {
@@ -16765,6 +16752,7 @@ impl Frost {
         key: &keyboard::Key,
         physical_key: keyboard::key::Physical,
         mods: keyboard::Modifiers,
+        repeat: bool,
         text: Option<&str>,
     ) -> Option<Task<Message>> {
         use keyboard::key::Named;
@@ -16817,6 +16805,10 @@ impl Frost {
                     Key::Named(Named::Escape) => {
                         self.workflow_overlay = None;
                         return Some(Task::none());
+                    }
+                    Key::Named(Named::F1) if mods.is_empty() && !repeat => {
+                        let id = state.snapshot_identity();
+                        return Some(self.update(Message::WorkflowPickerHelp(id)));
                     }
                     Key::Named(Named::Enter) => {
                         let workflow = state.selected_workflow().cloned();
@@ -18258,6 +18250,9 @@ impl Frost {
     }
 
     fn finish_quick_select(&mut self, value: Option<String>) -> Task<Message> {
+        if self.palette.awaiting_opening_paste() {
+            return Task::none();
+        }
         let Some(value) = value else {
             return Task::none();
         };
@@ -18332,8 +18327,24 @@ impl Frost {
         {
             return Some(Task::none());
         }
-        if self.palette.quick_select.is_some() && manual_refresh_key(key, mods, repeat) {
-            return Some(self.refresh_quick_select());
+        if self.palette.quick_select.is_some() {
+            if manual_refresh_key(key, mods, repeat) {
+                return Some(self.refresh_quick_select());
+            }
+            // Before the editor gains focus, NumLock can report Numpad0
+            // as Insert with printable text. Keep it in the query.
+            if let Some(action) = quick_select_panel::mark_key(key, mods, self.palette.selected)
+                .filter(|_| !(matches!(key, Key::Named(Named::Insert)) && text == Some("0")))
+            {
+                if !repeat
+                    && self.focused
+                    && !self.native_enter_ownership.lock().ime_composing()
+                    && self.palette.mark_quick(action)
+                {
+                    return Some(self.reveal_palette_selection());
+                }
+                return Some(Task::none());
+            }
         }
         if mods.control() && mods.shift() {
             if let Key::Character(c) = key {
@@ -24078,6 +24089,7 @@ impl Frost {
                             &key,
                             physical_key,
                             modifiers,
+                            repeat,
                             text.as_deref(),
                         ) {
                             return task;
@@ -25980,6 +25992,7 @@ impl Frost {
             }
             Message::QuickSelectSlot(epoch, position) => {
                 if self.palette.accepts_quick_epoch(&epoch)
+                    && !self.palette.awaiting_opening_paste()
                     && !self.native_enter_ownership.lock().ime_composing()
                 {
                     let value = self
@@ -25990,8 +26003,28 @@ impl Frost {
                     return self.finish_quick_select(value);
                 }
             }
-            Message::QuickSelectMatches(epoch, query, format) => {
-                let value = self.palette.copy_matches(&epoch, &query, format);
+            Message::QuickSelectMark(batch, action) => {
+                if self.focused
+                    && !self.native_enter_ownership.lock().ime_composing()
+                    && self.palette.mark_matches(
+                        &batch.snapshot,
+                        &batch.revision,
+                        &batch.query,
+                        action,
+                    )
+                {
+                    // Keep the pointer's scroll position when marking a row
+                    // away from the keyboard highlight.
+                    return find_focus::refocus(PALETTE_INPUT_ID.clone());
+                }
+            }
+            Message::QuickSelectMatches(batch, format) => {
+                let value = self.palette.copy_matches(
+                    &batch.snapshot,
+                    &batch.revision,
+                    &batch.query,
+                    format,
+                );
                 return self.finish_quick_select(value);
             }
             Message::QuickSelectCopy(epoch, id) => {
@@ -27228,6 +27261,27 @@ impl Frost {
                     return Task::none();
                 }
                 return workflow_focus::reveal_picker();
+            }
+            Message::WorkflowPickerHelp(snapshot) => {
+                if let Some(workflow_picker::WorkflowOverlay::Picker(state)) =
+                    self.workflow_overlay.as_mut()
+                {
+                    if state.snapshot_identity() == snapshot {
+                        state.filter_help = !state.filter_help;
+                        let scroll = if state.filter_help {
+                            iced::widget::operation::snap_to(
+                                workflow_focus::PICKER_SCROLL_ID,
+                                iced::widget::operation::RelativeOffset::START,
+                            )
+                        } else {
+                            workflow_focus::reveal_picker()
+                        };
+                        return Task::batch([
+                            scroll,
+                            find_focus::refocus(WORKFLOW_PICKER_INPUT_ID.clone()),
+                        ]);
+                    }
+                }
             }
             Message::WorkflowPickerPage(identity, forward) => {
                 let Some(workflow_picker::WorkflowOverlay::Picker(state)) =
@@ -29211,27 +29265,52 @@ impl Frost {
         let visible = total.clamp(1, workflow_picker::MAX_RESULTS);
         let panel_size = workflow_panel_size(
             self.win_size,
-            84.0 + visible as f32 * font_size.max(18.0) * 4.0,
+            if state.filter_help {
+                480.0
+            } else {
+                84.0 + visible as f32 * font_size.max(18.0) * 4.0
+            },
         );
         let compact = workflow_compact_chrome(panel_size, font_size);
 
         let query = find_focus::picker_input(
             WORKFLOW_PICKER_INPUT_ID.clone(),
             state.query(),
-            text_input("Find workflows…", state.query())
+            text_input("Find workflows or tag:git has:args…", state.query())
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
                 .size(font_size),
             find_focus::PickerKeys::Workflows,
         );
-        let query_line = row![self.popup_text("⚙").color(accent), query]
+        let help = tooltip(
+            button(self.popup_text(if compact { "?" } else { "Filters" }))
+                .padding([4, 7])
+                .on_press(Message::WorkflowPickerHelp(snapshot))
+                .style(self.picker_control_style(state.filter_help)),
+            "Show tag and parameter examples (F1)",
+            tooltip::Position::Bottom,
+        )
+        .style(self.popup_style());
+        let query_line = row![self.popup_text("⚙").color(accent), query, help]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
         let mut list = column![].spacing(3);
+        if state.filter_help {
+            list = list.push(
+                container(
+                    self.popup_text(WORKFLOW_FILTER_HELP)
+                        .color(self.c_text_dim())
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([5, 8]),
+            );
+        }
         if filtered.is_empty() {
-            let hint = if state.is_loading() {
+            let hint = if let Some(error) = state.query_error() {
+                error
+            } else if state.is_loading() {
                 "Loading workflows… You can type to filter"
             } else if state.load_error().is_some() {
                 "Could not refresh workflows — close and reopen to retry"
@@ -29273,7 +29352,14 @@ impl Frost {
                 .spacing(8)
                 .align_y(iced::Alignment::Center);
                 if !compact && !workflow.args.is_empty() {
-                    let label = if workflow.args.len() == 1 {
+                    let required = workflow
+                        .args
+                        .iter()
+                        .filter(|arg| arg.default.is_none())
+                        .count();
+                    let label = if required > 0 {
+                        format!("{required} required")
+                    } else if workflow.args.len() == 1 {
                         "1 arg".to_owned()
                     } else {
                         format!("{} args", workflow.args.len())
@@ -29362,6 +29448,7 @@ impl Frost {
         let summary = match (paged, compact) {
             (true, true) => format!("{}–{} / {total}", page.start + 1, page.end),
             (true, false) => format!("{}–{} of {total} workflows", page.start + 1, page.end),
+            _ if state.query_error().is_some() => "Invalid filter".to_owned(),
             _ if total == 1 => "1 workflow".to_owned(),
             _ => format!("{total} workflows"),
         };
@@ -29392,7 +29479,7 @@ impl Frost {
             let control = |label: &'static str, forward, enabled: bool| {
                 button(self.popup_text(label))
                     .padding([3, 7])
-                    .style(button::secondary)
+                    .style(self.picker_control_style(false))
                     .on_press_maybe(
                         enabled
                             .then(|| Message::WorkflowPickerPage(state.page_identity(), forward)),
@@ -29432,7 +29519,11 @@ impl Frost {
                 .style(self.modal_scrim_style()),
         )
         .on_press(Message::WorkflowPickerClose(state.snapshot_identity()));
-        let centered = container(panel)
+        // Keep the query and Filters button stationary as the result count changes.
+        let anchored = container(panel).align_top(Length::Fixed(
+            workflow_panel_size(self.win_size, 480.0).height,
+        ));
+        let centered = container(anchored)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
         widget_identity_scope::scope(
@@ -29666,7 +29757,7 @@ impl Frost {
                 .font(self.mono)
                 .on_input(Message::HistoryPickerInput)
                 .size(self.effective_font_size()),
-            find_focus::PickerKeys::Results,
+            find_focus::PickerKeys::History,
         );
         use history_picker::{HistoryAction, HistoryStatus};
         let literal = tooltip(
@@ -29682,7 +29773,7 @@ impl Frost {
                 .on_press(Message::HistoryPickerAction(HistoryAction::ToggleHelp))
                 .padding([4, 7])
                 .style(self.picker_control_style(state.filter_help)),
-            "Show directory and exit code examples (F1)",
+            "Show directory, age and exit code examples (F1)",
             tooltip::Position::Bottom,
         )
         .style(self.popup_style());
@@ -29759,6 +29850,12 @@ impl Frost {
             status_button("All", HistoryStatus::All),
             status_button("Success", HistoryStatus::Success),
             status_button("Failed", HistoryStatus::Failed),
+            toggle(
+                "24h",
+                HistoryAction::ToggleRecent,
+                state.recent(),
+                "Completed in the 24 hours before opening history (Ctrl+T)"
+            ),
             unique,
             frequent,
             reset
@@ -29866,17 +29963,28 @@ impl Frost {
                         ));
                 }
                 let info = info.push(exit_pill);
-                let content: Element<'_, Message> = if let Some(cwd) = record.cwd.as_deref() {
-                    column![
-                        info,
-                        self.popup_text(history_picker::display_cwd(&abbreviate_home(cwd)))
-                            .width(Length::Fill)
-                            .shaping(text::Shaping::Advanced)
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .color(self.c_text_dim()),
-                    ]
-                    .spacing(1)
-                    .into()
+                let age = state.age_label(record);
+                let content: Element<'_, Message> = if record.cwd.is_some() || age.is_some() {
+                    let mut details = row![self
+                        .popup_text(record.cwd.as_deref().map_or_else(String::new, |cwd| {
+                            history_picker::display_cwd(&abbreviate_home(cwd))
+                        }))
+                        .width(Length::Fill)
+                        .shaping(text::Shaping::Advanced)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .color(self.c_text_dim())]
+                    .spacing(8);
+                    if let Some(mut age) = age {
+                        if age != "now" {
+                            age.push_str(" ago");
+                        }
+                        details = details.push(
+                            self.popup_text(age)
+                                .size((self.effective_font_size() - 1.0).max(10.0))
+                                .color(self.c_text_dim()),
+                        );
+                    }
+                    column![info, details].spacing(1).into()
                 } else {
                     info.into()
                 };
@@ -29909,7 +30017,7 @@ impl Frost {
         let keys = self.popup_text(if compact {
             "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close"
         } else {
-            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+U unique · Ctrl+R frequent"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+T 24h · Ctrl+U unique · Ctrl+R frequent"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
@@ -30035,7 +30143,7 @@ impl Frost {
                         .style(self.popup_input_style())
                         .on_input(Message::BlockSearchInput)
                         .size(self.effective_font_size()),
-                    find_focus::PickerKeys::Results,
+                    find_focus::PickerKeys::Blocks,
                 )
             ]
             .spacing(8)
@@ -35304,6 +35412,7 @@ impl Frost {
         let border_color = self.c_border();
         let picker = self.palette.quick_select.as_ref();
         let snapshot = self.palette.quick_epoch();
+        let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
             "Filter, e.g. dir:src ext:rs col:3…"
         } else {
@@ -35319,9 +35428,15 @@ impl Frost {
             .size(font_size);
         let query: Element<'_, Message> = if picker.is_some() {
             let epoch = std::sync::Arc::clone(&snapshot);
+            let ready = !self.palette.awaiting_opening_paste();
             widget_identity_scope::quick_select_input(
-                move |index| Message::QuickSelectSlot(epoch.clone(), index),
-                query,
+                move |index| ready.then(|| Message::QuickSelectSlot(epoch.clone(), index)),
+                find_focus::picker_input(
+                    PALETTE_INPUT_ID.clone(),
+                    self.palette.query(),
+                    query,
+                    find_focus::PickerKeys::QuickSelect,
+                ),
             )
         } else {
             query.into()
@@ -35354,7 +35469,7 @@ impl Frost {
                     .padding([20, 8])
                     .center_x(Length::Fill),
             );
-        } else if let Some(picker) = picker {
+        } else if let (Some(picker), Some(batch)) = (picker, &batch) {
             for (pos, (id, item)) in picker.results().enumerate() {
                 let selected = pos == self.palette.selected;
                 let label = self
@@ -35384,7 +35499,10 @@ impl Frost {
                     .padding([7, 9])
                     .style(self.overlay_row_button_style(selected));
                 if let Some(identity) = self.palette.row_identity(id) {
-                    list = list.push(palette_row(identity, selected, Element::from(copy)));
+                    let item = row![self.quick_mark_box(batch, id, picker.is_marked(id)), copy]
+                        .align_y(iced::Alignment::Center)
+                        .spacing(6);
+                    list = list.push(palette_row(identity, selected, item.into()));
                 }
             }
         } else {
@@ -35471,10 +35589,14 @@ impl Frost {
             format!("{count} commands")
         };
         let hints = self
-            .popup_text(if picker.is_some() {
-                "Enter copy · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths"
-            } else {
-                "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close"
+            .popup_text(match picker {
+                Some(picker) if picker.marked_count() > 0 => {
+                    "Enter copy row · Ctrl+Enter marked · Shift+Enter JSON · Ctrl+Shift+Enter paths"
+                }
+                Some(_) => {
+                    "Enter copy row · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths"
+                }
+                None => "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close",
             })
             .size((font_size - 2.0).max(9.0))
             .wrapping(text::Wrapping::WordOrGlyph)
@@ -35484,22 +35606,18 @@ impl Frost {
             .size((font_size - 2.0).max(9.0))
             .color(self.c_text_dim());
         let results = scrollable(list).id(PALETTE_LIST_ID);
-        let body = if let Some(picker) = picker {
+        let body = if let (Some(picker), Some(batch)) = (picker, batch) {
             use command_palette::MatchFormat;
             let small = compact || panel_width < 39.0 * font_size;
             let copy = |label: &'static str, format, help: &'static str| {
                 let enabled = match format {
                     MatchFormat::Paths => picker.has_paths(),
-                    _ => picker.len() > 0,
+                    _ => picker.has_matches(),
                 };
                 let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
-                    .on_press_maybe(enabled.then(|| {
-                        Message::QuickSelectMatches(
-                            snapshot.clone(),
-                            self.palette.query().to_owned(),
-                            format,
-                        )
-                    }))
+                    .on_press_maybe(
+                        enabled.then(|| Message::QuickSelectMatches(batch.clone(), format)),
+                    )
                     .padding([4, if small { 5 } else { 8 }])
                     .style(self.ghost_btn_style());
                 tooltip(button, help, tooltip::Position::Top).style(self.popup_style())
@@ -35528,17 +35646,27 @@ impl Frost {
                 copy(
                     if small { "Paths" } else { "Copy paths" },
                     MatchFormat::Paths,
-                    "Copy unique file paths without line or column numbers (Ctrl+Shift+Enter)"
+                    "Copy unique paths from marked items or all matches (Ctrl+Shift+Enter)"
                 ),
                 copy(
                     if small { "JSON" } else { "Copy JSON" },
                     MatchFormat::Json,
-                    "Copy matches as a JSON array (Shift+Enter)"
+                    "Copy marked items or all matches as a JSON array (Shift+Enter)"
                 ),
                 copy(
-                    "Copy all",
+                    if picker.marked_count() == 0 {
+                        "Copy all"
+                    } else if small {
+                        "Marked"
+                    } else {
+                        "Copy marked"
+                    },
                     MatchFormat::Lines,
-                    "Copy matching items, one per line (Ctrl+Enter)"
+                    if picker.marked_count() == 0 {
+                        "Copy matching items, one per line (Ctrl+Enter)"
+                    } else {
+                        "Copy all marked items, including hidden items (Ctrl+Enter)"
+                    }
                 ),
             ]
             .spacing(if small { 2 } else { 6 })
@@ -35548,8 +35676,12 @@ impl Frost {
             } else {
                 row![title, actions].align_y(iced::Alignment::Center).into()
             };
-            let header = widget_identity_scope::scope(snapshot.clone(), header);
-            let mut body = column![header, query_line];
+            let header = widget_identity_scope::scope(batch.revision.clone(), header);
+            let mut body = column![
+                header,
+                query_line,
+                self.quick_mark_controls(picker, &batch, small)
+            ];
             if !compact {
                 body = body.push(hints);
             }
@@ -46689,7 +46821,12 @@ expect(b'.')
         assert!(palette.contains("widget_identity_scope::scope(identity, row_btn)"));
         assert!(palette.contains("widget_identity_scope::scope(\n            epoch,"));
         assert!(!palette.contains("Arc::new"));
-        assert!(palette.contains("widget_identity_scope::scope(snapshot.clone(), header)"));
+        // Pressed bulk buttons must expire on every change of the batch.
+        // Keep the scrollable tied to the snapshot so marking doesn't reset it.
+        assert!(palette.contains("widget_identity_scope::scope(batch.revision.clone(), header)"));
+        assert!(palette.contains("snapshot,\n                results.spacing("));
+        assert!(include_str!("quick_select_panel.rs")
+            .contains("widget_identity_scope::scope(batch.revision.clone(), controls)"));
         assert!(palette.contains("self.palette.quick_epoch()"));
         assert_eq!(palette.matches("widget_identity_scope::scope(").count(), 4);
     }

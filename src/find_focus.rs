@@ -27,8 +27,10 @@ struct Input<'a, Message, Theme, Renderer> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PickerKeys {
+    QuickSelect,
     Workflows,
-    Results,
+    History,
+    Blocks,
     Sessions { editing: bool },
 }
 
@@ -75,10 +77,21 @@ impl PickerKeys {
             return false;
         };
         // Match the editor's logical key. With NumLock the same physical
-        // Home/End keys can be digits, which still belong to the query.
+        // Home/End/Insert keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
-            Self::Workflows | Self::Results => edge && *modifiers == Modifiers::CTRL,
+            Self::Workflows | Self::History | Self::Blocks => edge && *modifiers == Modifiers::CTRL,
+            Self::QuickSelect => {
+                // Preserve the base letter for Ctrl+M/U, but distinguish a
+                // plain Insert from a NumLock-modified keypad zero.
+                let key = if modifiers.is_empty() {
+                    modified_key
+                } else {
+                    key
+                };
+                (edge && *modifiers == Modifiers::CTRL)
+                    || crate::quick_select_panel::mark_key(key, *modifiers, 0).is_some()
+            }
             // The bulk organizer keeps the query on screen but suspends
             // list navigation, so let the editor move its own caret.
             Self::Sessions { editing } => {
@@ -380,12 +393,15 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         let owns_input =
             sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
         let state = tree.state.downcast_mut::<InputState>();
-        // The workflow list has a single editor. A press on the pager or
+        // These lists each have a single editor. A press on the pager or
         // scrollbar must not blur it, even if a key changes pages before
         // release and cancels the button action that would restore focus.
         // Leave the event uncaptured so the intended control still gets it.
         if owns_input
-            && matches!(self.picker, Some(PickerKeys::Workflows))
+            && matches!(
+                self.picker,
+                Some(PickerKeys::Workflows | PickerKeys::QuickSelect | PickerKeys::History)
+            )
             && matches!(
                 event,
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -458,11 +474,11 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 _ => {}
             }
         }
-        // Even if the editor is unfocused when Ctrl+Y reaches the window,
-        // the copy action can refocus it before the next Y repeat. Remember
-        // the physical key without taking it away from the active surface.
-        if matches!(self.picker, Some(PickerKeys::Results)) && state.window_focused {
-            if let Event::Keyboard(event) = event {
+        // The picker can refocus its editor before a copy or toggle key
+        // repeats. Remember the physical key even if Ctrl is released
+        // first, without taking a fresh press away from the active surface.
+        if state.window_focused {
+            if let (Some(mode), Event::Keyboard(event)) = (self.picker, event) {
                 if state.shortcut_hold.consumes_repeat(event) && owns_input {
                     shell.capture_event();
                     return;
@@ -475,7 +491,20 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     ..
                 } = event
                 {
-                    if is_picker_copy_chord(key, *modifiers) {
+                    let hold = match mode {
+                        PickerKeys::Blocks => is_picker_copy_chord(key, *modifiers),
+                        PickerKeys::History => {
+                            is_picker_copy_chord(key, *modifiers)
+                                || (*modifiers == keyboard::Modifiers::CTRL
+                                    && matches!(key, keyboard::Key::Character(c)
+                                        if crate::history_picker::HistoryAction::ctrl_filter(c).is_some()))
+                        }
+                        PickerKeys::QuickSelect => {
+                            matches!(key, keyboard::Key::Character(_)) && mode.routes(event)
+                        }
+                        _ => false,
+                    };
+                    if hold {
                         state.shortcut_hold.claim(*physical_key);
                         if owns_input && (*repeat || state.composition.owns_key()) {
                             shell.capture_event();
@@ -542,7 +571,15 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             _ => {}
         }
         let mut guarded;
-        let clipboard: &mut dyn Clipboard = if matches!(self.picker, Some(PickerKeys::Results)) {
+        let clipboard: &mut dyn Clipboard = if matches!(
+            self.picker,
+            Some(
+                PickerKeys::History
+                    | PickerKeys::Blocks
+                    | PickerKeys::QuickSelect
+                    | PickerKeys::Workflows
+            )
+        ) {
             guarded = QueryClipboard(clipboard);
             &mut guarded
         } else {
@@ -693,9 +730,15 @@ mod tests {
         use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
         let renderer = software_renderer();
         let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
-        let results = Some(PickerKeys::Results);
+        let results = Some(PickerKeys::History);
         for (mode, query, caret, paste, expected) in [
-            (results, "", 0, "@exit:1\n0", "@exit:1\u{fffd}0"),
+            (
+                Some(PickerKeys::Blocks),
+                "",
+                0,
+                "@exit:1\n0",
+                "@exit:1\u{fffd}0",
+            ),
             (results, "@exit:0", 6, "1\n", "@exit:1\u{fffd}0"),
             (
                 results,
@@ -705,7 +748,20 @@ mod tests {
                 "@cwd:\"/my\u{fffd}project\"",
             ),
             (results, "", 0, "@目录树：“/my dir”", "@目录树：“/my dir”"),
-            (Some(PickerKeys::Workflows), "", 0, "a\nb", "ab"),
+            (
+                Some(PickerKeys::Workflows),
+                "",
+                0,
+                "tag:a\nb",
+                "tag:a\u{fffd}b",
+            ),
+            (
+                Some(PickerKeys::QuickSelect),
+                "",
+                0,
+                "dir:a\nb",
+                "dir:a\u{fffd}b",
+            ),
             (None, "", 0, "a\nb", "ab"),
         ] {
             let id = Id::new("paste-test");
@@ -748,6 +804,72 @@ mod tests {
                 );
             }
             assert_eq!(messages, [Message::Input(expected.into())]);
+        }
+    }
+
+    #[test]
+    fn picker_toggles_keep_repeats_out_of_the_query_but_allow_fresh_text() {
+        use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
+        let renderer = software_renderer();
+        let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
+        for (mode, letter, code) in [
+            (PickerKeys::QuickSelect, "m", Code::KeyM),
+            (PickerKeys::QuickSelect, "u", Code::KeyU),
+            (PickerKeys::History, "t", Code::KeyT),
+            (PickerKeys::History, "d", Code::KeyD),
+            (PickerKeys::History, "o", Code::KeyO),
+            (PickerKeys::History, "f", Code::KeyF),
+            (PickerKeys::History, "r", Code::KeyR),
+            (PickerKeys::History, "u", Code::KeyU),
+        ] {
+            let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = picker_input(
+                Id::new("picker-toggle"),
+                "",
+                text_input("", "").on_input(Message::Input),
+                mode,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            tree.children[0].state.downcast_mut::<InputState>().focus();
+            let mut messages = Vec::new();
+            let mut captured = |event| {
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Keyboard(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                    &viewport,
+                );
+                shell.is_event_captured()
+            };
+            let press = |modifiers: Modifiers, repeat| keyboard::Event::KeyPressed {
+                key: Key::Character(letter.into()),
+                modified_key: Key::Character(letter.into()),
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers,
+                text: modifiers.is_empty().then(|| letter.into()),
+                repeat,
+            };
+            captured(keyboard::Event::ModifiersChanged(Modifiers::CTRL));
+            assert!(
+                !captured(press(Modifiers::CTRL, false)),
+                "WindowKey owns the toggle"
+            );
+            assert!(captured(press(Modifiers::CTRL, true)));
+            captured(keyboard::Event::ModifiersChanged(Modifiers::NONE));
+            assert!(captured(press(Modifiers::NONE, true)));
+            // A fresh press must work even if the key release was missed.
+            assert!(captured(press(Modifiers::NONE, false)));
+            assert_eq!(messages, [Message::Input(letter.into())]);
         }
     }
 
@@ -1179,11 +1301,17 @@ mod keyboard_cursor_tests {
 
     #[test]
     fn picker_edges_preserve_unicode_selection_only_for_exact_ctrl() {
-        let mode = Some(PickerKeys::Workflows);
-        for (named, code, edge) in [(Named::Home, Code::Home, 0), (Named::End, Code::End, 4)] {
-            check_cursor(mode, Key::Named(named), code, Modifiers::CTRL, None);
-            for mods in [Modifiers::NONE, Modifiers::CTRL | Modifiers::ALT] {
-                check_cursor(mode, Key::Named(named), code, mods, Some(edge));
+        for picker in [
+            PickerKeys::Workflows,
+            PickerKeys::History,
+            PickerKeys::QuickSelect,
+        ] {
+            let mode = Some(picker);
+            for (named, code, edge) in [(Named::Home, Code::Home, 0), (Named::End, Code::End, 4)] {
+                check_cursor(mode, Key::Named(named), code, Modifiers::CTRL, None);
+                for mods in [Modifiers::NONE, Modifiers::CTRL | Modifiers::ALT] {
+                    check_cursor(mode, Key::Named(named), code, mods, Some(edge));
+                }
             }
         }
     }
@@ -1228,6 +1356,25 @@ mod keyboard_cursor_tests {
                 repeat: false,
             };
             assert!(!PickerKeys::Sessions { editing: false }.routes(&event));
+        }
+    }
+
+    #[test]
+    fn quick_select_routes_insert_but_leaves_keypad_zero_to_the_editor() {
+        for (modified_key, text, routes) in [
+            (Key::Named(Named::Insert), None, true),
+            (Key::Character("0".into()), Some("0".into()), false),
+        ] {
+            let event = keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Insert),
+                modified_key,
+                physical_key: keyboard::key::Physical::Code(Code::Numpad0),
+                location: keyboard::Location::Numpad,
+                modifiers: Modifiers::NONE,
+                text,
+                repeat: false,
+            };
+            assert_eq!(PickerKeys::QuickSelect.routes(&event), routes);
         }
     }
 
@@ -1293,7 +1440,10 @@ mod keyboard_cursor_tests {
                 );
                 shell.is_event_captured()
             };
-            if matches!(mode, Some(PickerKeys::Workflows)) {
+            if matches!(
+                mode,
+                Some(PickerKeys::Workflows | PickerKeys::QuickSelect | PickerKeys::History)
+            ) {
                 for press in [
                     Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                     Event::Touch(iced::touch::Event::FingerPressed {

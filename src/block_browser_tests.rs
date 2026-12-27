@@ -446,7 +446,7 @@ fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
     for zone in &terminal.command_zones {
         assert_eq!(
             query.includes(zone),
-            history.matches_history(zone.exit_code.unwrap(), zone.cwd.as_deref()),
+            history.matches_history(zone.exit_code.unwrap(), zone.cwd.as_deref(), None),
         );
     }
     assert_eq!(

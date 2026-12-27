@@ -1,7 +1,7 @@
 //! Metadata prefixes shared by command blocks and history. Borrow the search
 //! suffix verbatim so literal, fuzzy and regex matching keep their semantics.
 
-use crate::block_numbers::{parse_exit, parse_id, parse_time, NumberFilter};
+use crate::block_numbers::{parse_age, parse_exit, parse_id, parse_time, NumberFilter};
 
 #[derive(Clone, Copy, Debug)]
 enum Directory<'a> {
@@ -40,6 +40,7 @@ pub(crate) struct Query<'a> {
     id: Option<NumberFilter>,
     exit: Option<NumberFilter>,
     time: Option<NumberFilter>,
+    age: Option<NumberFilter>,
     cwd: Option<Directory<'a>>,
 }
 
@@ -49,7 +50,11 @@ impl Query<'_> {
     }
 
     pub fn has_filters(&self) -> bool {
-        self.id.is_some() || self.exit.is_some() || self.time.is_some() || self.cwd.is_some()
+        self.id.is_some()
+            || self.exit.is_some()
+            || self.time.is_some()
+            || self.age.is_some()
+            || self.cwd.is_some()
     }
 
     pub fn matches(
@@ -67,8 +72,11 @@ impl Query<'_> {
             && self.matches_context(exit, cwd)
     }
 
-    pub fn matches_history(&self, exit: i32, cwd: Option<&str>) -> bool {
-        self.matches_context(Some(exit), cwd)
+    pub fn matches_history(&self, exit: i32, cwd: Option<&str>, age_ms: Option<u64>) -> bool {
+        self.age
+            .as_ref()
+            .is_none_or(|f| f.matches(age_ms.map(i128::from)))
+            && self.matches_context(Some(exit), cwd)
     }
 
     fn matches_context(&self, exit: Option<i32>, cwd: Option<&str>) -> bool {
@@ -217,6 +225,7 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
                 "id" | "编号" if blocks => set_once(&mut query.id, parse_id(value)?)?,
                 "exit" | "退出码" => set_once(&mut query.exit, parse_exit(value)?)?,
                 "time" | "耗时" if blocks => set_once(&mut query.time, parse_time(value)?)?,
+                "age" | "距今" if !blocks => set_once(&mut query.age, parse_age(value)?)?,
                 _ => break,
             }
             rest
@@ -326,7 +335,11 @@ mod tests {
                     expected,
                     "{input} {cwd:?}"
                 );
-                assert_eq!(history.matches_history(0, cwd), expected, "{input} {cwd:?}");
+                assert_eq!(
+                    history.matches_history(0, cwd, None),
+                    expected,
+                    "{input} {cwd:?}"
+                );
             }
         }
     }
@@ -338,9 +351,9 @@ mod tests {
         assert!(deep.len() > jterm_core::execution_journal::MAX_CWD_BYTES);
         assert!(parse_history("@tree:/work")
             .unwrap()
-            .matches_history(0, Some(&deep)));
+            .matches_history(0, Some(&deep), None));
         for path in ["/", "/tmp/", "/目录/文件", "/.hidden", "/a/..b"] {
-            assert!(all.matches_history(0, Some(path)), "{path}");
+            assert!(all.matches_history(0, Some(path), None), "{path}");
         }
         for path in [
             "",
@@ -362,9 +375,9 @@ mod tests {
             let input = format!("@tree:\"{path}\"");
             assert!(parse(&input).is_err(), "{input:?}");
             assert!(parse_history(&input).is_err(), "{input:?}");
-            assert!(!all.matches_history(0, Some(path)), "{path:?}");
+            assert!(!all.matches_history(0, Some(path), None), "{path:?}");
         }
-        assert!(!all.matches_history(0, None));
+        assert!(!all.matches_history(0, None, None));
     }
 
     #[test]
@@ -376,13 +389,13 @@ mod tests {
         assert!(!query.matches(2, Some(1), Some(999), path));
         let history = parse_history(r#"@退出码：-2..1 @tree:"/my “dir”"  git  log  "#).unwrap();
         assert_eq!(history.text, "git  log  ");
-        assert!(history.matches_history(-2, Some("/my “dir”/sub")));
-        assert!(!history.matches_history(2, Some("/my “dir”/sub")));
-        assert!(!history.matches_history(0, Some("/my “dir”x")));
+        assert!(history.matches_history(-2, Some("/my “dir”/sub"), None));
+        assert!(!history.matches_history(2, Some("/my “dir”/sub"), None));
+        assert!(!history.matches_history(0, Some("/my “dir”x"), None));
         let exact = parse_history("@目录：“/my dir/”").unwrap();
-        assert!(exact.matches_history(0, Some("/my dir/")));
-        assert!(!exact.matches_history(0, Some("/my dir")));
-        assert!(!exact.matches_history(0, Some("/my dir/sub")));
+        assert!(exact.matches_history(0, Some("/my dir/"), None));
+        assert!(!exact.matches_history(0, Some("/my dir"), None));
+        assert!(!exact.matches_history(0, Some("/my dir/sub"), None));
         let literal = parse("@cwd:/work/“test”").unwrap();
         assert!(literal.matches(0, None, None, Some("/work/“test”")));
     }
@@ -409,15 +422,34 @@ mod tests {
         assert!(!literal.has_filters());
         let query = parse_history("@exit:>=1　@@cwd:/work  ").unwrap();
         assert_eq!(query.text, "@cwd:/work  ");
-        assert!(!query.matches_history(0, Some("/work")));
-        assert!(query.matches_history(1, None));
+        assert!(!query.matches_history(0, Some("/work"), None));
+        assert!(query.matches_history(1, None, None));
         let missing = parse_history("@cwd:unknown @id:4 @exit:2").unwrap();
         assert_eq!(missing.text, "@id:4 @exit:2");
-        assert!(missing.matches_history(0, None));
-        assert!(!missing.matches_history(2, Some("unknown")));
+        assert!(missing.matches_history(0, None, None));
+        assert!(!missing.matches_history(2, Some("unknown"), None));
         assert!(!parse_history("@exit:unknown")
             .unwrap()
-            .matches_history(0, None));
+            .matches_history(0, None, None));
+    }
+
+    #[test]
+    fn age_intersects_history_filters_but_is_literal_in_blocks() {
+        let input = "@距今：<24小时　@tree:/work @exit:2 @@age:1d";
+        let query = parse_history(input).unwrap();
+        assert_eq!(query.text, "@age:1d");
+        let cwd = Some("/work/ui");
+        assert!(query.matches_history(2, cwd, Some(0)));
+        assert!(!query.matches_history(1, cwd, Some(0)));
+        assert!(!query.matches_history(2, Some("/worker"), Some(0)));
+        assert!(!query.matches_history(2, cwd, None));
+        assert_eq!(parse(input).unwrap().text, input);
+        assert_eq!(parse("@exit:1 @age:1d").unwrap().text, "@age:1d");
+        assert_eq!(parse_history("@@age:1d").unwrap().text, "@age:1d");
+        assert!(parse_history("@age:1d @距今：1天").is_err());
+        let missing = parse_history("@age:unknown").unwrap();
+        assert!(missing.has_filters() && missing.matches_history(0, None, None));
+        assert!(!missing.matches_history(0, None, Some(0)));
     }
 
     #[test]

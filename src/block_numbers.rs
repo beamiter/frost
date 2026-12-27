@@ -1,7 +1,11 @@
-//! Numeric predicates for command blocks. Parse once per query, then compare
+//! Numeric predicates for command blocks and history. Parse once per query, then compare
 //! the reported values directly without formatting or rounding.
 
 use std::ops::RangeInclusive;
+
+pub(crate) const MINUTE_MS: u64 = 60_000;
+pub(crate) const HOUR_MS: u64 = 60 * MINUTE_MS;
+pub(crate) const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// Only an explicit `unknown` filter has no numeric range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,25 +58,30 @@ fn unsigned(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-fn milliseconds(value: &str) -> Option<i128> {
-    let ms = if let Some(n) = value.strip_suffix("ms") {
-        unsigned(n)?
-    } else if let Some(n) = value.strip_suffix('s') {
-        let (seconds, fraction) = match n.split_once('.') {
-            Some((whole, digits)) if (1..=3).contains(&digits.len()) => (
-                whole,
-                unsigned(digits)? * 10_u64.pow(3 - digits.len() as u32),
-            ),
-            Some(_) => return None,
-            None => (n, 0),
-        };
-        unsigned(seconds)?
-            .checked_mul(1000)?
-            .checked_add(fraction)?
-    } else if let Some(n) = value.strip_suffix('m') {
-        unsigned(n)?.checked_mul(60_000)?
-    } else {
-        unsigned(value.strip_suffix('h')?)?.checked_mul(3_600_000)?
+fn milliseconds(value: &str, history: bool) -> Option<i128> {
+    let unit = value.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (n, unit) = value.split_at(unit);
+    // Only history accepts days and Chinese units. Block durations retain
+    // their original grammar, including exact fractional seconds.
+    let ms = match (unit, history) {
+        ("ms", _) | ("毫秒", true) => unsigned(n)?,
+        ("s", _) | ("秒", true) => {
+            let (seconds, fraction) = match n.split_once('.') {
+                Some((whole, digits)) if (1..=3).contains(&digits.len()) => (
+                    whole,
+                    unsigned(digits)? * 10_u64.pow(3 - digits.len() as u32),
+                ),
+                Some(_) => return None,
+                None => (n, 0),
+            };
+            unsigned(seconds)?
+                .checked_mul(1000)?
+                .checked_add(fraction)?
+        }
+        ("m", _) | ("分钟", true) => unsigned(n)?.checked_mul(MINUTE_MS)?,
+        ("h", _) | ("小时", true) => unsigned(n)?.checked_mul(HOUR_MS)?,
+        ("d" | "天", true) => unsigned(n)?.checked_mul(DAY_MS)?,
+        _ => return None,
     };
     Some(ms.into())
 }
@@ -95,8 +104,16 @@ pub(crate) fn parse_time(value: &str) -> Result<NumberFilter, &'static str> {
     if value == "unknown" {
         return Ok(NumberFilter(None));
     }
-    parse(value, milliseconds, 0, u64::MAX.into())
+    parse(value, |s| milliseconds(s, false), 0, u64::MAX.into())
         .ok_or("Invalid time filter. Try 250ms, >=1.5s, 1m..2h or unknown.")
+}
+
+pub(crate) fn parse_age(value: &str) -> Result<NumberFilter, &'static str> {
+    if value == "unknown" {
+        return Ok(NumberFilter(None));
+    }
+    parse(value, |s| milliseconds(s, true), 0, u64::MAX.into())
+        .ok_or("Invalid age filter. Try <24h, 1d..7d or unknown.")
 }
 
 pub(crate) fn parse_id(value: &str) -> Result<NumberFilter, &'static str> {
@@ -165,6 +182,48 @@ mod tests {
         );
         assert!(!parse_time("<1.001s").unwrap().matches(Some(1001)));
         assert!(parse_time("1m..60s").unwrap().matches(Some(60_000)));
+    }
+
+    #[test]
+    fn history_age_extends_duration_units_without_changing_block_time() {
+        for (query, expected) in [
+            ("2毫秒", "2ms"),
+            ("0.005秒", "5ms"),
+            ("2分钟", "120s"),
+            ("1小时", "60m"),
+            ("1天", "24h"),
+            ("7d", "168h"),
+        ] {
+            assert_eq!(parse_age(query), parse_time(expected), "{query}");
+            assert!(parse_time(query).is_err(), "{query}");
+        }
+        let days = parse_age("1d..7天").unwrap();
+        for (value, expected) in [
+            (DAY_MS - 1, false),
+            (DAY_MS, true),
+            (7 * DAY_MS, true),
+            (7 * DAY_MS + 1, false),
+        ] {
+            assert_eq!(days.matches(Some(value.into())), expected);
+        }
+        for query in [
+            "1天..23h",
+            "-1d",
+            "+1h",
+            "1.5d",
+            "1d2h",
+            "1",
+            "1秒钟",
+            "1.0001秒",
+            "<unknown",
+            "18446744073709551615天",
+            "18446744073709551615d",
+        ] {
+            assert!(parse_age(query).is_err(), "{query}");
+        }
+        let max = u64::MAX / DAY_MS;
+        assert!(parse_age(&format!("{max}d")).is_ok());
+        assert!(parse_age(&format!("{}d", max + 1)).is_err());
     }
 
     #[test]

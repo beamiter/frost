@@ -550,6 +550,12 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         assert_eq!(picker.query(), "build");
     }
     check_history_copy(app);
+    for (repeat, active) in [(false, true), (true, true), (false, false)] {
+        let _ = app.handle_history_picker_key(&Key::Character("t".into()), ctrl, None, repeat);
+        let state = app.history_picker.as_ref().unwrap();
+        assert_eq!(state.recent(), active);
+        assert_eq!(state.match_count(), if active { 0 } else { 3 });
+    }
     let prefix = "@tree:/project @exit:0 build";
     let _ = app.update(Message::HistoryPickerInput(prefix.into()));
     for (mods, repeat, visible) in [
@@ -607,6 +613,22 @@ fn check_quick_path_copy(app: &mut Frost) {
     quick.scan("src/main.rs:3 src/main.rs:7:2 https://example.org/notes");
     app.palette.set_quick_select(quick);
     let epoch = app.palette.quick_epoch();
+    let _ = app.handle_palette_key(&Key::Character("v".into()), Modifiers::CTRL, None, false);
+    assert!(app.palette.awaiting_opening_paste());
+    let _ = app.update(Message::QuickSelectSlot(epoch.clone(), 0));
+    let _ = app.handle_palette_key(&Key::Named(Named::Enter), Modifiers::CTRL, None, false);
+    let _ = app.handle_palette_key(&Key::Named(Named::Insert), Modifiers::NONE, None, false);
+    assert!(app.palette.is_open);
+    assert_eq!(app.palette.quick_select.as_ref().unwrap().marked_count(), 0);
+    let _ = app.handle_palette_key(
+        &Key::Named(Named::Insert),
+        Modifiers::NONE,
+        Some("0"),
+        false,
+    );
+    assert!(!app.palette.awaiting_opening_paste());
+    assert_eq!(app.palette.query(), "0");
+    assert_eq!(app.palette.quick_select.as_ref().unwrap().marked_count(), 0);
     for (query, mods, repeat) in [
         ("type:url", chord, false),
         ("line:bad", chord, false),
@@ -617,18 +639,55 @@ fn check_quick_path_copy(app: &mut Frost) {
         let _ = app.handle_palette_key(&Key::Named(Named::Enter), mods, None, repeat);
         assert!(app.palette.accepts_quick_epoch(&epoch));
     }
+    let mut stale = quick_select_panel::Batch::capture(&app.palette);
+    stale.query = "line:3".into();
     let _ = app.update(Message::QuickSelectMatches(
-        epoch.clone(),
-        "line:3".into(),
+        stale,
         command_palette::MatchFormat::Paths,
     ));
     assert!(app.palette.accepts_quick_epoch(&epoch));
     assert_eq!(
         app.palette
-            .copy_matches(&epoch, "type:path", command_palette::MatchFormat::Paths)
+            .copy_matches(
+                &epoch,
+                &app.palette.quick_revision(),
+                "type:path",
+                command_palette::MatchFormat::Paths
+            )
             .as_deref(),
         Some("src/main.rs"),
     );
+    let original = quick_select_panel::Batch::capture(&app.palette);
+    for repeat in [false, true] {
+        let _ = app.handle_palette_key(&Key::Named(Named::Insert), Modifiers::NONE, None, repeat);
+        assert_eq!(app.palette.quick_select.as_ref().unwrap().marked_count(), 1);
+    }
+    let _ = app.update(Message::QuickSelectMark(
+        original.clone(),
+        command_palette::MarkAction::Clear,
+    ));
+    let _ = app.update(Message::QuickSelectMatches(
+        original,
+        command_palette::MatchFormat::Lines,
+    ));
+    assert!(app.palette.is_open);
+    app.palette.set_query("type:url");
+    let picker = app.palette.quick_select.as_ref().unwrap();
+    assert_eq!(picker.marked_count(), 1);
+    assert_eq!(picker.visible_marked_count(), 0);
+    assert_eq!(picker.copy_paths().as_deref(), Some("src/main.rs"));
+    assert_eq!(
+        picker.copy_at(0).as_deref(),
+        Some("https://example.org/notes")
+    );
+    for (ch, expected) in [("m", 2), ("m", 1), ("u", 0)] {
+        let _ = app.handle_palette_key(&Key::Character(ch.into()), Modifiers::CTRL, None, false);
+        assert_eq!(
+            app.palette.quick_select.as_ref().unwrap().marked_count(),
+            expected
+        );
+    }
+    app.palette.set_query("type:path");
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), chord, None, false);
     assert!(!app.palette.is_open);
 }
@@ -728,6 +787,28 @@ fn check_workflow_navigation(app: &mut Frost, root: &Path) {
     let input_identity = state.widget_identity();
     app.workflow_overlay = Some(WorkflowOverlay::Picker(Box::new(state)));
     assert!(app.overlay_owns_editor_keys());
+    let _ = app.update(Message::WorkflowPickerHelp(snapshot.wrapping_add(1)));
+    assert!(!picker(app).filter_help);
+    for (repeat, active) in [(false, true), (true, true), (false, false)] {
+        let _ = app.update(named_press(Named::F1, Code::F1, Modifiers::NONE, repeat));
+        assert_eq!(picker(app).filter_help, active);
+    }
+    for invalid in ["tag:", "has:bad", "tag:a\u{fffd}b"] {
+        let _ = app.update(Message::WorkflowPickerInput(snapshot, invalid.into()));
+        assert!(picker(app).query_error().is_some());
+        let _ = app.update(named_press(
+            Named::Enter,
+            Code::Enter,
+            Modifiers::NONE,
+            false,
+        ));
+        assert!(picker(app).selected_workflow().is_none());
+    }
+    let _ = app.update(Message::WorkflowPickerInput(
+        snapshot,
+        "-has:args PagerDemo".into(),
+    ));
+    assert_eq!(picker(app).match_count(), 32);
     let query = "PagerDemo";
     let _ = app.update(Message::WorkflowPickerInput(snapshot, query.into()));
     assert_eq!(picker(app).match_count(), 32);
@@ -896,7 +977,7 @@ fn check_block_navigation(app: &mut Frost) {
         BLOCK_SEARCH_INPUT_ID.clone(),
         &intent.query,
         text_input("", &intent.query).on_input(Message::BlockSearchInput),
-        find_focus::PickerKeys::Results,
+        find_focus::PickerKeys::Blocks,
     );
     let events =
         [(Named::ArrowDown, Code::ArrowDown), (Named::End, Code::End)].map(|(named, code)| {
@@ -1587,7 +1668,7 @@ fn history_copy_follows_queued_navigation_and_holds_only_the_copy_key() {
             HISTORY_PICKER_INPUT_ID.clone(),
             "",
             text_input("", "").on_input(Message::HistoryPickerInput),
-            find_focus::PickerKeys::Results,
+            find_focus::PickerKeys::History,
         )
     };
     for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {

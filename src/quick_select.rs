@@ -83,6 +83,7 @@ impl GridLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterError {
     Unavailable,
+    ReadingClipboard,
     Input,
     Type,
     Source,
@@ -545,6 +546,9 @@ pub(crate) struct QuickSelect {
     items: Vec<Item>,
     seen: HashSet<Arc<str>>,
     visible: Vec<usize>,
+    // Both lists contain unique snapshot indices in ascending order. Filtering
+    // changes only visible, so marks can span several disjoint searches.
+    marked: Vec<usize>,
     remaining: usize,
     limited: bool,
     error: Option<FilterError>,
@@ -556,6 +560,7 @@ impl QuickSelect {
             items: Vec::new(),
             seen: HashSet::new(),
             visible: Vec::new(),
+            marked: Vec::new(),
             remaining: MAX_BYTES,
             limited: false,
             error: None,
@@ -724,6 +729,15 @@ impl QuickSelect {
                     value,
                 });
             }
+        }
+    }
+
+    pub(crate) fn wait_for_paste(&mut self) {
+        // Before the first editor exists neither a row nor the unfiltered
+        // snapshot is the user's intended copy target. Keep existing marks.
+        self.visible.clear();
+        if self.error != Some(FilterError::Unavailable) {
+            self.error = Some(FilterError::ReadingClipboard);
         }
     }
 
@@ -949,13 +963,83 @@ impl QuickSelect {
         self.visible.len()
     }
 
+    pub(crate) fn snapshot_len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn results(&self) -> impl ExactSizeIterator<Item = (usize, &Item)> {
         self.visible.iter().map(|&id| (id, &self.items[id]))
+    }
+
+    pub(crate) fn is_marked(&self, id: usize) -> bool {
+        self.marked.binary_search(&id).is_ok()
+    }
+
+    pub(crate) fn marked_count(&self) -> usize {
+        self.marked.len()
+    }
+
+    pub(crate) fn visible_marked_count(&self) -> usize {
+        if self.marked.is_empty() || self.len() == self.snapshot_len() {
+            return self.marked_count();
+        }
+        self.visible
+            .iter()
+            .filter(|&&id| self.is_marked(id))
+            .count()
+    }
+
+    pub(crate) fn toggle_at(&mut self, position: usize) -> bool {
+        let Some(&id) = self.visible.get(position) else {
+            return false;
+        };
+        self.toggle_row(id)
+    }
+
+    /// A delayed gesture cannot add or remove a row hidden by a new filter.
+    pub(crate) fn toggle_row(&mut self, id: usize) -> bool {
+        if self.error.is_some() || self.visible.binary_search(&id).is_err() {
+            return false;
+        }
+        match self.marked.binary_search(&id) {
+            Ok(index) => {
+                self.marked.remove(index);
+            }
+            Err(index) => self.marked.insert(index, id),
+        }
+        true
+    }
+
+    /// Complete a partial selection, or unmark just these matches when all
+    /// are selected. Neither action touches marks outside the current filter.
+    pub(crate) fn toggle_visible(&mut self) -> bool {
+        if self.error.is_some() || self.visible.is_empty() {
+            return false;
+        }
+        if self.visible.iter().all(|&id| self.is_marked(id)) {
+            self.marked
+                .retain(|id| self.visible.binary_search(id).is_err());
+        } else {
+            self.marked.extend_from_slice(&self.visible);
+            self.marked.sort_unstable();
+            self.marked.dedup();
+        }
+        true
+    }
+
+    pub(crate) fn clear_marks(&mut self) -> bool {
+        if self.error == Some(FilterError::ReadingClipboard) {
+            return false;
+        }
+        let changed = !self.marked.is_empty();
+        self.marked.clear();
+        changed
     }
 
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
+            FilterError::ReadingClipboard => Some("Reading clipboard…"),
             FilterError::Input => Some("Filter rejected"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Column => Some("Invalid column"),
@@ -975,6 +1059,7 @@ impl QuickSelect {
             FilterError::Unavailable => {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
             }
+            FilterError::ReadingClipboard => Some("Waiting for the pasted filter."),
             FilterError::Input => Some("Filter too long or contains unsupported characters. Edit the query to resume copying."),
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Column => Some("Try line:8 col:3 or -列号：5-9"),
@@ -1007,8 +1092,7 @@ impl QuickSelect {
         format!("{} of {}{scope}", self.len(), self.items.len())
     }
 
-    /// A named row must still belong to the filter. Bulk copy is explicit,
-    /// bounded by the snapshot budget, and never adds a trailing newline.
+    /// Single-row gestures target only a visible row, regardless of marks.
     pub fn copy_row(&self, id: usize) -> Option<String> {
         self.visible.binary_search(&id).ok()?;
         Some(self.items[id].value.to_string())
@@ -1018,35 +1102,48 @@ impl QuickSelect {
         self.copy_row(*self.visible.get(position)?)
     }
 
-    /// Only original, visible values belong in the JSON array. Do not
-    /// overwrite the clipboard with [] while a filter is incomplete.
+    /// All formats operate on the same frozen selection. A valid filter with
+    /// no visible hits may still export marks. An invalid filter suspends
+    /// every export until corrected, without discarding the selection.
+    fn batch(&self) -> impl ExactSizeIterator<Item = &Item> {
+        let ids: &[usize] = if self.error.is_some() {
+            &[]
+        } else if self.marked.is_empty() {
+            &self.visible
+        } else {
+            &self.marked
+        };
+        ids.iter().map(|&id| &self.items[id])
+    }
+
+    pub(crate) fn has_matches(&self) -> bool {
+        self.batch().len() != 0
+    }
+
+    /// Never overwrite the clipboard with an empty JSON array.
     pub fn copy_json(&self) -> Option<String> {
-        if self.visible.is_empty() {
+        if !self.has_matches() {
             return None;
         }
-        let values: Vec<&str> = self
-            .results()
-            .map(|(_, item)| item.value.as_ref())
-            .collect();
+        let values: Vec<&str> = self.batch().map(|item| item.value.as_ref()).collect();
         serde_json::to_string(&values).ok()
     }
 
-    fn visible_paths(&self) -> impl Iterator<Item = &Item> {
-        self.results()
-            .filter_map(|(_, item)| (item.kind == "Path").then_some(item))
+    fn batch_paths(&self) -> impl Iterator<Item = &Item> {
+        self.batch().filter(|item| item.kind == "Path")
     }
 
     /// The button can check availability without parsing or formatting rows.
     pub fn has_paths(&self) -> bool {
-        self.visible_paths().next().is_some()
+        self.batch_paths().next().is_some()
     }
 
-    /// One original path per line, in first visible occurrence order. Never
+    /// One original path per line, in first selected occurrence order. Never
     /// resolve, unescape, case-fold or shell-quote the displayed filenames.
     pub fn copy_paths(&self) -> Option<String> {
         let mut seen = HashSet::new();
         let mut text = String::new();
-        for item in self.visible_paths() {
+        for item in self.batch_paths() {
             let path = item.path_without_location();
             if seen.insert(path) {
                 if !text.is_empty() {
@@ -1059,13 +1156,10 @@ impl QuickSelect {
     }
 
     pub fn copy_all(&self) -> Option<String> {
-        let separators = self.visible.len().checked_sub(1)?;
-        let bytes = self
-            .results()
-            .map(|(_, item)| item.value.len())
-            .sum::<usize>();
+        let separators = self.batch().len().checked_sub(1)?;
+        let bytes = self.batch().map(|item| item.value.len()).sum::<usize>();
         let mut text = String::with_capacity(bytes + separators);
-        for (pos, (_, item)) in self.results().enumerate() {
+        for (pos, item) in self.batch().enumerate() {
             if pos != 0 {
                 text.push('\n');
             }
@@ -2395,6 +2489,119 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan(text);
         assert_eq!(picker.copy_all().unwrap(), expected.join("\n"));
+    }
+
+    #[test]
+    fn marked_exports_follow_snapshot_order_even_when_all_marks_are_hidden() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./src/Item.rs:7:1 https://site/issue#L7 ./src/skip.rs:3");
+        picker.scan_archive(
+            r#""C:\My Files\文档.RS:11" ./src/Item.rs:9"#,
+            std::iter::empty(),
+        );
+        picker.filter("source:history");
+        assert!(picker.toggle_at(1));
+        assert!(picker.toggle_row(3));
+        picker.filter("type:url");
+        assert!(picker.toggle_at(0));
+        assert!(!picker.toggle_row(3), "an invisible id is not a button");
+        assert!(!picker.toggle_at(1));
+        assert_eq!(picker.marked_count(), 3);
+        assert_eq!(picker.visible_marked_count(), 1);
+        picker.filter("source:grid type:path");
+        assert!(picker.toggle_row(0));
+        assert!(picker.is_marked(4));
+        assert!(!picker.is_marked(2));
+        assert_eq!(picker.copy_at(1).as_deref(), Some("./src/skip.rs:3"));
+        assert_eq!(picker.copy_row(1), None);
+        picker.filter("type:uuid");
+        assert_eq!(picker.len(), 0);
+        assert_eq!(picker.marked_count(), 4);
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert!(!picker.toggle_visible());
+        assert!(picker.has_matches());
+        assert!(picker.has_paths());
+        let expected = [
+            "./src/Item.rs:7:1",
+            "https://site/issue#L7",
+            r"C:\My Files\文档.RS:11",
+            "./src/Item.rs:9",
+        ];
+        assert_eq!(picker.copy_all(), Some(expected.join("\n")));
+        assert_eq!(
+            picker.copy_json(),
+            Some(serde_json::to_string(&expected).unwrap())
+        );
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./src/Item.rs\nC:\\My Files\\文档.RS")
+        );
+        assert!(picker.clear_marks());
+        assert!(!picker.has_matches());
+        assert_eq!(picker.copy_paths(), None);
+        assert_eq!(picker.copy_json(), None);
+        assert_eq!(picker.copy_all(), None);
+    }
+
+    #[test]
+    fn toggle_visible_completes_partial_marks_and_preserves_hidden_marks() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./a.rs https://site/a ./b.rs");
+        assert!(picker.toggle_row(1));
+        picker.filter("type:path");
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert!(picker.has_matches());
+        assert!(
+            !picker.has_paths(),
+            "never fall back to unmarked visible files"
+        );
+        assert_eq!(picker.copy_paths(), None);
+        assert!(picker.toggle_at(1));
+        assert_eq!(picker.visible_marked_count(), 1);
+        assert!(picker.toggle_visible());
+        assert_eq!(picker.marked_count(), 3);
+        assert_eq!(picker.visible_marked_count(), 2);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./a.rs\nhttps://site/a\n./b.rs")
+        );
+        assert!(picker.toggle_visible());
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert_eq!(picker.copy_all().as_deref(), Some("https://site/a"));
+        assert!(picker.clear_marks());
+        assert!(!picker.clear_marks());
+        assert_eq!(picker.copy_all().as_deref(), Some("./a.rs\n./b.rs"));
+    }
+
+    #[test]
+    fn broken_queries_suspend_marks_until_repaired_or_cleared() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./a.rs:1 ./b.rs:2");
+        assert!(picker.toggle_at(1));
+        for rejected in [false, true] {
+            if rejected {
+                picker.reject_input();
+            } else {
+                picker.filter("line:");
+            }
+            assert!(picker.filter_error().is_some());
+            assert!(!picker.toggle_at(0));
+            assert!(!picker.toggle_row(1));
+            assert!(!picker.toggle_visible());
+            assert!(!picker.has_matches());
+            assert!(!picker.has_paths());
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.marked_count(), 1);
+            picker.filter("line:1");
+            assert_eq!(picker.copy_paths().as_deref(), Some("./b.rs"));
+        }
+        picker.reject_input();
+        assert!(picker.clear_marks());
+        assert!(!picker.has_matches());
+        picker.filter("");
+        assert_eq!(picker.copy_paths().as_deref(), Some("./a.rs\n./b.rs"));
     }
 
     #[test]

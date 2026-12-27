@@ -1,0 +1,167 @@
+//! Pointer actions belong to the displayed snapshot, query and marked set.
+//! Keyboard actions instead use the live selection in the ordered key stream.
+use crate::{
+    command_palette::{MarkAction, PaletteState},
+    quick_select::QuickSelect,
+    widget_identity_scope, Frost, Message,
+};
+use iced::{
+    keyboard::{key::Named, Key, Modifiers},
+    widget::{button, checkbox, row, text, tooltip},
+    Alignment, Element, Length,
+};
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub(super) struct Batch {
+    pub snapshot: Arc<()>,
+    pub revision: Arc<()>,
+    pub query: Arc<str>,
+}
+
+impl Batch {
+    pub(super) fn capture(palette: &PaletteState) -> Self {
+        Self {
+            snapshot: palette.quick_epoch(),
+            revision: palette.quick_revision(),
+            query: palette.query().into(),
+        }
+    }
+}
+
+pub(super) fn mark_key(key: &Key, mods: Modifiers, selected: usize) -> Option<MarkAction> {
+    match key {
+        Key::Named(Named::Insert) if mods.is_empty() => Some(MarkAction::ToggleAt(selected)),
+        Key::Character(c) if mods == Modifiers::CTRL && c.eq_ignore_ascii_case("m") => {
+            Some(MarkAction::ToggleVisible)
+        }
+        Key::Character(c) if mods == Modifiers::CTRL && c.eq_ignore_ascii_case("u") => {
+            Some(MarkAction::Clear)
+        }
+        _ => None,
+    }
+}
+
+fn selection_label(total: usize, visible: usize) -> String {
+    if total == 0 {
+        "Insert to mark".into()
+    } else if total == visible {
+        format!("{total} marked")
+    } else {
+        format!("{total} marked · {} hidden", total - visible)
+    }
+}
+
+impl Frost {
+    pub(super) fn quick_mark_box(
+        &self,
+        batch: &Batch,
+        id: usize,
+        marked: bool,
+    ) -> Element<'static, Message> {
+        let action = Message::QuickSelectMark(batch.clone(), MarkAction::ToggleRow(id));
+        let control = checkbox(marked)
+            .size(self.effective_font_size().clamp(15.0, 22.0))
+            .on_toggle(move |_| action.clone());
+        tooltip(
+            control,
+            if marked {
+                "Unmark item (Insert)"
+            } else {
+                "Mark item (Insert)"
+            },
+            tooltip::Position::Right,
+        )
+        .style(self.popup_style())
+        .into()
+    }
+
+    pub(super) fn quick_mark_controls(
+        &self,
+        picker: &QuickSelect,
+        batch: &Batch,
+        small: bool,
+    ) -> Element<'static, Message> {
+        let marked = picker.marked_count();
+        let visible = picker.visible_marked_count();
+        let all = visible != 0 && visible == picker.len();
+        let size = (self.effective_font_size() - 1.0).max(10.0);
+        let mark = |label: &'static str, action, enabled: bool, hint: &'static str| {
+            tooltip(
+                button(self.popup_text(label).size(size))
+                    .padding([3, 7])
+                    .style(self.picker_control_style(false))
+                    .on_press_maybe(
+                        enabled.then(|| Message::QuickSelectMark(batch.clone(), action)),
+                    ),
+                hint,
+                tooltip::Position::Top,
+            )
+            .style(self.popup_style())
+        };
+        let summary = self
+            .popup_text(selection_label(marked, visible))
+            .size(size)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(if marked == 0 {
+                self.c_text_dim()
+            } else {
+                self.c_text()
+            })
+            .width(Length::Fill);
+        let controls = row![
+            summary,
+            mark(
+                match (small, all) {
+                    (true, true) => "Unmark",
+                    (true, false) => "Mark all",
+                    (false, true) => "Unmark matches",
+                    (false, false) => "Mark matches",
+                },
+                MarkAction::ToggleVisible,
+                picker.len() != 0,
+                "Toggle all current matches, keeping hidden marks (Ctrl+M)",
+            ),
+            mark(
+                "Clear",
+                MarkAction::Clear,
+                marked > 0,
+                "Clear all marks, including hidden items (Ctrl+U)",
+            )
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        widget_identity_scope::scope(batch.revision.clone(), controls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_marks_are_explicit_even_when_no_rows_match() {
+        assert_eq!(selection_label(0, 0), "Insert to mark");
+        assert_eq!(selection_label(1, 1), "1 marked");
+        assert_eq!(selection_label(5, 3), "5 marked · 2 hidden");
+        assert_eq!(selection_label(3, 0), "3 marked · 3 hidden");
+    }
+
+    #[test]
+    fn plain_insert_is_distinct_from_paste_and_copy() {
+        let insert = Key::Named(Named::Insert);
+        assert!(matches!(
+            mark_key(&insert, Modifiers::NONE, 2),
+            Some(MarkAction::ToggleAt(2))
+        ));
+        for modifier in [Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT] {
+            assert!(mark_key(&insert, modifier, 2).is_none());
+        }
+        for key in ["m", "U"] {
+            let key = Key::Character(key.into());
+            assert!(mark_key(&key, Modifiers::CTRL, 0).is_some());
+            assert!(mark_key(&key, Modifiers::NONE, 0).is_none());
+            assert!(mark_key(&key, Modifiers::CTRL | Modifiers::SHIFT, 0).is_none());
+        }
+    }
+}

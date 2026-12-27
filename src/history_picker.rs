@@ -3,6 +3,7 @@
 //! 记录与检索都建立在家族共享的 `jterm_core::command_history` JSONL 索引上
 //! （与 anvil/forge 同名配置键、同文件格式），因此几个兄弟终端可以指向同
 //! 一份历史文件。Enter 只把选中的命令回填到打开选择器的 pane，从不执行。
+use crate::block_numbers::{DAY_MS, HOUR_MS, MINUTE_MS};
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
@@ -10,6 +11,7 @@ use jterm_core::command_history::CommandHistoryRecord;
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // Await admission without consuming a blocking-pool thread. Keep this permit
 // inside the actual reader so even cancellation of its async task cannot admit
@@ -263,12 +265,33 @@ pub enum HistoryAction {
     PreviousPage,
     NextPage,
     ToggleDirectory,
+    ToggleRecent,
+    CycleStatus,
     SetStatus(HistoryStatus),
     ToggleUnique,
     ToggleFrequent,
     ToggleLiteral,
     ToggleHelp,
     Reset,
+}
+
+impl HistoryAction {
+    /// The editor and the ordered key handler must agree on which Ctrl
+    /// shortcuts toggle a filter and therefore cannot auto-repeat.
+    pub(crate) fn ctrl_filter(letter: &str) -> Option<Self> {
+        let [key] = letter.as_bytes() else {
+            return None;
+        };
+        Some(match key.to_ascii_lowercase() {
+            b'f' => Self::ToggleLiteral,
+            b'd' => Self::ToggleDirectory,
+            b'o' => Self::CycleStatus,
+            b'u' => Self::ToggleUnique,
+            b'r' => Self::ToggleFrequent,
+            b't' => Self::ToggleRecent,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +328,21 @@ fn record_directory(record: &CommandHistoryRecord) -> Option<&str> {
     record.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())
 }
 
+fn sanitized_record(mut record: CommandHistoryRecord) -> Option<Arc<CommandHistoryRecord>> {
+    let command = sanitized_command(&record.command)?;
+    if command.len() != record.command.len() {
+        record.command = command.to_owned();
+    }
+    if record
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| sanitized_cwd(cwd).is_none())
+    {
+        record.cwd = None;
+    }
+    Some(Arc::new(record))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryState {
     Text,
@@ -319,6 +357,9 @@ enum QueryState {
 /// 时加载一次；期间新完成的命令会在下一次打开时出现。
 pub struct HistoryPickerState {
     loading: Option<Arc<()>>,
+    /// Fixed before the asynchronous read starts. A row cannot cross the
+    /// 24-hour boundary as the user pages, edits or toggles filters.
+    opened_at_ms: Option<u64>,
     /// The session that opened the picker, never the later active pane.
     target_session_id: Option<usize>,
     query: String,
@@ -337,6 +378,7 @@ pub struct HistoryPickerState {
     linear_matcher: SkimMatcherV2,
     current_directory: Option<String>,
     directory_only: bool,
+    recent: bool,
     status: HistoryStatus,
     // Preserve the user's grouping preference while frequency ordering
     // temporarily groups the results.
@@ -391,25 +433,14 @@ pub(crate) fn accept_clicked_record(
 }
 
 impl HistoryPickerState {
-    pub fn new(mut entries: Vec<CommandHistoryRecord>) -> Self {
-        entries.retain_mut(|record| {
-            let Some(command) = sanitized_command(&record.command) else {
-                return false;
-            };
-            if command.len() != record.command.len() {
-                record.command = command.to_string();
-            }
-            if record
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| sanitized_cwd(cwd).is_none())
-            {
-                record.cwd = None;
-            }
-            true
-        });
+    pub fn new(entries: Vec<CommandHistoryRecord>) -> Self {
+        let opened_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
         let mut state = Self {
             loading: None,
+            opened_at_ms,
             target_session_id: None,
             query: String::new(),
             text_start: 0,
@@ -419,13 +450,14 @@ impl HistoryPickerState {
             copy_selection: Arc::new(()),
             copy_feedback: None,
             copy_key_claimed: false,
-            entries: entries.into_iter().map(Arc::new).collect(),
+            entries: entries.into_iter().filter_map(sanitized_record).collect(),
             matcher: SkimMatcherV2::default(),
             // A nonempty match always exceeds one matrix element, selecting
             // Skim's linear fallback without truncating either input.
             linear_matcher: SkimMatcherV2::default().element_limit(1),
             current_directory: None,
             directory_only: false,
+            recent: false,
             status: HistoryStatus::All,
             unique: false,
             frequent: false,
@@ -451,14 +483,6 @@ impl HistoryPickerState {
         (state, request)
     }
 
-    pub(crate) fn load_snapshot(path: &std::path::Path) -> HistorySnapshot {
-        let state = Self::load(path);
-        HistorySnapshot {
-            entries: state.entries,
-            older_not_loaded: state.older_not_loaded,
-        }
-    }
-
     /// Keep edits made while loading. Only this opening may consume its reply;
     /// a dismissed picker cannot populate a later opening or reopen itself.
     pub(crate) fn finish_load(&mut self, request: &Weak<()>, snapshot: &HistorySnapshot) -> bool {
@@ -482,14 +506,14 @@ impl HistoryPickerState {
 
     /// 从持久化索引加载最近的一段。读取是有界的（文件尾部窗口 + 条数上限），
     /// 文件缺失或损坏时得到一个空的选择器而不是错误。
-    pub fn load(path: &std::path::Path) -> Self {
+    pub(crate) fn load_snapshot(path: &std::path::Path) -> HistorySnapshot {
         // The core's read_recent deduplicates by command before returning.
         // This view needs individual executions to filter older failures and
         // distinguish identical commands run in different directories.
         let snapshot = crate::persistence::prepare_command_history_path(path, false)
             .and_then(|()| crate::persistence::read_jsonl_tail(path, PICKER_TAIL_BYTES));
         let Ok((tail, tail_truncated)) = snapshot else {
-            return Self::new(Vec::new());
+            return HistorySnapshot::default();
         };
         let mut records = Vec::new();
         for line in tail
@@ -499,12 +523,9 @@ impl HistoryPickerState {
             if line.len().saturating_add(1) > MAX_HISTORY_RECORD_BYTES {
                 continue;
             }
-            let Ok(record) = serde_json::from_slice::<CommandHistoryRecord>(line) else {
+            let Some(record) = serde_json::from_slice(line).ok().and_then(sanitized_record) else {
                 continue;
             };
-            if sanitized_command(&record.command).is_none() {
-                continue;
-            }
             records.push(record);
             if records.len() > PICKER_MAX_ENTRIES {
                 break;
@@ -512,8 +533,19 @@ impl HistoryPickerState {
         }
         let older_not_loaded = tail_truncated || records.len() > PICKER_MAX_ENTRIES;
         records.truncate(PICKER_MAX_ENTRIES);
-        let mut state = Self::new(records);
-        state.older_not_loaded = older_not_loaded;
+        HistorySnapshot {
+            entries: records,
+            older_not_loaded,
+        }
+    }
+
+    #[cfg(test)]
+    fn load(path: &std::path::Path) -> Self {
+        let mut state = Self::new(Vec::new());
+        let snapshot = Self::load_snapshot(path);
+        state.entries = snapshot.entries;
+        state.older_not_loaded = snapshot.older_not_loaded;
+        state.rebuild_results(false);
         state
     }
 
@@ -605,6 +637,28 @@ impl HistoryPickerState {
         self.directory_only
     }
 
+    pub fn recent(&self) -> bool {
+        self.recent
+    }
+
+    fn age_ms(&self, record: &CommandHistoryRecord) -> Option<u64> {
+        // Both values are Unix milliseconds. A missing timestamp or a clock
+        // ahead of the opening instant cannot establish an elapsed duration.
+        self.opened_at_ms?.checked_sub(record.end_time_ms?)
+    }
+
+    /// Display completed units only. Matching always uses raw milliseconds.
+    pub fn age_label(&self, record: &CommandHistoryRecord) -> Option<String> {
+        let age = self.age_ms(record)?;
+        Some(match age {
+            0..=999 => "now".into(),
+            n if n < MINUTE_MS => format!("{}s", n / 1000),
+            n if n < HOUR_MS => format!("{}m", n / MINUTE_MS),
+            n if n < DAY_MS => format!("{}h", n / HOUR_MS),
+            n => format!("{}d", n / DAY_MS),
+        })
+    }
+
     pub fn status(&self) -> HistoryStatus {
         self.status
     }
@@ -650,6 +704,8 @@ impl HistoryPickerState {
                 }
                 self.directory_only = !self.directory_only;
             }
+            HistoryAction::ToggleRecent => self.recent = !self.recent,
+            HistoryAction::CycleStatus => self.status = self.status.next(),
             HistoryAction::SetStatus(status) => {
                 if self.status == status {
                     return;
@@ -670,6 +726,7 @@ impl HistoryPickerState {
                 self.filter_help = false;
                 self.literal = false;
                 self.directory_only = false;
+                self.recent = false;
                 self.status = HistoryStatus::All;
                 self.unique = false;
                 self.frequent = false;
@@ -714,7 +771,7 @@ impl HistoryPickerState {
         let text_start = self.query.len() - query.text.len();
         let extending = extending && self.query_error().is_none() && self.text_start == text_start;
         self.text_start = text_start;
-        let has_metadata = query.has_filters();
+        let has_metadata = self.recent || query.has_filters();
         self.query_state = if has_metadata {
             QueryState::Filtered
         } else {
@@ -727,10 +784,16 @@ impl HistoryPickerState {
                 if !self.status.matches(record.exit_code)
                     || (self.directory_only
                         && record.cwd.as_deref() != self.current_directory.as_deref())
-                    || (has_metadata
-                        && !query.matches_history(record.exit_code, record_directory(record)))
                 {
                     continue;
+                }
+                if has_metadata {
+                    let age = self.age_ms(record);
+                    if (self.recent && age.is_none_or(|ms| ms >= DAY_MS))
+                        || !query.matches_history(record.exit_code, record_directory(record), age)
+                    {
+                        continue;
+                    }
                 }
                 // Count only eligible executions. Identical command/cwd pairs
                 // also match the same queries, so score only the newest one.
@@ -1048,6 +1111,151 @@ mod tests {
         let mut picker = HistoryPickerState::new(entries);
         picker.target_session_id = Some(target);
         picker
+    }
+
+    const OPENED: u64 = 1_800_000_000_000;
+
+    fn ended(command: &str, end_time_ms: u64) -> CommandHistoryRecord {
+        CommandHistoryRecord {
+            end_time_ms: Some(end_time_ms),
+            ..record(command, Some("/work"), 1)
+        }
+    }
+
+    #[test]
+    fn history_age_labels_use_whole_units_and_never_infer_a_missing_time() {
+        let mut state = HistoryPickerState::new(Vec::new());
+        state.opened_at_ms = Some(OPENED);
+        for (age, label) in [
+            (0, "now"),
+            (999, "now"),
+            (1_000, "1s"),
+            (MINUTE_MS - 1, "59s"),
+            (MINUTE_MS, "1m"),
+            (HOUR_MS - 1, "59m"),
+            (HOUR_MS, "1h"),
+            (DAY_MS - 1, "23h"),
+            (DAY_MS, "1d"),
+            (7 * DAY_MS, "7d"),
+        ] {
+            assert_eq!(
+                state.age_label(&ended("ls", OPENED - age)).as_deref(),
+                Some(label)
+            );
+        }
+        assert_eq!(state.age_label(&record("ls", None, 0)), None);
+        assert_eq!(state.age_label(&ended("ls", OPENED + 1)), None);
+        state.opened_at_ms = None;
+        assert_eq!(state.age_label(&ended("ls", 0)), None);
+    }
+
+    #[test]
+    fn asynchronous_history_uses_the_opening_instant_and_exact_day_boundary() {
+        let (mut state, request) = HistoryPickerState::begin_load(7, Some("/work".into()));
+        state.opened_at_ms = Some(OPENED);
+        state.apply_action(HistoryAction::ToggleRecent);
+        state.set_query("@距今：>=23小时　@tree:/work @exit:1");
+        assert_eq!(state.query(), "@距今：>=23小时 @tree:/work @exit:1");
+        let snapshot = HistorySnapshot {
+            entries: vec![
+                Arc::new(ended("future", OPENED + 1)),
+                Arc::new(ended("now", OPENED)),
+                Arc::new(ended("inside", OPENED - DAY_MS + 1)),
+                Arc::new(ended("boundary", OPENED - DAY_MS)),
+                Arc::new(ended("old", OPENED - 8 * DAY_MS)),
+                Arc::new(record("undated", None, 1)),
+            ],
+            older_not_loaded: false,
+        };
+        assert!(state.finish_load(&request, &snapshot));
+        assert_eq!(state.selected_recall(), Some((7, "inside".into())));
+        assert_eq!(state.match_count(), 1);
+        assert_eq!(state.age_label(state.filtered()[0]).as_deref(), Some("23h"));
+        assert!(!state.finish_load(&request, &HistorySnapshot::default()));
+        state.set_query("@age:1d..7d");
+        assert_eq!(state.match_count(), 0);
+        state.apply_action(HistoryAction::ToggleRecent);
+        assert_eq!(state.selected_command().as_deref(), Some("boundary"));
+        assert_eq!(state.match_count(), 1);
+        state.set_query("@age:unknown");
+        assert_eq!(state.page_indices().collect::<Vec<_>>(), [0, 5]);
+        state.apply_action(HistoryAction::ToggleRecent);
+        assert!(state.selected_recall().is_none());
+        state.apply_action(HistoryAction::Reset);
+        assert!(!state.recent());
+        assert_eq!(state.match_count(), 6);
+        state.set_query("@age:<24h");
+        assert_eq!(state.page_indices().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(state.opened_at_ms, Some(OPENED));
+    }
+
+    #[test]
+    fn age_filters_precede_grouping_frequency_and_pagination() {
+        let mut rows = vec![
+            ended("job-0", OPENED - DAY_MS),
+            ended("job-0", OPENED - 1),
+            record("job-0", Some("/work"), 1),
+        ];
+        rows.extend((0..=MAX_RESULTS).map(|n| ended(&format!("job-{n}"), OPENED - MINUTE_MS)));
+        let mut state = session_picker(4, rows);
+        state.opened_at_ms = Some(OPENED);
+        state.apply_action(HistoryAction::ToggleFrequent);
+        state.apply_action(HistoryAction::ToggleRecent);
+        state.set_query("@age:<24h job");
+        assert_eq!(state.match_count(), MAX_RESULTS + 1);
+        assert_eq!(state.matching_runs(), MAX_RESULTS + 2);
+        let (top, _, runs) = state.page_rows().next().unwrap();
+        assert_eq!(top.end_time_ms, Some(OPENED - 1));
+        assert_eq!(runs, 2);
+        state.apply_action(HistoryAction::NextPage);
+        assert_eq!(state.page_range(), MAX_RESULTS..MAX_RESULTS + 1);
+        assert_eq!(state.age_label(state.filtered()[0]).as_deref(), Some("1m"));
+        state.set_query("@age:1m");
+        assert_eq!(state.matching_runs(), MAX_RESULTS + 1);
+        // An appended 's' changes the predicate and must restore excluded rows.
+        assert!(state.push_query_text("s"));
+        assert_eq!(state.matching_runs(), 1);
+        assert_eq!(state.selected_recall(), Some((4, "job-0".into())));
+        assert_eq!(state.filtered()[0].end_time_ms, Some(OPENED - 1));
+    }
+
+    #[test]
+    fn recent_and_invalid_age_edits_reject_queued_actions() {
+        let mut state = session_picker(
+            4,
+            vec![ended("stale", OPENED - DAY_MS), ended("fresh", OPENED)],
+        );
+        state.opened_at_ms = Some(OPENED);
+        let stale = Arc::clone(state.page_records().next().unwrap());
+        let old_copy = state.copy_request(CopyPart::Command).unwrap();
+        state.apply_action(HistoryAction::ToggleRecent);
+        assert!(state.copy_selected(&old_copy).is_none());
+        let mut picker = Some(state);
+        assert!(accept_clicked_record(&mut picker, &stale).is_none());
+        let state = picker.as_mut().unwrap();
+        let fresh = Arc::clone(state.page_records().next().unwrap());
+        let copy = state.copy_request(CopyPart::Command).unwrap();
+        for bad in [
+            "@age:",
+            "@age:7d..1d",
+            "@age:1h @距今:2小时",
+            "@age:<2\n4h",
+            "@age:<2\u{fffd}4h",
+            &format!("@age:<24h{}", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
+        ] {
+            let state = picker.as_mut().unwrap();
+            state.set_editor_query(bad.to_owned());
+            assert!(state.query_error().is_some(), "{bad:?}");
+            state.apply_action(HistoryAction::ToggleRecent);
+            assert!(state.selected_recall().is_none());
+            assert!(state.copy_selected(&copy).is_none());
+            assert!(accept_clicked_record(&mut picker, &fresh).is_none());
+        }
+        picker.as_mut().unwrap().set_query("@age:0ms");
+        assert_eq!(
+            accept_clicked_record(&mut picker, &fresh),
+            Some((4, "fresh".into()))
+        );
     }
 
     #[test]
