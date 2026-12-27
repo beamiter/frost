@@ -116,7 +116,37 @@ fn search_picker(library: &[Workflow]) -> WorkflowPicker {
     WorkflowPicker::new(entries, PICKER_POLICY)
 }
 
+/// Copy buttons own only a revision, never an unredacted command. A new
+/// query, selection, library or form edit retires even an unfinished click.
+#[derive(Default)]
+pub(crate) struct CommandCopy {
+    revision: Arc<()>,
+    pub(crate) copied: bool,
+}
+
+impl CommandCopy {
+    pub(crate) fn revision(&self) -> Arc<()> {
+        self.revision.clone()
+    }
+}
+
+pub(crate) enum CopyAction {
+    Review(usize, Workflow),
+    Write(String),
+    Error(String),
+}
+
+fn copyable_command(command: String) -> Result<String, String> {
+    crate::review_text::validate_single_line(
+        &command,
+        jterm_core::workflows::MAX_WORKFLOW_COMMAND_BYTES,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(command)
+}
+
 pub(crate) struct WorkflowPickerState {
+    pub(crate) copy: CommandCopy,
     target_session_id: usize,
     widget_identity: Arc<()>,
     page_identity: Arc<()>,
@@ -143,6 +173,7 @@ impl WorkflowPickerState {
 
     fn from_library(target_session_id: usize, library: Arc<Vec<Workflow>>) -> Self {
         Self {
+            copy: CommandCopy::default(),
             target_session_id,
             widget_identity: Arc::new(()),
             page_identity: Arc::new(()),
@@ -283,6 +314,7 @@ impl WorkflowPickerState {
     }
 
     fn clear_page(&mut self) {
+        self.copy = CommandCopy::default();
         self.page_identity = Arc::new(());
         self.ranked.clear();
         self.selected = 0;
@@ -396,6 +428,9 @@ impl WorkflowPickerState {
         if !self.page_range().contains(&rank) {
             self.page_identity = Arc::new(());
         }
+        if self.selected != rank {
+            self.copy = CommandCopy::default();
+        }
         self.selected = rank;
     }
 
@@ -491,6 +526,7 @@ pub(crate) struct WorkflowArgsAttempt {
 /// 是"未填写"，渲染时报 `missing values:`，[`Self::missing`] 让视图在按下
 /// Insert 之前就把这些行标出来。
 pub(crate) struct WorkflowArgsState {
+    pub(crate) copy: CommandCopy,
     target_session_id: usize,
     identity: WorkflowArgsIdentity,
     pending: Option<Arc<()>>,
@@ -505,6 +541,7 @@ pub(crate) struct WorkflowArgsState {
 impl WorkflowArgsState {
     pub(crate) fn new(target_session_id: usize, workflow: Workflow) -> Self {
         Self {
+            copy: CommandCopy::default(),
             target_session_id,
             identity: WorkflowArgsIdentity::default(),
             pending: None,
@@ -537,6 +574,7 @@ impl WorkflowArgsState {
             return None;
         }
         let identity = Arc::new(());
+        self.copy = CommandCopy::default();
         self.pending = Some(identity.clone());
         self.feedback = None;
         Some(WorkflowArgsAttempt {
@@ -606,6 +644,7 @@ impl WorkflowArgsState {
     }
 
     pub(crate) fn set_value(&mut self, index: usize, value: String) {
+        self.copy = CommandCopy::default();
         self.pending = None;
         let value = bound_arg_value(value);
         if line_is_unsafe(&value) {
@@ -627,6 +666,7 @@ impl WorkflowArgsState {
     /// without a default this restores the genuinely-unset state; assigning an
     /// empty string cannot express that distinction.
     pub(crate) fn reset_value(&mut self, index: usize) {
+        self.copy = CommandCopy::default();
         self.pending = None;
         self.form.clear(index);
         self.preview.take();
@@ -660,6 +700,46 @@ pub(crate) enum WorkflowOverlay {
 }
 
 impl WorkflowOverlay {
+    pub(crate) fn copy_revision(&self) -> Arc<()> {
+        match self {
+            Self::Picker(state) => state.copy.revision(),
+            Self::Args(form) => form.copy.revision(),
+        }
+    }
+
+    /// A parameterized row always opens for review, even with defaults.
+    /// Only the explicit action in the form may export those values.
+    pub(crate) fn copy_command(&mut self, revision: &Arc<()>) -> Option<CopyAction> {
+        if !Arc::ptr_eq(revision, &self.copy_revision()) {
+            return None;
+        }
+        let (copy, rendered) = match self {
+            Self::Picker(state) => {
+                let workflow = state.selected_workflow()?;
+                if !workflow.args.is_empty() {
+                    return Some(CopyAction::Review(
+                        state.target_session_id(),
+                        workflow.clone(),
+                    ));
+                }
+                let result = crate::workflows::render(workflow, &Default::default());
+                (&mut state.copy, result)
+            }
+            Self::Args(form) if form.is_pending() => return None,
+            Self::Args(form) => {
+                let result = form.render();
+                (&mut form.copy, result)
+            }
+        };
+        // The command may be much longer than the truncated display preview.
+        let result = rendered.and_then(copyable_command);
+        copy.copied = result.is_ok();
+        Some(match result {
+            Ok(command) => CopyAction::Write(command),
+            Err(error) => CopyAction::Error(bound_workflow_feedback(error)),
+        })
+    }
+
     /// A retained picker backdrop cannot dismiss a later picker or Args form.
     pub(crate) fn accepts_picker_close(&self, snapshot: u64) -> bool {
         matches!(self, Self::Picker(state) if state.snapshot_identity() == snapshot)
@@ -775,6 +855,102 @@ mod tests {
             default: Some("default".into()),
         }];
         WorkflowArgsState::new(0, definition)
+    }
+
+    #[test]
+    fn copy_uses_only_the_current_picker_selection_and_rechecks_rendering() {
+        let mut row = workflow("one", "", &[]);
+        row.command = "  echo 中文  ".into();
+        let mut overlay = WorkflowOverlay::Picker(Box::new(WorkflowPickerState::new(
+            7,
+            vec![row.clone(), workflow("two", "", &[])],
+        )));
+        let click = overlay.copy_revision();
+        assert!(
+            matches!(overlay.copy_command(&click), Some(CopyAction::Write(s)) if s == row.command)
+        );
+        let WorkflowOverlay::Picker(state) = &mut overlay else {
+            unreachable!()
+        };
+        assert!(state.copy.copied);
+        state.select_next();
+        state.select_prev();
+        assert!(!state.copy.copied);
+        assert!(overlay.copy_command(&click).is_none());
+        let click = overlay.copy_revision();
+        let WorkflowOverlay::Picker(state) = &mut overlay else {
+            unreachable!()
+        };
+        state.set_query("arg:");
+        assert!(overlay.copy_command(&click).is_none());
+        assert!(overlay.copy_command(&overlay.copy_revision()).is_none());
+        let WorkflowOverlay::Picker(state) = &mut overlay else {
+            unreachable!()
+        };
+        state.set_query("");
+        let click = state.copy.revision();
+        row.command = "unsafe\ncommand".into();
+        state.apply_snapshot(library_snapshot(Arc::new(vec![row]), 2, false, None));
+        assert!(overlay.copy_command(&click).is_none());
+        assert!(matches!(
+            overlay.copy_command(&overlay.copy_revision()),
+            Some(CopyAction::Error(_))
+        ));
+    }
+
+    #[test]
+    fn copy_reviews_defaults_and_never_uses_a_placeholder_or_clipped_preview() {
+        let mut row = argument_form("build").workflow().clone();
+        let mut picker =
+            WorkflowOverlay::Picker(Box::new(WorkflowPickerState::new(7, vec![row.clone()])));
+        let from_list = picker.copy_revision();
+        assert!(
+            matches!(picker.copy_command(&from_list), Some(CopyAction::Review(7,w)) if w == row)
+        );
+        row.args[0].default = None;
+        let mut overlay = WorkflowOverlay::Args(Box::new(WorkflowArgsState::new(7, row)));
+        assert!(overlay.copy_command(&from_list).is_none());
+        let empty = overlay.copy_revision();
+        assert!(matches!(
+            overlay.copy_command(&empty),
+            Some(CopyAction::Error(_))
+        ));
+        let WorkflowOverlay::Args(form) = &mut overlay else {
+            unreachable!()
+        };
+        let long = "界".repeat(1365);
+        form.set_value(0, long.clone());
+        assert!(form.live_command_preview().unwrap().ends_with('…'));
+        assert!(overlay.copy_command(&empty).is_none());
+        let click = overlay.copy_revision();
+        assert!(
+            matches!(overlay.copy_command(&click), Some(CopyAction::Write(s)) if s == format!("echo {long}"))
+        );
+        let WorkflowOverlay::Args(form) = &mut overlay else {
+            unreachable!()
+        };
+        assert!(form.copy.copied && !form.is_pending());
+        form.reset_value(0);
+        assert!(!form.copy.copied);
+        form.set_value(0, "changed".into());
+        assert!(overlay.copy_command(&click).is_none());
+        let WorkflowOverlay::Args(form) = &mut overlay else {
+            unreachable!()
+        };
+        let old = form.copy.revision();
+        let attempt = form.begin_delivery().unwrap();
+        assert!(overlay.copy_command(&old).is_none());
+        assert!(overlay.copy_command(&overlay.copy_revision()).is_none());
+        assert!(matches!(overlay,WorkflowOverlay::Args(form) if form.accepts_delivery(&attempt)));
+    }
+
+    #[test]
+    fn command_copy_rejects_blank_unsafe_and_oversized_payloads() {
+        for text in ["", "   ", "x\ny", "a\u{202e}", "a\u{fffd}"] {
+            assert!(copyable_command(text.into()).is_err());
+        }
+        assert!(copyable_command("x".repeat(65537)).is_err());
+        assert_eq!(copyable_command("x".repeat(65536)).unwrap().len(), 65536);
     }
 
     #[test]

@@ -193,6 +193,7 @@ pub(crate) enum MatchFormat {
     Json,
     Paths,
     Args,
+    Locations,
 }
 
 impl MatchFormat {
@@ -202,6 +203,7 @@ impl MatchFormat {
             Self::Json => picker.copy_json(),
             Self::Paths => picker.copy_paths(),
             Self::Args => picker.copy_args(),
+            Self::Locations => picker.copy_locations(),
         }
     }
 }
@@ -1833,11 +1835,12 @@ impl PaletteState {
 mod tests {
     use super::*;
 
-    const MATCH_FORMATS: [MatchFormat; 4] = [
+    const MATCH_FORMATS: [MatchFormat; 5] = [
         MatchFormat::Lines,
         MatchFormat::Json,
         MatchFormat::Paths,
         MatchFormat::Args,
+        MatchFormat::Locations,
     ];
 
     #[test]

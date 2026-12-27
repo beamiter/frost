@@ -551,6 +551,12 @@ fn check_find_copy(app: &mut Frost) {
     assert!(app.toasts.last().is_some_and(|t| t.text == expected));
     assert_eq!(app.search.current_match(), hit);
     let _ = app.update(release_y());
+    let all_hits = Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT;
+    let _ = app.update(press_y(all_hits, false));
+    let expected = format!("Copied {} matches", app.search.matches.len());
+    assert!(app.toasts.last().is_some_and(|t| t.text == expected));
+    assert_eq!(app.search.current_match(), hit);
+    let _ = app.update(release_y());
     let _ = app.update(press_y(Modifiers::CTRL | Modifiers::SHIFT, false));
     assert!(app
         .toasts
@@ -782,6 +788,7 @@ fn check_quick_path_copy(app: &mut Frost) {
     use keyboard::{key::Named, Key, Modifiers};
     let chord = Modifiers::CTRL | Modifiers::SHIFT;
     let args = Modifiers::CTRL | Modifiers::ALT;
+    let locations = chord | Modifiers::ALT;
     let _ = app.open_command_palette();
     let mut quick = quick_select::QuickSelect::new();
     quick.scan("src/main.rs:3 src/main.rs:7:2 https://example.org/notes");
@@ -790,6 +797,7 @@ fn check_quick_path_copy(app: &mut Frost) {
     let _ = app.handle_palette_key(&Key::Character("v".into()), Modifiers::CTRL, None, false);
     assert!(app.palette.awaiting_opening_paste());
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), args, None, false);
+    let _ = app.handle_palette_key(&Key::Named(Named::Enter), locations, None, false);
     let _ = app.update(Message::QuickSelectSlot(epoch.clone(), 0));
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), Modifiers::CTRL, None, false);
     let _ = app.handle_palette_key(&Key::Named(Named::Insert), Modifiers::NONE, None, false);
@@ -812,7 +820,11 @@ fn check_quick_path_copy(app: &mut Frost) {
         ("type:url", chord, false),
         ("line:bad", chord, false),
         ("type:path", chord, true),
-        ("type:path", chord | Modifiers::ALT, false),
+        ("type:path", Modifiers::SHIFT | Modifiers::ALT, false),
+        ("type:url", locations, false),
+        ("line:bad", locations, false),
+        ("type:path", locations, true),
+        ("type:path", locations | Modifiers::LOGO, false),
     ] {
         app.palette.set_query(query);
         let _ = app.handle_palette_key(&Key::Named(Named::Enter), mods, None, repeat);
@@ -854,6 +866,12 @@ fn check_quick_path_copy(app: &mut Frost) {
     let picker = app.palette.quick_select.as_ref().unwrap();
     assert_eq!(picker.marked_count(), 1);
     assert_eq!(picker.visible_marked_count(), 0);
+    assert_eq!(
+        picker.copy_locations().as_deref(),
+        Some(
+            r#"[{"value":"src/main.rs:3","path":"src/main.rs","line":3,"column":null,"end_line":null}]"#
+        )
+    );
     assert_eq!(picker.copy_paths().as_deref(), Some("src/main.rs"));
     assert_eq!(picker.copy_args().as_deref(), Some("'src/main.rs'"));
     assert_eq!(
@@ -871,12 +889,14 @@ fn check_quick_path_copy(app: &mut Frost) {
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), chord, None, false);
     assert!(!app.palette.is_open);
 
-    let _ = app.open_command_palette();
-    let mut quick = quick_select::QuickSelect::new();
-    quick.scan("./draft.rs:4");
-    app.palette.set_quick_select(quick);
-    let _ = app.handle_palette_key(&Key::Named(Named::Enter), args, None, false);
-    assert!(!app.palette.is_open);
+    for mods in [args, locations] {
+        let _ = app.open_command_palette();
+        let mut quick = quick_select::QuickSelect::new();
+        quick.scan("./draft.rs:4");
+        app.palette.set_quick_select(quick);
+        let _ = app.handle_palette_key(&Key::Named(Named::Enter), mods, None, false);
+        assert!(!app.palette.is_open);
+    }
 }
 
 fn check_history_copy(app: &mut Frost) {

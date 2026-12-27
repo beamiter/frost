@@ -145,7 +145,10 @@ impl Frost {
         match copy {
             Ok(value) => {
                 let note = match request.part {
-                    FindCopy::Match => "Copied match".to_owned(),
+                    FindCopy::Matches if self.search.matches.len() > 1 => {
+                        format!("Copied {} matches", self.search.matches.len())
+                    }
+                    FindCopy::Match | FindCopy::Matches => "Copied match".to_owned(),
                     FindCopy::Rows if self.search.matching_rows > 1 => {
                         format!("Copied {} matching rows", self.search.matching_rows)
                     }
@@ -175,7 +178,7 @@ impl Frost {
                        hint: &'static str,
                        shortcut: &'static str,
                        mods: Modifiers| {
-            let blocked = if part == FindCopy::Rows {
+            let blocked = if part.batch() {
                 self.search.batch_copy_error()
             } else {
                 None
@@ -202,7 +205,7 @@ impl Frost {
             };
             tooltip(
                 button(label.size((size - 1.0).max(10.0)))
-                    .padding([3, 7])
+                    .padding([3, if compact { 3 } else { 7 }])
                     .style(self.ghost_btn_style())
                     .on_press_maybe(action),
                 iced::widget::container(text(help)).max_width(310.0),
@@ -228,7 +231,9 @@ impl Frost {
         ]
         .spacing(2);
         if self.search.matching_rows > 1 {
-            let label = if self.search_dirty {
+            let label = if compact {
+                "All rows".to_owned()
+            } else if self.search_dirty {
                 "Copy rows".to_owned()
             } else {
                 format!("Copy {} rows", self.search.matching_rows)
@@ -239,6 +244,22 @@ impl Frost {
                 "Copy all matching rows once, including folded rows and scrollback",
                 "Ctrl+Alt+Y",
                 Modifiers::CTRL | Modifiers::ALT,
+            ));
+        }
+        if self.search.matches.len() > 1 {
+            let label = if compact {
+                "All hits".to_owned()
+            } else if self.search_dirty {
+                "Copy hits".to_owned()
+            } else {
+                format!("Copy {} hits", self.search.matches.len())
+            };
+            buttons = buttons.push(control(
+                FindCopy::Matches,
+                text(label),
+                "Copy every match on its own line, including repeats",
+                "Ctrl+Alt+Shift+Y",
+                Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
             ));
         }
         widget_identity_scope::scope(identity, buttons.wrap())

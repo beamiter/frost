@@ -22,6 +22,7 @@ pub(crate) struct SourceMatches {
     hits: Vec<Occurrence>,
     line_count: usize,
     unsafe_line: bool,
+    unsafe_hit: bool,
     current: Option<usize>,
     truncated: bool,
     scan_limited: bool,
@@ -93,6 +94,7 @@ impl SourceMatches {
         self.hits.clear();
         self.line_count = 0;
         self.unsafe_line = false;
+        self.unsafe_hit = false;
         self.clear_active();
         self.truncated = false;
         self.scan_limited = false;
@@ -254,6 +256,11 @@ impl SourceMatches {
             self.line_count += 1;
             self.unsafe_line |= crate::review_text::message_is_unsafe(text);
         }
+        // The matched substring can be safe even when its surrounding
+        // line cannot be copied. Only inspect it if a line failed validation.
+        if self.unsafe_line && !self.unsafe_hit {
+            self.unsafe_hit = crate::review_text::message_is_unsafe(&text[hit.start..hit.end]);
+        }
         self.hits.push(hit);
     }
 
@@ -266,6 +273,18 @@ impl SourceMatches {
             Err("No matching lines to copy.")
         } else {
             Ok(self.line_count)
+        }
+    }
+
+    pub fn copyable_hits(&self) -> Result<&[Occurrence], &'static str> {
+        if self.scan_limited || self.truncated {
+            Err("Narrow the search to copy all matches.")
+        } else if self.unsafe_hit {
+            Err("A match contains unsafe characters.")
+        } else if self.error.is_some() || self.hits.is_empty() {
+            Err("No matches to copy.")
+        } else {
+            Ok(&self.hits)
         }
     }
 

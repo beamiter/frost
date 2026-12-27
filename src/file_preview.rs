@@ -718,6 +718,50 @@ fn preview_find_motion(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HitCopy {
+    Current,
+    All,
+}
+
+impl HitCopy {
+    fn binding(self) -> &'static str {
+        match self {
+            Self::Current => "ctrl+y",
+            Self::All => "ctrl+shift+alt+y",
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Current => "Ctrl+Y · Copy active match",
+            Self::All => "Ctrl+Alt+Shift+Y · Copy all matches",
+        }
+    }
+}
+
+fn preview_hit_shortcut(
+    bindings: &crate::keybindings::KeyBindings,
+    page: &Page,
+    event: &keyboard::Event,
+) -> Option<Action> {
+    use crate::search::FindCopy;
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    let part = match crate::find_focus::find_copy_chord(key, *modifiers)? {
+        FindCopy::Match => HitCopy::Current,
+        FindCopy::Matches => HitCopy::All,
+        // Preview has separate line and location actions.
+        FindCopy::Line | FindCopy::Rows => return None,
+    };
+    if bindings.get_command(part.binding()).is_some() {
+        return crate::search_workspace_navigation_command(bindings, key, *modifiers)
+            .map(Action::WorkspaceNavigation);
+    }
+    Some(Action::CopyHits(part, page.hit_identity(part).clone()))
+}
+
 fn preview_find_hint(bindings: &crate::keybindings::KeyBindings) -> String {
     let mut help = String::from("Find in source · F3 / Shift+F3");
     for (motion, hint) in [
@@ -728,6 +772,12 @@ fn preview_find_hint(bindings: &crate::keybindings::KeyBindings) -> String {
     ] {
         if preview_motion_available(bindings, motion) {
             help.push_str(hint);
+        }
+    }
+    for part in [HitCopy::Current, HitCopy::All] {
+        if bindings.get_command(part.binding()).is_none() {
+            help.push('\n');
+            help.push_str(part.shortcut());
         }
     }
     help
@@ -742,6 +792,7 @@ pub(crate) enum Action {
     CopyText,
     CopyLine(LineSelection),
     CopyMatchingLines(Arc<()>),
+    CopyHits(HitCopy, Arc<()>),
     CopyLocation(Arc<()>),
     CopySnippet(String),
     EditLine(String),
@@ -969,6 +1020,56 @@ impl Page {
             return Err("Reload the file before copying matching lines.");
         }
         self.matches.copyable_line_count()
+    }
+
+    fn hit_identity(&self, part: HitCopy) -> &Arc<()> {
+        // Only the current hit changes when navigating within the same query.
+        match part {
+            HitCopy::Current => &self.location_identity,
+            HitCopy::All => &self.match_identity,
+        }
+    }
+
+    fn hit_text(&self, part: HitCopy, identity: &Arc<()>) -> Option<String> {
+        if !self.find_open
+            || self.markdown_rendered
+            || !self.snapshot_current
+            || !Arc::ptr_eq(identity, self.hit_identity(part))
+        {
+            return None;
+        }
+        let Phase::Ready(Preview {
+            content: Content::Text(source),
+            lines,
+            ..
+        }) = &self.phase
+        else {
+            return None;
+        };
+        let active;
+        let hits = match part {
+            HitCopy::Current => {
+                active = self.matches.active()?;
+                std::slice::from_ref(&active)
+            }
+            HitCopy::All => self.matches.copyable_hits().ok()?,
+        };
+        // Source ranges are disjoint. Even with one LF per boundary this
+        // stays within the 64 KiB preview plus at most 4,095 separators.
+        let mut copied = String::new();
+        for (index, hit) in hits.iter().enumerate() {
+            let line = hit.line.checked_sub(1)?;
+            lines.get(line)?;
+            let text = source_line(source, lines, line).get(hit.start..hit.end)?;
+            if text.is_empty() || crate::review_text::message_is_unsafe(text) {
+                return None;
+            }
+            if index != 0 {
+                copied.push('\n');
+            }
+            copied.push_str(text);
+        }
+        Some(copied)
     }
 
     fn matching_text(&self, identity: &Arc<()>) -> Option<String> {
@@ -1804,6 +1905,7 @@ impl Frost {
         if matches!(
             action,
             Action::CopyMatchingLines(_)
+                | Action::CopyHits(_, _)
                 | Action::CopyLocation(_)
                 | Action::FindNavigate(_)
                 | Action::WorkspaceNavigation(_)
@@ -1888,6 +1990,17 @@ impl Frost {
                     let focus = crate::find_focus::refocus(find_input_id(page.view_token));
                     self.push_toast("Copied matching lines", ToastKind::Info);
                     return Task::batch([iced::clipboard::write(copied), focus]);
+                }
+            }
+            Action::CopyHits(part, identity) if !reading => {
+                if let Some(text) = page.hit_text(part, &identity) {
+                    let focus = crate::find_focus::refocus(find_input_id(page.view_token));
+                    let notice = match part {
+                        HitCopy::Current => "Copied active match",
+                        HitCopy::All => "Copied all matches",
+                    };
+                    self.push_toast(notice, ToastKind::Info);
+                    return Task::batch([iced::clipboard::write(text), focus]);
                 }
             }
             Action::CopyLocation(identity) if !reading => {
@@ -2465,7 +2578,8 @@ impl Frost {
                                     {
                                         Some(copy_matches())
                                     }
-                                    _ => preview_find_motion(&self.keybindings, key)
+                                    _ => preview_hit_shortcut(&self.keybindings, page, key)
+                                        .or_else(|| preview_find_motion(&self.keybindings, key))
                                         .map(event)
                                         .or_else(|| location_shortcut(key)),
                                 })),
@@ -2554,7 +2668,7 @@ impl Frost {
                                     iced::widget::tooltip::Position::Top,
                                 )
                                 .style(preview_surface_style)]
-                                .spacing(8)
+                                .spacing(4)
                                 .align_y(iced::Alignment::Center);
                                 if available {
                                     let count = page.copyable_line_count();
@@ -2570,19 +2684,49 @@ impl Frost {
                                         }
                                         Ok(_) => "Copy matching lines",
                                     };
-                                    let copy = button(text(label).size(chrome_size - 1.5))
-                                        .padding([1, 6])
-                                        .style(preview_button_style(false))
-                                        .on_press_maybe(count.ok().map(|_| copy_matches()));
-                                    results = results.push(crate::widget_identity_scope::scope(
-                                        page.match_identity.clone(),
-                                        iced::widget::tooltip(
-                                            copy,
-                                            text(hint).size(chrome_size - 1.5),
-                                            iced::widget::tooltip::Position::Bottom,
-                                        )
-                                        .style(preview_surface_style),
+                                    let copy_button =
+                                        |label: String, hint: &'static str, message| {
+                                            let copy = button(text(label).size(chrome_size - 1.5))
+                                                .padding([1, 4])
+                                                .style(preview_button_style(false))
+                                                .on_press_maybe(message);
+                                            crate::widget_identity_scope::scope(
+                                                page.match_identity.clone(),
+                                                iced::widget::tooltip(
+                                                    copy,
+                                                    text(hint).size(chrome_size - 1.5),
+                                                    iced::widget::tooltip::Position::Bottom,
+                                                )
+                                                .style(preview_surface_style),
+                                            )
+                                        };
+                                    results = results.push(copy_button(
+                                        label,
+                                        hint,
+                                        count.ok().map(|_| copy_matches()),
                                     ));
+                                    let all_key = self
+                                        .keybindings
+                                        .get_command(HitCopy::All.binding())
+                                        .is_none();
+                                    let hits = page.matches.copyable_hits();
+                                    let hint = match hits {
+                                        _ if !page.snapshot_current => {
+                                            "Reload the file before copying matches."
+                                        }
+                                        Err(reason) => reason,
+                                        Ok(_) if all_key => HitCopy::All.shortcut(),
+                                        Ok(_) => "Copy all matches, one per line",
+                                    };
+                                    let copy = (!reading && page.snapshot_current && hits.is_ok())
+                                        .then(|| {
+                                            event(Action::CopyHits(
+                                                HitCopy::All,
+                                                page.match_identity.clone(),
+                                            ))
+                                        });
+                                    results =
+                                        results.push(copy_button("Copy hits".into(), hint, copy));
                                 }
                                 search = search.push(results.wrap());
                             }
@@ -4396,6 +4540,98 @@ mod tests {
     }
 
     #[test]
+    fn copy_hits_preserves_source_order_duplicates_case_and_selection() {
+        let mut page = text_page("k0\r\n雪K1 k2\r\nk2\nK3");
+        page.set_find_open(true);
+        page.use_regex = true;
+        page.match_case = false;
+        page.edit_find("k[0-9]");
+        let all = page.match_identity.clone();
+        assert_eq!(
+            page.hit_text(HitCopy::All, &all).as_deref(),
+            Some("k0\nK1\nk2\nk2\nK3")
+        );
+        assert!(page
+            .hit_text(HitCopy::Current, &page.location_identity)
+            .is_none());
+        page.line_input = "2-3".into();
+        page.jump_to_input().unwrap();
+        page.set_find_selection(page.selection);
+        assert!(page.hit_text(HitCopy::All, &all).is_none());
+        let scoped = page.match_identity.clone();
+        assert!(page.navigate_find(FindMove::First));
+        let first = page.location_identity.clone();
+        assert_eq!(
+            page.hit_text(HitCopy::Current, &first).as_deref(),
+            Some("K1")
+        );
+        assert!(page.navigate_find(FindMove::Next));
+        assert!(page.hit_text(HitCopy::Current, &first).is_none());
+        let selected = page.location_identity.clone();
+        assert_eq!(
+            page.hit_text(HitCopy::Current, &selected).as_deref(),
+            Some("k2")
+        );
+        assert_eq!(
+            page.hit_text(HitCopy::All, &scoped).as_deref(),
+            Some("K1\nk2\nk2")
+        );
+        assert_eq!(
+            page.location_text(&selected).as_deref(),
+            Some("/tmp/sample.txt:2:5")
+        );
+        page.finish_read(Err("failed".into()));
+        assert!(page.hit_text(HitCopy::Current, &selected).is_none());
+        assert!(page.hit_text(HitCopy::All, &page.match_identity).is_none());
+    }
+
+    #[test]
+    fn hit_export_rejects_unsafe_text_and_partial_batches_but_allows_safe_active_hits() {
+        let mut page = text_page("safe\tword\r\nunsafe\u{fffd}word");
+        page.set_find_open(true);
+        page.use_regex = true;
+        page.edit_find("word");
+        assert!(page.matching_text(&page.match_identity).is_none());
+        assert_eq!(
+            page.hit_text(HitCopy::All, &page.match_identity).as_deref(),
+            Some("word\nword")
+        );
+        page.edit_find(".+");
+        assert!(page.hit_text(HitCopy::All, &page.match_identity).is_none());
+        assert!(page.navigate_find(FindMove::Last));
+        assert!(page
+            .hit_text(HitCopy::Current, &page.location_identity)
+            .is_none());
+        assert!(page.navigate_find(FindMove::First));
+        assert_eq!(
+            page.hit_text(HitCopy::Current, &page.location_identity)
+                .as_deref(),
+            Some("safe\tword")
+        );
+        for query in ["", "^", "["] {
+            page.edit_find(query);
+            assert!(page.hit_text(HitCopy::All, &page.match_identity).is_none());
+        }
+        let mut page = text_page(&"x".repeat(65536));
+        page.set_find_open(true);
+        for regex in [false, true] {
+            page.use_regex = regex;
+            page.edit_find("x");
+            assert!(page.hit_text(HitCopy::All, &page.match_identity).is_none());
+            assert!(page.navigate_find(FindMove::First));
+            assert_eq!(
+                page.hit_text(HitCopy::Current, &page.location_identity)
+                    .as_deref(),
+                Some("x")
+            );
+        }
+        let old = page.location_identity.clone();
+        page.set_find_open(false);
+        page.set_find_open(true);
+        assert!(page.hit_text(HitCopy::Current, &old).is_none());
+    }
+
+    #[test]
     fn copy_matching_lines_rejects_held_requests_and_stale_snapshots() {
         let mut page = text_page("foo\nbar");
         page.set_find_open(true);
@@ -4775,6 +5011,51 @@ mod tests {
         let help = preview_find_hint(&bindings);
         assert!(help.contains("Ctrl+End") && help.contains("Ctrl+Up"));
         assert!(!help.contains("Ctrl+Home") && !help.contains("Ctrl+Down"));
+    }
+
+    #[test]
+    fn preview_hit_chords_respect_rebindings_and_do_not_shadow_location_or_line_copy() {
+        use crate::keybindings::{Command, KeyBindings};
+        use keyboard::{
+            key::{Code, Physical},
+            Event, Key, Location, Modifiers,
+        };
+        let page = text_page("x");
+        let event = |modifiers| Event::KeyPressed {
+            key: Key::Character("y".into()),
+            modified_key: Key::Character("Y".into()),
+            physical_key: Physical::Code(Code::KeyY),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+        let mut bindings = KeyBindings::default_bindings();
+        let ctrl = Modifiers::CTRL;
+        for mods in [
+            ctrl | Modifiers::ALT,
+            ctrl | Modifiers::SHIFT,
+            Modifiers::NONE,
+        ] {
+            assert!(preview_hit_shortcut(&bindings, &page, &event(mods)).is_none());
+        }
+        for (mods, part) in [
+            (ctrl, HitCopy::Current),
+            (ctrl | Modifiers::SHIFT | Modifiers::ALT, HitCopy::All),
+        ] {
+            assert!(
+                matches!(preview_hit_shortcut(&bindings, &page, &event(mods)), Some(Action::CopyHits(act, id)) if act == part && Arc::ptr_eq(&id, page.hit_identity(part)))
+            );
+            assert!(preview_find_hint(&bindings).contains(part.shortcut()));
+            bindings
+                .bindings
+                .insert(part.binding().into(), "pane:focus_left".into());
+            assert!(matches!(
+                preview_hit_shortcut(&bindings, &page, &event(mods)),
+                Some(Action::WorkspaceNavigation(Command::PaneFocusLeft))
+            ));
+            assert!(!preview_find_hint(&bindings).contains(part.shortcut()));
+        }
     }
 
     #[test]

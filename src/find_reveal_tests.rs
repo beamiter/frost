@@ -216,6 +216,7 @@ fn terminal_find_copy_is_ordered_with_enter_and_respects_composition_and_custom_
     for mods in [
         Modifiers::CTRL,
         Modifiers::CTRL | Modifiers::SHIFT,
+        Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
         Modifiers::CTRL | Modifiers::ALT,
     ] {
         let mut widget = FindWidget::new(None, true);
@@ -236,10 +237,20 @@ fn terminal_find_copy_is_ordered_with_enter_and_respects_composition_and_custom_
         assert!(captured && messages.is_empty());
     }
 
+    let all = Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT;
+    let key = Key::Character("Y".into());
+    assert_eq!(
+        find_focus::find_copy_chord(&key, all),
+        Some(search::FindCopy::Matches)
+    );
+    assert!(!find_focus::is_picker_copy_chord(&key, all));
     let mut bindings = keybindings::KeyBindings::default_bindings();
     bindings
         .bindings
         .insert("ctrl+y".into(), "session:next".into());
+    bindings
+        .bindings
+        .insert("ctrl+shift+alt+y".into(), "session:next".into());
     let input = find_focus::input_with_keys(
         iced::advanced::widget::Id::new("rebound-find"),
         "needle",
@@ -252,16 +263,18 @@ fn terminal_find_copy_is_ordered_with_enter_and_respects_composition_and_custom_
     );
     let mut widget = FindWidget::with_element(input, None);
     widget.focus("rebound-find");
-    let (messages, captured) = widget.event(press(Modifiers::CTRL, false));
-    assert!(
-        captured
-            && matches!(
-                messages.as_slice(),
-                [Message::SearchWorkspaceNavigation(
-                    keybindings::Command::SessionNext
-                )]
-            )
-    );
+    for mods in [Modifiers::CTRL, all] {
+        let (messages, captured) = widget.event(press(mods, false));
+        assert!(
+            captured
+                && matches!(
+                    messages.as_slice(),
+                    [Message::SearchWorkspaceNavigation(
+                        keybindings::Command::SessionNext
+                    )]
+                )
+        );
+    }
 }
 
 #[test]

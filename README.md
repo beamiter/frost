@@ -364,8 +364,9 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 查找从最新输出向前扫描，最多读取 8,192 行，最多显示 20,000 个匹配。8 MiB 扫描预算对普通纯文本历史按存储的 UTF-8 字节数计费，其他行按每格 4 字节估算，另计原始字素标注的字节数。出现 **Partial** 时，较早的输出未全部搜索。
 - 输出变化时，查找栏会显示 **Updating…** 并暂时隐藏过期高亮。前后跳转会立即刷新结果。若当前匹配在折叠块内，按 `Ctrl+Enter` 或点击 **Reveal match** 可展开该块并定位，达到匹配数量上限后仍可使用。
 - 在终端查找栏按 `Ctrl+Y`（**Copy match**，窄窗口为 **Copy hit**）复制当前匹配的原文。比如忽略大小写查找 `warning`，命中 `Warning` 时复制的是 `Warning`。按 `Ctrl+Shift+Y`（**Copy row**）复制命中所在的物理行，不加换行，也不拼接自动折行的相邻行。两种操作都保留终端选区和提示符草稿。自定义标签或窗格导航快捷键优先。
-- 在终端查找框内按 `Ctrl+Alt+Y` 复制全部命中行。命中多行时也可以点击 **Copy N rows**。每个物理行只取一次，内容相同但行号不同的行都会保留。按终端顺序用 LF 分隔，末尾不加换行，范围包括回滚和折叠块里的匹配。
-- 查找结果显示 **Partial**、达到 20,000 处上限、含不安全字符或复制结果超过 1 MiB 时，批量复制会停止，剪贴板保持原样。仍可用 `Ctrl+Shift+Y` 复制当前安全行。
+- 在终端查找框内按 `Ctrl+Alt+Y` 复制全部命中行。命中多行时也可以点击 **Copy N rows**（窄窗口为 **All rows**）。每个物理行只取一次，内容相同但行号不同的行都会保留。按终端顺序用 LF 分隔，末尾不加换行，范围包括回滚和折叠块里的匹配。
+- 按 `Ctrl+Alt+Shift+Y` 只复制每处匹配的原文。多处命中时也可点击 **Copy N hits**（窄窗口为 **All hits**）。按终端顺序逐项输出，用 LF 分隔，末尾不加换行。同一行里的多处命中、重复项和重叠的字面匹配都会保留。例如在 `Warning: WARNING` 中忽略大小写查找 `warning`，会分别得到 `Warning` 和 `WARNING`。
+- 查找结果显示 **Partial**、达到 20,000 处上限，或待复制的内容含不安全字符、超过 1 MiB 时，批量复制会停止，剪贴板保持原样。仍可用 `Ctrl+Y` 复制安全的当前匹配，或用 `Ctrl+Shift+Y` 复制安全的当前行。
 - 重新打开查找栏会选中上次的查询，直接粘贴即可替换。查询按 UTF-8 计算，最多 4 KiB。超长、含控制符或不安全显示字符的查询会被拒绝。查询出错、粘贴待处理或结果更新时，无法复制旧结果。复制内容含不安全字符时，剪贴板保持原样。
 - 选中文本后按 `Ctrl+Alt+R` 打开查找替换面板。可按字面或正则匹配，切换大小写、全词和全部替换。全词模式也支持 `--help`、`C++` 这类带标点的词。留空替换字段可删除匹配内容。结果最多 256 KiB，可复制到剪贴板或回填到提示符，回填不会执行命令，原始回滚内容保持不变。
 - UTF-8、中文宽字符、True Color、256 色、鼠标报告、括号粘贴和扩展键盘协议
@@ -385,8 +386,10 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   搜索、前后跳转和复制命中行将限定在原行号范围。修改查询或另行跳转不会改变范围，位置仍使用文件原始行号。
   重载后若文件变短导致范围越界，搜索会暂停。取消勾选或关闭 **Find** 即可恢复全文查找。
   查询最多 256 个字符。无效表达式会显示错误，零长度匹配会跳过。最多索引 4,096 处匹配。正则编译上限为 2 MiB，按每次搜索剩余行长累计的扫描预算为 16 MiB。若显示 **Partial scan**，仍可在已找到的结果间跳转。
+  在查找框内按 `Ctrl+Y` 复制当前匹配的原文。还没选中匹配时，先用 `F3` 定位。按 `Ctrl+Alt+Shift+Y` 或点击 **Copy hits** 可复制全部匹配原文，每处一项，用 LF 分隔，保留重复项，末尾不加换行。
+  两种复制都保留原文大小写，并遵守 **In selection** 范围。结果不完整时仅可复制已定位的安全单项。这两个复制快捷键仅在未自定义时生效。
   点击 **Copy N lines**，或在查找框有焦点且快捷键未自定义时按 `Ctrl+Shift+Y`，按文件顺序复制所有命中行。同一行只取一次，保留缩进、制表符和行间原有的 LF 或 CRLF，省去最后一行的行尾符。
-  结果不完整、命中行含不安全字符或文件重载失败时，批量复制不可用。可以缩小搜索范围，或重新加载文件。
+  结果不完整或文件重载失败时，批量复制不可用。命中行含不安全字符时无法复制整行，但如果匹配片段都安全，仍可用 **Copy hits** 复制这些片段。
   输入 `8-12`、`#L8-L12` 或 `#L8-12` 可选中第 8 至 12 行。**Copy lines** 保留中间的原始换行符，省去最后一行的行尾符。
   也可以单击一行，再按住 Shift 单击另一行。继续按住 Shift 单击可从原来的起点向上或向下调整范围，复制时按文件顺序排列。
   相对跳转以首行为准。刷新时保留所选范围，若文件变短导致范围越界，复制按钮会禁用。
@@ -692,6 +695,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 仅在选中行内查找 | 在文件预览查找框按 `Alt+S` 或勾选 **In selection** |
 | 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
 | 复制预览中的源文件位置 | 行号框或文件预览查找框内按 `Ctrl+Alt+Y` |
+| 复制终端或文件预览中的匹配原文 | 查找框内按 `Ctrl+Y` 复制当前项，`Ctrl+Alt+Shift+Y` 复制所有匹配项 |
 | 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制当前行，`Ctrl+Alt+Y` 复制全部命中行 |
 | 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序、`Ctrl+E` 切换正则，Enter 只回填） |
 | 复制命令历史当前页为 JSON | 在历史面板内按 `Ctrl+Alt+Y` |
@@ -721,6 +725,8 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
 | 命令面板 | `Ctrl+Shift+P` |
 | 复核跨查询勾选项 | 在 Quick Select 内按 `Ctrl+R` 查看所有勾选项，再按一次返回 |
+| 复制文件位置 JSON 数组 | Quick Select 内按 `Ctrl+Alt+Shift+Enter` 或点击 **Locations** |
+| 复制工作流命令 | 工作流面板内按 `F2`，带参数的模板先打开表单，确认后再次按 `F2` |
 | 复制 POSIX Shell 路径参数 | Quick Select 内按 `Ctrl+Alt+Enter` |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` 打开，`Insert` 勾选，`Ctrl+Enter` 批量复制，`Ctrl+Shift+Enter` 只复制去重后的路径 |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
@@ -774,7 +780,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 窄窗中两个按钮分别简写为 **Review** 和 **Back**。
 
 `Ctrl+Enter` 按原始列表顺序复制勾选项，去重后每行一项。未勾选时复制全部匹配项。
-**Copy JSON**、**Copy paths** 和 **Copy args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
+**Copy JSON**、**Locations**、**Copy paths** 和 **Copy args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
 `Enter`、`Alt+数字` 和点击行正文始终只复制对应的单项。刷新或关闭面板会清空勾选。
 
 空格分隔的关键词可按任意顺序输入。用 `type:` 精确限定类型，例如 `type:path src .rs`
@@ -845,6 +851,20 @@ Rust 文件位置，同时排除覆盖第 15 行的结果。行号须为正整�
 需要把结果交给脚本时，按 `Shift+Enter` 或点击 **Copy JSON**，按上述范围复制为
 JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 例如 `["./src/main.rs:7:2"]`。没有可复制的项或筛选条件有误时不会改写剪贴板。
+
+需要程序直接读取行列号时，按 `Ctrl+Alt+Shift+Enter` 或点击 **Locations**。
+每个路径候选项对应一个 JSON 对象，保留同一个文件的不同位置，按原列表顺序输出。网址、地址等非路径结果会跳过。没有路径时剪贴板保持原样。
+
+```json
+[
+  {"value":"src/lib.rs:8:4","path":"src/lib.rs","line":8,"column":4,"end_line":null},
+  {"value":"docs/用户 手册.md#L4-L7","path":"docs/用户 手册.md","line":4,"column":null,"end_line":7}
+]
+```
+
+`value` 为完整原文，`path` 只去掉识别出的有效位置，保留大小写、空格和相对路径前缀。
+`line` 和 `column` 分别为起始行号和列号，`end_line` 只在显式范围里填写。未提供的坐标为 `null`。
+此操作不读取磁盘上的文件。
 
 只需要文件清单时，按 `Ctrl+Shift+Enter` 或点击 **Copy paths**（窄窗口显示 **Paths**）。
 它只复制上述范围中的路径，去掉可识别的行列号，按首次出现顺序去重，每行一条。
@@ -1122,6 +1142,12 @@ workflow 是一个 TOML 或 YAML 文件：名字、可选描述与标签、一�
 
 面板先显示上次加载的模板，并在后台刷新。首次加载时可先输入查询。刷新会保留查询和输入焦点，
 并按文件路径找回仍然匹配的选中模板。关闭重开不会重复启动读取，刷新失败时保留原列表并显示提示。
+
+### 只复制工作流命令
+
+- 无参数模板选中后，按 `F2` 或点击 **Copy**。工作流面板保持打开，原有提示符草稿不变。
+- 带参数的模板先按 `F2` 或点击 **Review**，核对默认值并补全必填项。再按 `F2` 或点击 **Copy**，复制完整渲染结果。修改参数后可以再次复制。
+- `F2` 已自定义时使用按钮。预览即使显示省略号，复制仍会重新渲染并验证完整命令。缺少必填值、命令为空、含不安全字符或超过 64 KiB 时不会改写剪贴板。
 
 ### workflow 参数的必填约定
 
@@ -1742,6 +1768,14 @@ Use **Copy location** for the selected source line, column or range. For example
 `/work/src/lib.rs#L8-L12` covers lines 8 through 12. The copy uses the full
 path and the committed selection, including the start of an active Find hit.
 With focus in **Go to line** or **Find**, Ctrl+Alt+Y does the same when unassigned.
+
+In the focused Find field, press Ctrl+Y to copy the active match. Use F3 to
+select a match first. Press Ctrl+Alt+Shift+Y or click **Copy hits** to copy
+every match in file order, including repeated matches on the same line.
+Original case is preserved. Entries are separated by LF with no trailing LF.
+Both actions respect **In selection**. The shortcuts apply when unassigned.
+An incomplete search disables bulk copy. **Copy hits** checks the matched
+text itself, so unsafe characters elsewhere on the line do not block it.
 
 Click **Copy N lines** to copy each matching source line once in file order.
 With focus in **Find**, Ctrl+Shift+Y does the same if the shortcut is unassigned.
