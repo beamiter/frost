@@ -23561,6 +23561,16 @@ mod frost_csi_oracles;
 mod sync_output_oracles;
 
 impl jterm_engine::native_terminal::NativeTerminalHost for TerminalState {
+    fn permits_grapheme_ascii_batch(&self) -> bool {
+        // Prompt echo, idle capture and reversible in-row ownership observe
+        // individual writes. Ordinary command output can use one mutation
+        // per contiguous prefix, leaving each final head and wrap separate.
+        self.native_wrap_growth_enabled
+            && self.native_owner_incarnation.is_none()
+            && !matches!(self.current_zone_state, ZoneState::CommandStarted(..))
+            && self.idle_background_output.is_none()
+    }
+
     fn native_terminal(&mut self) -> &mut jterm_engine::native_terminal::NativeTerminal {
         &mut self.vt
     }

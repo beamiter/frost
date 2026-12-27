@@ -34,6 +34,27 @@ fn permit(terminal: &TerminalState) -> bool {
 }
 
 #[test]
+fn ascii_batch_stops_for_command_echo_and_resumes_for_command_output() {
+    let mut terminal = wrap_terminal(40, 4);
+    assert!(terminal.permits_grapheme_ascii_batch());
+    terminal.process_input(b"\x1b]133;A\x07$ \x1b]133;B\x07print hello");
+    assert!(!terminal.permits_grapheme_ascii_batch());
+    terminal.process_input(b"\r\n\x1b]133;C\x07");
+    assert!(terminal.permits_grapheme_ascii_batch());
+    terminal.process_input(b"hello world 1");
+    terminal.process_input("\u{fe0f}\u{20e3}".as_bytes());
+    assert_eq!(
+        terminal.native_grapheme_copy_columns(1, 0..14, 64).unwrap(),
+        "hello world 1\u{fe0f}\u{20e3}"
+    );
+    terminal.process_input(b"\x1b]133;D;0\x07");
+    assert_eq!(
+        terminal.command_zones.back().unwrap().command.as_deref(),
+        Some("print hello")
+    );
+}
+
+#[test]
 fn only_new_frozen_profile_certifies_ownerless_current_primary_row() {
     for profile in [
         NativeGraphemeLayout::StableWidth,
@@ -42,6 +63,7 @@ fn only_new_frozen_profile_certifies_ownerless_current_primary_row() {
     ] {
         let mut terminal = TerminalState::new(4, 2);
         assert!(terminal.enable_native_grapheme_layout(profile));
+        assert!(!terminal.permits_grapheme_ascii_batch());
         assert!(!permit(&terminal));
         assert!(!terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
         assert!(!permit(&terminal));
