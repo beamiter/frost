@@ -144,6 +144,9 @@ mod terminal_attachment;
 mod terminal_entry;
 mod terminal_ime;
 mod terminal_launch;
+#[cfg(target_os = "linux")]
+#[path = "../vendor/terminal_remote/mod.rs"]
+mod terminal_remote;
 mod terminal_view;
 mod theme;
 mod transcript_canvas;
@@ -5230,6 +5233,8 @@ fn main() -> iced::Result {
 
 #[derive(Debug, Clone)]
 enum Message {
+    #[cfg(target_os = "linux")]
+    PhoneRequest,
     ImageBudgetAvailable,
     NativeWindowEvent(iced::window::Id, Box<Message>),
     NativeWindowClosed,
@@ -6147,6 +6152,8 @@ impl ConfigTickPane {
 struct Session {
     id: usize,
     view_attachment: terminal_attachment::TerminalViewAttachment,
+    #[cfg(target_os = "linux")]
+    phone: terminal_remote::Portal,
     paste_order: paste_order::Queue,
     pane_history_id: uuid::Uuid,
     pane_history_writes_blocked: bool,
@@ -6756,6 +6763,10 @@ impl Session {
         Ok(Session {
             id,
             view_attachment: terminal_attachment::TerminalViewAttachment::new(runtime_epoch),
+            #[cfg(target_os = "linux")]
+            phone: terminal_remote::Portal::new(terminal_remote::App::Frost, || {
+                PHONE_WAKE.notify_one()
+            }),
             paste_order: paste_order::Queue::default(),
             pane_history_id: uuid::Uuid::new_v4(),
             pane_history_writes_blocked: false,
@@ -7054,6 +7065,37 @@ impl Session {
                 &self.terminal.projection_scroll_identity(),
             )
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn service_phone(&mut self) {
+        use terminal_remote::Reply;
+        let Some(job) = self.phone.take() else { return };
+        let writable = self.view_attachment.attached() && !self.transcript_read_only();
+        job.answer(
+            self.view_attachment.ticket().generation,
+            writable,
+            |input| {
+                if self.presentation_held() {
+                    return Reply::Busy;
+                }
+                let Some(input) = input else {
+                    return Reply::native(&self.terminal.vt, &self.terminal.scrollback);
+                };
+                if !self.paste_order.is_empty() || self.clipboard_read_in_flight {
+                    return Reply::Busy;
+                }
+                let protocol = &self.terminal.vt.protocol;
+                let Some(bytes) = input.native_bytes(
+                    self.terminal.is_application_cursor_keys(),
+                    protocol.modes().contains(&67),
+                    protocol.keyboard_enhancement_flags(),
+                ) else {
+                    return Reply::Invalid;
+                };
+                Reply::admitted(self.write_pty(&bytes))
+            },
+        );
     }
 
     fn presentation_held(&self) -> bool {
@@ -21184,6 +21226,12 @@ impl Frost {
             Message::OpenVim9Ide => {
                 if let Some(request) = vim9_ide::entry_from_terminal(self) {
                     vim9_ide::open_from_terminal(self, request);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Message::PhoneRequest => {
+                for session in &mut self.sessions {
+                    session.service_phone();
                 }
             }
             Message::PtyOutput(id, fd, data, watch_stamp) => {
@@ -41674,6 +41722,8 @@ impl Frost {
             .map(|session| pty_subscription(session.pty_subscription_key()))
             .collect();
         #[cfg(target_os = "linux")]
+        subs.push(Subscription::run(phone_requests));
+        #[cfg(target_os = "linux")]
         if self.file_preview.notebook.has_jobs() {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(50))
@@ -43041,6 +43091,17 @@ fn shell_vim_events() -> impl iced::futures::Stream<Item = Message> {
             }
         },
     )
+}
+
+#[cfg(target_os = "linux")]
+static PHONE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(target_os = "linux")]
+fn phone_requests() -> impl iced::futures::Stream<Item = Message> {
+    iced::futures::stream::unfold((), |()| async {
+        PHONE_WAKE.notified().await;
+        Some((Message::PhoneRequest, ()))
+    })
 }
 
 fn pty_subscription(key: PtySubscriptionKey) -> Subscription<Message> {

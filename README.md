@@ -14,6 +14,16 @@ frost 是一个面向 Linux 的现代终端模拟器，使用 Rust、iced 和 wg
 
 默认工作区采用紧凑布局：42px 顶栏、48px 工具轨、49px 会话标题和 36px 工具栏，减少边框与留白，把空间还给真实终端；终端字号和输入法仍由原生终端管理。较大的 UI 字号会单独增高相应控件。尺寸、原生视口预算及验证范围见 [紧凑工作区说明](docs/compact-shell.md)。
 
+## 用手机操作终端
+
+Linux 下使用带有 `terminal` 子命令的 `jwm-remote`。在可信 Wi-Fi 内用同一用户启动共享，手机扫码并输入 8 位配对码，即可查看已打开的 Frost 标签。
+
+```bash
+jwm-remote terminal serve --apps frost --allow-lan
+```
+
+需要操作时加 `--allow-input`，再在手机上核对目标并启用输入。输入直接送到选中的终端，可能以当前用户身份执行命令。电脑按 Ctrl+C 停止共享。敏感会话可用 `JTERM_REMOTE=off frost` 单独启动。跨网络或跨机器使用请看[五终端公网中继与手机配对](https://github.com/beamiter/jwm/blob/HEAD/docs/terminal-remote.zh-CN.md)。
+
 ## 启动与输入
 
 运行 `frost --terminal` 在当前目录直接进入 Shell，也可用 `frost --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `frost --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
