@@ -59,8 +59,17 @@ fn use_linear_history_match(haystack: &str, query: &str) -> bool {
 /// Only construct widgets and click payloads for the current page.
 pub const MAX_RESULTS: usize = 15;
 
-fn rank(&(score, index): &(i64, usize)) -> (std::cmp::Reverse<i64>, usize) {
-    (std::cmp::Reverse(score), index)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Candidate {
+    index: usize,
+    score: i64,
+    // UTF-8 byte offset from the last literal search. Keep long commands
+    // out of the render path except for the bounded excerpt around the hit.
+    literal_start: usize,
+}
+
+fn rank(hit: &Candidate) -> (std::cmp::Reverse<i64>, usize) {
+    (std::cmp::Reverse(hit.score), hit.index)
 }
 
 /// The cwd budget the shared writer enforces (`MAX_CWD_BYTES` in
@@ -104,14 +113,53 @@ pub fn sanitized_cwd(cwd: &str) -> Option<&str> {
     }
 }
 
+const MAX_DISPLAY_CHARS: usize = 120;
+
 /// 行展示的单行截断（按字符计，避免超长命令把浮层撑成多行）。只影响显示；
 /// 回填到提示符的始终是完整命令文本。
 pub fn display_command(command: &str) -> String {
-    const MAX_DISPLAY_CHARS: usize = 120;
     if command.len() > MAX_SHARED_HISTORY_COMMAND_BYTES {
         return "(command omitted: exceeds review limit)".to_string();
     }
     crate::review_text::visible_bounded_chars(command, 4 * 1024, MAX_DISPLAY_CHARS)
+}
+
+/// Keep the executable visible even for a literal match near the end of
+/// a very long command. Limit both scans to a fixed number of characters.
+fn literal_preview(command: &str, start: usize, query: &str) -> String {
+    const HEAD: usize = 28;
+    const TAIL: usize = MAX_DISPLAY_CHARS - HEAD - 1;
+    let prefix_end = command.char_indices().nth(MAX_DISPLAY_CHARS - 1);
+    if prefix_end
+        .is_none_or(|(end, ch)| end + ch.len_utf8() == command.len() || start + query.len() <= end)
+    {
+        return display_command(command);
+    }
+    let Some((head_end, _)) = command.char_indices().nth(HEAD) else {
+        return display_command(command);
+    };
+    // Give the match priority over leading context, reserving a character
+    // for the trailing ellipsis if more text follows.
+    let context = (TAIL - 1)
+        .saturating_sub(query.chars().take(TAIL).count())
+        .min(12);
+    let tail_start = command[..start]
+        .char_indices()
+        .rev()
+        .take(context)
+        .last()
+        .map_or(start, |(index, _)| index);
+    if tail_start <= head_end {
+        return display_command(command);
+    }
+    let mut text = crate::review_text::visible_bounded_chars(&command[..head_end], 256, HEAD);
+    text.push('…');
+    text.push_str(&crate::review_text::visible_bounded_chars(
+        &command[tail_start..],
+        4096,
+        TAIL,
+    ));
+    text
 }
 
 /// Compact cwd chrome for picker rows. The index may store 16 KiB paths; the
@@ -158,6 +206,7 @@ pub enum HistoryAction {
     ToggleDirectory,
     SetStatus(HistoryStatus),
     ToggleUnique,
+    ToggleLiteral,
     Reset,
 }
 
@@ -177,9 +226,9 @@ pub struct HistoryPickerState {
     directory_only: bool,
     status: HistoryStatus,
     unique: bool,
-    /// (score, snapshot index) for all matches, including hits outside the
-    /// first page. Keep the usual type-to-filter path linear in hit count.
-    candidates: Vec<(i64, usize)>,
+    literal: bool,
+    /// Include hits beyond the first page to narrow subsequent queries.
+    candidates: Vec<Candidate>,
     tail_unranked: bool,
     older_not_loaded: bool,
     #[cfg(test)]
@@ -248,6 +297,7 @@ impl HistoryPickerState {
             directory_only: false,
             status: HistoryStatus::All,
             unique: false,
+            literal: false,
             candidates: Vec::new(),
             tail_unranked: false,
             older_not_loaded: false,
@@ -343,8 +393,11 @@ impl HistoryPickerState {
         self.selected % MAX_RESULTS
     }
 
+    #[cfg(test)]
     fn page_indices(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
-        self.candidates[self.page_range()].iter().map(|&(_, i)| i)
+        self.candidates[self.page_range()]
+            .iter()
+            .map(|hit| hit.index)
     }
 
     #[cfg(test)]
@@ -354,10 +407,23 @@ impl HistoryPickerState {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn page_records(&self) -> impl ExactSizeIterator<Item = &Arc<CommandHistoryRecord>> {
+        self.page_rows().map(|(record, _)| record)
+    }
+
     /// Queued clicks retain the original row across page and query changes.
     /// Only acceptance copies the raw command.
-    pub fn page_records(&self) -> impl ExactSizeIterator<Item = &Arc<CommandHistoryRecord>> {
-        self.page_indices().map(|i| &self.entries[i])
+    pub fn page_rows(&self) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, String)> {
+        self.candidates[self.page_range()].iter().map(|hit| {
+            let record = &self.entries[hit.index];
+            let preview = if self.literal && !self.query.is_empty() {
+                literal_preview(&record.command, hit.literal_start, &self.query)
+            } else {
+                display_command(&record.command)
+            };
+            (record, preview)
+        })
     }
 
     pub fn query(&self) -> &str {
@@ -398,6 +464,10 @@ impl HistoryPickerState {
         self.unique
     }
 
+    pub fn literal(&self) -> bool {
+        self.literal
+    }
+
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
@@ -429,7 +499,9 @@ impl HistoryPickerState {
                 self.status = status;
             }
             HistoryAction::ToggleUnique => self.unique = !self.unique,
+            HistoryAction::ToggleLiteral => self.literal = !self.literal,
             HistoryAction::Reset => {
+                self.literal = false;
                 self.directory_only = false;
                 self.status = HistoryStatus::All;
                 self.unique = false;
@@ -460,18 +532,39 @@ impl HistoryPickerState {
                 if self.unique && !seen.insert((record.command.as_str(), record.cwd.as_deref())) {
                     continue;
                 }
-                self.candidates.push((0, index));
+                self.candidates.push(Candidate {
+                    index,
+                    score: 0,
+                    literal_start: 0,
+                });
             }
         }
         if self.query.is_empty() {
             return;
         }
 
+        if self.literal {
+            // Match shell syntax as written. A path in the cwd metadata
+            // must not make an unrelated command look like an exact hit.
+            // retain_mut keeps newest-first order, even across query edits.
+            self.candidates.retain_mut(|hit| {
+                // An extension cannot start earlier than its prefix's
+                // first occurrence. Other edits reset the cached offsets.
+                let suffix = &self.entries[hit.index].command[hit.literal_start..];
+                let Some(offset) = suffix.find(&self.query) else {
+                    return false;
+                };
+                hit.literal_start += offset;
+                true
+            });
+            return;
+        }
+
         // Reuse one join buffer per edit. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
         let mut joined = String::new();
-        self.candidates.retain_mut(|(score, index)| {
-            let record = &self.entries[*index];
+        self.candidates.retain_mut(|hit| {
+            let record = &self.entries[hit.index];
             let haystack = if let Some(cwd) = &record.cwd {
                 joined.clear();
                 joined.reserve(record.command.len() + 1 + cwd.len());
@@ -490,7 +583,7 @@ impl HistoryPickerState {
             let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
                 return false;
             };
-            *score = value;
+            hit.score = value;
             true
         });
         // Recompute every score. Explicit index ties preserve newest-first
@@ -536,7 +629,7 @@ impl HistoryPickerState {
     pub fn selected_command(&self) -> Option<String> {
         self.candidates
             .get(self.selected)
-            .and_then(|&(_, index)| sanitized_command(&self.entries[index].command))
+            .and_then(|hit| sanitized_command(&self.entries[hit.index].command))
             .map(str::to_string)
     }
 
@@ -553,8 +646,8 @@ impl HistoryPickerState {
             return;
         }
         if self.query != query {
-            // Both Skim scorers require a subsequence. Appending can only
-            // narrow that set, including when an uppercase letter enables smart case.
+            // A longer literal or subsequence can only narrow the set,
+            // including when an uppercase letter enables Skim smart case.
             let extending = !self.query.is_empty() && query.starts_with(&self.query);
             self.query = query;
             self.rebuild_results(extending);
@@ -837,6 +930,112 @@ mod tests {
             picker.page_indices().collect::<Vec<_>>(),
             (0..MAX_RESULTS).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn literal_mode_requires_a_contiguous_case_sensitive_command_match() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("ls", Some("/work/cargo test"), 0),
+            record("cargo nextest", None, 0),
+            record("Cargo test", None, 0),
+            record("cargo  test", None, 0),
+            record("cargo test --lib", None, 0),
+        ]);
+        picker.set_query("cargo test");
+        assert!(picker.match_count() > 1);
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        assert_eq!(picker.match_count(), 1);
+        assert_eq!(
+            picker.selected_command().as_deref(),
+            Some("cargo test --lib")
+        );
+        picker.set_query("cargo.*");
+        assert_eq!(picker.match_count(), 0);
+        picker.set_query("cargo test");
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        assert!(picker.match_count() > 1);
+        assert_eq!(picker.query(), "cargo test");
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        picker.apply_action(HistoryAction::Reset);
+        assert!(!picker.literal());
+        assert_eq!(picker.match_count(), 5);
+        assert!(picker.query().is_empty());
+    }
+
+    #[test]
+    fn literal_extension_can_move_the_hit_and_recall_the_complete_command() {
+        let command = format!("printf '目标 {}目标[42] 结束'", "界".repeat(500));
+        let mut picker = session_picker(7, vec![record(&command, None, 0)]);
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        picker.set_query("目");
+        picker.set_query("目标[");
+        let (row, preview) = picker.page_rows().next().unwrap();
+        assert!(preview.starts_with("printf '目标"));
+        assert!(preview.contains("…"));
+        assert!(preview.ends_with("目标[42] 结束'"));
+        assert!(preview.chars().count() <= MAX_DISPLAY_CHARS);
+        assert_eq!(row.command, command);
+        picker.backspace();
+        assert_eq!(
+            picker.page_rows().next().unwrap().1,
+            display_command(&command)
+        );
+        picker.set_query("目标[42]");
+        assert_eq!(picker.selected_recall(), Some((7, command.clone())));
+        let clicked = picker.page_rows().next().unwrap().0.clone();
+        assert_eq!(
+            accept_clicked_record(&mut Some(picker), &clicked),
+            Some((7, command))
+        );
+    }
+
+    #[test]
+    fn literal_preview_prioritizes_the_match_over_surrounding_context() {
+        for len in [78, 80, 90, 91, 500] {
+            let query = "界".repeat(len);
+            let command = format!("echo {}{query} --next", "x".repeat(180));
+            let text = literal_preview(&command, command.find(&query).unwrap(), &query);
+            assert!(text.starts_with("echo "));
+            assert!(text.contains(&"界".repeat(len.min(90))));
+            assert!(text.chars().count() <= MAX_DISPLAY_CHARS);
+        }
+    }
+
+    #[test]
+    fn literal_mode_survives_async_load_and_keeps_recent_filtered_pages_in_order() {
+        let (mut picker, request) = HistoryPickerState::begin_load(3, Some("/work".into()));
+        picker.apply_action(HistoryAction::ToggleDirectory);
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        picker.apply_action(HistoryAction::ToggleUnique);
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        picker.set_query("--feature=");
+        let mut entries = vec![
+            Arc::new(record("build --feature=ignore", Some("/work"), 0)),
+            Arc::new(record("build --feature=other", Some("/other"), 1)),
+        ];
+        for n in 0..=MAX_RESULTS {
+            let row = Arc::new(record(&format!("build --feature={n}"), Some("/work"), 1));
+            entries.extend([row.clone(), row]);
+        }
+        assert!(picker.finish_load(
+            &request,
+            &HistorySnapshot {
+                entries,
+                older_not_loaded: true
+            }
+        ));
+        assert_eq!(picker.match_count(), MAX_RESULTS + 1);
+        assert!(!picker.tail_unranked);
+        picker.apply_action(HistoryAction::NextPage);
+        assert_eq!(
+            picker.selected_command().unwrap(),
+            format!("build --feature={MAX_RESULTS}")
+        );
+        picker.set_query("--feature=1");
+        assert_eq!(picker.page_range().start, 0);
+        assert_eq!(picker.selected_command().unwrap(), "build --feature=1");
+        picker.set_query("--feature=1\u{202e}bad");
+        assert_eq!(picker.query(), "--feature=1");
     }
 
     #[test]

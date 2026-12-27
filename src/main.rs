@@ -187,7 +187,9 @@ use theme::Theme;
 /// Keep history controls inside the window while avoiding an oversized empty
 /// modal for a short result set. The list receives only the remaining height.
 fn history_picker_panel_size(window: Size, visible_results: usize) -> Size {
-    let list_height = (visible_results.max(1) as f32 * 44.0).min(300.0);
+    // Allow a wrapped command and its directory to fit above the shortcuts
+    // even when filtering reduces the list to a single match.
+    let list_height = (visible_results as f32 * 44.0).clamp(88.0, 300.0);
     Size::new(
         (window.width - 24.0).clamp(1.0, 560.0),
         (window.height - 24.0).clamp(1.0, list_height + 160.0),
@@ -16039,6 +16041,7 @@ impl Frost {
         key: &keyboard::Key,
         mods: keyboard::Modifiers,
         text: Option<&str>,
+        repeat: bool,
     ) -> Option<Task<Message>> {
         use keyboard::key::Named;
         use keyboard::Key;
@@ -16060,6 +16063,7 @@ impl Frost {
                     }
                     other => {
                         let action = match other {
+                            "f" => Some(history_picker::HistoryAction::ToggleLiteral),
                             "d" => Some(history_picker::HistoryAction::ToggleDirectory),
                             "o" => Some(history_picker::HistoryAction::SetStatus(
                                 state.status().next(),
@@ -16068,6 +16072,11 @@ impl Frost {
                             _ => None,
                         };
                         if let Some(action) = action {
+                            // Avoid oscillating filters and rescanning the full
+                            // snapshot while still allowing held navigation.
+                            if repeat {
+                                return Some(Task::none());
+                            }
                             state.apply_action(action);
                             return Some(self.history_picker_snap_task());
                         }
@@ -22441,7 +22450,7 @@ impl Frost {
                 {
                     if *modifiers == keyboard::Modifiers::CTRL {
                         return self
-                            .handle_history_picker_key(key, *modifiers, None)
+                            .handle_history_picker_key(key, *modifiers, None, false)
                             .unwrap_or_else(Task::none);
                     }
                 }
@@ -23628,7 +23637,7 @@ impl Frost {
                     // types the selection, Esc/Ctrl+Shift+H dismisses).
                     if self.history_picker.is_some() {
                         if let Some(task) =
-                            self.handle_history_picker_key(&key, modifiers, text.as_deref())
+                            self.handle_history_picker_key(&key, modifiers, text.as_deref(), repeat)
                         {
                             return task;
                         }
@@ -28949,18 +28958,35 @@ impl Frost {
         let scroll_panel = panel_height < if compact { 300.0 } else { 220.0 };
         let accent = self.c_accent();
 
-        let query: Element<'_, Message> = text_input("Recall a command…", state.query())
+        let placeholder = if state.literal() {
+            "Exact text in command (case-sensitive)…"
+        } else {
+            "Recall a command…"
+        };
+        let query: Element<'_, Message> = text_input(placeholder, state.query())
             .style(self.popup_input_style())
             .font(self.mono)
             .id(HISTORY_PICKER_INPUT_ID.clone())
             .on_input(Message::HistoryPickerInput)
             .size(self.effective_font_size())
             .into();
-        let query_line = row![self.popup_text("↺").color(accent), query]
+        use history_picker::{HistoryAction, HistoryStatus};
+        let literal = tooltip(
+            button(self.popup_text("Literal"))
+                .on_press(Message::HistoryPickerAction(HistoryAction::ToggleLiteral))
+                .padding([4, 8])
+                .style(if state.literal() {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
+            "Match exact text in the command, including case (Ctrl+F)",
+            tooltip::Position::Bottom,
+        );
+        let query_line = row![self.popup_text("↺").color(accent), query, literal]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
-        use history_picker::{HistoryAction, HistoryStatus};
         let directory = tooltip(
             button(self.popup_text(if compact {
                 "Directory"
@@ -29080,7 +29106,7 @@ impl Frost {
                     .center_x(Length::Fill),
             );
         } else {
-            for (pos, record) in state.page_records().enumerate() {
+            for (pos, (record, preview)) in state.page_rows().enumerate() {
                 let selected = pos == state.page_selection();
                 let (badge_label, badge_bg, badge_fg) = if record.exit_code == 0 {
                     (
@@ -29110,7 +29136,7 @@ impl Frost {
                     ..Default::default()
                 });
                 let info = row![
-                    self.popup_text(history_picker::display_command(&record.command))
+                    self.popup_text(preview)
                         .size(self.effective_font_size())
                         .font(iced::Font::MONOSPACE)
                         .wrapping(text::Wrapping::WordOrGlyph)
@@ -29152,7 +29178,7 @@ impl Frost {
         let keys = self.popup_text(if compact {
             "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close"
         } else {
-            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
@@ -46878,10 +46904,12 @@ expect(b'.')
             history_picker_panel_size(Size::new(280.0, 200.0), 15),
             Size::new(256.0, 176.0)
         );
-        assert_eq!(
-            history_picker_panel_size(Size::new(1100.0, 680.0), 0),
-            Size::new(560.0, 204.0)
-        );
+        for count in 0..=2 {
+            assert_eq!(
+                history_picker_panel_size(Size::new(1100.0, 680.0), count),
+                Size::new(560.0, 248.0)
+            );
+        }
         assert_eq!(
             history_picker_panel_size(Size::new(8.0, 8.0), 1),
             Size::new(1.0, 1.0)
