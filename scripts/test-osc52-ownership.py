@@ -35,7 +35,15 @@ assert 'self.osc52.admit(' in item(terminal, 'fn handle_osc_52(')
 if 'JTERM_ENGINE_SOURCE' in os.environ:
     engine = Path(os.environ['JTERM_ENGINE_SOURCE'])
 else:
-    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--offline', '--locked', '--format-version=1'], cwd=root))
+    # This harness compiles for the host. An offline native build need not
+    # populate the registry cache with unrelated Windows or mobile packages.
+    version = subprocess.check_output(
+        [os.environ.get('RUSTC', 'rustc'), '-vV'], text=True, cwd=root)
+    host = next(line.removeprefix('host: ') for line in version.splitlines()
+                if line.startswith('host: '))
+    metadata = json.loads(subprocess.check_output([
+        'cargo', 'metadata', '--offline', '--locked', '--format-version=1',
+        '--filter-platform', host], cwd=root))
     engine = Path(next(p['manifest_path'] for p in metadata['packages'] if p['name'] == 'jterm_engine')).parent
 clipboard = (engine / 'src/clipboard.rs').read_text()
 query = item(clipboard, 'if data == "?"').replace('self.pending_queries', 'self.pending_osc52_clipboard_queries')

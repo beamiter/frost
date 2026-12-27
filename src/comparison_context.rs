@@ -299,11 +299,14 @@ mod tests {
     fn clipped_final_note_belongs_to_the_edit_but_the_footer_does_not() {
         let prefix = numbered(1, 12);
         let mut before = format!("{prefix}{}", "\0".repeat(100_000));
-        let original = report(&before, &prefix, false);
-        let room =
-            MAX_RENDER_BYTES - CLIPPED.len() - original.strip_suffix(NO_NEWLINE).unwrap().len();
+        // Space for the clipping notice is only reserved after overflow.
+        // Leave an addition beyond the note so the report really overflows.
+        let after = format!("{prefix}{}\n", "z".repeat(CLIPPED.len()));
+        let original = report(&before, &after, false);
+        let room = MAX_RENDER_BYTES - CLIPPED.len() - original.find(NO_NEWLINE).unwrap();
         before.push_str(&"a".repeat(room - 4));
-        let diff = report(&before, &prefix, false);
+        let diff = report(&before, &after, false);
+        assert!(diff.ends_with(CLIPPED));
         let layout = analyze(&diff).unwrap();
         let (compact, index) = layout.compact.unwrap();
         for (text, changes) in [(&diff, &layout.full), (&compact, &index)] {
@@ -317,18 +320,23 @@ mod tests {
     }
 
     #[test]
-    fn coarse_replacements_remain_a_single_group() {
+    fn exact_and_coarse_replacements_remain_a_single_group() {
         let prefix = numbered(1, 20);
         let before = format!("{prefix}{}", "old\n".repeat(1500));
         let after = format!("{prefix}{}", "new\n".repeat(1500));
         let diff = report(&before, &after, true);
-        assert!(diff.contains("[Coarse comparison:"));
-        let layout = analyze(&diff).unwrap();
-        assert_eq!(layout.full.len(), 1);
-        let change = &layout.full[0];
-        assert_eq!((change.deletions, change.additions), (1500, 1500));
-        assert_eq!(&diff[change.removed.clone()], "-old\n".repeat(1500));
-        assert_eq!(&diff[change.added.clone()], "+new\n".repeat(1500));
+        // Current repeated-line alignment is exact. Keep the parser
+        // compatible with a report that carries the optional coarse notice.
+        assert!(!diff.contains(WARNINGS[2]));
+        let coarse = diff.replacen("@@ -", &format!("{}@@ -", WARNINGS[2]), 1);
+        for diff in [&diff, &coarse] {
+            let layout = analyze(&diff).unwrap();
+            assert_eq!(layout.full.len(), 1);
+            let change = &layout.full[0];
+            assert_eq!((change.deletions, change.additions), (1500, 1500));
+            assert_eq!(&diff[change.removed.clone()], "-old\n".repeat(1500));
+            assert_eq!(&diff[change.added.clone()], "+new\n".repeat(1500));
+        }
     }
 
     #[test]

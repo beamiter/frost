@@ -991,6 +991,20 @@ mod tests {
     }
 
     #[test]
+    fn exact_repeated_line_comparisons_keep_both_original_sides() {
+        let before = "a\n".repeat(1025);
+        let after = "b\n".repeat(1025);
+        let mut review = review_for_output(&before, &after, false);
+        let state = review.comparison.as_mut().unwrap();
+        assert!(state.step(9, false));
+        assert!(!state.limited());
+        for (side, expected) in [(ChangeSide::Before, before), (ChangeSide::After, after)] {
+            assert!(review.comparison.as_ref().unwrap().can_copy_side(side));
+            assert_eq!(review.copy_change_side(9, 0, side), Some(expected));
+        }
+    }
+
+    #[test]
     fn limited_comparisons_keep_disclosure_instead_of_offering_raw_sides() {
         use jterm_core::output_compare::MAX_INPUT_BYTES;
         for (mut review, warning) in [
@@ -998,10 +1012,6 @@ mod tests {
             (
                 review_for_output("a", &"b".repeat(MAX_INPUT_BYTES + 1), false),
                 "partial captured output",
-            ),
-            (
-                review_for_output(&"a\n".repeat(1025), &"b\n".repeat(1025), false),
-                "coarse alignment",
             ),
             (
                 review_for_output("a", &"\\".repeat(MAX_INPUT_BYTES), false),
