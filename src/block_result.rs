@@ -1,23 +1,45 @@
 //! Selected-result actions and bounded, display-only highlighting for the block browser.
 
 use super::{
+    block_context,
     block_hit_copy::{self, CopyError, CopyPart},
     block_mode::{display_block_search_text, BlockSearchHit},
     BlockSearchBuildIdentity, BlockSearchState, BlockSearchZoneVersion, Frost, Message,
 };
 use iced::{
     keyboard::{Key, Modifiers},
-    widget::{button, rich_text, row, text, tooltip},
-    Color, Element, Task,
+    widget::{button, column, container, rich_text, row, text, tooltip},
+    Color, Element, Length, Task,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Hit(CopyPart),
+    Context,
+}
+
+/// Only the selected result owns escaped neighboring rows. No index offsets
+/// are resolved during repaint or ordinary updates to the terminal behind it.
+pub(super) struct ContextPreview {
+    request: Request,
+    rows: block_context::Context,
+}
+
+/// A reset or a second toggle can leave the search worker unchanged.
+/// Invalidate clicks from the previous view independently of that worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Toggle {
+    owner: BlockSearchBuildIdentity,
+    revision: u64,
+}
 
 /// Buttons carry no clipboard data. A queued click cannot silently follow
 /// the selection to a different item, index generation or pane.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
     owner: BlockSearchBuildIdentity,
     index: usize,
-    part: CopyPart,
+    target: Target,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +47,7 @@ pub(super) enum Feedback {
     Command,
     Line,
     Match,
+    Context,
     Failed(CopyError),
 }
 
@@ -34,6 +57,7 @@ impl Feedback {
             Self::Command => "Copied command",
             Self::Line => "Copied line",
             Self::Match => "Copied match",
+            Self::Context => "Copied context",
             Self::Failed(CopyError::Stale) => "Result expired",
             Self::Failed(CopyError::Empty) => "Empty line",
             Self::Failed(CopyError::NoMatch) => "No text matched",
@@ -48,14 +72,56 @@ pub(super) fn is_copy_key(key: &Key) -> bool {
 }
 
 impl BlockSearchState {
-    fn request(&self, part: CopyPart) -> Request {
+    fn owner(&self) -> BlockSearchBuildIdentity {
+        BlockSearchBuildIdentity {
+            session_id: self.session_id,
+            epoch: self.epoch,
+        }
+    }
+
+    pub(super) fn context_toggle(&self) -> Toggle {
+        Toggle {
+            owner: self.owner(),
+            revision: self.context_revision,
+        }
+    }
+
+    pub(super) fn set_context_visible(&mut self, visible: bool) {
+        self.context_revision = self.context_revision.wrapping_add(1);
+        self.show_context = visible;
+        self.context_preview = None;
+        self.copy_feedback = None;
+    }
+
+    fn request(&self, target: Target) -> Request {
         Request {
-            owner: BlockSearchBuildIdentity {
-                session_id: self.session_id,
-                epoch: self.epoch,
-            },
+            owner: self.owner(),
             index: self.selected,
-            part,
+            target,
+        }
+    }
+
+    fn context(&self) -> Option<&block_context::Context> {
+        let preview = self.context_preview.as_ref()?;
+        (self.show_context
+            && !self.busy()
+            && self.query_error.is_none()
+            && preview.request == self.request(Target::Context))
+        .then_some(&preview.rows)
+    }
+
+    pub(super) fn sync_context(&mut self) {
+        if !self.show_context || self.busy() || self.query_error.is_some() {
+            self.context_preview = None;
+        } else if self.context().is_none() {
+            self.context_preview = self
+                .hits
+                .get(self.selected)
+                .and_then(|hit| block_context::preview(&self.cache, hit))
+                .map(|rows| ContextPreview {
+                    request: self.request(Target::Context),
+                    rows,
+                });
         }
     }
 
@@ -71,6 +137,7 @@ impl BlockSearchState {
             || self.session_id != session_id
             || self.zone_version != version
             || self.selected != request.index
+            || (request.target == Target::Context && self.context().is_none())
         {
             return None;
         }
@@ -79,6 +146,27 @@ impl BlockSearchState {
 }
 
 impl Frost {
+    pub(super) fn toggle_block_context(&mut self, toggle: Toggle) -> Task<Message> {
+        if !self.focused || !self.block_action_available() {
+            return Task::none();
+        }
+        let Some(state) = self.block_search.as_mut() else {
+            return Task::none();
+        };
+        if state.context_toggle() != toggle || self.sessions[self.active].id != state.session_id {
+            return Task::none();
+        }
+        state.set_context_visible(!state.show_context);
+        self.block_search_refocus_task()
+    }
+
+    pub(super) fn copy_block_context(&mut self) -> Task<Message> {
+        let Some(state) = self.block_search.as_ref() else {
+            return Task::none();
+        };
+        self.copy_block_result(state.request(Target::Context))
+    }
+
     pub(super) fn copy_block_result(&mut self, request: Request) -> Task<Message> {
         if !self.focused || !self.block_action_available() {
             return Task::none();
@@ -109,14 +197,21 @@ impl Frost {
         ) {
             return Task::none();
         }
-        let (feedback, write) = match block_hit_copy::extract(&state.cache, hit, request.part) {
+        let payload = match request.target {
+            Target::Context => block_context::copy(&state.cache, hit),
+            Target::Hit(part) => {
+                block_hit_copy::extract(&state.cache, hit, part).map(str::to_owned)
+            }
+        };
+        let (feedback, write) = match payload {
             Ok(value) => {
-                let feedback = match request.part {
-                    CopyPart::Match => Feedback::Match,
-                    CopyPart::Entry if hit.is_output_line => Feedback::Line,
-                    CopyPart::Entry => Feedback::Command,
+                let feedback = match request.target {
+                    Target::Context => Feedback::Context,
+                    Target::Hit(CopyPart::Match) => Feedback::Match,
+                    Target::Hit(CopyPart::Entry) if hit.is_output_line => Feedback::Line,
+                    Target::Hit(CopyPart::Entry) => Feedback::Command,
                 };
-                (feedback, iced::clipboard::write(value.to_owned()))
+                (feedback, iced::clipboard::write(value))
             }
             Err(error) => (Feedback::Failed(error), Task::none()),
         };
@@ -149,7 +244,7 @@ impl Frost {
             return Some(Task::none());
         }
         state.copy_key_claimed = true;
-        let request = state.request(part);
+        let request = state.request(Target::Hit(part));
         Some(self.copy_block_result(request))
     }
 
@@ -191,21 +286,93 @@ impl Frost {
                 } else {
                     "Copy the entire selected command (Ctrl+Y)"
                 },
-                CopyPart::Entry,
+                Target::Hit(CopyPart::Entry),
                 selected.is_some()
             ),
             copy(
                 "Copy match",
                 "Copy only the matched text (Ctrl+Shift+Y)",
-                CopyPart::Match,
+                Target::Hit(CopyPart::Match),
                 matched
             ),
+            tooltip(
+                button(text("Context").size(size))
+                    .padding([3, 7])
+                    .style(if state.show_context {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::BlockSearchToggleContext(state.context_toggle())),
+                "Show nearby output in this block (F2)",
+                tooltip::Position::Top,
+            )
+            .style(self.popup_style()),
         ]
+        .extend(state.show_context.then(|| {
+            copy(
+                "Copy context",
+                "Copy this result with surrounding output (F3)",
+                Target::Context,
+                state.context().is_some(),
+            )
+            .into()
+        }))
         .spacing(6)
         .align_y(iced::Alignment::Center)
         .wrap()
         .into()
     }
+}
+
+/// Neighbors are read-only. The jump target and bookmark still belong to
+/// the actual hit, and the entire expanded row scrolls as a single group.
+pub(super) fn with_context<'a>(
+    state: &BlockSearchState,
+    result: Element<'a, Message>,
+    size: f32,
+) -> Element<'a, Message> {
+    let Some(rows) = state.context() else {
+        return result;
+    };
+    let neighbor = |line: &block_context::Neighbor| -> Element<'a, Message> {
+        container(
+            row![
+                text(format!("L{}", line.line_no))
+                    .size(size)
+                    .font(iced::Font::MONOSPACE)
+                    .style(text::secondary),
+                text(line.text.clone())
+                    .size(size)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([1, 8])
+        .clip(true)
+        .into()
+    };
+    let mut group = column![].spacing(1).width(Length::Fill);
+    group = group.extend(rows.before.iter().map(neighbor));
+    group = group.push(
+        container(result)
+            .id(crate::block_search_layout::HIT_ID)
+            .width(Length::Fill),
+    );
+    group = group.extend(rows.after.iter().map(neighbor));
+    if rows.before.is_empty() && rows.after.is_empty() {
+        group = group.push(
+            container(
+                text("No nearby output in this block")
+                    .size(size)
+                    .style(text::secondary),
+            )
+            .padding([2, 8]),
+        );
+    }
+    group.into()
 }
 
 /// Limit the text before the match to part of the actual row width. A
@@ -304,7 +471,7 @@ mod tests {
             ..Default::default()
         };
         state.hits = search_blocks(&state.cache, "o").hits;
-        let request = state.request(CopyPart::Match);
+        let request = state.request(Target::Hit(CopyPart::Match));
         let can_copy = |state: &BlockSearchState| {
             state
                 .selected_for_copy(request, 5, state.zone_version)
@@ -333,6 +500,60 @@ mod tests {
         state.match_pending = false;
         state.epoch += 1;
         assert!(!can_copy(&state));
+    }
+
+    #[test]
+    fn context_tracks_only_the_ready_selection_and_expires_with_its_index() {
+        let mut state = BlockSearchState {
+            session_id: 5,
+            epoch: 13,
+            cache: vec![CachedBlockSearchZone::new(
+                0,
+                Some("cmd"),
+                Some("hit 1\nbetween\nhit 2".into()),
+            )],
+            ..Default::default()
+        };
+        state.hits = search_blocks(&state.cache, "hit").hits;
+        let can_copy = |state: &BlockSearchState, request| {
+            state
+                .selected_for_copy(request, 5, state.zone_version)
+                .is_some()
+        };
+        let first = state.request(Target::Context);
+        state.set_context_visible(true);
+        assert!(!can_copy(&state, first));
+        state.sync_context();
+        assert!(can_copy(&state, first));
+        assert_eq!(state.context().unwrap().after[0].text, "between");
+
+        state.select_next();
+        assert!(state.context().is_none());
+        state.sync_context();
+        assert!(!can_copy(&state, first));
+        assert_eq!(state.context().unwrap().before[0].text, "hit 1");
+        let second = state.request(Target::Context);
+        assert!(can_copy(&state, second));
+
+        state.epoch += 1;
+        assert!(state.context().is_none());
+        state.sync_context();
+        assert!(!can_copy(&state, second));
+        assert!(state.context().is_some());
+        state.match_pending = true;
+        state.sync_context();
+        assert!(state.context_preview.is_none());
+        state.match_pending = false;
+        state.query_error = Some("invalid".into());
+        state.sync_context();
+        assert!(state.context_preview.is_none());
+        state.query_error = None;
+        state.sync_context();
+        assert!(state.context().is_some());
+        state.reset_intent();
+        state.sync_context();
+        assert!(!state.show_context);
+        assert!(state.context_preview.is_none());
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod ai_chats;
 mod ai_command;
 mod ansi;
 mod block_compare;
+mod block_context;
 mod block_export;
 mod block_hit_copy;
 mod block_mode;
@@ -1865,8 +1866,7 @@ const BLOCK_SEARCH_PAGE_STEP: usize = 10;
 
 static BLOCK_SEARCH_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-block-search-input"));
-static BLOCK_SEARCH_LIST_ID: once_cell::sync::Lazy<iced::widget::Id> =
-    once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-block-search-list"));
+const BLOCK_SEARCH_LIST_ID: &str = "jterm-block-search-list";
 static TAB_RENAME_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-tab-rename-input"));
 static SIDEBAR_DIALOG_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
@@ -2615,7 +2615,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Start with @exit:1 @time:>=2s @cwd:/work @id:0..9, then optional search text. Use ms, s, m or h. Quote paths with spaces. Use unknown for missing values and @@ for a literal @.";
 
-const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
+const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
 
 fn block_search_bookmarks_have_indexed_text(
@@ -2736,6 +2736,10 @@ struct BlockSearchState {
     query: String,
     /// Filter guidance stays local to this opening and does not affect worker identity.
     show_query_help: bool,
+    /// Context is local to this opening and never changes the match intent.
+    show_context: bool,
+    context_revision: u64,
+    context_preview: Option<block_result::ContextPreview>,
     /// Matching controls are pane-picker state, not global terminal search
     /// settings. They survive index refreshes while the picker stays open.
     case_sensitive: bool,
@@ -2982,6 +2986,7 @@ impl BlockSearchState {
     fn reset_intent(&mut self) {
         self.query.clear();
         self.show_query_help = false;
+        self.set_context_visible(false);
         self.case_sensitive = false;
         self.regex = false;
         self.whole_word = false;
@@ -5859,6 +5864,7 @@ enum Message {
     /// Reset query, matching controls, scope, and metadata filter to defaults.
     BlockSearchReset,
     BlockSearchToggleHelp,
+    BlockSearchToggleContext(block_result::Toggle),
     /// Restrict cross-block search/browse by block metadata.
     BlockSearchSetFilter(BlockSearchFilter),
     /// Toggle literal/regex matching controls without rebuilding the index.
@@ -15732,15 +15738,21 @@ impl Frost {
     }
 
     /// Keep the highlighted hit visible in the picker's scrollable list.
-    /// Rows are uniform, so snapping to `selected / (len - 1)` places the
-    /// selected row at that same fraction of the viewport — always inside
-    /// it, top row at the top, bottom row at the bottom.
+    /// Use measured bounds for variable-height rows. Uniform rows can
+    /// snap to the selection's relative position in the visible window.
     fn block_search_snap_task(&self) -> Task<Message> {
         let Some(state) = self.block_search.as_ref() else {
             return Task::none();
         };
         if self.block_search_compact() {
             return block_search_layout::reveal();
+        }
+        if state.show_context {
+            return block_search_layout::reveal_target(
+                block_search_layout::PANEL_ID,
+                BLOCK_SEARCH_LIST_ID,
+                block_search_layout::SELECTED_ID,
+            );
         }
         // The list widget holds only the windowed rows, so the fraction must
         // be computed inside that window — against the full hit count it would
@@ -15752,7 +15764,7 @@ impl Frost {
         );
         let y = block_mode::block_search_window_offset(&window, state.selected);
         iced::widget::operation::snap_to(
-            BLOCK_SEARCH_LIST_ID.clone(),
+            BLOCK_SEARCH_LIST_ID,
             iced::widget::operation::RelativeOffset { x: 0.0, y },
         )
     }
@@ -15907,8 +15919,16 @@ impl Frost {
             BlockSearchToggleKeyRoute::SuppressRepeat => return Some(Task::none()),
             BlockSearchToggleKeyRoute::NotToggle => {}
         }
-        if matches!(key, Key::Named(Named::F1)) && mods.is_empty() && !repeat {
-            return Some(self.toggle_block_search_help());
+        if mods.is_empty() && !repeat {
+            match key {
+                Key::Named(Named::F1) => return Some(self.toggle_block_search_help()),
+                Key::Named(Named::F2) => {
+                    let toggle = self.block_search.as_ref()?.context_toggle();
+                    return Some(self.toggle_block_context(toggle));
+                }
+                Key::Named(Named::F3) => return Some(self.copy_block_context()),
+                _ => {}
+            }
         }
         if manual_refresh_key(key, mods, repeat) {
             return Some(self.force_block_search_rebuild());
@@ -20453,6 +20473,9 @@ impl Frost {
             #[cfg(target_os = "linux")]
             self.register_eva_wayland_owner(),
         ]);
+        if let Some(state) = &mut self.block_search {
+            state.sync_context();
+        }
         // Companion, layout and motion maintenance still run. Recheck the
         // legacy surface after polling in case the update made it visible.
         let quiet_host_poll = host_poll_unchanged
@@ -24734,9 +24757,9 @@ impl Frost {
                 } else {
                     Task::none()
                 };
-                if self.block_search.is_some()
-                    && (search_was_compact || self.block_search_compact())
-                {
+                if self.block_search.as_ref().is_some_and(|state| {
+                    state.show_context || search_was_compact || self.block_search_compact()
+                }) {
                     self.refresh_kitty_handles();
                     return Task::batch([
                         self.block_search_snap_task(),
@@ -26647,6 +26670,7 @@ impl Frost {
                 return self.block_search_snap_task();
             }
             Message::BlockSearchToggleHelp => return self.toggle_block_search_help(),
+            Message::BlockSearchToggleContext(toggle) => return self.toggle_block_context(toggle),
             Message::BlockSearchReset => {
                 if let Some(state) = self.block_search.as_mut() {
                     state.reset_intent();
@@ -30021,11 +30045,14 @@ impl Frost {
                 } else {
                     jump_target.on_press(Message::BlockSearchAccept(hit.clone()))
                 };
-                let row_body = container(
-                    row![jump_target, bookmark_button]
-                        .width(Length::Fill)
-                        .align_y(iced::Alignment::Center),
-                )
+                let result_row = row![jump_target, bookmark_button]
+                    .width(Length::Fill)
+                    .align_y(iced::Alignment::Center);
+                let row_body = container(if selected && !stale {
+                    block_result::with_context(state, result_row.into(), self.effective_font_size())
+                } else {
+                    result_row.into()
+                })
                 .width(Length::Fill)
                 .style(move |_t: &iced::Theme| container::Style {
                     background: if selected {
@@ -30055,7 +30082,7 @@ impl Frost {
             } else {
                 body.push(
                     scrollable(list)
-                        .id(BLOCK_SEARCH_LIST_ID.clone())
+                        .id(BLOCK_SEARCH_LIST_ID)
                         .height(Length::Fill),
                 )
             };

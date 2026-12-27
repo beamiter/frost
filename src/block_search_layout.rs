@@ -5,7 +5,9 @@ use iced::{Rectangle, Size, Task, Vector};
 pub(crate) const PANEL_ID: &str = "block-search-panel";
 pub(crate) const SCROLL_ID: &str = "block-search-compact-scroll";
 pub(crate) const SELECTED_ID: &str = "block-search-selected";
+pub(crate) const HIT_ID: &str = "block-search-hit";
 pub(crate) const FEEDBACK_ID: &str = "block-search-feedback";
+const REVEAL_MARGIN: f32 = 4.0;
 
 pub(crate) fn panel_size(window: Size) -> Size {
     Size::new(
@@ -76,6 +78,7 @@ struct Reveal {
     content_height: f32,
     viewport: Option<(Rectangle, Vector)>,
     selected: Option<Rectangle>,
+    hit: Option<Rectangle>,
     feedback: Option<Rectangle>,
 }
 
@@ -87,6 +90,8 @@ impl<T: 'static> Operation<T> for Reveal {
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
         if id == Some(&Id::new(self.selected_id.unwrap_or(SELECTED_ID))) {
             self.selected = Some(bounds);
+        } else if id == Some(&Id::new(HIT_ID)) {
+            self.hit = Some(bounds);
         } else if id == Some(&Id::new(FEEDBACK_ID)) {
             self.feedback = Some(bounds);
         }
@@ -127,15 +132,31 @@ impl<T: 'static> Operation<T> for Reveal {
         let Some(target) = self.selected.or(self.feedback) else {
             return operation::Outcome::None;
         };
-        let offset = match self.context {
-            Some(context) => context_offset(
+        let offset = match (self.context, self.hit) {
+            (Some(context), _) => context_offset(
                 viewport,
                 translation.y,
                 target,
                 self.content_height,
                 context,
             ),
-            None => reveal_offset(viewport, translation.y, target),
+            (None, Some(hit)) if self.selected.is_some() => {
+                // Prefer the whole group, but never let the preceding context
+                // push the actual match out of a short viewport.
+                let focus = if target.height > viewport.height {
+                    hit
+                } else {
+                    target
+                };
+                context_offset(
+                    viewport,
+                    translation.y,
+                    focus,
+                    self.content_height,
+                    REVEAL_MARGIN,
+                )
+            }
+            _ => reveal_offset(viewport, translation.y, target),
         };
         match offset {
             Some(y) => operation::Outcome::Chain(Box::new(operation::scrollable::scroll_to(
@@ -174,7 +195,7 @@ fn context_offset(
 }
 
 fn reveal_offset(viewport: Rectangle, offset: f32, target: Rectangle) -> Option<f32> {
-    let margin = 4.0;
+    let margin = REVEAL_MARGIN;
     let top = target.y - offset;
     let bottom = target.y + target.height - offset;
     if top < viewport.y + margin || target.height + margin * 2.0 > viewport.height {
@@ -280,28 +301,44 @@ mod tests {
         use iced::Length;
 
         let renderer = software_renderer();
-        for (panel_id, scroll_id, selected_id, target_id) in [
-            (PANEL_ID, SCROLL_ID, SELECTED_ID, SELECTED_ID),
-            (PANEL_ID, SCROLL_ID, SELECTED_ID, FEEDBACK_ID),
+        for (panel_id, scroll_id, selected_id, target_id, neighbor_height) in [
+            (PANEL_ID, SCROLL_ID, SELECTED_ID, SELECTED_ID, None),
+            (PANEL_ID, SCROLL_ID, SELECTED_ID, FEEDBACK_ID, None),
+            // 108px viewport: one group fits exactly, the other hides its
+            // match completely if the group is aligned at the top.
+            (PANEL_ID, SCROLL_ID, SELECTED_ID, SELECTED_ID, Some(34_u32)),
+            (PANEL_ID, SCROLL_ID, SELECTED_ID, SELECTED_ID, Some(140)),
             (
                 crate::HISTORY_PICKER_PANEL_ID,
                 crate::HISTORY_PICKER_LIST_ID,
                 crate::HISTORY_PICKER_SELECTED_ID,
                 crate::HISTORY_PICKER_SELECTED_ID,
+                None,
             ),
             (
                 "block-menu-panel",
                 "block-menu-scroll",
                 "block-menu-selected",
                 "block-menu-selected",
+                None,
             ),
         ] {
+            let target: iced::Element<'_, (), iced::Theme, HeadlessRenderer> = match neighbor_height
+            {
+                Some(height) => column![
+                    Space::new().height(height),
+                    container(Space::new().height(40)).id(HIT_ID),
+                    Space::new().height(height),
+                ]
+                .into(),
+                None => Space::new().height(40).into(),
+            };
             let mut element: iced::Element<'_, (), iced::Theme, HeadlessRenderer> = container(
                 column![
                     container(Space::new().height(28)).id("query"),
                     scrollable(column![
                         Space::new().height(160),
-                        container(Space::new().height(40)).id(target_id),
+                        container(target).id(target_id),
                         Space::new().height(200),
                     ])
                     .id(scroll_id)
@@ -352,7 +389,14 @@ mod tests {
                 &mut measured,
             );
             let (viewport, translation) = measured.viewport.unwrap();
-            let target = measured.selected.or(measured.feedback).unwrap();
+            let group = measured.selected.or(measured.feedback).unwrap();
+            assert_eq!(measured.hit.is_some(), neighbor_height.is_some());
+            let target = if neighbor_height == Some(140) {
+                assert!(group.height > viewport.height);
+                measured.hit.unwrap()
+            } else {
+                group
+            };
             assert_eq!(viewport.y, 48.0); // Query + padding + gap never scroll.
             assert!(translation.y > 0.0);
             assert!(target.y - translation.y >= viewport.y);

@@ -23,11 +23,10 @@ pub(crate) enum CopyError {
 /// The picker checks session, generation and hit identity before calling.
 /// Validate the recorded byte boundaries locally so copying a late line
 /// never requires walking all preceding output again.
-pub(crate) fn extract<'a>(
+pub(crate) fn source<'a>(
     cache: &'a [CachedBlockSearchZone],
     hit: &BlockSearchHit,
-    part: CopyPart,
-) -> Result<&'a str, CopyError> {
+) -> Result<(&'a CachedBlockSearchZone, &'a str), CopyError> {
     let zone = cache
         .iter()
         .find(|zone| zone.zone_id == hit.zone_id)
@@ -58,15 +57,26 @@ pub(crate) fn extract<'a>(
     } else if hit.line_no != 0 || entry.len() != source.len() {
         return Err(CopyError::Stale);
     }
+    Ok((zone, entry))
+}
 
+pub(crate) fn extract<'a>(
+    cache: &'a [CachedBlockSearchZone],
+    hit: &BlockSearchHit,
+    part: CopyPart,
+) -> Result<&'a str, CopyError> {
+    let (_, entry) = source(cache, hit)?;
     let text = match part {
         CopyPart::Entry => entry,
         CopyPart::Match => {
+            let range = &hit.source_bytes;
             let matched = hit.matched_bytes.as_ref().ok_or(CopyError::NoMatch)?;
-            if matched.start < range.start || matched.end > range.end {
+            if matched.start < range.start || matched.end < matched.start {
                 return Err(CopyError::Stale);
             }
-            let text = source.get(matched.clone()).ok_or(CopyError::Stale)?;
+            let text = entry
+                .get(matched.start - range.start..matched.end - range.start)
+                .ok_or(CopyError::Stale)?;
             if text.is_empty() {
                 return Err(CopyError::NoMatch);
             }

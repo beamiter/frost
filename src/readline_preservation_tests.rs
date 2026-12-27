@@ -257,8 +257,12 @@ fn run_child(root: &Path) {
             assert_eq!(open.query, "@exit:0 needle");
             assert!(open.one_per_block);
             assert!(open.hits.is_empty());
+            assert!(!open.show_context);
+            let _ = app.update(context_toggle());
+            assert!(app.block_search.as_ref().unwrap().show_context);
             let _ = app.update(Message::BlockSearchReset);
-            assert!(!app.block_search.as_ref().unwrap().one_per_block);
+            let reset = app.block_search.as_ref().unwrap();
+            assert!(!reset.one_per_block && !reset.show_context);
             let _ = app.update(Message::BlockBrowse);
             assert!(app.block_search.is_none());
         }
@@ -363,10 +367,30 @@ fn run_child(root: &Path) {
     }
 }
 
+fn named_press(
+    named: keyboard::key::Named,
+    code: keyboard::key::Code,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+) -> Message {
+    Message::Key(
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        },
+        None,
+    )
+}
+
 fn check_comparison_keys(app: &mut Frost) {
     use keyboard::{
-        key::{Code, Named, Physical},
-        Key, Location, Modifiers,
+        key::{Code, Named},
+        Modifiers,
     };
     let original = app.sessions[0].block_selection.clone();
     let runs: Vec<_> = app.sessions[0]
@@ -398,18 +422,7 @@ fn check_comparison_keys(app: &mut Frost) {
             (Named::Enter, Code::Enter),
             (Named::Escape, Code::Escape),
         ] {
-            let _ = app.update(Message::Key(
-                keyboard::Event::KeyPressed {
-                    key: Key::Named(named),
-                    modified_key: Key::Named(named),
-                    physical_key: Physical::Code(code),
-                    location: Location::Standard,
-                    modifiers: Modifiers::NONE,
-                    text: None,
-                    repeat: false,
-                },
-                None,
-            ));
+            let _ = app.update(named_press(named, code, Modifiers::NONE, false));
             assert_eq!(app.block_review.is_none(), named == Named::Escape);
             assert_eq!(app.sessions[0].block_selection, selection);
         }
@@ -522,6 +535,51 @@ fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
     ready.hits[0].clone()
 }
 
+fn context_toggle() -> Message {
+    use keyboard::key::{Code, Named};
+    named_press(Named::F2, Code::F2, keyboard::Modifiers::NONE, false)
+}
+
+fn check_block_context_shortcuts(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Named},
+        Modifiers,
+    };
+    let ready = app.block_search.as_ref().unwrap();
+    let intent = ready.intent();
+    let epoch = ready.epoch;
+    assert!(!ready.show_context);
+    // A hidden preview, a modified key or an auto-repeat must not copy.
+    for (named, code, mods, repeat, visible) in [
+        (Named::F3, Code::F3, Modifiers::NONE, false, false),
+        (Named::F2, Code::F2, Modifiers::CTRL, false, false),
+        (Named::F2, Code::F2, Modifiers::NONE, false, true),
+        (Named::F2, Code::F2, Modifiers::NONE, true, true),
+        (Named::F3, Code::F3, Modifiers::SHIFT, false, true),
+        (Named::F3, Code::F3, Modifiers::NONE, true, true),
+    ] {
+        let _ = app.update(named_press(named, code, mods, repeat));
+        let open = app.block_search.as_ref().unwrap();
+        assert_eq!(
+            open.show_context, visible,
+            "{named:?} {mods:?} repeat={repeat}"
+        );
+        assert_eq!(open.copy_feedback, None);
+        assert_eq!(open.intent(), intent);
+        assert_eq!(open.epoch, epoch);
+        assert!(!open.busy());
+    }
+    let _ = app.update(named_press(Named::F3, Code::F3, Modifiers::NONE, false));
+    let copied = app.block_search.as_ref().unwrap();
+    assert_eq!(copied.copy_feedback, Some(block_result::Feedback::Context));
+    assert_eq!(copied.intent(), intent);
+    assert_eq!(copied.epoch, epoch);
+    let _ = app.update(context_toggle());
+    let closed = app.block_search.as_ref().unwrap();
+    assert!(!closed.show_context);
+    assert_eq!(closed.copy_feedback, None);
+}
+
 fn check_block_query_recovery(app: &mut Frost) {
     use block_result::Feedback;
     use keyboard::{
@@ -592,8 +650,16 @@ fn check_block_query_recovery(app: &mut Frost) {
     // The fixture drops clipboard tasks, so verify the reducer's chosen
     // payload and the physical key lifetime without a window system.
     assert!(!hit.is_output_line);
+    check_block_context_shortcuts(app);
+    let expand = app.block_search.as_ref().unwrap().context_toggle();
+    let _ = app.update(Message::BlockSearchToggleContext(expand));
+    assert!(app.block_search.as_ref().unwrap().show_context);
     let _ = app.update(press_y(command, false));
+    // Two clicks from the same rendered button must not undo one another
+    // or dismiss feedback from a newer action.
+    let _ = app.update(Message::BlockSearchToggleContext(expand));
     let copied = app.block_search.as_ref().unwrap();
+    assert!(copied.show_context);
     assert_eq!(copied.copy_feedback, Some(Feedback::Command));
     assert!(copied.copy_key_claimed);
     let _ = app.update(press_y(matched, true));
@@ -613,12 +679,19 @@ fn check_block_query_recovery(app: &mut Frost) {
     assert_eq!(copied.intent(), valid);
     assert!(!copied.busy());
 
-    // Blur releases the latch even when the window misses Y-up. A late
-    // copy key must not replace the previous feedback or claim a new press.
+    // Blur releases the latch even when the window misses Y-up. Ignore a
+    // queued button click and any late keys without changing feedback.
+    let collapse = copied.context_toggle();
     let _ = app.update(Message::Focus(false));
     let feedback = app.block_search.as_ref().unwrap().copy_feedback;
+    let _ = app.update(Message::BlockSearchToggleContext(collapse));
+    assert!(app.block_search.as_ref().unwrap().show_context);
+    assert_eq!(app.block_search.as_ref().unwrap().copy_feedback, feedback);
+    let _ = app.update(context_toggle());
+    let _ = app.update(named_press(Named::F3, Code::F3, Modifiers::NONE, false));
     let _ = app.update(press_y(command, false));
     let blurred = app.block_search.as_ref().unwrap();
+    assert!(blurred.show_context);
     assert!(!blurred.copy_key_claimed);
     assert_eq!(blurred.copy_feedback, feedback);
     let _ = app.update(release_y());
@@ -638,6 +711,7 @@ fn check_block_query_recovery(app: &mut Frost) {
     // An invalid prefix blocks queued activation. Escape must remember the
     // last matched intent even though the edit remains visible until close.
     let _ = app.update(Message::BlockSearchInput("@time:".into()));
+    let _ = app.update(named_press(Named::F3, Code::F3, Modifiers::NONE, false));
     let _ = app.update(press_y(command, false));
     let _ = app.update(release_y());
     let _ = app.update(Message::BlockSearchAccept(hit.clone()));
@@ -652,10 +726,23 @@ fn check_block_query_recovery(app: &mut Frost) {
     let _ = app.update(Message::BlockBrowse);
     let reopened = app.block_search.as_ref().unwrap();
     assert_eq!(reopened.intent(), valid);
+    assert!(!reopened.show_context);
     assert!(reopened.hits.is_empty());
     assert!(reopened.query_error.is_none());
     let restored = finish_block_search(app);
     assert_eq!(restored, hit);
+    // The same session, query and hit can all recur in a new picker.
+    // Only its own button may expand context.
+    let _ = app.update(Message::BlockSearchToggleContext(expand));
+    let reopened = app.block_search.as_ref().unwrap();
+    assert!(!reopened.show_context);
+    let fresh = reopened.context_toggle();
+    let _ = app.update(Message::BlockSearchToggleContext(fresh));
+    let expanded = app.block_search.as_ref().unwrap();
+    assert!(expanded.show_context);
+    let collapse = expanded.context_toggle();
+    let _ = app.update(Message::BlockSearchToggleContext(collapse));
+    assert!(!app.block_search.as_ref().unwrap().show_context);
 
     // Correcting the prefix in place can reuse the last valid cache.
     let _ = app.update(Message::BlockSearchInput("@time:".into()));
