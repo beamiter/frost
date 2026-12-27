@@ -69,6 +69,7 @@ enum FilterError {
     Filename,
     Directory,
     Host,
+    Port,
     Line,
     Column,
 }
@@ -252,15 +253,23 @@ impl PositionRange {
     }
 
     fn parse(text: &str, anchor_marker: Option<char>) -> Option<Self> {
+        Self::parse_with(text, anchor_marker, position)
+    }
+
+    fn parse_with(
+        text: &str,
+        anchor_marker: Option<char>,
+        number: impl Fn(&str) -> Option<u32>,
+    ) -> Option<Self> {
         let Some((first, last)) = text.split_once('-') else {
-            return position(text).map(Self::single);
+            return number(text).map(Self::single);
         };
         // GitHub repeats the L in #L2-L5, GitLab uses #L2-5. Query
         // ranges never accept a letter, even in an exclusion.
         let last = anchor_marker
             .and_then(|marker| last.strip_prefix(marker))
             .unwrap_or(last);
-        let (first, last) = (position(first)?, position(last)?);
+        let (first, last) = (number(first)?, number(last)?);
         (first <= last).then_some(Self { first, last })
     }
 }
@@ -271,10 +280,10 @@ struct PositionGroup {
 }
 
 impl PositionGroup {
-    fn parse(list: &str, exclude: bool) -> Option<Self> {
+    fn parse(list: &str, exclude: bool, number: impl Fn(&str) -> Option<u32>) -> Option<Self> {
         let mut ranges = list
             .split([',', '，', '、'])
-            .map(|part| PositionRange::parse(part, None))
+            .map(|part| PositionRange::parse_with(part, None, &number))
             .collect::<Option<Vec<_>>>()?;
         // Normalize each comma-separated union once. Separate terms still
         // intersect, and even a final malformed exclusion must fail above.
@@ -685,6 +694,7 @@ impl QuickSelect {
         let mut names = Vec::new();
         let mut directories = Vec::new();
         let mut hosts = Vec::new();
+        let mut ports = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
         let mut rest = query.trim_start();
@@ -746,13 +756,21 @@ impl QuickSelect {
                 }
                 continue;
             }
-            let coordinate = match field {
+            let numeric = match field {
+                "port" | "端口" => Some((&mut ports, FilterError::Port)),
                 "line" | "行号" => Some((&mut lines, FilterError::Line)),
                 "col" | "column" | "列号" => Some((&mut columns, FilterError::Column)),
                 _ => None,
             };
-            if let Some((groups, error)) = coordinate {
-                let Some(group) = PositionGroup::parse(list, exclude) else {
+            if let Some((groups, error)) = numeric {
+                // The literal port 0 is distinct from an absent port. File
+                // coordinates remain one-based, even in exclusions.
+                let group = if error == FilterError::Port {
+                    PositionGroup::parse(list, exclude, |text| explicit_port(text).map(u32::from))
+                } else {
+                    PositionGroup::parse(list, exclude, position)
+                };
+                let Some(group) = group else {
                     self.error = Some(error);
                     return;
                 };
@@ -813,9 +831,14 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if !hosts.is_empty() {
+                if !hosts.is_empty() || !ports.is_empty() {
                     let endpoint = Endpoint::from_item(item.kind, value);
-                    if !hosts.iter().all(|group| group.matches(endpoint)) {
+                    let port = endpoint
+                        .and_then(|ep| ep.port)
+                        .map(|number| PositionRange::single(u32::from(number)));
+                    if !hosts.iter().all(|group| group.matches(endpoint))
+                        || !ports.iter().all(|group| group.matches(port))
+                    {
                         return None;
                     }
                 }
@@ -874,6 +897,7 @@ impl QuickSelect {
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
             FilterError::Host => Some("Invalid host"),
+            FilterError::Port => Some("Invalid port"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -897,6 +921,7 @@ impl QuickSelect {
             FilterError::Host => {
                 Some("Try host:example.com,localhost:3000 or -主机：*.example.com")
             }
+            FilterError::Port => Some("Try port:3000,8000-8100 or -端口：8080 · Use 0–65535"),
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
             FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
@@ -1521,6 +1546,124 @@ mod tests {
     }
 
     #[test]
+    fn port_filters_intersect_host_and_file_filters_without_changing_copy_text() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "localhost:3000",
+            "192.0.2.8:8000",
+            "[2001:db8::1]:8100",
+            "https://API.example.org:08080/src/app.rs#L7",
+            "https://[::1]:1/",
+            "https://example.org:65535/",
+            "https://example.org/",
+            "./app.rs:8080",
+            "http://localhost:8001/",
+        ];
+        picker.scan(&values[..8].join(" "));
+        picker.scan_archive(values[8], std::iter::empty());
+        for (query, indices) in [
+            ("PoRt:3000,8000-8100", &[0, 1, 2, 3, 8][..]),
+            ("端口：8100、8000-8099，1 -port:8001,8080", &[1, 2, 4]),
+            ("port:8000-8100 port:8100-8200", &[2]),
+            ("port:1,65535 type:url", &[4, 5]),
+            ("port:08080 host:*.example.org dir:src ext:rs line:7", &[3]),
+            ("port:8000-8100 host:localhost source:history", &[8]),
+            ("port:8100 host:[2001:db8::1]", &[2]),
+            ("-端口：1-65535", &[6, 7]),
+            ("port:8000 host:localhost:3000", &[]),
+        ] {
+            picker.filter(query);
+            let hits: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(
+                picker.copy_all(),
+                (!hits.is_empty()).then(|| hits.join("\n")),
+                "{query}"
+            );
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_endpoint_port_can_match() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "https://example.org/ https://example.org/path:443?to=:443#L443 ",
+            "https://name:443@example.org/ https://name@example.org:443/ ",
+            "2001:db8::443 [::443] https://[::443]/ https://2001:db8::443/ ",
+            "https://a@b@example.org:443/ https://host:+443/ https://host:65536/ ",
+            "./src/lib.rs:443:443 http://localhost:0/ [::1]:443",
+        ));
+        picker.filter("port:1-65535");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("https://name@example.org:443/\n[::1]:443")
+        );
+        picker.filter("port:443 -type:url");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("[::1]:443"));
+        assert_eq!(picker.copy_row(0), None);
+    }
+
+    #[test]
+    fn a_literal_zero_port_never_matches_a_missing_port_or_a_file_position() {
+        let mut picker = QuickSelect::new();
+        picker.scan("http://localhost:0/ [::1]:000 192.0.2.8:80 [::1] http://localhost/");
+        for (query, expected) in [
+            ("port:0", "http://localhost:0/\n[::1]:000"),
+            ("端口：0-80", "http://localhost:0/\n[::1]:000\n192.0.2.8:80"),
+            ("port:00 host:[::1]:0", "[::1]:000"),
+            ("port:0-65535 -port:0", "192.0.2.8:80"),
+            ("-端口：0-80", "[::1]\nhttp://localhost/"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in ["line:0", "-line:0-80", "col:0", "-col:0-80"] {
+            picker.filter(query);
+            assert!(picker.filter_error().is_some(), "{query}");
+            assert_eq!(picker.copy_all(), None);
+        }
+    }
+
+    #[test]
+    fn invalid_port_terms_disable_single_and_bulk_copy_even_in_exclusions() {
+        let mut picker = QuickSelect::new();
+        picker.scan("localhost:8080 ./port:bad");
+        for query in [
+            "port:",
+            "-端口：",
+            "port:-1",
+            "-port:0-65536",
+            "port:65536",
+            "-port:1,80-65536",
+            "port:4294967296",
+            "-port:8080,8100-8000",
+            "端口：80、、443",
+            "port:+80",
+            "-port:80-",
+            "port:80-L81",
+            "port:80:443",
+            "type:path type:url -port:80,bad",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid port"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("port:"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("“port:bad”");
+        assert_eq!(picker.copy_all().as_deref(), Some("./port:bad"));
+        picker.filter("port:8080");
+        assert_eq!(picker.copy_row(0).as_deref(), Some("localhost:8080"));
+    }
+
+    #[test]
     fn address_candidates_and_host_filters_agree_on_case_brackets_and_ports() {
         let mut picker = QuickSelect::new();
         picker.scan(concat!(
@@ -1835,7 +1978,7 @@ mod tests {
     fn unordered_position_unions_cover_adjacent_overlapping_and_sparse_ranges() {
         let list = "4294967295,10-15，2-6,3-4、5-8,12-17,8,4294967294-4294967295";
         for exclude in [false, true] {
-            let group = PositionGroup::parse(list, exclude).unwrap();
+            let group = PositionGroup::parse(list, exclude, position).unwrap();
             for first in 1..=19 {
                 for last in first..=19 {
                     let span = PositionRange { first, last };
