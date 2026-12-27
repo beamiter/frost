@@ -37,23 +37,65 @@ pub(crate) struct Preview {
     lines: Vec<usize>,
 }
 
+fn positive_number(value: &str) -> Option<usize> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<usize>().ok().filter(|value| *value > 0)
+}
+
 /// Source coordinates are one-based. Invalid/overflowing coordinates never
 /// influence path resolution or allocate a padding buffer.
 fn source_location(path: &str) -> Option<(&str, usize, Option<usize>)> {
     let (prefix, last) = path.rsplit_once(':')?;
-    let positive = |value: &str| {
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse::<usize>().ok().filter(|value| *value > 0)
-    };
-    let last = positive(last)?;
+    let last = positive_number(last)?;
     match prefix.rsplit_once(':') {
         Some((path, line)) if line.bytes().all(|b| b.is_ascii_digit()) => {
-            Some((path, positive(line)?, Some(last)))
+            Some((path, positive_number(line)?, Some(last)))
         }
         _ => Some((prefix, last, None)),
     }
+}
+
+fn line_jump_input(raw: &str) -> String {
+    // A clipped paste must not turn into a different valid destination.
+    // The visible ellipsis and escaped control characters fail parsing.
+    crate::review_text::visible_bounded_chars(raw, 128, 32)
+}
+
+fn line_jump_target(input: &str, selected: Option<usize>, count: usize) -> Result<usize, String> {
+    if count == 0 {
+        return Err("No source lines to jump to.".into());
+    }
+    let input = input.trim();
+    let invalid = || format!("Choose a line from 1 to {count}. Try L1, #L1, $, .+N or .-N.");
+    let target = if input == "$" {
+        Some(count)
+    } else if let Some(offset) = input
+        .strip_prefix(".+")
+        .or_else(|| input.strip_prefix(".-"))
+    {
+        let offset = positive_number(offset).ok_or_else(invalid)?;
+        let current = selected
+            .filter(|line| (1..=count).contains(line))
+            .ok_or("Select a line before using .+N or .-N.")?;
+        if input.starts_with(".+") {
+            current.checked_add(offset)
+        } else {
+            current.checked_sub(offset)
+        }
+    } else {
+        // +42 was already accepted as an absolute line by usize::from_str.
+        let digits = input
+            .strip_prefix("#L")
+            .or_else(|| input.strip_prefix("#l"))
+            .or_else(|| input.strip_prefix(['L', 'l', '+']))
+            .unwrap_or(input);
+        positive_number(digits)
+    };
+    target
+        .filter(|line| (1..=count).contains(line))
+        .ok_or_else(invalid)
 }
 
 fn source_line<'a>(source: &'a str, offsets: &[usize], index: usize) -> &'a str {
@@ -1024,7 +1066,11 @@ impl Frost {
                         if let Some(page) = self.file_preview.page.as_mut() {
                             page.markdown_rendered = false;
                         }
-                        return Some(iced::widget::operation::focus(line_input_id(view_token)));
+                        let input = line_input_id(view_token);
+                        return Some(
+                            iced::widget::operation::focus(input.clone())
+                                .chain(iced::widget::operation::select_all(input)),
+                        );
                     }
                     "r" if can_reload => {
                         return Some(self.update_file_preview(token, Action::Reload));
@@ -1388,19 +1434,22 @@ impl Frost {
                 return iced::clipboard::write(snippet);
             }
             Action::EditLine(value) => {
-                page.line_input = value.chars().take(20).collect();
+                page.line_input = line_jump_input(&value);
             }
             Action::Jump => {
                 if let Phase::Ready(preview) = &page.phase {
-                    let count = preview.lines.len();
-                    if let Ok(line) = page.line_input.trim().parse::<usize>() {
-                        if (1..=count).contains(&line) {
+                    match line_jump_target(
+                        &page.line_input,
+                        page.selected_line,
+                        preview.lines.len(),
+                    ) {
+                        Ok(line) => {
                             page.select_line(line);
                             page.matches.clear_active();
                             return self.reveal_file_preview_line();
                         }
+                        Err(notice) => page.notice = Some(notice),
                     }
-                    page.notice = Some(format!("Choose a line from 1 to {count}."));
                 }
             }
             Action::JumpToLine(line) => {
@@ -1791,7 +1840,12 @@ impl Frost {
                             .on_submit(event(Action::Jump));
                         let navigation = row![
                             line_input,
-                            control("Go", false).on_press(event(Action::Jump)),
+                            iced::widget::tooltip(
+                                control("Go", false).on_press(event(Action::Jump)),
+                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n$ for the last line\n.+N or .-N from the selected line")
+                                    .size(chrome_size - 0.5),
+                                iced::widget::tooltip::Position::Bottom,
+                            ),
                             control(
                                 if page.find_open { "Hide find" } else { "Find" },
                                 page.find_open
@@ -2936,6 +2990,44 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn line_jump_accepts_anchors_offsets_and_absolute_plus_syntax() {
+        for input in ["42", "+42", "  #L42 ", "L42", "l42", "#l0042", ".+2"] {
+            assert_eq!(line_jump_target(input, Some(40), 50), Ok(42), "{input}");
+        }
+        assert_eq!(line_jump_target(".-39", Some(40), 50), Ok(1));
+        assert_eq!(line_jump_target(".+10", Some(40), 50), Ok(50));
+        assert_eq!(line_jump_target("$", None, 50), Ok(50));
+        assert_eq!(line_jump_target("L1", Some(900), 1), Ok(1));
+    }
+
+    #[test]
+    fn line_jump_rejects_missing_selection_out_of_bounds_and_partial_locations() {
+        for selected in [None, Some(0), Some(11)] {
+            assert!(line_jump_target(".-1", selected, 10).is_err());
+            assert!(line_jump_target(".+1", selected, 10).is_err());
+        }
+        for input in [
+            "", "0", "+0", "11", "#4", "L", "L+3", "#L3-L6", "2:3", ".+0", ".--3", ".++3", ".+6",
+            ".-5", "-1", "３", "$1",
+        ] {
+            assert!(line_jump_target(input, Some(5), 10).is_err(), "{input}");
+        }
+        assert!(line_jump_target("$", None, 0).is_err());
+        assert!(line_jump_target(".+1", Some(usize::MAX), usize::MAX).is_err());
+        assert!(line_jump_target(&format!("{}0", usize::MAX), None, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn line_jump_rejects_clipped_and_hidden_input_instead_of_jumping_to_a_prefix() {
+        let clipped = line_jump_input(&format!("{:031}19", 0));
+        assert!(clipped.ends_with('…'));
+        assert!(line_jump_target(&clipped, None, 10).is_err());
+        for raw in ["1\n", "1\u{202e}2", "1\t2"] {
+            assert!(line_jump_target(&line_jump_input(raw), None, 12).is_err());
+        }
+    }
 
     #[test]
     fn reported_source_columns_are_one_based_unicode_characters() {
