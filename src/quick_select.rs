@@ -2,7 +2,7 @@
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -68,8 +68,132 @@ enum FilterError {
     Extension,
     Filename,
     Directory,
+    Host,
     Line,
     Column,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Host<'a> {
+    Name(&'a str),
+    Ip(IpAddr),
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint<'a> {
+    host: Host<'a>,
+    port: Option<u16>,
+}
+
+fn explicit_port(text: &str) -> Option<u16> {
+    // u16::from_str also accepts a leading '+', unlike a socket address.
+    text.parse().ok().filter(|_| !text.starts_with('+'))
+}
+
+fn bracketed_ipv6(value: &str) -> Option<Ipv6Addr> {
+    value.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+impl<'a> Endpoint<'a> {
+    // Match only the visible authority. A path, query, fragment or username
+    // can contain another hostname, but never supplies this URL's host.
+    fn from_item(kind: &str, value: &'a str) -> Option<Self> {
+        match kind {
+            "Address" => Self::parse(value),
+            "URL" => {
+                let authority = value.split_once("://")?.1.split(['/', '?', '#']).next()?;
+                if authority.contains('\\') {
+                    return None;
+                }
+                let host = authority
+                    .split_once('@')
+                    .map_or(authority, |(_, host)| host);
+                // A URL must bracket IPv6, even without a port.
+                Self::host_port(host)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse(value: &'a str) -> Option<Self> {
+        if let Ok(ip) = value.parse::<Ipv6Addr>() {
+            return Some(Self {
+                host: Host::Ip(IpAddr::V6(ip)),
+                port: None,
+            });
+        }
+        Self::host_port(value)
+    }
+
+    fn host_port(value: &'a str) -> Option<Self> {
+        let (name, port) = match value.rsplit_once(':') {
+            Some((name, port)) if !value.ends_with(']') => (name, Some(explicit_port(port)?)),
+            _ => (value, None),
+        };
+        if name.starts_with('[') {
+            return Some(Self {
+                host: Host::Ip(IpAddr::V6(bracketed_ipv6(name)?)),
+                port,
+            });
+        }
+        let name = name.strip_suffix('.').unwrap_or(name);
+        let host = if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+            Host::Ip(IpAddr::V4(ip))
+        } else {
+            if name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                || !name.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label.chars().all(|ch| {
+                            ch.is_alphanumeric()
+                                || matches!(ch, '_' | '-' | '\u{0300}'..='\u{036f}')
+                        })
+                })
+            {
+                return None;
+            }
+            Host::Name(name)
+        };
+        Some(Self { host, port })
+    }
+}
+
+struct HostGroup<'a> {
+    exclude: bool,
+    patterns: Vec<(Endpoint<'a>, bool)>,
+}
+
+impl<'a> HostGroup<'a> {
+    fn parse(list: &'a str, exclude: bool) -> Option<Self> {
+        let mut patterns = Vec::new();
+        for term in list.split([',', '，', '、']) {
+            let wildcard = term.strip_prefix("*.");
+            let endpoint = Endpoint::parse(wildcard.unwrap_or(term))?;
+            if wildcard.is_some() && matches!(endpoint.host, Host::Ip(_)) {
+                return None;
+            }
+            patterns.push((endpoint, wildcard.is_some()));
+        }
+        Some(Self { exclude, patterns })
+    }
+
+    fn matches(&self, endpoint: Option<Endpoint<'_>>) -> bool {
+        endpoint.is_some_and(|actual| {
+            self.patterns.iter().any(|&(pattern, wildcard)| {
+                // No implicit port mapping. Only an explicit port can match.
+                if pattern.port.is_some() && pattern.port != actual.port {
+                    return false;
+                }
+                if wildcard {
+                    matches!((actual.host, pattern.host), (Host::Name(name), Host::Name(suffix))
+                        if name.strip_suffix(suffix).is_some_and(|s| s.ends_with('.')))
+                } else {
+                    actual.host == pattern.host
+                }
+            })
+        }) != self.exclude
+    }
 }
 
 struct ExtensionGroup<'a> {
@@ -560,6 +684,7 @@ impl QuickSelect {
         let mut extensions = Vec::new();
         let mut names = Vec::new();
         let mut directories = Vec::new();
+        let mut hosts = Vec::new();
         let mut lines = Vec::new();
         let mut columns = Vec::new();
         let mut rest = query.trim_start();
@@ -634,6 +759,14 @@ impl QuickSelect {
                 groups.push(group);
                 continue;
             }
+            if matches!(field, "host" | "主机") {
+                let Some(group) = HostGroup::parse(list, exclude) else {
+                    self.error = Some(FilterError::Host);
+                    return;
+                };
+                hosts.push(group);
+                continue;
+            }
             if matches!(field, "ext" | "后缀" | "扩展名") {
                 let Some(group) = ExtensionGroup::parse(list, exclude) else {
                     self.error = Some(FilterError::Extension);
@@ -680,6 +813,12 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
+                if !hosts.is_empty() {
+                    let endpoint = Endpoint::from_item(item.kind, value);
+                    if !hosts.iter().all(|group| group.matches(endpoint)) {
+                        return None;
+                    }
+                }
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !directories.is_empty()
@@ -734,6 +873,7 @@ impl QuickSelect {
             FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::Host => Some("Invalid host"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -753,6 +893,9 @@ impl QuickSelect {
             }
             FilterError::Directory => {
                 Some("Try dir:ui/src or -目录：“My Files” · Use complete folder names")
+            }
+            FilterError::Host => {
+                Some("Try host:example.com,localhost:3000 or -主机：*.example.com")
             }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
@@ -1085,7 +1228,9 @@ fn unquote(token: &str) -> &str {
         value = &value[..value.len() - trim];
     }
     if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-        return inner;
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return inner;
+        }
     }
     value
 }
@@ -1258,9 +1403,10 @@ fn classify(value: &str) -> Option<&'static str> {
     if (value.contains('.') || value.contains(':'))
         && (value.parse::<IpAddr>().is_ok()
             || value.parse::<SocketAddr>().is_ok()
-            || value
-                .strip_prefix("localhost:")
-                .is_some_and(|p| p.parse::<u16>().is_ok()))
+            || bracketed_ipv6(value).is_some()
+            || value.split_once(':').is_some_and(|(host, port)| {
+                host.eq_ignore_ascii_case("localhost") && explicit_port(port).is_some()
+            }))
     {
         return Some("Address");
     }
@@ -1282,6 +1428,7 @@ fn classify(value: &str) -> Option<&'static str> {
         .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
     if base.is_some_and(|(path, _)| {
         path.parse::<IpAddr>().is_ok()
+            || bracketed_ipv6(path).is_some()
             || path
                 .split_once(':')
                 .is_some_and(|(host, _)| host.parse::<std::net::Ipv4Addr>().is_ok())
@@ -1301,6 +1448,133 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_groups_match_the_complete_authority_and_preserve_visible_values() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "https://Example.Org/index https://api.example.org:443/src/a.rs#L3-8 ",
+            "git+ssh://git@v2.api.EXAMPLE.org:22/team https://notexample.org/ ",
+            "https://example.org.evil/ https://例子.测试/首页 ",
+            "https://example.org:secret@other.test/example.org ",
+            "https://other.test?x=example.org https://other.test#example.org ",
+            "file:///example.org/test.pdf ./example.org/src/a.rs",
+        ));
+        picker.scan_archive("https://API.Example.org./older", std::iter::empty());
+        let api = "https://api.example.org:443/src/a.rs#L3-8";
+        let git = "git+ssh://git@v2.api.EXAMPLE.org:22/team";
+        let older = "https://API.Example.org./older";
+        for (query, expected) in [
+            ("HOST:ExAmPlE.Org", "https://Example.Org/index"),
+            (
+                "主机：*.example.org，例子.测试 -host:*.example.org",
+                "https://例子.测试/首页",
+            ),
+            ("host:*.example.org dir:src ext:rs line:6", api),
+            ("host:*.example.org:443", api),
+            ("host:*.example.org -host:api.example.org", git),
+            ("host:api.example.org source:history", older),
+            ("type:path -host:example.org", "./example.org/src/a.rs"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        picker.filter("host:*.example.org");
+        assert_eq!(picker.copy_row(0), None);
+        assert_eq!(picker.copy_at(0).as_deref(), Some(api));
+        assert_eq!(
+            picker.copy_json(),
+            Some(serde_json::to_string(&[api, git, older]).unwrap())
+        );
+        picker.filter("host:example.org:443");
+        assert_eq!(picker.copy_all(), None);
+    }
+
+    #[test]
+    fn host_filter_matches_numeric_addresses_and_explicit_ports() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "192.0.2.5 192.0.2.5:443 https://192.0.2.5:443/path ",
+            "[2001:db8::1]:80 https://[2001:DB8::1]/home 2001:db8::1 ",
+            "localhost:3000 http://localhost:4000/?port=3000",
+        ));
+        for (query, expected) in [
+            (
+                "host:192.0.2.5:443",
+                "192.0.2.5:443\nhttps://192.0.2.5:443/path",
+            ),
+            ("host:192.0.2.5 -host:192.0.2.5:443", "192.0.2.5"),
+            (
+                "主机：192.0.2.5:443、LOCALHOST:3000 type:address",
+                "192.0.2.5:443\nlocalhost:3000",
+            ),
+            ("host:[2001:0db8::1]:80", "[2001:db8::1]:80"),
+            ("host:2001:db8::1 type:url", "https://[2001:DB8::1]/home"),
+            (
+                "host:[2001:db8::1] type:address",
+                "[2001:db8::1]:80\n2001:db8::1",
+            ),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn address_candidates_and_host_filters_agree_on_case_brackets_and_ports() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "LOCALHOST:3000 LocalHost:00080 localhost:+80 localhost:65536 ",
+            "[::1] ::1 [::1]:0 [::1]:+80 [::1]:65536 ",
+            "192.0.2.5:65535 192.0.2.5:+80 192.0.2.5:65536 [::ffff:192.0.2.5]:65536",
+        ));
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("LOCALHOST:3000\nLocalHost:00080\n[::1]\n::1\n[::1]:0\n192.0.2.5:65535")
+        );
+        picker.filter("host:localhost:80");
+        assert_eq!(picker.copy_all().as_deref(), Some("LocalHost:00080"));
+        picker.filter("host:[::1] -host:[::1]:0");
+        assert_eq!(picker.copy_all().as_deref(), Some("[::1]\n::1"));
+        picker.filter("host:localhost:+80");
+        assert_eq!(picker.filter_error(), Some("Invalid host"));
+    }
+
+    #[test]
+    fn malformed_host_filters_cannot_broaden_copy_or_recover_partial_authorities() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            r"https://other\@example.org/x https://example.org:99999/x ",
+            "https://a@b@example.org/x https://2001:db8::1/x ./host:example.org",
+        ));
+        picker.filter("host:example.org,2001:db8::1");
+        assert_eq!(picker.copy_all(), None);
+        for query in [
+            "host:",
+            "host:*.",
+            "host:*example.org",
+            "-host:*.192.0.2.5",
+            "-主机：example.org、",
+            "host:example.org,,other.test",
+            "-host:example.org@other",
+            "host:https://example.org",
+            "-host:example..org",
+            "-host:example.org/path",
+            "host:example.org:",
+            "-host:[::1",
+            "host:[::1]:65536",
+            "host:127.0.0.1:+80",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some("Invalid host"), "{query}");
+            assert!(picker.filter_hint().is_some());
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("“host:example.org”");
+        assert_eq!(picker.copy_all().as_deref(), Some("./host:example.org"));
+    }
 
     #[test]
     fn source_filters_distinguish_older_output_and_keep_the_displayed_duplicate() {

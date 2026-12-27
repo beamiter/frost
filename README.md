@@ -598,6 +598,10 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 在类型条件前加 `-` 可排除一组类型，例如 `-类型：地址、哈希`。多个条件须同时满足。
 类型拼错或留空时会显示 `Invalid type`，此时单项和批量复制均不可用。
 
+用 `host:example.org` 精确筛选网址的主机名。用 `host:*.example.org -host:old.example.org` 只保留子域并排除旧站点，根域不会命中。
+可同时筛选 IP 和端口，例如 `主机：192.0.2.8:8080、localhost:3000` 或 `host:[::1]:443`。省略端口时不限端口，写了端口时只匹配明确显示该端口的结果。
+主机筛选忽略大小写，只检查网址的主机部分和已识别的网络地址，不会联网。可与 `dir:src`、`ext:rs` 等条件组合。
+
 用 `来源：屏幕`（`source:grid`）只看打开时显示的终端网格。用 `来源：历史`
 （`source:history`）只看来自已完成命令输出的条目。相同内容优先保留屏幕上的一份。
 例如 `source:history ext:rs 行号：8` 只显示历史输出中涉及第 8 行的 Rust 文件。
