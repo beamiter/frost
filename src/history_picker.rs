@@ -7,7 +7,8 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::CommandHistoryRecord;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Weak};
 
 // Await admission without consuming a blocking-pool thread. Keep this permit
@@ -62,14 +63,21 @@ pub const MAX_RESULTS: usize = 15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Candidate {
     index: usize,
+    runs: usize,
     score: i64,
     // UTF-8 byte offset from the last literal search. Keep long commands
     // out of the render path except for the bounded excerpt around the hit.
     literal_start: usize,
 }
 
-fn rank(hit: &Candidate) -> (std::cmp::Reverse<i64>, usize) {
-    (std::cmp::Reverse(hit.score), hit.index)
+impl Candidate {
+    fn rank(&self, frequent: bool) -> (Reverse<usize>, Reverse<i64>, usize) {
+        (
+            Reverse(if frequent { self.runs } else { 0 }),
+            Reverse(self.score),
+            self.index,
+        )
+    }
 }
 
 /// The cwd budget the shared writer enforces (`MAX_CWD_BYTES` in
@@ -206,6 +214,7 @@ pub enum HistoryAction {
     ToggleDirectory,
     SetStatus(HistoryStatus),
     ToggleUnique,
+    ToggleFrequent,
     ToggleLiteral,
     Reset,
 }
@@ -225,10 +234,14 @@ pub struct HistoryPickerState {
     current_directory: Option<String>,
     directory_only: bool,
     status: HistoryStatus,
+    // Preserve the user's grouping preference while frequency ordering
+    // temporarily groups the results.
     unique: bool,
+    frequent: bool,
     literal: bool,
     /// Include hits beyond the first page to narrow subsequent queries.
     candidates: Vec<Candidate>,
+    matching_runs: usize,
     tail_unranked: bool,
     older_not_loaded: bool,
     #[cfg(test)]
@@ -297,8 +310,10 @@ impl HistoryPickerState {
             directory_only: false,
             status: HistoryStatus::All,
             unique: false,
+            frequent: false,
             literal: false,
             candidates: Vec::new(),
+            matching_runs: 0,
             tail_unranked: false,
             older_not_loaded: false,
             #[cfg(test)]
@@ -409,12 +424,14 @@ impl HistoryPickerState {
 
     #[cfg(test)]
     pub fn page_records(&self) -> impl ExactSizeIterator<Item = &Arc<CommandHistoryRecord>> {
-        self.page_rows().map(|(record, _)| record)
+        self.page_rows().map(|(record, _, _)| record)
     }
 
     /// Queued clicks retain the original row across page and query changes.
     /// Only acceptance copies the raw command.
-    pub fn page_rows(&self) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, String)> {
+    pub fn page_rows(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, String, usize)> {
         self.candidates[self.page_range()].iter().map(|hit| {
             let record = &self.entries[hit.index];
             let preview = if self.literal && !self.query.is_empty() {
@@ -422,7 +439,7 @@ impl HistoryPickerState {
             } else {
                 display_command(&record.command)
             };
-            (record, preview)
+            (record, preview, hit.runs)
         })
     }
 
@@ -461,7 +478,11 @@ impl HistoryPickerState {
     }
 
     pub fn unique(&self) -> bool {
-        self.unique
+        self.unique || self.frequent
+    }
+
+    pub fn frequent(&self) -> bool {
+        self.frequent
     }
 
     pub fn literal(&self) -> bool {
@@ -474,6 +495,11 @@ impl HistoryPickerState {
 
     pub fn match_count(&self) -> usize {
         self.candidates.len()
+    }
+
+    /// Executions represented by the matched rows across all loaded pages.
+    pub fn matching_runs(&self) -> usize {
+        self.matching_runs
     }
 
     pub fn older_not_loaded(&self) -> bool {
@@ -498,13 +524,18 @@ impl HistoryPickerState {
                 }
                 self.status = status;
             }
-            HistoryAction::ToggleUnique => self.unique = !self.unique,
+            HistoryAction::ToggleUnique => {
+                self.unique = !self.unique();
+                self.frequent = false;
+            }
+            HistoryAction::ToggleFrequent => self.frequent = !self.frequent,
             HistoryAction::ToggleLiteral => self.literal = !self.literal,
             HistoryAction::Reset => {
                 self.literal = false;
                 self.directory_only = false;
                 self.status = HistoryStatus::All;
                 self.unique = false;
+                self.frequent = false;
                 self.query.clear();
             }
         }
@@ -518,9 +549,10 @@ impl HistoryPickerState {
         }
         self.selected = 0;
         self.tail_unranked = false;
+        let grouped = self.unique();
         if !extending {
             self.candidates.clear();
-            let mut seen = HashSet::new();
+            let mut groups: HashMap<_, usize> = HashMap::new();
             for (index, record) in self.entries.iter().enumerate() {
                 if !self.status.matches(record.exit_code)
                     || (self.directory_only
@@ -528,25 +560,54 @@ impl HistoryPickerState {
                 {
                     continue;
                 }
-                // Apply status first so a later success cannot hide a failure.
-                if self.unique && !seen.insert((record.command.as_str(), record.cwd.as_deref())) {
-                    continue;
+                // Count only eligible executions. Identical command/cwd pairs
+                // also match the same queries, so score only the newest one.
+                if grouped {
+                    match groups.entry((record.command.as_str(), record.cwd.as_deref())) {
+                        Entry::Occupied(slot) => {
+                            self.candidates[*slot.get()].runs += 1;
+                            continue;
+                        }
+                        Entry::Vacant(slot) => {
+                            slot.insert(self.candidates.len());
+                        }
+                    }
                 }
                 self.candidates.push(Candidate {
                     index,
+                    runs: 1,
                     score: 0,
                     literal_start: 0,
                 });
             }
         }
-        if self.query.is_empty() {
+        if !self.query.is_empty() {
+            self.filter_by_query();
+        }
+        self.matching_runs = if grouped {
+            self.candidates.iter().map(|hit| hit.runs).sum()
+        } else {
+            self.candidates.len()
+        };
+        if !self.frequent && (self.query.is_empty() || self.literal) {
             return;
         }
 
+        // A previous edit may have partitioned the candidates. Break score
+        // and count ties by the original snapshot index (newest first).
+        let visible = self.candidates.len().min(MAX_RESULTS);
+        let rank = |hit: &Candidate| hit.rank(self.frequent);
+        if self.candidates.len() > visible {
+            self.candidates.select_nth_unstable_by_key(visible, rank);
+            self.tail_unranked = true;
+        }
+        self.candidates[..visible].sort_unstable_by_key(rank);
+    }
+
+    fn filter_by_query(&mut self) {
         if self.literal {
             // Match shell syntax as written. A path in the cwd metadata
             // must not make an unrelated command look like an exact hit.
-            // retain_mut keeps newest-first order, even across query edits.
             self.candidates.retain_mut(|hit| {
                 // An extension cannot start earlier than its prefix's
                 // first occurrence. Other edits reset the cached offsets.
@@ -586,14 +647,6 @@ impl HistoryPickerState {
             hit.score = value;
             true
         });
-        // Recompute every score. Explicit index ties preserve newest-first
-        // order even after the previous query partitioned the candidates.
-        let visible = self.candidates.len().min(MAX_RESULTS);
-        if self.candidates.len() > visible {
-            self.candidates.select_nth_unstable_by_key(visible, rank);
-            self.tail_unranked = true;
-        }
-        self.candidates[..visible].sort_unstable_by_key(rank);
     }
 
     fn select(&mut self, index: usize) {
@@ -601,7 +654,7 @@ impl HistoryPickerState {
         // The first page was already partitioned above. Sort the remaining
         // indices once, on demand, without re-scoring or reading more history.
         if self.selected >= MAX_RESULTS && self.tail_unranked {
-            self.candidates[MAX_RESULTS..].sort_unstable_by_key(rank);
+            self.candidates[MAX_RESULTS..].sort_unstable_by_key(|hit| hit.rank(self.frequent));
             self.tail_unranked = false;
         }
     }
@@ -711,6 +764,7 @@ mod tests {
         picker.apply_action(HistoryAction::ToggleDirectory);
         picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         picker.apply_action(HistoryAction::ToggleUnique);
+        picker.apply_action(HistoryAction::ToggleFrequent);
         let snapshot = HistorySnapshot {
             entries: vec![
                 Arc::new(record("cargo test", Some("/elsewhere"), 1)),
@@ -726,8 +780,11 @@ mod tests {
         assert!(picker.directory_only());
         assert_eq!(picker.status(), HistoryStatus::Failed);
         assert!(picker.unique());
+        assert!(picker.frequent());
         assert!(picker.older_not_loaded());
         assert_eq!(picker.match_count(), 1);
+        assert_eq!(picker.matching_runs(), 2);
+        assert_eq!(picker.page_rows().next().unwrap().2, 2);
         assert_eq!(picker.selected_command().as_deref(), Some("cargo test"));
         assert_eq!(picker.selected_recall(), Some((41, "cargo test".into())));
         assert!(Arc::ptr_eq(
@@ -969,7 +1026,7 @@ mod tests {
         picker.apply_action(HistoryAction::ToggleLiteral);
         picker.set_query("目");
         picker.set_query("目标[");
-        let (row, preview) = picker.page_rows().next().unwrap();
+        let (row, preview, _) = picker.page_rows().next().unwrap();
         assert!(preview.starts_with("printf '目标"));
         assert!(preview.contains("…"));
         assert!(preview.ends_with("目标[42] 结束'"));
@@ -1393,7 +1450,7 @@ mod tests {
         state.set_query("测试");
         let rebuilds = state.rebuild_count;
         let mut expected = state.candidates.clone();
-        expected.sort_by_key(rank);
+        expected.sort_by_key(|hit| hit.rank(false));
         assert!(state.tail_unranked);
         state.apply_action(HistoryAction::NextPage);
         assert!(!state.tail_unranked);
@@ -1507,6 +1564,100 @@ mod tests {
         );
         state.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(state.match_count(), 5);
+    }
+
+    #[test]
+    fn frequent_groups_only_eligible_runs_and_restores_the_unique_preference() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("ls", None, 0),
+            record("test", Some("/a"), 0),
+            record("test", Some("/b"), 2),
+            record("test", Some("/a"), 7),
+            record("test", Some("/a"), 5),
+            record("test", Some("/b"), 4),
+        ]);
+        let rows = |state: &HistoryPickerState| {
+            state
+                .page_rows()
+                .map(|(row, _, runs)| (row.exit_code, runs))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picker.matching_runs(), 6);
+        assert!(picker.page_rows().all(|(_, _, runs)| runs == 1));
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        assert!(picker.frequent() && picker.unique());
+        assert_eq!(rows(&picker), [(0, 3), (2, 2), (0, 1)]);
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        assert!(!picker.frequent() && !picker.unique());
+        assert_eq!(picker.match_count(), 6);
+        picker.apply_action(HistoryAction::ToggleUnique);
+        assert_eq!(rows(&picker), [(0, 1), (0, 3), (2, 2)]);
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        assert_eq!(rows(&picker), [(2, 2), (7, 2)]);
+        assert_eq!(picker.matching_runs(), 4);
+        picker.set_current_directory(Some("/a".into()));
+        picker.apply_action(HistoryAction::ToggleDirectory);
+        assert_eq!(rows(&picker), [(7, 2)]);
+        assert_eq!(picker.matching_runs(), 2);
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        assert!(!picker.frequent() && picker.unique());
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        picker.apply_action(HistoryAction::ToggleUnique);
+        assert!(!picker.frequent() && !picker.unique());
+        assert_eq!(rows(&picker), [(7, 1), (5, 1)]);
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        picker.apply_action(HistoryAction::Reset);
+        assert!(!picker.frequent() && !picker.unique());
+        assert_eq!((picker.match_count(), picker.matching_runs()), (6, 6));
+    }
+
+    #[test]
+    fn frequent_breaks_ties_by_match_quality_then_recency_and_counts_all_pages() {
+        let mut entries = Vec::new();
+        for i in 0..=MAX_RESULTS {
+            entries.push(record(&format!("git log {i}"), None, 0));
+        }
+        for (command, count) in [("echo abcgit", 2), ("git", 2), ("echo git", 3)] {
+            entries.extend((0..count).map(|_| record(command, None, 0)));
+        }
+        let mut picker = session_picker(23, entries);
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        picker.set_query("g");
+        picker.set_query("git");
+        let top_three = |state: &HistoryPickerState| {
+            state
+                .page_rows()
+                .take(3)
+                .map(|(_, text, _)| text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top_three(&picker), ["echo git", "git", "echo abcgit"]);
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        assert_eq!(top_three(&picker), ["echo git", "echo abcgit", "git"]);
+        assert_eq!(picker.match_count(), MAX_RESULTS + 4);
+        assert_eq!(picker.matching_runs(), MAX_RESULTS + 8);
+        let rebuilds = picker.rebuild_count;
+        picker.apply_action(HistoryAction::NextPage);
+        assert_eq!(
+            picker.selected_recall(),
+            Some((23, format!("git log {}", MAX_RESULTS - 3)))
+        );
+        picker.select_last();
+        assert_eq!(
+            picker.selected_command().unwrap(),
+            format!("git log {MAX_RESULTS}")
+        );
+        assert_eq!(picker.rebuild_count, rebuilds);
+        assert_eq!(picker.matching_runs(), MAX_RESULTS + 8);
+        picker.set_query("git log");
+        assert_eq!(picker.page_range().start, 0);
+        assert_eq!(picker.matching_runs(), MAX_RESULTS + 1);
+        picker.set_query("git log missing");
+        assert_eq!(picker.matching_runs(), 0);
+        picker.set_query("git");
+        assert_eq!(picker.matching_runs(), MAX_RESULTS + 8);
+        assert_eq!(picker.selected_command().as_deref(), Some("echo git"));
     }
 
     #[test]

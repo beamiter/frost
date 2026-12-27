@@ -164,6 +164,16 @@ fn run_child(root: &Path) {
         let original_cols = app.sessions[0].terminal.vt.screen.grid.cols();
         assert!(app.sessions[0].terminal.scrollback_len() > 0);
 
+        check_history_frequency_shortcut(&mut app);
+        assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
+        assert_eq!(
+            snapshot(&mut app, 0, root),
+            before,
+            "history controls stayed out of readline"
+        );
+        // The preceding snapshot pumps Bash redraws. Compare the cursor
+        // across the next operation without another PTY read.
+        let cursor = app.sessions[0].terminal.get_cursor_pos();
         check_tab_switcher(&mut app);
         assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
         assert_eq!(
@@ -391,6 +401,62 @@ fn run_child(root: &Path) {
         check_tab_menu_retirement(&mut app);
         check_tab_switcher_batch(&mut app, root);
     }
+}
+
+fn check_history_frequency_shortcut(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location, Modifiers,
+    };
+    let records = ["build recent", "build often", "build often"]
+        .into_iter()
+        .map(
+            |command| jterm_core::command_history::CommandHistoryRecord {
+                command: command.into(),
+                cwd: Some("/project".into()),
+                exit_code: 0,
+                end_time_ms: None,
+            },
+        )
+        .collect();
+    app.history_picker = Some(history_picker::HistoryPickerState::new(records));
+    let _ = app.update(Message::HistoryPickerInput("build".into()));
+    let ctrl = Modifiers::CTRL;
+    for (modifiers, repeat, frequent) in [
+        (ctrl | Modifiers::SHIFT, false, false),
+        (ctrl | Modifiers::ALT, false, false),
+        (ctrl, false, true),
+        (ctrl, true, true),
+        (ctrl, false, false),
+        (ctrl, true, false),
+    ] {
+        let _ = app.update(Message::Key(
+            keyboard::Event::KeyPressed {
+                key: Key::Character("r".into()),
+                modified_key: Key::Character("r".into()),
+                physical_key: Physical::Code(Code::KeyR),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            },
+            None,
+        ));
+        let picker = app.history_picker.as_ref().expect("history stays open");
+        assert_eq!(picker.frequent(), frequent);
+        assert_eq!(picker.matching_runs(), 3);
+        assert_eq!(picker.match_count(), if frequent { 2 } else { 3 });
+        assert_eq!(picker.query(), "build");
+        assert_eq!(
+            picker.selected_command().as_deref(),
+            Some(if frequent {
+                "build often"
+            } else {
+                "build recent"
+            })
+        );
+    }
+    let _ = app.update(Message::HistoryPickerClose);
 }
 
 fn check_block_group_shortcut(app: &mut Frost) {

@@ -190,11 +190,44 @@ use theme::Theme;
 fn history_picker_panel_size(window: Size, visible_results: usize) -> Size {
     // Allow a wrapped command and its directory to fit above the shortcuts
     // even when filtering reduces the list to a single match.
-    let list_height = (visible_results as f32 * 44.0).clamp(88.0, 300.0);
+    let list_height = (visible_results as f32 * 51.0).clamp(106.0, 300.0);
     Size::new(
         (window.width - 24.0).clamp(1.0, 560.0),
         (window.height - 24.0).clamp(1.0, list_height + 160.0),
     )
+}
+
+fn history_picker_summary(state: &history_picker::HistoryPickerState) -> String {
+    let total = state.match_count();
+    let page = state.page_range();
+    let range = if total > history_picker::MAX_RESULTS {
+        format!("{}–{} of ", page.start + 1, page.end)
+    } else {
+        String::new()
+    };
+    let matches = if state.unique() {
+        let groups = if total == 1 { "group" } else { "groups" };
+        let runs = state.matching_runs();
+        let unit = if runs == 1 { "run" } else { "runs" };
+        format!("{total} {groups} · {runs} {unit}")
+    } else if total == 1 {
+        "1 match".into()
+    } else {
+        format!("{total} matches")
+    };
+    let mut summary = format!("{range}{matches} · {} loaded", state.entry_count());
+    if state.older_not_loaded() {
+        summary.push_str(" · older entries not loaded");
+    }
+    summary
+}
+
+// Wrapped filters and the two-line grouped summary must not crowd the
+// selected command out of a short window. Keep the input fixed in both layouts.
+fn history_picker_shared_scroll(panel: Size, font_size: f32) -> bool {
+    let scale = (font_size / 14.0).max(1.0);
+    let wrapped = panel.width < 560.0 * scale;
+    panel.width < 340.0 * scale || panel.height < (if wrapped { 340.0 } else { 248.0 }) * scale
 }
 
 fn tab_switcher_panel_size(window: Size) -> Size {
@@ -16089,6 +16122,7 @@ impl Frost {
                                 state.status().next(),
                             )),
                             "u" => Some(history_picker::HistoryAction::ToggleUnique),
+                            "r" => Some(history_picker::HistoryAction::ToggleFrequent),
                             _ => None,
                         };
                         if let Some(action) = action {
@@ -29021,8 +29055,8 @@ impl Frost {
         let panel_size = history_picker_panel_size(self.win_size, state.match_count());
         let panel_width = panel_size.width;
         let panel_height = panel_size.height;
-        let compact = panel_width < 440.0;
-        let scroll_panel = panel_height < if compact { 300.0 } else { 220.0 };
+        let compact = panel_width < 500.0;
+        let scroll_panel = history_picker_shared_scroll(panel_size, self.effective_font_size());
         let accent = self.c_accent();
 
         let placeholder = if state.literal() {
@@ -29094,14 +29128,38 @@ impl Frost {
                     button::secondary
                 })
         };
-        let unique = button(self.popup_text("Unique"))
-            .on_press(Message::HistoryPickerAction(HistoryAction::ToggleUnique))
-            .padding([3, 7])
-            .style(if state.unique() {
-                button::primary
+        let toggle = |label: &'static str, action, active, help: &'static str| {
+            tooltip(
+                button(self.popup_text(label))
+                    .on_press(Message::HistoryPickerAction(action))
+                    .padding([3, 7])
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                container(self.popup_text(help))
+                    .padding(6)
+                    .style(container::rounded_box),
+                tooltip::Position::Bottom,
+            )
+        };
+        let unique = toggle(
+            "Unique",
+            HistoryAction::ToggleUnique,
+            state.unique(),
+            if state.frequent() {
+                "Show individual runs and turn off Frequent (Ctrl+U)"
             } else {
-                button::secondary
-            });
+                "Group identical commands in the same directory (Ctrl+U)"
+            },
+        );
+        let frequent = toggle(
+            "Frequent",
+            HistoryAction::ToggleFrequent,
+            state.frequent(),
+            "Group by command and directory, most matching runs first (Ctrl+R)",
+        );
         let reset = button(self.popup_text("Reset"))
             .on_press(Message::HistoryPickerAction(HistoryAction::Reset))
             .padding([3, 7])
@@ -29112,27 +29170,14 @@ impl Frost {
             status_button("Success", HistoryStatus::Success),
             status_button("Failed", HistoryStatus::Failed),
             unique,
+            frequent,
             reset
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center)
         .wrap();
-        let range = if page.is_empty() {
-            "0".to_owned()
-        } else {
-            format!("{}–{}", page.start + 1, page.end)
-        };
         let summary = self
-            .popup_text(format!(
-                "{range} of {} matches · {} recent entries{}",
-                state.match_count(),
-                state.entry_count(),
-                if state.older_not_loaded() {
-                    " · older entries not loaded"
-                } else {
-                    ""
-                }
-            ))
+            .popup_text(history_picker_summary(state))
             .width(Length::Fill)
             .size(self.effective_font_size())
             .color(self.c_text_dim());
@@ -29173,7 +29218,7 @@ impl Frost {
                     .center_x(Length::Fill),
             );
         } else {
-            for (pos, (record, preview)) in state.page_rows().enumerate() {
+            for (pos, (record, preview, runs)) in state.page_rows().enumerate() {
                 let selected = pos == state.page_selection();
                 let (badge_label, badge_bg, badge_fg) = if record.exit_code == 0 {
                     (
@@ -29202,16 +29247,26 @@ impl Frost {
                     },
                     ..Default::default()
                 });
-                let info = row![
-                    self.popup_text(preview)
-                        .size(self.effective_font_size())
-                        .font(iced::Font::MONOSPACE)
-                        .wrapping(text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill),
-                    exit_pill,
-                ]
+                let mut info = row![self
+                    .popup_text(preview)
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),]
                 .spacing(10)
                 .align_y(iced::Alignment::Center);
+                if runs > 1 {
+                    info =
+                        info.push(tooltip(
+                            self.popup_text(format!("×{runs}")).color(self.c_text()),
+                            container(self.popup_text(format!(
+                                "{runs} matching runs · latest exit code shown"
+                            )))
+                            .padding(6)
+                            .style(container::rounded_box),
+                            tooltip::Position::Top,
+                        ));
+                }
+                let info = info.push(exit_pill);
                 let content: Element<'_, Message> = if let Some(cwd) = record.cwd.as_deref() {
                     column![
                         info,
@@ -29245,7 +29300,7 @@ impl Frost {
         let keys = self.popup_text(if compact {
             "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close"
         } else {
-            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+F literal · Ctrl+D dir · Ctrl+O status · Ctrl+U unique · Ctrl+R frequent"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
@@ -29256,6 +29311,7 @@ impl Frost {
         let body: Element<'_, Message> = if scroll_panel {
             scrollable(column![filters, summary, list, keys].spacing(8))
                 .id(HISTORY_PICKER_LIST_ID)
+                .spacing(4)
                 .height(Length::Fill)
                 .into()
         } else {
@@ -29264,6 +29320,7 @@ impl Frost {
                 summary,
                 scrollable(list)
                     .id(HISTORY_PICKER_LIST_ID)
+                    .spacing(4)
                     .height(Length::Fill),
                 keys
             ]
@@ -46931,6 +46988,50 @@ expect(b'.')
     }
 
     #[test]
+    fn history_counts_distinguish_loaded_entries_groups_and_filtered_runs() {
+        use history_picker::{HistoryAction, HistoryPickerState, HistoryStatus};
+        let entries = ["test", "test", "check"]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(i, command)| jterm_core::command_history::CommandHistoryRecord {
+                    command: command.to_owned(),
+                    cwd: Some("/project".into()),
+                    exit_code: i32::from(i == 1),
+                    end_time_ms: None,
+                },
+            )
+            .collect();
+        let mut picker = HistoryPickerState::new(entries);
+        assert_eq!(history_picker_summary(&picker), "3 matches · 3 loaded");
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        assert_eq!(
+            history_picker_summary(&picker),
+            "2 groups · 3 runs · 3 loaded"
+        );
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        assert_eq!(
+            history_picker_summary(&picker),
+            "1 group · 1 run · 3 loaded"
+        );
+        picker.set_query("missing");
+        assert_eq!(
+            history_picker_summary(&picker),
+            "0 groups · 0 runs · 3 loaded"
+        );
+    }
+
+    #[test]
+    fn history_keeps_results_reachable_when_filter_chips_wrap() {
+        assert!(!history_picker_shared_scroll(Size::new(560.0, 248.0), 14.0));
+        assert!(history_picker_shared_scroll(Size::new(450.0, 248.0), 14.0));
+        assert!(history_picker_shared_scroll(Size::new(220.0, 400.0), 16.0));
+        assert!(history_picker_shared_scroll(Size::new(550.0, 248.0), 14.0));
+        assert!(history_picker_shared_scroll(Size::new(560.0, 248.0), 20.0));
+        assert!(history_picker_shared_scroll(Size::new(560.0, 190.0), 14.0));
+    }
+
+    #[test]
     fn history_picker_panel_reserves_window_margins_and_shrinks_for_few_results() {
         use super::history_picker_panel_size;
         use iced::Size;
@@ -46949,7 +47050,7 @@ expect(b'.')
         for count in 0..=2 {
             assert_eq!(
                 history_picker_panel_size(Size::new(1100.0, 680.0), count),
-                Size::new(560.0, 248.0)
+                Size::new(560.0, 266.0)
             );
         }
         assert_eq!(
