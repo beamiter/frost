@@ -23571,6 +23571,12 @@ impl jterm_engine::native_terminal::NativeTerminalHost for TerminalState {
             && self.idle_background_output.is_none()
     }
 
+    fn permits_grapheme_han_prefix(&self) -> bool {
+        // Keep the same ownership boundaries as one-row ASCII spans.
+        // The Han route still reports every graphic in order.
+        self.permits_grapheme_ascii_batch()
+    }
+
     fn native_terminal(&mut self) -> &mut jterm_engine::native_terminal::NativeTerminal {
         &mut self.vt
     }

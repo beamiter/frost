@@ -34,13 +34,32 @@ fn permit(terminal: &TerminalState) -> bool {
 }
 
 #[test]
+fn han_prefix_keeps_original_text_across_a_selector_and_wrap() {
+    for partition in 0..3 {
+        let mut terminal = wrap_terminal(8, 3);
+        assert!(terminal.permits_grapheme_han_prefix());
+        feed_partition(&mut terminal, "春夏秋冬", partition);
+        feed_partition(&mut terminal, "\u{fe0f}九", partition);
+        assert_eq!(
+            terminal.native_grapheme_copy_columns(0, 0..8, 64).unwrap(),
+            "春夏秋冬\u{fe0f}"
+        );
+        assert_eq!(terminal.vt.screen.grid[1][0].character, '九');
+        assert_eq!(terminal.vt.screen.last_printed_char, Some('九'));
+    }
+}
+
+#[test]
 fn ascii_batch_stops_for_command_echo_and_resumes_for_command_output() {
     let mut terminal = wrap_terminal(40, 4);
     assert!(terminal.permits_grapheme_ascii_batch());
+    assert!(terminal.permits_grapheme_han_prefix());
     terminal.process_input(b"\x1b]133;A\x07$ \x1b]133;B\x07print hello");
     assert!(!terminal.permits_grapheme_ascii_batch());
+    assert!(!terminal.permits_grapheme_han_prefix());
     terminal.process_input(b"\r\n\x1b]133;C\x07");
     assert!(terminal.permits_grapheme_ascii_batch());
+    assert!(terminal.permits_grapheme_han_prefix());
     terminal.process_input(b"hello world 1");
     terminal.process_input("\u{fe0f}\u{20e3}".as_bytes());
     assert_eq!(
@@ -64,6 +83,7 @@ fn only_new_frozen_profile_certifies_ownerless_current_primary_row() {
         let mut terminal = TerminalState::new(4, 2);
         assert!(terminal.enable_native_grapheme_layout(profile));
         assert!(!terminal.permits_grapheme_ascii_batch());
+        assert!(!terminal.permits_grapheme_han_prefix());
         assert!(!permit(&terminal));
         assert!(!terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
         assert!(!permit(&terminal));
