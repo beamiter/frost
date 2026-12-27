@@ -213,6 +213,9 @@ fn history_picker_panel_size(window: Size, visible_results: usize) -> Size {
 }
 
 fn history_picker_summary(state: &history_picker::HistoryPickerState) -> String {
+    if state.query_error().is_some() {
+        return "Invalid filter".into();
+    }
     let total = state.match_count();
     let page = state.page_range();
     let range = if total > history_picker::MAX_RESULTS {
@@ -2617,7 +2620,8 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_FILTER_HELP: &str = "Start with @exit:1 @time:>=2s @cwd:/work @id:0..9, then optional search text. Use ms, s, m or h. Quote paths with spaces. Use unknown for missing values and @@ for a literal @.";
+const BLOCK_SEARCH_FILTER_HELP: &str = "Try @exit:1 @time:>=2s @tree:/work @id:0..9 error. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h, unknown for missing values and @@ for a literal @.";
+const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 build. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use @cwd:unknown for missing paths and @@ for a literal @.";
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
@@ -2756,6 +2760,9 @@ struct BlockSearchState {
     /// Invalid/oversized queries leave the last valid hits and bounded index
     /// intact, but disable activation until the query compiles again.
     query_error: Option<String>,
+    /// The field still shows the last safe value. A filter toggle must not
+    /// treat that value as a fresh edit and reactivate the previous hits.
+    input_rejected: bool,
     filter: BlockSearchFilter,
     /// Highlighted row among `hits`; rendering windows the list while every
     /// retained result remains reachable by keyboard.
@@ -2997,6 +3004,7 @@ impl BlockSearchState {
         self.one_per_block = false;
         self.scope = block_mode::BlockSearchScope::default();
         self.filter = BlockSearchFilter::default();
+        self.input_rejected = false;
         self.query_error = None;
         self.selected = 0;
         self.refresh_intent = None;
@@ -3006,19 +3014,31 @@ impl BlockSearchState {
         if self.bookmark_key_claimed || self.copy_key_claimed {
             return false;
         }
+        // Check raw IME and key input before the line sanitizer can join
+        // adjacent fields. Inspect at most the bounded query and its sentinel.
+        let has_control = query
+            .chars()
+            .take(block_mode::BLOCK_SEARCH_QUERY_MAX_BYTES + 1)
+            .any(char::is_control);
         let query = block_mode::bounded_block_search_query(query);
-        if matches!(
-            block_mode::validated_block_search_query(&query),
-            Err(block_mode::BlockSearchQueryError::Unsafe)
-        ) {
+        if has_control
+            || matches!(
+                block_mode::validated_block_search_query(&query),
+                Err(block_mode::BlockSearchQueryError::Unsafe)
+            )
+        {
+            self.input_rejected = true;
+            self.match_pending = false;
+            self.copy_feedback = None;
             self.query_error = Some(crate::review_text::bound_query_error(
-                "Query contains control or visual-spoofing characters and was not saved",
+                "Query contains control or visual-spoofing characters and was not saved. Edit or reset the query.",
             ));
             return false;
         }
         if query == self.query && self.query_error.is_none() {
             return false;
         }
+        self.input_rejected = false;
         self.query = query;
         true
     }
@@ -15721,7 +15741,9 @@ impl Frost {
         state.copy_feedback = None;
         // Report incomplete prefixes immediately, even when a worker owns
         // the cache. Regex compilation still belongs to the worker.
-        state.query_error = parsed_block_query(&state.query).err();
+        if !state.input_rejected {
+            state.query_error = parsed_block_query(&state.query).err();
+        }
         state.match_pending = state.query_error.is_none();
         state.match_anchor = selection_anchor.or_else(|| state.take_refresh_selection_anchor());
         if let Some(job) = &self.block_search_job {
@@ -16198,6 +16220,7 @@ impl Frost {
             }
             Key::Named(Named::Backspace) => {
                 state.query.pop();
+                state.input_rejected = false;
                 self.block_search_recompute();
                 return Some(self.block_search_snap_task());
             }
@@ -16246,6 +16269,7 @@ impl Frost {
                             state.reset_intent();
                         } else {
                             state.query.clear();
+                            state.input_rejected = false;
                         }
                         self.block_search_recompute();
                         return Some(self.block_search_snap_task());
@@ -16256,12 +16280,10 @@ impl Frost {
             _ => {}
         }
         if !mods.control() && !mods.alt() {
-            if let Some(t) = text {
-                let printable: String = t.chars().filter(|c| !c.is_control()).collect();
-                if !printable.is_empty() {
-                    state.query.push_str(&printable);
-                    state.query =
-                        block_mode::bounded_block_search_query(std::mem::take(&mut state.query));
+            if let Some(t) = text.filter(|s| s.chars().any(|c| !c.is_control())) {
+                let mut query = state.query.clone();
+                query.push_str(t);
+                if state.apply_query_input(query) {
                     self.block_search_recompute();
                     return Some(self.block_search_snap_task());
                 }
@@ -16484,16 +16506,19 @@ impl Frost {
                 self.history_picker = None;
                 return Some(Task::none());
             }
+            Key::Named(Named::F1) if mods.is_empty() && !repeat => {
+                return Some(self.update(Message::HistoryPickerAction(
+                    history_picker::HistoryAction::ToggleHelp,
+                )));
+            }
             Key::Named(Named::Enter) => {
-                if state.is_loading() {
+                // Keep the query editable while loading, on invalid filters
+                // and on an empty page. Never dismiss the picker on a miss.
+                let Some((id, command)) = state.selected_recall() else {
                     return Some(Task::none());
-                }
-                let recall = state.selected_recall();
+                };
                 self.history_picker = None;
-                return Some(match recall {
-                    Some((id, command)) => self.recall_into_session(id, command),
-                    None => Task::none(),
-                });
+                return Some(self.recall_into_session(id, command));
             }
             Key::Named(Named::ArrowDown) => {
                 state.select_next();
@@ -18331,10 +18356,14 @@ impl Frost {
                     if repeat {
                         return Some(Task::none());
                     }
-                    let value = if mods == keyboard::Modifiers::SHIFT {
-                        picker.copy_json()
-                    } else if mods == keyboard::Modifiers::CTRL {
-                        picker.copy_all()
+                    use command_palette::MatchFormat;
+                    use keyboard::Modifiers;
+                    let value = if mods == (Modifiers::CTRL | Modifiers::SHIFT) {
+                        MatchFormat::Paths.copy(picker)
+                    } else if mods == Modifiers::SHIFT {
+                        MatchFormat::Json.copy(picker)
+                    } else if mods == Modifiers::CTRL {
+                        MatchFormat::Lines.copy(picker)
                     } else if mods.is_empty() {
                         picker.copy_at(self.palette.selected)
                     } else {
@@ -27149,7 +27178,7 @@ impl Frost {
             }
             Message::HistoryPickerInput(q) => {
                 if let Some(s) = self.history_picker.as_mut() {
-                    s.set_query(q);
+                    s.set_editor_query(q);
                 }
                 return self.history_picker_snap_task();
             }
@@ -27159,10 +27188,17 @@ impl Frost {
                     return Task::none();
                 };
                 state.apply_action(action);
-                return Task::batch([
-                    self.history_picker_snap_task(),
-                    iced::widget::operation::focus(HISTORY_PICKER_INPUT_ID.clone()),
-                ]);
+                let scroll = if state.filter_help
+                    && matches!(action, history_picker::HistoryAction::ToggleHelp)
+                {
+                    iced::widget::operation::snap_to(
+                        HISTORY_PICKER_LIST_ID,
+                        iced::widget::operation::RelativeOffset::START,
+                    )
+                } else {
+                    self.history_picker_snap_task()
+                };
+                return Task::batch([scroll, find_focus::refocus(HISTORY_PICKER_INPUT_ID.clone())]);
             }
             Message::HistoryPickerAccept(record) => {
                 let recall =
@@ -28726,6 +28762,26 @@ impl Frost {
         }
     }
 
+    fn picker_control_style(
+        &self,
+        selected: bool,
+    ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+        let row_style = self.overlay_row_button_style(selected);
+        let edge = self.c_border();
+        let dim = self.c_text_dim();
+        move |theme, status| {
+            let mut style = row_style(theme, status);
+            if status == button::Status::Disabled {
+                style.text_color = dim;
+            }
+            if style.border.width == 0.0 {
+                style.border.width = 1.0;
+                style.border.color = edge;
+            }
+            style
+        }
+    }
+
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
         let (filtered, panes, empty_hint) = match tab_filter::TabFilter::parse(&state.query) {
@@ -29584,17 +29640,23 @@ impl Frost {
     ) -> Element<'_, Message> {
         let page = state.page_range();
         // Keep the controls stationary when the final page has fewer rows.
-        let panel_size = history_picker_panel_size(self.win_size, state.match_count());
+        let max_size = history_picker_panel_size(self.win_size, history_picker::MAX_RESULTS);
+        let panel_size = if state.filter_help {
+            max_size
+        } else {
+            history_picker_panel_size(self.win_size, state.match_count())
+        };
         let panel_width = panel_size.width;
         let panel_height = panel_size.height;
         let compact = panel_width < 500.0;
-        let scroll_panel = history_picker_shared_scroll(panel_size, self.effective_font_size());
+        let scroll_panel = state.filter_help
+            || history_picker_shared_scroll(panel_size, self.effective_font_size());
         let accent = self.c_accent();
 
         let placeholder = if state.literal() {
             "Exact text in command (case-sensitive)…"
         } else {
-            "Recall a command…"
+            "Command or @tree:/work @exit:1…"
         };
         let query = find_focus::picker_input(
             HISTORY_PICKER_INPUT_ID.clone(),
@@ -29611,15 +29673,20 @@ impl Frost {
             button(self.popup_text("Literal"))
                 .on_press(Message::HistoryPickerAction(HistoryAction::ToggleLiteral))
                 .padding([4, 8])
-                .style(if state.literal() {
-                    button::primary
-                } else {
-                    button::secondary
-                }),
+                .style(self.picker_control_style(state.literal())),
             "Match exact text in the command, including case (Ctrl+F)",
             tooltip::Position::Bottom,
         );
-        let query_line = row![self.popup_text("↺").color(accent), query, literal]
+        let help = tooltip(
+            button(self.popup_text(if compact { "?" } else { "Filters" }))
+                .on_press(Message::HistoryPickerAction(HistoryAction::ToggleHelp))
+                .padding([4, 7])
+                .style(self.picker_control_style(state.filter_help)),
+            "Show directory and exit code examples (F1)",
+            tooltip::Position::Bottom,
+        )
+        .style(self.popup_style());
+        let query_line = row![self.popup_text("↺").color(accent), query, literal, help]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
@@ -29635,11 +29702,7 @@ impl Frost {
                     .map(|_| Message::HistoryPickerAction(HistoryAction::ToggleDirectory)),
             )
             .padding([3, 7])
-            .style(if state.directory_only() {
-                button::primary
-            } else {
-                button::secondary
-            }),
+            .style(self.picker_control_style(state.directory_only())),
             container(self.popup_text(match state.current_directory() {
                 Some(cwd) => format!(
                     "{} (Ctrl+D)",
@@ -29657,22 +29720,14 @@ impl Frost {
                     status,
                 )))
                 .padding([3, 7])
-                .style(if state.status() == status {
-                    button::primary
-                } else {
-                    button::secondary
-                })
+                .style(self.picker_control_style(state.status() == status))
         };
         let toggle = |label: &'static str, action, active, help: &'static str| {
             tooltip(
                 button(self.popup_text(label))
                     .on_press(Message::HistoryPickerAction(action))
                     .padding([3, 7])
-                    .style(if active {
-                        button::primary
-                    } else {
-                        button::secondary
-                    }),
+                    .style(self.picker_control_style(active)),
                 container(self.popup_text(help))
                     .padding(6)
                     .style(container::rounded_box),
@@ -29698,7 +29753,7 @@ impl Frost {
         let reset = button(self.popup_text("Reset"))
             .on_press(Message::HistoryPickerAction(HistoryAction::Reset))
             .padding([3, 7])
-            .style(button::secondary);
+            .style(self.picker_control_style(false));
         let filters = row![
             directory,
             status_button("All", HistoryStatus::All),
@@ -29721,7 +29776,7 @@ impl Frost {
             let page_button = |label: &'static str, direction, enabled: bool| {
                 button(self.popup_text(label))
                     .padding([3, 7])
-                    .style(button::secondary)
+                    .style(self.picker_control_style(false))
                     .on_press_maybe(enabled.then_some(Message::HistoryPickerAction(direction)))
             };
             summary = summary
@@ -29742,7 +29797,9 @@ impl Frost {
             .extend((!page.is_empty()).then(|| self.history_copy_controls(state, scroll_panel)));
         let mut list = column![].spacing(3);
         if page.is_empty() {
-            let hint = if state.is_loading() {
+            let hint = if let Some(error) = state.query_error() {
+                error
+            } else if state.is_loading() {
                 "Loading command history… You can type to filter"
             } else if state.entry_count() == 0 {
                 "No persisted commands yet (recorded via OSC 133 shell integration)"
@@ -29750,10 +29807,18 @@ impl Frost {
                 "No commands match — adjust the query or reset the filters"
             };
             list = list.push(
-                container(self.popup_text(hint).color(self.c_text_dim()))
-                    .width(Length::Fill)
-                    .padding([20, 8])
-                    .center_x(Length::Fill),
+                container(
+                    if state.query_error().is_some() {
+                        self.popup_text(hint).color(self.c_text())
+                    } else {
+                        self.popup_text(hint).color(self.c_text_dim())
+                    }
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .id(HISTORY_PICKER_SELECTED_ID)
+                .width(Length::Fill)
+                .padding([12, 8])
+                .center_x(Length::Fill),
             );
         } else {
             for (pos, (record, preview, runs)) in state.page_rows().enumerate() {
@@ -29853,7 +29918,20 @@ impl Frost {
         // measured scroll area so that keyboard navigation can always reveal
         // the selected row, including when filter controls have wrapped.
         let body: Element<'_, Message> = if scroll_panel {
-            scrollable(column![filters, summary, list, keys].spacing(8))
+            let content = column![]
+                .extend(state.filter_help.then(|| {
+                    Element::from(
+                        self.popup_text(HISTORY_FILTER_HELP)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .color(self.c_text_dim()),
+                    )
+                }))
+                .push(filters)
+                .push(summary)
+                .push(list)
+                .push(keys)
+                .spacing(8);
+            scrollable(content)
                 .id(HISTORY_PICKER_LIST_ID)
                 .spacing(4)
                 .height(Length::Fill)
@@ -29884,7 +29962,10 @@ impl Frost {
                 .style(self.modal_scrim_style()),
         )
         .on_press(Message::HistoryPickerClose);
-        let centered = container(panel)
+        // Pin the input while filtering or showing help. A shorter result
+        // list can uncover the terminal without moving the user's pointer.
+        let anchored = container(panel).align_top(Length::Fixed(max_size.height));
+        let centered = container(anchored)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
         stack![Element::from(dismiss), Element::from(centered)].into()
@@ -29914,36 +29995,24 @@ impl Frost {
         let case_toggle = button(text("Aa").size(self.effective_font_size()))
             .on_press(Message::BlockSearchSetCaseSensitive(!state.case_sensitive))
             .padding([3, 7])
-            .style(if state.case_sensitive {
-                button::primary
-            } else {
-                button::secondary
-            });
+            .style(self.picker_control_style(state.case_sensitive));
         let regex_toggle = button(text(".*").size(self.effective_font_size()))
             .on_press(Message::BlockSearchSetRegex(!state.regex))
             .padding([3, 7])
-            .style(if state.regex {
-                button::primary
-            } else {
-                button::secondary
-            });
+            .style(self.picker_control_style(state.regex));
         let whole_word_toggle = button(text("W").size(self.effective_font_size()))
             .on_press(Message::BlockSearchSetWholeWord(!state.whole_word))
             .padding([3, 7])
-            .style(if state.whole_word {
-                button::primary
-            } else {
-                button::secondary
-            });
+            .style(self.picker_control_style(state.whole_word));
         let reset = button(text("Reset").size(self.effective_font_size()))
             .on_press(Message::BlockSearchReset)
             .padding([3, 7])
-            .style(button::secondary);
+            .style(self.picker_control_style(false));
         let refresh = tooltip(
             button(text("Refresh").size(self.effective_font_size()))
                 .on_press(Message::BlockSearchRefresh)
                 .padding([3, 7])
-                .style(button::secondary),
+                .style(self.picker_control_style(false)),
             container(
                 text("Rebuild the index from the latest completed blocks (F5)")
                     .size(self.effective_font_size()),
@@ -29976,11 +30045,7 @@ impl Frost {
             button(text("1 per block").size(self.effective_font_size()))
                 .on_press(Message::BlockSearchSetOnePerBlock(!state.one_per_block))
                 .padding([3, 7])
-                .style(if state.one_per_block {
-                    button::primary
-                } else {
-                    button::secondary
-                }),
+                .style(self.picker_control_style(state.one_per_block)),
             container(
                 text("Show the first match in each block (Ctrl+G)")
                     .size(self.effective_font_size()),
@@ -29990,13 +30055,9 @@ impl Frost {
             tooltip::Position::Bottom,
         );
         let query_help = tooltip(
-            button(text("Filters ?").size(self.effective_font_size()))
+            button(text("Filters").size(self.effective_font_size()))
                 .padding([3, 7])
-                .style(if state.show_query_help {
-                    button::primary
-                } else {
-                    button::secondary
-                })
+                .style(self.picker_control_style(state.show_query_help))
                 .on_press(Message::BlockSearchToggleHelp),
             "Toggle metadata filter examples (F1)",
             tooltip::Position::Top,
@@ -30018,11 +30079,7 @@ impl Frost {
             button(text(label.to_string()).size(self.effective_font_size()))
                 .on_press(Message::BlockSearchSetScope(scope))
                 .padding([3, 7])
-                .style(if state.scope == scope {
-                    button::primary
-                } else {
-                    button::secondary
-                })
+                .style(self.picker_control_style(state.scope == scope))
         };
         let scopes = row![
             text("Scope").size(self.effective_font_size()),
@@ -30040,11 +30097,7 @@ impl Frost {
             )
             .on_press(Message::BlockSearchSetFilter(filter))
             .padding([3, 7])
-            .style(if state.filter == filter {
-                button::primary
-            } else {
-                button::secondary
-            })
+            .style(self.picker_control_style(state.filter == filter))
         };
         let filters_top = row![
             filter_btn(BlockSearchFilter::All),
@@ -30079,13 +30132,13 @@ impl Frost {
                     can_collapse.then_some(Message::BlockSetAllCollapsed(state.session_id, true))
                 )
                 .padding([3, 7])
-                .style(button::secondary),
+                .style(self.picker_control_style(false)),
             button(text("Expand all").size(self.effective_font_size()))
                 .on_press_maybe(
                     can_expand.then_some(Message::BlockSetAllCollapsed(state.session_id, false))
                 )
                 .padding([3, 7])
-                .style(button::secondary),
+                .style(self.picker_control_style(false)),
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center)
@@ -30105,7 +30158,7 @@ impl Frost {
                 text(BLOCK_SEARCH_FILTER_HELP)
                     .size(self.effective_font_size())
                     .wrapping(text::Wrapping::WordOrGlyph)
-                    .style(text::secondary),
+                    .color(self.c_text_dim()),
             )
         }))
         .push(filters)
@@ -30123,7 +30176,7 @@ impl Frost {
             ))
             .size(self.effective_font_size())
             .wrapping(text::Wrapping::Word)
-            .style(text::secondary),
+            .color(self.c_text_dim()),
         )
         .push(folding)
         .spacing(8);
@@ -30132,7 +30185,7 @@ impl Frost {
                 container(
                     text(crate::review_text::bound_query_error(error))
                         .size(self.effective_font_size())
-                        .style(text::danger),
+                        .color(self.c_text()),
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
@@ -30145,7 +30198,7 @@ impl Frost {
                         "Searching blocks…"
                     })
                     .size(self.effective_font_size())
-                    .style(text::secondary),
+                    .color(self.c_text_dim()),
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
@@ -30159,7 +30212,7 @@ impl Frost {
                     )
                     .size(self.effective_font_size())
                     .wrapping(text::Wrapping::Word)
-                    .style(text::secondary),
+                    .color(self.c_text_dim()),
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
@@ -30201,7 +30254,7 @@ impl Frost {
                 container(
                     text(empty)
                         .size(self.effective_font_size())
-                        .style(text::secondary),
+                        .color(self.c_text_dim()),
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
@@ -30380,7 +30433,7 @@ impl Frost {
             text(BLOCK_SEARCH_KEYBOARD_HELP)
                 .size(self.effective_font_size())
                 .wrapping(text::Wrapping::Word)
-                .style(text::secondary),
+                .color(self.c_text_dim()),
         );
 
         let body = if compact {
@@ -35266,7 +35319,7 @@ impl Frost {
             .size(font_size);
         let query: Element<'_, Message> = if picker.is_some() {
             let epoch = std::sync::Arc::clone(&snapshot);
-            widget_identity_scope::alt_digit_shortcuts(
+            widget_identity_scope::quick_select_input(
                 move |index| Message::QuickSelectSlot(epoch.clone(), index),
                 query,
             )
@@ -35419,7 +35472,7 @@ impl Frost {
         };
         let hints = self
             .popup_text(if picker.is_some() {
-                "F5 refresh · ↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Shift+Enter JSON · Esc close"
+                "Enter copy · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths"
             } else {
                 "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close"
             })
@@ -35433,56 +35486,68 @@ impl Frost {
         let results = scrollable(list).id(PALETTE_LIST_ID);
         let body = if let Some(picker) = picker {
             use command_palette::MatchFormat;
-            let copy = |label: &'static str, format| {
-                button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
-                    .on_press_maybe((picker.len() > 0).then(|| {
+            let small = compact || panel_width < 39.0 * font_size;
+            let copy = |label: &'static str, format, help: &'static str| {
+                let enabled = match format {
+                    MatchFormat::Paths => picker.has_paths(),
+                    _ => picker.len() > 0,
+                };
+                let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
+                    .on_press_maybe(enabled.then(|| {
                         Message::QuickSelectMatches(
                             snapshot.clone(),
                             self.palette.query().to_owned(),
                             format,
                         )
                     }))
-                    .padding([5, 10])
-                    .style(self.ghost_btn_style())
+                    .padding([4, if small { 5 } else { 8 }])
+                    .style(self.ghost_btn_style());
+                tooltip(button, help, tooltip::Position::Top).style(self.popup_style())
             };
-            // Compact mode puts the full status in a pointer-only tooltip.
-            let heading = self.popup_text(if compact {
-                picker.filter_error().unwrap_or("Quick Select")
-            } else {
-                "Quick Select"
-            });
-            let title: Element<'_, Message> = if compact {
-                tooltip(heading.width(Length::Fill), count, tooltip::Position::Top)
-                    .style(self.popup_style())
+            let title: Element<'_, Message> = if small {
+                count
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .into()
             } else {
-                row![heading, count]
+                row![self.popup_text("Quick Select"), count]
                     .width(Length::Fill)
                     .spacing(10)
                     .align_y(iced::Alignment::Center)
                     .into()
             };
             let refresh = button(
-                self.popup_text(if compact { "F5" } else { "Refresh" })
+                self.popup_text(if small { "F5" } else { "Refresh" })
                     .size((font_size - 1.0).max(9.0)),
             )
             .on_press(Message::QuickSelectRefresh(snapshot.clone()))
-            .padding([5, 10])
+            .padding([4, if small { 5 } else { 8 }])
             .style(self.ghost_btn_style());
-            let header = row![
-                title,
+            let actions = row![
                 refresh,
                 copy(
-                    if compact { "JSON" } else { "Copy JSON" },
-                    MatchFormat::Json
+                    if small { "Paths" } else { "Copy paths" },
+                    MatchFormat::Paths,
+                    "Copy unique file paths without line or column numbers (Ctrl+Shift+Enter)"
                 ),
                 copy(
-                    if compact { "Copy all" } else { "Copy matches" },
-                    MatchFormat::Lines
+                    if small { "JSON" } else { "Copy JSON" },
+                    MatchFormat::Json,
+                    "Copy matches as a JSON array (Shift+Enter)"
+                ),
+                copy(
+                    "Copy all",
+                    MatchFormat::Lines,
+                    "Copy matching items, one per line (Ctrl+Enter)"
                 ),
             ]
-            .spacing(8)
+            .spacing(if small { 2 } else { 6 })
             .align_y(iced::Alignment::Center);
+            let header: Element<'_, Message> = if panel_width < 23.0 * font_size {
+                column![title, actions.wrap()].spacing(2).into()
+            } else {
+                row![title, actions].align_y(iced::Alignment::Center).into()
+            };
             let header = widget_identity_scope::scope(snapshot.clone(), header);
             let mut body = column![header, query_line];
             if !compact {
@@ -47748,6 +47813,8 @@ expect(b'.')
             history_picker_summary(&picker),
             "0 groups · 0 runs · 3 loaded"
         );
+        picker.set_query("@tree:");
+        assert_eq!(history_picker_summary(&picker), "Invalid filter");
     }
 
     #[test]

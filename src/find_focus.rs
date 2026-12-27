@@ -2,7 +2,9 @@
 use iced::advanced::text;
 use iced::advanced::widget::{operation, Id, Operation};
 use iced::advanced::widget::{tree, Tree};
-use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
+use iced::advanced::{
+    clipboard, layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget,
+};
 use iced::widget::text_input::{self, Value};
 use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 use std::any::Any;
@@ -28,6 +30,26 @@ pub(crate) enum PickerKeys {
     Workflows,
     Results,
     Sessions { editing: bool },
+}
+
+/// Iced removes control characters before both on_input and on_paste. Mark
+/// them first so a query validator can reject a joined path or exit code.
+/// Even a final newline may land in the middle of an existing filter.
+pub(crate) struct QueryClipboard<'a>(pub(crate) &'a mut dyn Clipboard);
+
+impl Clipboard for QueryClipboard<'_> {
+    fn read(&self, kind: clipboard::Kind) -> Option<String> {
+        let text = self.0.read(kind)?;
+        if text.contains(char::is_control) {
+            Some(text.replace(char::is_control, "\u{fffd}"))
+        } else {
+            Some(text)
+        }
+    }
+
+    fn write(&mut self, kind: clipboard::Kind, contents: String) {
+        self.0.write(kind, contents);
+    }
 }
 
 pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
@@ -519,6 +541,13 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             }
             _ => {}
         }
+        let mut guarded;
+        let clipboard: &mut dyn Clipboard = if matches!(self.picker, Some(PickerKeys::Results)) {
+            guarded = QueryClipboard(clipboard);
+            &mut guarded
+        } else {
+            clipboard
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -650,20 +679,85 @@ mod tests {
             .downcast_mut::<InputState>()
     }
 
+    struct Paste(&'static str);
+
+    impl Clipboard for Paste {
+        fn read(&self, _: clipboard::Kind) -> Option<String> {
+            Some(self.0.into())
+        }
+        fn write(&mut self, _: clipboard::Kind, _: String) {}
+    }
+
+    #[test]
+    fn result_pickers_preserve_rejected_controls_through_iced_paste() {
+        use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
+        let renderer = software_renderer();
+        let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
+        let results = Some(PickerKeys::Results);
+        for (mode, query, caret, paste, expected) in [
+            (results, "", 0, "@exit:1\n0", "@exit:1\u{fffd}0"),
+            (results, "@exit:0", 6, "1\n", "@exit:1\u{fffd}0"),
+            (
+                results,
+                "",
+                0,
+                "@cwd:\"/my\tproject\"",
+                "@cwd:\"/my\u{fffd}project\"",
+            ),
+            (results, "", 0, "@目录树：“/my dir”", "@目录树：“/my dir”"),
+            (Some(PickerKeys::Workflows), "", 0, "a\nb", "ab"),
+            (None, "", 0, "a\nb", "ab"),
+        ] {
+            let id = Id::new("paste-test");
+            let field = text_input("", query).on_input(Message::Input);
+            let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = match mode {
+                Some(keys) => picker_input(id, query, field, keys),
+                None => input(id, query, field, None, true),
+            };
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let state = tree.children[0].state.downcast_mut::<InputState>();
+            state.focus();
+            state.move_cursor_to(caret);
+            let mut messages = Vec::new();
+            for event in [
+                keyboard::Event::ModifiersChanged(Modifiers::CTRL),
+                keyboard::Event::KeyPressed {
+                    key: Key::Character("v".into()),
+                    modified_key: Key::Character("v".into()),
+                    physical_key: Physical::Code(Code::KeyV),
+                    location: Location::Standard,
+                    modifiers: Modifiers::CTRL,
+                    text: None,
+                    repeat: false,
+                },
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Keyboard(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut Paste(paste),
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert_eq!(messages, [Message::Input(expected.into())]);
+        }
+    }
+
     #[test]
     fn tab_switcher_editor_keeps_paste_and_ime_before_routing_return() {
-        use iced::advanced::{clipboard, input_method::Event as Ime};
+        use iced::advanced::input_method::Event as Ime;
         use keyboard::{
             key::{Code, Named, Physical},
             Key, Location, Modifiers,
         };
-        struct Clipboard;
-        impl iced::advanced::Clipboard for Clipboard {
-            fn read(&self, _: clipboard::Kind) -> Option<String> {
-                Some("模拟".into())
-            }
-            fn write(&mut self, _: clipboard::Kind, _: String) {}
-        }
         let keys = SwitcherKeys::default();
         let renderer = software_renderer();
         let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = switcher_input(
@@ -689,7 +783,7 @@ mod tests {
                 Layout::new(&node),
                 mouse::Cursor::Unavailable,
                 &renderer,
-                &mut Clipboard,
+                &mut Paste("模拟"),
                 &mut shell,
                 &viewport,
             );

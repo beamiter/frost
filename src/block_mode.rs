@@ -1477,7 +1477,10 @@ pub const BLOCK_SEARCH_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// Bound the picker-owned query while retaining one complete UTF-8 scalar
 /// past the accepted limit. The sentinel preserves a visible `TooLong` error
 /// and Backspace recovery without keeping an arbitrary clipboard paste alive.
-pub fn bounded_block_search_query(query: String) -> String {
+pub fn bounded_block_search_query(mut query: String) -> String {
+    if query.len() <= BLOCK_SEARCH_QUERY_MAX_BYTES {
+        crate::block_query::normalize_block_spaces(&mut query);
+    }
     // Four extra bytes always fit the first scalar that crosses the limit.
     let mut query = crate::review_text::bound_input_line(&query, BLOCK_SEARCH_QUERY_MAX_BYTES + 4);
     if query.len() > BLOCK_SEARCH_QUERY_MAX_BYTES {
@@ -4445,6 +4448,23 @@ mod tests {
         assert_eq!(
             validated_block_search_query(&spoofed),
             Err(BlockSearchQueryError::Unsafe)
+        );
+    }
+
+    #[test]
+    fn metadata_spaces_are_normalized_without_bypassing_the_query_budget() {
+        assert_eq!(
+            bounded_block_search_query("@目录树：“/my dir”　@编号:1　build".into()),
+            "@目录树：“/my dir” @编号:1 build"
+        );
+        let prefix = "@exit:0　";
+        let input = format!(
+            "{prefix}{}",
+            "x".repeat(BLOCK_SEARCH_QUERY_MAX_BYTES + 1 - prefix.len())
+        );
+        assert_eq!(
+            validated_block_search_query(&bounded_block_search_query(input)),
+            Err(BlockSearchQueryError::TooLong)
         );
     }
 

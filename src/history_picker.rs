@@ -267,6 +267,7 @@ pub enum HistoryAction {
     ToggleUnique,
     ToggleFrequent,
     ToggleLiteral,
+    ToggleHelp,
     Reset,
 }
 
@@ -304,6 +305,16 @@ fn record_directory(record: &CommandHistoryRecord) -> Option<&str> {
     record.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryState {
+    Text,
+    Filtered,
+    Invalid(&'static str),
+    /// Unsafe or overlong metadata was refused. Keep the previous text
+    /// editable, but never offer its rows until the user edits or resets.
+    Rejected,
+}
+
 /// 历史选择器状态。`entries` 最新在前，在打开浮层
 /// 时加载一次；期间新完成的命令会在下一次打开时出现。
 pub struct HistoryPickerState {
@@ -311,6 +322,11 @@ pub struct HistoryPickerState {
     /// The session that opened the picker, never the later active pane.
     target_session_id: Option<usize>,
     query: String,
+    /// Keep the editable query intact. Matching and literal previews share
+    /// the suffix after any metadata prefixes or leading @ escape.
+    text_start: usize,
+    query_state: QueryState,
+    pub(crate) filter_help: bool,
     /// Rank across all pages. Only the view translates this to a local row.
     selected: usize,
     copy_selection: Arc<()>,
@@ -346,19 +362,27 @@ pub(crate) struct HistorySnapshot {
 
 /// Accept only a retained row from the currently open snapshot, then close
 /// before dispatch. New/open/load always allocates fresh record Arcs. A click
-/// retains its original row across query edits, but not close/reopen. The
-/// destination is the opening's stable session, as for keyboard history recall.
+/// retains its original row across ordinary text edits, but cannot bypass
+/// invalid filters or a new metadata scope. The destination is the opening's
+/// stable session, as for keyboard history recall.
 pub(crate) fn accept_clicked_record(
     picker: &mut Option<HistoryPickerState>,
     record: &Arc<CommandHistoryRecord>,
 ) -> Option<(usize, String)> {
     let state = picker.as_ref()?;
     let target = state.target_session_id?;
-    if !state
-        .entries
-        .iter()
-        .any(|current| Arc::ptr_eq(current, record))
-    {
+    let retained = match state.query_state {
+        QueryState::Invalid(_) | QueryState::Rejected => return None,
+        QueryState::Filtered => state
+            .candidates
+            .iter()
+            .any(|hit| Arc::ptr_eq(&state.entries[hit.index], record)),
+        QueryState::Text => state
+            .entries
+            .iter()
+            .any(|current| Arc::ptr_eq(current, record)),
+    };
+    if !retained {
         return None;
     }
     let command = record.command.clone();
@@ -388,6 +412,9 @@ impl HistoryPickerState {
             loading: None,
             target_session_id: None,
             query: String::new(),
+            text_start: 0,
+            query_state: QueryState::Text,
+            filter_help: false,
             selected: 0,
             copy_selection: Arc::new(()),
             copy_feedback: None,
@@ -523,10 +550,11 @@ impl HistoryPickerState {
     pub(crate) fn page_rows(
         &self,
     ) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, CommandPreview, usize)> {
-        self.candidates[self.page_range()].iter().map(|hit| {
+        let query = &self.query[self.text_start..];
+        self.candidates[self.page_range()].iter().map(move |hit| {
             let record = &self.entries[hit.index];
-            let preview = if self.literal && !self.query.is_empty() {
-                literal_preview(&record.command, hit.literal_start, &self.query)
+            let preview = if self.literal && !query.is_empty() {
+                literal_preview(&record.command, hit.literal_start, query)
             } else {
                 CommandPreview {
                     text: display_command(&record.command),
@@ -539,6 +567,16 @@ impl HistoryPickerState {
 
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    pub(crate) fn query_error(&self) -> Option<&'static str> {
+        match self.query_state {
+            QueryState::Text | QueryState::Filtered => None,
+            QueryState::Invalid(error) => Some(error),
+            QueryState::Rejected => {
+                Some("Filter too long or contains unsupported characters. Edit or reset the query.")
+            }
+        }
     }
 
     pub fn current_directory(&self) -> Option<&str> {
@@ -624,27 +662,64 @@ impl HistoryPickerState {
             }
             HistoryAction::ToggleFrequent => self.frequent = !self.frequent,
             HistoryAction::ToggleLiteral => self.literal = !self.literal,
+            HistoryAction::ToggleHelp => {
+                self.filter_help = !self.filter_help;
+                return;
+            }
             HistoryAction::Reset => {
+                self.filter_help = false;
                 self.literal = false;
                 self.directory_only = false;
                 self.status = HistoryStatus::All;
                 self.unique = false;
                 self.frequent = false;
                 self.query.clear();
+                self.query_state = QueryState::Text;
             }
         }
         self.rebuild_results(false);
     }
 
+    fn clear_invalid_results(&mut self, state: QueryState) {
+        self.query_state = state;
+        self.invalidate_copy();
+        self.selected = 0;
+        self.tail_unranked = false;
+        self.text_start = 0;
+        self.candidates.clear();
+        self.matching_runs = 0;
+    }
+
     fn rebuild_results(&mut self, extending: bool) {
+        if self.query_state == QueryState::Rejected {
+            return;
+        }
         #[cfg(test)]
         {
             self.rebuild_count += 1;
         }
-        self.invalidate_copy();
+        let query = match crate::block_query::parse_history(&self.query) {
+            Ok(query) => query,
+            Err(error) => {
+                self.clear_invalid_results(QueryState::Invalid(error));
+                return;
+            }
+        };
         self.selected = 0;
         self.tail_unranked = false;
         let grouped = self.unique();
+        // Appending a character can change a predicate (@exit:1 → @exit:10)
+        // or turn ordinary text into a new predicate. Only reuse candidates
+        // and literal offsets when the exact parsed prefix stays unchanged.
+        let text_start = self.query.len() - query.text.len();
+        let extending = extending && self.query_error().is_none() && self.text_start == text_start;
+        self.text_start = text_start;
+        let has_metadata = query.has_filters();
+        self.query_state = if has_metadata {
+            QueryState::Filtered
+        } else {
+            QueryState::Text
+        };
         if !extending {
             self.candidates.clear();
             let mut groups: HashMap<_, usize> = HashMap::new();
@@ -652,6 +727,8 @@ impl HistoryPickerState {
                 if !self.status.matches(record.exit_code)
                     || (self.directory_only
                         && record.cwd.as_deref() != self.current_directory.as_deref())
+                    || (has_metadata
+                        && !query.matches_history(record.exit_code, record_directory(record)))
                 {
                     continue;
                 }
@@ -676,7 +753,9 @@ impl HistoryPickerState {
                 });
             }
         }
-        if !self.query.is_empty() {
+        let has_text = !query.text.is_empty();
+        self.invalidate_copy();
+        if has_text {
             self.filter_by_query();
         }
         self.matching_runs = if grouped {
@@ -684,7 +763,7 @@ impl HistoryPickerState {
         } else {
             self.candidates.len()
         };
-        if !self.frequent && (self.query.is_empty() || self.literal) {
+        if !self.frequent && (!has_text || self.literal) {
             return;
         }
 
@@ -703,11 +782,12 @@ impl HistoryPickerState {
         if self.literal {
             // Match shell syntax as written. A path in the cwd metadata
             // must not make an unrelated command look like an exact hit.
+            let query = &self.query[self.text_start..];
             self.candidates.retain_mut(|hit| {
                 // An extension cannot start earlier than its prefix's
                 // first occurrence. Other edits reset the cached offsets.
                 let suffix = &self.entries[hit.index].command[hit.literal_start..];
-                let Some(offset) = suffix.find(&self.query) else {
+                let Some(offset) = suffix.find(query) else {
                     return false;
                 };
                 hit.literal_start += offset;
@@ -730,9 +810,10 @@ impl HistoryPickerState {
     }
 
     fn fuzzy_scores_fit(&self) -> bool {
+        let query = &self.query[self.text_start..];
         self.candidates
             .iter()
-            .filter_map(|hit| fuzzy_dp_work(&self.entries[hit.index], &self.query))
+            .filter_map(|hit| fuzzy_dp_work(&self.entries[hit.index], query))
             .try_fold(MAX_HISTORY_QUERY_WORK, usize::checked_sub)
             .is_some()
     }
@@ -741,11 +822,12 @@ impl HistoryPickerState {
         // Reuse one join buffer per pass. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
         let mut joined = String::new();
+        let query = &self.query[self.text_start..];
         self.candidates.retain_mut(|hit| {
             let record = &self.entries[hit.index];
             let matcher = match pass {
                 FuzzyPass::Prefilter => &self.linear_matcher,
-                _ if fuzzy_dp_work(record, &self.query).is_some() => &self.matcher,
+                _ if fuzzy_dp_work(record, query).is_some() => &self.matcher,
                 FuzzyPass::Direct => &self.linear_matcher,
                 // The prefilter already computed the final score of long
                 // records. Avoid joining and scanning those paths twice.
@@ -761,7 +843,7 @@ impl HistoryPickerState {
             } else {
                 record.command.as_str()
             };
-            let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
+            let Some(value) = matcher.fuzzy_match(haystack, query) else {
                 return false;
             };
             hit.score = value;
@@ -865,18 +947,55 @@ impl HistoryPickerState {
         Some((self.target_session_id?, self.selected_command()?))
     }
 
-    /// Replace the query; the highlight returns to the first row. Control
-    /// characters are dropped and the byte budget is enforced on a char
-    /// boundary so iced `text_input` and the raw-key path share one contract.
+    /// A paste or IME replacement may replace the entire editor selection.
+    /// Never recall the old selection after rejecting that replacement, even
+    /// if the user pasted plain text without any metadata prefix.
+    pub(crate) fn set_editor_query(&mut self, raw: String) {
+        self.apply_query(raw, true);
+    }
+
+    /// Raw keyboard edits preserve the legacy single-line text budget.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_input_line(&query.into(), MAX_HISTORY_QUERY_BYTES);
-        if contains_spoofing_or_replacement(&query) {
-            return;
+        self.apply_query(query.into(), false);
+    }
+
+    fn apply_query(&mut self, mut raw: String, editor: bool) {
+        if raw.len() <= MAX_HISTORY_QUERY_BYTES {
+            crate::block_query::normalize_history_spaces(&mut raw);
         }
-        if self.query != query {
-            // A longer literal or subsequence can only narrow the set,
-            // including when an uppercase letter enables Skim smart case.
-            let extending = !self.query.is_empty() && query.starts_with(&self.query);
+        let query = bound_input_line(&raw, MAX_HISTORY_QUERY_BYTES);
+        // Removing a control or clipping a path could turn a pasted filter
+        // into a different, valid directory or exit code. Keep ordinary
+        // searches (including escaped prefixes) on their usual input path.
+        let invisible = contains_spoofing_or_replacement(&query);
+        if invisible || raw != query {
+            // Leading whitespace can become a replacement character, and
+            // QueryClipboard can mark a control inside a field name. Check
+            // both forms for metadata. Never run the unmarked projection.
+            let filtered = |input: &str| {
+                input.trim_start().starts_with('@')
+                    && !matches!(crate::block_query::parse_history(input), Ok(q) if !q.has_filters())
+            };
+            if editor
+                || filtered(&query)
+                || filtered(&raw)
+                || (invisible && filtered(&query.replace('\u{fffd}', "")))
+            {
+                self.clear_invalid_results(QueryState::Rejected);
+                return;
+            }
+            if invisible {
+                return;
+            }
+        }
+        let rejected = self.query_state == QueryState::Rejected;
+        if rejected || self.query != query {
+            // Only a text extension with unchanged predicates can safely
+            // narrow the set. Check the parsed prefix in rebuild_results.
+            let extending = !rejected && !self.query.is_empty() && query.starts_with(&self.query);
+            if rejected {
+                self.query_state = QueryState::Text;
+            }
             self.query = query;
             self.rebuild_results(extending);
         }
@@ -894,9 +1013,10 @@ impl HistoryPickerState {
     /// Delete the last character of the query. Returns whether anything was
     /// deleted.
     pub fn backspace(&mut self) -> bool {
-        if self.query.pop().is_none() {
+        if self.query.pop().is_none() && self.query_state != QueryState::Rejected {
             return false;
         }
+        self.query_state = QueryState::Text;
         self.rebuild_results(false);
         true
     }
@@ -928,6 +1048,217 @@ mod tests {
         let mut picker = HistoryPickerState::new(entries);
         picker.target_session_id = Some(target);
         picker
+    }
+
+    #[test]
+    fn metadata_scopes_runs_before_grouping_paging_and_directory_controls() {
+        let mut rows = vec![record("other", Some("/workbench"), 1); MAX_RESULTS + 1];
+        rows.extend([
+            record("build", Some("/work"), 0),
+            record("test", Some("/work/src"), 2),
+            record("build", Some("/work"), 1),
+            record("build", Some("/work"), 2),
+            record("check", Some("/work"), -1),
+            record("no directory", None, 2),
+            record("blank directory", Some(" "), 1),
+        ]);
+        let mut picker = session_picker(7, rows);
+        picker.set_current_directory(Some("/work/src".into()));
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        picker.set_query("@目录树：/work　@退出码：1..2");
+        assert_eq!(picker.query(), "@目录树：/work @退出码：1..2");
+        assert_eq!(picker.matching_runs(), 3);
+        let hits = picker.page_rows().map(|(record, preview, runs)| {
+            assert!(preview.matched.is_none());
+            (record.command.as_str(), record.exit_code, runs)
+        });
+        assert_eq!(hits.collect::<Vec<_>>(), [("build", 1, 2), ("test", 2, 1)]);
+        picker.apply_action(HistoryAction::ToggleDirectory);
+        assert_eq!(picker.selected_recall(), Some((7, "test".into())));
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Success));
+        assert_eq!(picker.matching_runs(), 0);
+        picker.apply_action(HistoryAction::Reset);
+        picker.apply_action(HistoryAction::ToggleUnique);
+        picker.set_query("@cwd:/work @exit:<0");
+        assert_eq!(picker.selected_command().as_deref(), Some("check"));
+        picker.set_query("@目录：unknown");
+        assert_eq!(picker.match_count(), 2);
+        picker.set_query("@exit:unknown");
+        assert_eq!(picker.match_count(), 0);
+        assert!(picker.query_error().is_none());
+    }
+
+    #[test]
+    fn rejected_metadata_does_not_silently_select_a_different_directory() {
+        let mut picker = session_picker(
+            4,
+            vec![
+                record("other", Some("/my project"), 0),
+                record("also other", Some("/myproject"), 0),
+                record("keep", Some("/work"), 1),
+            ],
+        );
+        picker.set_query("@tree:/work");
+        picker.set_query("cargo　check");
+        assert_eq!(picker.selected_recall(), Some((4, "keep".into())));
+        for rejected in [
+            r#"@cwd:"/my　project""#,
+            "@cwd:\"/my\u{fffd}project\"",
+            "@cwd:\"/my\nproject\"",
+            "@ex\tit:0",
+            "@ex\u{fffd}it:0",
+            "@exit:1\u{fffd}0",
+            "　@tree:/myproject",
+            "　@目录树：/myproject",
+            "\u{fffd}@exit:0",
+            "@exit:0 编　译",
+            &format!("@cwd:/{}", "a".repeat(MAX_HISTORY_QUERY_BYTES)),
+        ] {
+            let rebuilds = picker.rebuild_count;
+            let copy = picker.copy_request(CopyPart::Command).unwrap();
+            picker.set_query(rejected);
+            assert_eq!(picker.query(), "@tree:/work");
+            assert!(picker.query_error().is_some());
+            assert!(picker.selected_recall().is_none());
+            assert!(picker.copy_selected(&copy).is_none());
+            picker.apply_action(HistoryAction::ToggleUnique);
+            assert_eq!(picker.matching_runs(), 0);
+            assert_eq!(picker.rebuild_count, rebuilds);
+            picker.set_query("@tree:/work");
+            assert_eq!(picker.selected_recall(), Some((4, "keep".into())));
+        }
+        picker.set_query("@exit:1\n");
+        picker.apply_action(HistoryAction::Reset);
+        assert!(picker.query_error().is_none());
+        assert_eq!(picker.match_count(), 3);
+    }
+
+    #[test]
+    fn metadata_edits_across_prefixes_match_full_rebuilds_on_all_pages() {
+        for literal in [false, true] {
+            let make_picker = || {
+                let mut rows = vec![record("print @exit:10", Some("/w"), 1)];
+                for n in 0..2 * MAX_RESULTS {
+                    let command = format!("job-{n} 编译 src-{n}");
+                    rows.extend(vec![record(&command, Some("/work"), 10); 1 + n % 3]);
+                }
+                let mut state = HistoryPickerState::new(rows);
+                state.apply_action(HistoryAction::ToggleFrequent);
+                if literal {
+                    state.apply_action(HistoryAction::ToggleLiteral);
+                }
+                state
+            };
+            let mut edits = make_picker();
+            let mut full = make_picker();
+            for input in [
+                "@exit:10 @cwd:/work 编译 src",
+                "@@exit:10",
+                "@目录树：/work 编译",
+            ] {
+                edits.set_query("");
+                for ch in input.chars() {
+                    assert!(edits.push_query_text(&ch.to_string()));
+                    full.set_query("");
+                    full.set_query(edits.query());
+                    assert_eq!(edits.query_error(), full.query_error());
+                    assert_eq!(edits.matching_runs(), full.matching_runs());
+                    edits.select_last();
+                    full.select_last();
+                    assert_eq!(edits.candidates, full.candidates, "{}", edits.query());
+                }
+            }
+            assert_eq!(edits.match_count(), 2 * MAX_RESULTS);
+        }
+    }
+
+    #[test]
+    fn metadata_literal_previews_highlight_only_the_text_after_async_load() {
+        let (mut picker, request) = HistoryPickerState::begin_load(9, None);
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        picker.set_query("@tree:“/my project” @exit:1 目标");
+        let command = format!("printf 目标 {}目标[42]", "界".repeat(300));
+        let snapshot = HistorySnapshot {
+            entries: vec![
+                Arc::new(record(&command, Some("/my project"), 0)),
+                Arc::new(record(&command, Some("/my project/sub"), 1)),
+            ],
+            older_not_loaded: true,
+        };
+        assert!(picker.finish_load(&request, &snapshot));
+        assert!(picker.push_query_text("["));
+        assert_eq!(picker.match_count(), 1);
+        let (row, preview, _) = picker.page_rows().next().unwrap();
+        assert!(Arc::ptr_eq(row, &snapshot.entries[1]));
+        assert_eq!(&preview.text[preview.matched.unwrap()], "目标[");
+        assert_eq!(picker.selected_recall(), Some((9, command)));
+        let copy = picker.copy_request(CopyPart::Directory).unwrap();
+        assert_eq!(picker.copy_selected(&copy), Some("/my project/sub"));
+        assert!(picker.backspace());
+        assert!(picker.copy_selected(&copy).is_none());
+        picker.set_query("@tree:“/my project”");
+        assert!(picker.page_rows().all(|(_, p, _)| p.matched.is_none()));
+    }
+
+    #[test]
+    fn invalid_history_metadata_disables_recall_copy_and_stale_clicks_until_repaired() {
+        let state = session_picker(
+            3,
+            vec![
+                record("first", Some("/work"), 1),
+                record("second", Some("/other"), 2),
+            ],
+        );
+        let clicked = state.page_records().next().unwrap().clone();
+        let copy = state.copy_request(CopyPart::Command).unwrap();
+        let mut picker = Some(state);
+        for invalid in ["@exit:", "@tree:relative", "@tree:/work @cwd:/work"] {
+            let state = picker.as_mut().unwrap();
+            state.set_query(invalid);
+            assert!(state.query_error().is_some());
+            assert_eq!((state.match_count(), state.matching_runs()), (0, 0));
+            assert!(state.selected_recall().is_none());
+            assert!(state.copy_request(CopyPart::Command).is_none());
+            assert!(state.copy_selected(&copy).is_none());
+            assert!(accept_clicked_record(&mut picker, &clicked).is_none());
+        }
+        let state = picker.as_mut().unwrap();
+        state.set_query("@exit:");
+        assert!(state.push_query_text("2"));
+        assert!(state.query_error().is_none());
+        assert_eq!(state.selected_command().as_deref(), Some("second"));
+        assert!(accept_clicked_record(&mut picker, &clicked).is_none());
+        picker.as_mut().unwrap().set_query("@tree:/work");
+        assert_eq!(
+            accept_clicked_record(&mut picker, &clicked),
+            Some((3, "first".into()))
+        );
+    }
+
+    #[test]
+    fn history_filter_help_keeps_the_page_and_escaped_literals_stay_searchable() {
+        let command = "echo  @exit:1  @id:3 @time:5s";
+        let mut state = HistoryPickerState::new(vec![record(command, None, 0); MAX_RESULTS + 1]);
+        state.apply_action(HistoryAction::ToggleLiteral);
+        for (query, matched) in [
+            ("@@exit:1", "@exit:1"),
+            ("@id:3 @time:5s", "@id:3 @time:5s"),
+            ("  @id:3", "  @id:3"),
+            ("@exit:0 @@exit:1", "@exit:1"),
+        ] {
+            state.set_query(query);
+            let preview = state.page_rows().next().unwrap().1;
+            assert_eq!(&preview.text[preview.matched.unwrap()], matched);
+        }
+        state.select_last();
+        let rebuilds = state.rebuild_count;
+        state.apply_action(HistoryAction::ToggleHelp);
+        assert!(state.filter_help);
+        assert_eq!(state.rebuild_count, rebuilds);
+        assert_eq!(state.page_range().start, MAX_RESULTS);
+        state.apply_action(HistoryAction::Reset);
+        assert!(!state.filter_help);
+        assert!(state.query().is_empty());
     }
 
     #[test]
@@ -1689,6 +2020,13 @@ mod tests {
         state.apply_action(HistoryAction::SetStatus(HistoryStatus::Success));
         assert_eq!(state.match_count(), n);
         assert!(state.fuzzy_scores_fit());
+        assert!(state.candidates.iter().all(|row| row.score == exact));
+
+        // A metadata prefix narrows candidates without consuming any of
+        // the text matcher's per-row or per-query work budget.
+        state.apply_action(HistoryAction::Reset);
+        state.set_query(format!("@exit:0 {query}"));
+        assert_eq!(state.match_count(), n);
         assert!(state.candidates.iter().all(|row| row.score == exact));
 
         // Only one of the matching rows needs its score refined. A long

@@ -165,6 +165,7 @@ fn run_child(root: &Path) {
         assert!(app.sessions[0].terminal.scrollback_len() > 0);
 
         check_history_frequency_shortcut(&mut app);
+        check_quick_path_copy(&mut app);
         assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
         assert_eq!(
             snapshot(&mut app, 0, root),
@@ -549,8 +550,87 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         assert_eq!(picker.query(), "build");
     }
     check_history_copy(app);
+    let prefix = "@tree:/project @exit:0 build";
+    let _ = app.update(Message::HistoryPickerInput(prefix.into()));
+    for (mods, repeat, visible) in [
+        (Modifiers::CTRL, false, false),
+        (Modifiers::NONE, false, true),
+        (Modifiers::NONE, true, true),
+        (Modifiers::NONE, false, false),
+    ] {
+        let _ = app.update(named_press(
+            keyboard::key::Named::F1,
+            Code::F1,
+            mods,
+            repeat,
+        ));
+        let state = app.history_picker.as_ref().unwrap();
+        assert_eq!(state.filter_help, visible);
+        assert_eq!(state.query(), prefix);
+        assert_eq!(state.match_count(), 2);
+    }
+    for (query, malformed) in [
+        ("build\u{fffd}again", true),
+        ("build\nagain", true),
+        ("@tree:", true),
+        ("@tree:/other", false),
+    ] {
+        let _ = app.update(Message::HistoryPickerInput(query.into()));
+        let _ = app.handle_history_picker_key(
+            &Key::Named(keyboard::key::Named::Enter),
+            Modifiers::NONE,
+            None,
+            false,
+        );
+        let state = app.history_picker.as_ref().expect("edit after a miss");
+        assert_eq!(state.query_error().is_some(), malformed);
+        assert_eq!(state.match_count(), 0);
+        assert!(state
+            .copy_request(history_picker::CopyPart::Command)
+            .is_none());
+    }
+    let _ = app.update(Message::HistoryPickerAction(
+        history_picker::HistoryAction::Reset,
+    ));
+    let state = app.history_picker.as_ref().unwrap();
+    assert_eq!(state.query(), "");
+    assert_eq!(state.match_count(), 3);
     let _ = app.update(Message::HistoryPickerClose);
     assert!(!app.overlay_owns_editor_keys());
+}
+
+fn check_quick_path_copy(app: &mut Frost) {
+    use keyboard::{key::Named, Key, Modifiers};
+    let chord = Modifiers::CTRL | Modifiers::SHIFT;
+    let _ = app.open_command_palette();
+    let mut quick = quick_select::QuickSelect::new();
+    quick.scan("src/main.rs:3 src/main.rs:7:2 https://example.org/notes");
+    app.palette.set_quick_select(quick);
+    let epoch = app.palette.quick_epoch();
+    for (query, mods, repeat) in [
+        ("type:url", chord, false),
+        ("line:bad", chord, false),
+        ("type:path", chord, true),
+        ("type:path", chord | Modifiers::ALT, false),
+    ] {
+        app.palette.set_query(query);
+        let _ = app.handle_palette_key(&Key::Named(Named::Enter), mods, None, repeat);
+        assert!(app.palette.accepts_quick_epoch(&epoch));
+    }
+    let _ = app.update(Message::QuickSelectMatches(
+        epoch.clone(),
+        "line:3".into(),
+        command_palette::MatchFormat::Paths,
+    ));
+    assert!(app.palette.accepts_quick_epoch(&epoch));
+    assert_eq!(
+        app.palette
+            .copy_matches(&epoch, "type:path", command_palette::MatchFormat::Paths)
+            .as_deref(),
+        Some("src/main.rs"),
+    );
+    let _ = app.handle_palette_key(&Key::Named(Named::Enter), chord, None, false);
+    assert!(!app.palette.is_open);
 }
 
 fn check_history_copy(app: &mut Frost) {
@@ -899,6 +979,19 @@ fn check_block_query_recovery(app: &mut Frost) {
     let _ = app.update(Message::BlockSearchInput("@exit:0 needle".into()));
     let hit = finish_block_search(app);
     let valid = app.block_search.as_ref().unwrap().intent();
+    // A rejected paste leaves the old text in the editor. Recomputing a
+    // chip or receiving a queued click cannot turn that text into consent.
+    for unsafe_query in ["@tree:/wo\nrk", "@exit:1\t2", "@exit:1\u{fffd}2"] {
+        let _ = app.update(Message::BlockSearchInput(unsafe_query.into()));
+        let _ = app.update(Message::BlockSearchSetFilter(valid.filter));
+        let _ = app.update(Message::BlockSearchAccept(hit.clone()));
+        let open = app.block_search.as_ref().expect("rejected edit stays open");
+        assert!(open.query_error.is_some());
+        assert!(!open.busy());
+        assert_eq!(open.intent(), valid);
+        let _ = app.update(Message::BlockSearchInput(valid.query.clone()));
+        assert!(app.block_search.as_ref().unwrap().query_error.is_none());
+    }
     let failures = parsed_block_query("@exit:1 needle").unwrap();
     assert!(!app
         .block_search_eligible(valid.filter, &failures)

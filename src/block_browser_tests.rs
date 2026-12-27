@@ -419,6 +419,61 @@ fn filters_count_retained_metadata_and_never_infer_success() {
 }
 
 #[test]
+fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
+    let mut terminal = TerminalState::new(80, 16);
+    for (cwd, exit) in [
+        ("work", 1),
+        ("work%2Fsub", 2),
+        ("worker", 2),
+        ("work%2Fsub", 0),
+    ] {
+        terminal.process_input(
+            format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\
+                 \x1b]133;C;cmdline_url=build;cwd_url=%2F{cwd}\x07done\r\n\
+                 \x1b]133;D;exit_code={exit};cwd_url=%2F{cwd}\x07"
+            )
+            .as_bytes(),
+        );
+    }
+    let mut state = BlockSearchState::default();
+    assert!(state.apply_query_input("@目录树：/work @退出码：1..2 build".into()));
+    let query = parsed_block_query(&state.query).unwrap();
+    let history = block_query::parse_history(&state.query).unwrap();
+    assert_eq!(query.text, "build");
+    assert_eq!(query.text, history.text);
+    assert_eq!(terminal.command_zones.len(), 4);
+    for zone in &terminal.command_zones {
+        assert_eq!(
+            query.includes(zone),
+            history.matches_history(zone.exit_code.unwrap(), zone.cwd.as_deref()),
+        );
+    }
+    assert_eq!(
+        query
+            .zones(&terminal)
+            .map(|zone| zone.id)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let counts = BlockSearchFilter::counts(
+        query.zones(&terminal),
+        &block_mode::BlockBookmarks::default(),
+        None,
+        1000,
+    );
+    assert_eq!(counts[BlockSearchFilter::All as usize], 2);
+    assert_eq!(counts[BlockSearchFilter::Failed as usize], 2);
+    assert_eq!(
+        parsed_block_query("@cwd:/work")
+            .unwrap()
+            .zones(&terminal)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn real_block_metadata_limits_chips_and_precedes_the_output_regex_hit_cap() {
     use block_mode::{BlockSearchOptions, BlockSearchScope, CachedBlockSearchZone};
 

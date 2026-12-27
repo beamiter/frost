@@ -5,28 +5,53 @@ pub(crate) use jterm_core::char_width;
 mod ansi;
 #[path = "../src/block_mode.rs"]
 mod block_mode;
+#[path = "../src/block_numbers.rs"]
+mod block_numbers;
+#[path = "../src/block_query.rs"]
+mod block_query;
 #[path = "../src/chat_mode.rs"]
 mod chat_mode;
+#[path = "../src/config.rs"]
+mod config;
 #[path = "../src/debug.rs"]
 mod debug;
+#[path = "../src/delimited_reference.rs"]
+mod delimited_reference;
 #[path = "../src/fold_preview.rs"]
 mod fold_preview;
+#[path = "../src/glass_layout.rs"]
+mod glass_layout;
+#[path = "../src/glass_shell_tokens.rs"]
+mod glass_shell_tokens;
 #[path = "../src/immersive_command.rs"]
 mod immersive_command;
 #[path = "../src/kitty_graphics.rs"]
 mod kitty_graphics;
 #[path = "../src/link.rs"]
 mod link;
+#[path = "../src/organism.rs"]
+mod organism;
 #[path = "../src/organism_activity.rs"]
 mod organism_activity;
+#[path = "../src/organism_preview.rs"]
+mod organism_preview;
+#[path = "../src/organism_wake_plan.rs"]
+mod organism_wake_plan;
 #[path = "../src/organism_watch.rs"]
 mod organism_watch;
+#[path = "../src/persistence.rs"]
+mod persistence;
+#[path = "../src/relative_scroll_admission.rs"]
+mod relative_scroll_admission;
 #[path = "../src/review_text.rs"]
 mod review_text;
 #[path = "../src/search.rs"]
 mod search;
-#[path = "../src/terminal.rs"]
+#[path = "../src/search_replace.rs"]
+mod search_replace;
 mod terminal;
+#[path = "../vendor/welcome_scene.rs"]
+mod welcome_scene;
 use terminal::{ProjectionPolicy, ProjectionViewState, SelectionMode, TerminalState};
 
 fn main() {

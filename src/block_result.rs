@@ -257,7 +257,7 @@ impl Frost {
             tooltip(
                 button(text(label).size(size))
                     .padding([3, 7])
-                    .style(button::secondary)
+                    .style(self.picker_control_style(false))
                     .on_press_maybe(
                         (!state.busy() && enabled)
                             .then(|| Message::BlockSearchCopy(state.request(part))),
@@ -295,11 +295,7 @@ impl Frost {
             tooltip(
                 button(text("Context").size(size))
                     .padding([3, 7])
-                    .style(if state.show_context {
-                        button::primary
-                    } else {
-                        button::secondary
-                    })
+                    .style(self.picker_control_style(state.show_context))
                     .on_press(Message::BlockSearchToggleContext(state.context_toggle())),
                 "Show nearby output in this block (F2)",
                 tooltip::Position::Top,

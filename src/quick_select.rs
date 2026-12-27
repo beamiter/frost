@@ -27,6 +27,27 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    // Only the explicit path export drops a complete, valid location. The
+    // filename filter also ignores ambiguous numeric suffixes (such as :0),
+    // so a shortened filename alone is not evidence of a source position.
+    fn path_without_location(&self) -> &str {
+        let key = &self.search[self.kind.len() + 1..];
+        let parsed;
+        let file = if let Some(file) = &self.file {
+            file
+        } else {
+            parsed = file_parts(self.kind, key);
+            &parsed
+        };
+        if file.lines.is_none() {
+            return &self.value;
+        }
+        // The location suffix is ASCII. Count from the end because Unicode
+        // case folding in the path (e.g. İ) can change the prefix byte count.
+        let suffix = key.len() - file.name.end;
+        &self.value[..self.value.len() - suffix]
+    }
+
     pub fn hint(&self, position: usize) -> String {
         let suffix = match self.origin {
             Origin::Grid => "",
@@ -62,6 +83,7 @@ impl GridLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterError {
     Unavailable,
+    Input,
     Type,
     Source,
     Phrase,
@@ -310,7 +332,7 @@ impl PositionGroup {
     }
 }
 
-// Inspect only the lowercased search key. Never rewrite what gets copied.
+// Byte offsets refer only to the lowercased search key.
 #[derive(Default)]
 struct FileParts {
     name: std::ops::Range<usize>,
@@ -477,6 +499,46 @@ fn quoted_term(text: &str) -> Option<(&str, &str)> {
     let (phrase, after) = text[first.len_utf8()..].split_once(close)?;
     (!phrase.trim().is_empty() && (after.is_empty() || after.starts_with(char::is_whitespace)))
         .then_some((phrase, after.trim_start()))
+}
+
+fn path_filter(field: &str) -> Option<FilterError> {
+    if field.eq_ignore_ascii_case("name") || field == "文件名" {
+        Some(FilterError::Filename)
+    } else if field.eq_ignore_ascii_case("dir") || field == "目录" {
+        Some(FilterError::Directory)
+    } else {
+        None
+    }
+}
+
+/// Only normalize separators between terms. An ideographic space inside a
+/// quoted filename or phrase must reach the input validator unchanged.
+pub(crate) fn normalize_filter_spaces(query: &mut String) {
+    if !query.contains('　') {
+        return;
+    }
+    let mut rest = query.trim_start();
+    while !rest.is_empty() {
+        let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let value = token
+            .strip_prefix('-')
+            .unwrap_or(token)
+            .split_once([':', '：'])
+            .filter(|(field, _)| path_filter(field).is_some())
+            .map_or(rest, |(_, list)| &rest[token.len() - list.len()..]);
+        if value.starts_with(['"', '“', '「', '『']) {
+            let Some((phrase, next)) = quoted_term(value) else {
+                return;
+            };
+            if phrase.contains('　') {
+                return;
+            }
+            rest = next;
+        } else {
+            rest = after.trim_start();
+        }
+    }
+    *query = query.replace('　', " ");
 }
 
 pub(crate) struct QuickSelect {
@@ -665,6 +727,13 @@ impl QuickSelect {
         }
     }
 
+    pub(crate) fn reject_input(&mut self) {
+        self.visible.clear();
+        if self.error != Some(FilterError::Unavailable) {
+            self.error = Some(FilterError::Input);
+        }
+    }
+
     /// Only the visible index changes when the user types. Pointer identity
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
@@ -720,12 +789,7 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
-            let path_filter = match field {
-                "name" | "文件名" => Some(FilterError::Filename),
-                "dir" | "目录" => Some(FilterError::Directory),
-                _ => None,
-            };
-            if let Some(error) = path_filter {
+            if let Some(error) = path_filter(field) {
                 let pattern = if list.starts_with(['"', '“', '「', '『']) {
                     let Some((pattern, tail)) = quoted_term(&input[token.len() - list.len()..])
                     else {
@@ -892,6 +956,7 @@ impl QuickSelect {
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
+            FilterError::Input => Some("Filter rejected"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
@@ -910,6 +975,7 @@ impl QuickSelect {
             FilterError::Unavailable => {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
             }
+            FilterError::Input => Some("Filter too long or contains unsupported characters. Edit the query to resume copying."),
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Column => Some("Try line:8 col:3 or -列号：5-9"),
             FilterError::Filename => {
@@ -963,6 +1029,33 @@ impl QuickSelect {
             .map(|(_, item)| item.value.as_ref())
             .collect();
         serde_json::to_string(&values).ok()
+    }
+
+    fn visible_paths(&self) -> impl Iterator<Item = &Item> {
+        self.results()
+            .filter_map(|(_, item)| (item.kind == "Path").then_some(item))
+    }
+
+    /// The button can check availability without parsing or formatting rows.
+    pub fn has_paths(&self) -> bool {
+        self.visible_paths().next().is_some()
+    }
+
+    /// One original path per line, in first visible occurrence order. Never
+    /// resolve, unescape, case-fold or shell-quote the displayed filenames.
+    pub fn copy_paths(&self) -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut text = String::new();
+        for item in self.visible_paths() {
+            let path = item.path_without_location();
+            if seen.insert(path) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(path);
+            }
+        }
+        (!text.is_empty()).then_some(text)
     }
 
     pub fn copy_all(&self) -> Option<String> {
@@ -2348,6 +2441,129 @@ mod tests {
         let values: Vec<String> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(values.len(), MAX_ITEMS);
         assert_eq!(values.join("\n"), picker.copy_all().unwrap());
+    }
+
+    #[test]
+    fn copy_paths_strips_only_path_locations_and_deduplicates_in_visible_order() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İtem.RS:8:003:let value = 1;");
+        picker.scan("[guide](./docs/Release Notes.md#L2-L4) src/İtem.RS:9");
+        picker.scan(r"12>C:\My Project\主程序.cs(42,5): warning");
+        picker.scan(r"\\server\share\My Project\主程序.cs(42): warning");
+        picker.scan(r#""C:\My Project\主程序.cs:11" Program.cs(10): error"#);
+        picker.scan("src/İtem.RS ./src/İtem.RS:2 src/İtem.rs:3 ./K.rs#L10-12");
+        picker.scan("sandbox:/mnt/data/My%20File.md#L4 sandbox:/mnt/data/My%20File.md#L8");
+        picker.scan("https://host/other.rs#L8 file:///other.rs 127.0.0.1:8 deadbeef");
+        picker.scan_archive("src/İtem.RS:15 ./old.rs:10", std::iter::empty());
+        let original = picker.copy_all();
+        let json = picker.copy_json();
+        let paths = [
+            "src/İtem.RS",
+            "./docs/Release Notes.md",
+            r"C:\My Project\主程序.cs",
+            r"\\server\share\My Project\主程序.cs",
+            "Program.cs",
+            "./src/İtem.RS",
+            "src/İtem.rs",
+            "./K.rs",
+            "sandbox:/mnt/data/My%20File.md",
+            "./old.rs",
+        ];
+        assert!(picker.has_paths());
+        assert_eq!(picker.copy_paths(), Some(paths.join("\n")));
+        assert_eq!(picker.copy_all(), original);
+        assert_eq!(picker.copy_json(), json);
+        assert_eq!(picker.copy_at(0).as_deref(), Some("src/İtem.RS:8:003"));
+
+        // Filtering may have populated the cached offsets. Deduplication
+        // still considers only the rows that survive this particular query.
+        picker.filter("line:1-100");
+        assert_eq!(picker.copy_paths(), Some(paths.join("\n")));
+        picker.filter("source:history");
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("src/İtem.RS\n./old.rs")
+        );
+        picker.filter("line:9,2");
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./docs/Release Notes.md\nsrc/İtem.RS\n./src/İtem.RS")
+        );
+        for query in ["type:url", "type:address,hash", "line:999", "line:0"] {
+            picker.filter(query);
+            assert!(!picker.has_paths(), "{query}");
+            assert_eq!(picker.copy_paths(), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn copy_paths_keeps_ambiguous_suffixes_and_non_location_fragments_literal() {
+        let mut picker = QuickSelect::new();
+        let values = [
+            "./x.rs:0",
+            "./x.rs:4:0",
+            "./x.rs:0:5",
+            "./x.rs:4:5:6",
+            "./x.rs:4294967296",
+            "./x.rs:4:4294967296",
+            "./x.rs#L0",
+            "./x.rs#L7-L5",
+            "./x.cs(0,7)",
+            "./x.cs(1,2,3)",
+            "./O'Brien.rs",
+            "./build(2026)",
+            "sandbox:/mnt/data/book.pdf#page=7",
+            "./folder/",
+        ];
+        picker.scan(&values.join(" "));
+        picker.filter("type:path -line:1-4294967295");
+        assert_eq!(picker.copy_paths(), Some(values.join("\n")));
+        assert_eq!(picker.copy_paths(), picker.copy_all());
+        let unavailable = QuickSelect::unavailable();
+        assert!(!unavailable.has_paths());
+        assert_eq!(unavailable.copy_paths(), None);
+    }
+
+    #[test]
+    fn quoted_path_fields_intersect_and_invalid_exclusions_stop_every_copy_mode() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./My Project/src/Release Notes.md:8" "./My Project/src/Release Draft.md:2" "./Other Project/src/Release Notes.md:9""#);
+        for query in [
+            r#"dir:"My Project/src" name:"release notes.md""#,
+            "目录：“My Project/src” -文件名：「* Draft.md」",
+            r#"文件名：『Release Notes.md』 -dir:"Other Project""#,
+        ] {
+            picker.filter(query);
+            assert!(picker.has_paths(), "{query}");
+            assert_eq!(
+                picker.copy_paths().as_deref(),
+                Some("./My Project/src/Release Notes.md")
+            );
+            assert_eq!(
+                picker.copy_all().as_deref(),
+                Some("./My Project/src/Release Notes.md:8")
+            );
+        }
+        for query in [
+            r#"-dir:"My Project/src"#,
+            r#"type:path -name:"Release Notes.md"x"#,
+            "-文件名：「Release Notes.md”",
+            "文件名：『Release Notes.md』 -目录：“ ”",
+        ] {
+            picker.filter(query);
+            assert!(picker.filter_error().is_some(), "{query}");
+            assert!(!picker.has_paths());
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("行号：9");
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./Other Project/src/Release Notes.md")
+        );
     }
 
     #[test]

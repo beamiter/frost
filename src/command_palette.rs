@@ -182,6 +182,17 @@ impl PaletteItem {
 pub(crate) enum MatchFormat {
     Lines,
     Json,
+    Paths,
+}
+
+impl MatchFormat {
+    pub(crate) fn copy(self, picker: &crate::quick_select::QuickSelect) -> Option<String> {
+        match self {
+            Self::Lines => picker.copy_all(),
+            Self::Json => picker.copy_json(),
+            Self::Paths => picker.copy_paths(),
+        }
+    }
 }
 
 /// 命令面板状态。
@@ -189,6 +200,9 @@ pub struct PaletteState {
     epoch: std::sync::Arc<()>,
     // Refresh replaces result gestures without retiring the query editor.
     quick_epoch: std::sync::Arc<()>,
+    // Rejected edits leave the old text visible. F5 must not re-enable
+    // copying those results before the next accepted edit.
+    quick_rejected: bool,
     opening_paste: Option<std::sync::Arc<()>>,
     greeting_target: Option<usize>,
     pub(crate) quick_select: Option<crate::quick_select::QuickSelect>,
@@ -1133,6 +1147,7 @@ impl PaletteState {
         Self {
             epoch: std::sync::Arc::new(()),
             quick_epoch: std::sync::Arc::new(()),
+            quick_rejected: false,
             opening_paste: None,
             greeting_target: None,
             quick_select: None,
@@ -1188,6 +1203,7 @@ impl PaletteState {
         self.greeting_target = None;
         self.is_open = false;
         if self.quick_select.take().is_some() {
+            self.quick_rejected = false;
             self.query.clear();
             self.selected = 0;
             self.rebuild_filtered();
@@ -1196,14 +1212,14 @@ impl PaletteState {
 
     /// Rows keep their original identity through filter edits, but even a
     /// reused row number belongs to a different snapshot after a refresh.
-    pub(crate) fn set_quick_select(&mut self, mut picker: crate::quick_select::QuickSelect) {
+    pub(crate) fn set_quick_select(&mut self, picker: crate::quick_select::QuickSelect) {
         self.quick_epoch = std::sync::Arc::new(());
         self.row_identities
             .resize_with(self.all.len().max(picker.len()), || std::sync::Arc::new(()));
-        picker.filter(&self.query);
         self.quick_select = Some(picker);
         self.filtered_indices.clear();
         self.selected = 0;
+        self.rebuild_filtered();
     }
 
     pub(crate) fn quick_epoch(&self) -> std::sync::Arc<()> {
@@ -1238,11 +1254,7 @@ impl PaletteState {
         if !self.accepts_quick_epoch(epoch) || self.query != query {
             return None;
         }
-        let picker = self.quick_select.as_ref()?;
-        match format {
-            MatchFormat::Lines => picker.copy_all(),
-            MatchFormat::Json => picker.copy_json(),
-        }
+        format.copy(self.quick_select.as_ref()?)
     }
 
     pub fn bind_greeting_target(&mut self, target: Option<usize>) {
@@ -1323,7 +1335,11 @@ impl PaletteState {
             self.rebuild_count += 1;
         }
         if let Some(picker) = &mut self.quick_select {
-            picker.filter(&self.query);
+            if self.quick_rejected {
+                picker.reject_input();
+            } else {
+                picker.filter(&self.query);
+            }
             return;
         }
         if self.query.is_empty() {
@@ -1519,25 +1535,35 @@ impl PaletteState {
             .then(|| self.all[index].action)
     }
 
-    /// Replace the query; the highlight returns to the first row. Control
-    /// characters are dropped and the byte budget is enforced on a char
-    /// boundary so iced `text_input` and the raw-key path share one contract.
-    /// Returns whether the stored query changed.
+    /// Replace the query and highlight the first row. A clipped or altered
+    /// Quick Select filter could silently drop an exclusion before bulk copy.
+    /// Return whether an edit was applied, including recovery after rejection.
     pub fn set_query(&mut self, query: impl Into<String>) -> bool {
         self.cancel_opening_paste();
-        let raw = query.into();
+        let mut raw = query.into();
         let query = if self.quick_select.is_some() {
-            bound_input_line(&raw, MAX_PALETTE_QUERY_BYTES)
+            if raw.len() <= MAX_PALETTE_QUERY_BYTES {
+                crate::quick_select::normalize_filter_spaces(&mut raw);
+            }
+            if raw.len() > MAX_PALETTE_QUERY_BYTES || crate::review_text::line_is_unsafe(&raw) {
+                self.quick_rejected = true;
+                self.selected = 0;
+                self.rebuild_filtered();
+                return false;
+            }
+            raw
         } else {
-            terminal_query(&raw, &self.all)
+            let query = terminal_query(&raw, &self.all);
+            if contains_spoofing_or_replacement(&query) {
+                return false;
+            }
+            query
         };
-        if contains_spoofing_or_replacement(&query) {
-            return false;
-        }
         self.selected = 0;
-        if self.query == query {
+        if !self.quick_rejected && self.query == query {
             return false;
         }
+        self.quick_rejected = false;
         self.query = query;
         self.rebuild_filtered();
         true
@@ -1554,9 +1580,10 @@ impl PaletteState {
     /// deleted.
     pub fn backspace(&mut self) -> bool {
         self.cancel_opening_paste();
-        if self.query.pop().is_none() {
+        if self.query.pop().is_none() && !self.quick_rejected {
             return false;
         }
+        self.quick_rejected = false;
         self.selected = 0;
         self.rebuild_filtered();
         true
@@ -2040,6 +2067,79 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_only_normalizes_ideographic_spaces_between_terms() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan(r#""./My Project/Release Notes.md:5" "./dist/Release Notes.md:9""#);
+        palette.set_quick_select(picker);
+        let epoch = palette.quick_epoch();
+        assert!(palette.set_query("类型：路径　-目录：dist　文件名：「Release Notes.md」"));
+        let accepted = "类型：路径 -目录：dist 文件名：「Release Notes.md」";
+        assert_eq!(palette.query(), accepted);
+        for invalid in [
+            "目录：“My　Project”",
+            r#"-name:"Release　Notes.md""#,
+            r#"src" -NAME:"Release　Notes.md""#,
+            "『Release　Notes』",
+            "目录：「My　Project」",
+            "-dir:di\u{200b}st",
+            "-dir:di\u{fffd}st",
+            "-dir:di\nst",
+        ] {
+            assert!(!palette.set_query(invalid));
+            assert_eq!(palette.query(), accepted);
+            let picker = palette.quick_select.as_ref().unwrap();
+            assert_eq!(picker.filter_error(), Some("Filter rejected"));
+            assert!(picker.filter_hint().is_some());
+            assert!(!picker.has_paths());
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(palette.copy_at_row(&epoch, 0), None);
+            for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
+                assert_eq!(palette.copy_matches(&epoch, accepted, format), None);
+            }
+            assert!(palette.set_query(accepted));
+            assert_eq!(
+                palette
+                    .copy_matches(&epoch, accepted, MatchFormat::Paths)
+                    .as_deref(),
+                Some("./My Project/Release Notes.md")
+            );
+        }
+    }
+
+    #[test]
+    fn quick_select_never_copies_a_truncated_filter_even_after_refresh() {
+        let snapshot = || {
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("./src/a.rs ./dist/b.rs");
+            picker
+        };
+        let mut palette = PaletteState::new();
+        palette.open();
+        palette.set_quick_select(snapshot());
+        let full = format!("{:<width$}", "type:path", width = MAX_PALETTE_QUERY_BYTES);
+        assert!(!palette.set_query(format!("{full}-dir:dist")));
+        assert_eq!(palette.query(), "");
+        assert_eq!(palette.result_count(), 0);
+        palette.set_quick_select(crate::quick_select::QuickSelect::unavailable());
+        palette.set_quick_select(snapshot());
+        assert_eq!(palette.result_count(), 0);
+        assert!(palette.set_query(&full));
+        assert_eq!(palette.result_count(), 2);
+        assert!(!palette.push_query_text("界"));
+        assert_eq!(palette.result_count(), 0);
+        assert!(palette.backspace());
+        assert_eq!(palette.result_count(), 2);
+        assert!(!palette.set_query("\u{fffd}"));
+        palette.close();
+        palette.open();
+        assert!(palette.selected_action().is_some());
+        palette.set_quick_select(snapshot());
+        assert_eq!(palette.result_count(), 2);
+    }
+
+    #[test]
     fn quick_select_refresh_replaces_row_and_bulk_actions_without_losing_filter_or_focus() {
         let mut palette = PaletteState::new();
         palette.open();
@@ -2063,7 +2163,7 @@ mod tests {
         assert_eq!(palette.result_count(), 1);
         assert!(!palette.accepts_quick_epoch(&epoch));
         assert_eq!(palette.copy_at_row(&epoch, 0), None);
-        for format in [MatchFormat::Lines, MatchFormat::Json] {
+        for format in [MatchFormat::Lines, MatchFormat::Json, MatchFormat::Paths] {
             assert_eq!(palette.copy_matches(&epoch, "line:12", format), None);
         }
         let epoch = palette.quick_epoch();
@@ -2071,6 +2171,18 @@ mod tests {
             palette.copy_at_row(&epoch, 0).as_deref(),
             Some("./new.rs:12")
         );
+        assert_eq!(
+            palette
+                .copy_matches(&epoch, "line:12", MatchFormat::Paths)
+                .as_deref(),
+            Some("./new.rs")
+        );
+        palette.set_query("line:4");
+        assert_eq!(
+            palette.copy_matches(&epoch, "line:12", MatchFormat::Paths),
+            None
+        );
+        palette.set_query("line:12");
         palette.set_quick_select(crate::quick_select::QuickSelect::unavailable());
         assert_eq!(palette.result_count(), 0);
         assert_eq!(palette.copy_at_row(&epoch, 0), None);

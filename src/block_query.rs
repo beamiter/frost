@@ -1,5 +1,5 @@
-//! Metadata prefixes for a validated block search. Borrow the search suffix
-//! verbatim so the existing literal and regex matchers keep their semantics.
+//! Metadata prefixes shared by command blocks and history. Borrow the search
+//! suffix verbatim so literal, fuzzy and regex matching keep their semantics.
 
 use crate::block_numbers::{parse_exit, parse_id, parse_time, NumberFilter};
 
@@ -7,6 +7,31 @@ use crate::block_numbers::{parse_exit, parse_id, parse_time, NumberFilter};
 enum Directory<'a> {
     Missing,
     Exact(&'a str),
+    Tree(&'a str),
+}
+
+impl Directory<'_> {
+    fn matches(self, cwd: Option<&str>) -> bool {
+        match self {
+            Self::Missing => cwd.is_none(),
+            Self::Exact(path) => cwd == Some(path),
+            Self::Tree(root) => cwd.is_some_and(|path| {
+                // The root was validated once. Only inspect the remaining
+                // components of rows that share the complete directory prefix.
+                if path == root {
+                    return true;
+                }
+                let Some(rest) = path.strip_prefix(root) else {
+                    return false;
+                };
+                if root == "/" {
+                    valid_tree_tail(rest)
+                } else {
+                    rest.strip_prefix('/').is_some_and(valid_tree_tail)
+                }
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -36,17 +61,21 @@ impl Query<'_> {
     ) -> bool {
         self.id.as_ref().is_none_or(|f| f.matches(Some(id.into())))
             && self
-                .exit
-                .as_ref()
-                .is_none_or(|f| f.matches(exit.map(i128::from)))
-            && self
                 .time
                 .as_ref()
                 .is_none_or(|f| f.matches(duration_ms.map(i128::from)))
-            && self.cwd.is_none_or(|dir| match dir {
-                Directory::Missing => cwd.is_none(),
-                Directory::Exact(path) => cwd == Some(path),
-            })
+            && self.matches_context(exit, cwd)
+    }
+
+    pub fn matches_history(&self, exit: i32, cwd: Option<&str>) -> bool {
+        self.matches_context(Some(exit), cwd)
+    }
+
+    fn matches_context(&self, exit: Option<i32>, cwd: Option<&str>) -> bool {
+        self.exit
+            .as_ref()
+            .is_none_or(|f| f.matches(exit.map(i128::from)))
+            && self.cwd.is_none_or(|dir| dir.matches(cwd))
     }
 }
 
@@ -54,23 +83,45 @@ fn word(input: &str) -> (&str, &str) {
     input.split_at(input.find(char::is_whitespace).unwrap_or(input.len()))
 }
 
-fn directory(input: &str) -> Result<(Directory<'_>, &str), &'static str> {
-    const INVALID: &str = r#"Use @cwd:/work, @cwd:"/my dir" or @cwd:unknown."#;
+// Validate only the path after a known slash. An empty suffix or one
+// trailing slash is valid. Never collapse "." or ".." or resolve symlinks.
+// Stored history paths can be longer than the OSC 133 query budget.
+fn valid_tree_tail(tail: &str) -> bool {
+    !tail
+        .split_terminator('/')
+        .any(|part| matches!(part, "" | "." | ".."))
+        && !tail.chars().any(|ch| {
+            ch.is_control()
+                || ch == '\u{fffd}'
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
+        })
+}
+
+fn directory(input: &str, tree: bool) -> Result<(Directory<'_>, &str), &'static str> {
+    let invalid = if tree {
+        r#"Use @tree:/work or @tree:"/my dir" without . or .. components or repeated slashes."#
+    } else {
+        r#"Use @cwd:/work, @cwd:"/my dir" or @cwd:unknown."#
+    };
     // Quotes delimit the entire path. Never expand escapes, resolve aliases,
     // or interpret a recorded directory on the machine running the browser.
-    let (path, rest) = if let Some(quoted) = input.strip_prefix('"') {
-        let (path, rest) = quoted.split_once('"').ok_or(INVALID)?;
+    let quoted = input
+        .strip_prefix('"')
+        .map(|s| (s, '"'))
+        .or_else(|| input.strip_prefix('“').map(|s| (s, '”')));
+    let (path, rest) = if let Some((quoted, closing)) = quoted {
+        let (path, rest) = quoted.split_once(closing).ok_or(invalid)?;
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return Err(INVALID);
+            return Err(invalid);
         }
         (path, rest)
     } else {
         let (path, rest) = word(input);
-        if path == "unknown" {
+        if !tree && path == "unknown" {
             return Ok((Directory::Missing, rest));
         }
         if path.contains('"') {
-            return Err(INVALID);
+            return Err(invalid);
         }
         (path, rest)
     };
@@ -78,20 +129,68 @@ fn directory(input: &str) -> Result<(Directory<'_>, &str), &'static str> {
         || path.contains('\u{fffd}')
         || !jterm_core::execution_journal::is_valid_jsh_cwd(path)
     {
-        return Err(INVALID);
+        return Err(invalid);
     }
-    Ok((Directory::Exact(path), rest))
+    if !tree {
+        return Ok((Directory::Exact(path), rest));
+    }
+    if !path.strip_prefix('/').is_some_and(valid_tree_tail) {
+        return Err(invalid);
+    }
+    let root = if path == "/" {
+        path
+    } else {
+        path.strip_suffix('/').unwrap_or(path)
+    };
+    Ok((Directory::Tree(root), rest))
 }
 
 fn set_once<T>(field: &mut Option<T>, value: T) -> Result<(), &'static str> {
     if field.is_some() {
-        return Err("Use each filter once, e.g. @id:1..3 @exit:1.");
+        return Err("Use each filter once, e.g. @exit:1 @cwd:/work.");
     }
     *field = Some(value);
     Ok(())
 }
 
 pub(crate) fn parse(input: &str) -> Result<Query<'_>, &'static str> {
+    parse_prefixes(input, true)
+}
+
+pub(crate) fn parse_history(input: &str) -> Result<Query<'_>, &'static str> {
+    parse_prefixes(input, false)
+}
+
+pub(crate) fn normalize_history_spaces(input: &mut String) {
+    normalize_prefix_spaces(input, false);
+}
+
+pub(crate) fn normalize_block_spaces(input: &mut String) {
+    normalize_prefix_spaces(input, true);
+}
+
+// Call only on inputs within the picker's byte budget, before the single-line
+// sanitizer. A valid prefix can contain U+3000 only as a separator: directory
+// validation rejects it in quoted values. Never rewrite the search text.
+fn normalize_prefix_spaces(input: &mut String, blocks: bool) {
+    if !input.contains('　') {
+        return;
+    }
+    let Ok(query) = parse_prefixes(input, blocks) else {
+        return;
+    };
+    if query.has_filters() {
+        let start = input.len() - input.trim_start().len();
+        let end = input.len() - query.text.len();
+        let prefix = &input[start..end];
+        if prefix.contains('　') {
+            let normalized = prefix.replace('　', " ");
+            input.replace_range(start..end, &normalized);
+        }
+    }
+}
+
+fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> {
     let mut query = Query {
         text: input,
         ..Query::default()
@@ -104,16 +203,20 @@ pub(crate) fn parse(input: &str) -> Result<Query<'_>, &'static str> {
         let Some((field, input)) = prefix.split_once([':', '：']) else {
             break;
         };
-        let rest = if matches!(field, "cwd" | "目录") {
-            let (dir, rest) = directory(input)?;
-            set_once(&mut query.cwd, dir)?;
+        let tree = matches!(field, "tree" | "目录树");
+        let rest = if tree || matches!(field, "cwd" | "目录") {
+            if query.cwd.is_some() {
+                return Err("Use only one directory filter, @cwd or @tree.");
+            }
+            let (dir, rest) = directory(input, tree)?;
+            query.cwd = Some(dir);
             rest
         } else {
             let (value, rest) = word(input);
             match field {
-                "id" | "编号" => set_once(&mut query.id, parse_id(value)?)?,
+                "id" | "编号" if blocks => set_once(&mut query.id, parse_id(value)?)?,
                 "exit" | "退出码" => set_once(&mut query.exit, parse_exit(value)?)?,
-                "time" | "耗时" => set_once(&mut query.time, parse_time(value)?)?,
+                "time" | "耗时" if blocks => set_once(&mut query.time, parse_time(value)?)?,
                 _ => break,
             }
             rest
@@ -195,6 +298,175 @@ mod tests {
         let literal = parse(r#"@cwd:"unknown""#).unwrap();
         assert!(literal.matches(1, None, None, Some("unknown")));
         assert!(!literal.matches(1, None, None, None));
+    }
+
+    #[test]
+    fn project_tree_matches_whole_components_in_blocks_and_history() {
+        for input in ["@tree:/work", "@目录树：/work/", r#"@tree:"/work/""#] {
+            let blocks = parse(input).unwrap();
+            let history = parse_history(input).unwrap();
+            assert!(blocks.has_filters() && history.has_filters());
+            assert_eq!(history.text, "");
+            for (cwd, expected) in [
+                (None, false),
+                (Some("/work"), true),
+                (Some("/work/"), true),
+                (Some("/work/子 目录/代码"), true),
+                (Some("/work/.git/../other"), false),
+                (Some("/work/.git/refs/"), true),
+                (Some("/work/..cache"), true),
+                (Some("/worker"), false),
+                (Some("/work-2"), false),
+                (Some("/work子"), false),
+                (Some("/Work"), false),
+                (Some("/tmp/work"), false),
+            ] {
+                assert_eq!(
+                    blocks.matches(0, None, None, cwd),
+                    expected,
+                    "{input} {cwd:?}"
+                );
+                assert_eq!(history.matches_history(0, cwd), expected, "{input} {cwd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn root_tree_rejects_ambiguous_queries_and_recorded_paths() {
+        let all = parse_history("@tree:/").unwrap();
+        let deep = format!("/work/{}", "module/".repeat(700));
+        assert!(deep.len() > jterm_core::execution_journal::MAX_CWD_BYTES);
+        assert!(parse_history("@tree:/work")
+            .unwrap()
+            .matches_history(0, Some(&deep)));
+        for path in ["/", "/tmp/", "/目录/文件", "/.hidden", "/a/..b"] {
+            assert!(all.matches_history(0, Some(path)), "{path}");
+        }
+        for path in [
+            "",
+            "unknown",
+            "relative",
+            "~/work",
+            "//",
+            "//host/work",
+            "/work//",
+            "/work//sub",
+            "/.",
+            "/work/./sub",
+            "/work/..",
+            "/work/../sub/",
+            "/work/\u{fffd}",
+            "/work/\u{fff9}spoof",
+            "/work/\n",
+        ] {
+            let input = format!("@tree:\"{path}\"");
+            assert!(parse(&input).is_err(), "{input:?}");
+            assert!(parse_history(&input).is_err(), "{input:?}");
+            assert!(!all.matches_history(0, Some(path)), "{path:?}");
+        }
+        assert!(!all.matches_history(0, None));
+    }
+
+    #[test]
+    fn quoted_prefixes_compose_with_numeric_filters_and_preserve_inner_quotes() {
+        let query = parse(r#"@编号:2 @目录树：“/my "dir"” @耗时：>=1s @exit:1 ^a\s+b$"#).unwrap();
+        assert_eq!(query.text, r"^a\s+b$");
+        let path = Some(r#"/my "dir"/sub"#);
+        assert!(query.matches(2, Some(1), Some(1000), path));
+        assert!(!query.matches(2, Some(1), Some(999), path));
+        let history = parse_history(r#"@退出码：-2..1 @tree:"/my “dir”"  git  log  "#).unwrap();
+        assert_eq!(history.text, "git  log  ");
+        assert!(history.matches_history(-2, Some("/my “dir”/sub")));
+        assert!(!history.matches_history(2, Some("/my “dir”/sub")));
+        assert!(!history.matches_history(0, Some("/my “dir”x")));
+        let exact = parse_history("@目录：“/my dir/”").unwrap();
+        assert!(exact.matches_history(0, Some("/my dir/")));
+        assert!(!exact.matches_history(0, Some("/my dir")));
+        assert!(!exact.matches_history(0, Some("/my dir/sub")));
+        let literal = parse("@cwd:/work/“test”").unwrap();
+        assert!(literal.matches(0, None, None, Some("/work/“test”")));
+    }
+
+    #[test]
+    fn history_only_consumes_supported_leading_filters() {
+        for raw in [
+            "  ",
+            "   grep  abc   ",
+            "  @编号：3  ",
+            "@id: @cwd:/work",
+            " @time:1s",
+            "@耗时：bad",
+            "@cwd",
+            "git @tree:/work",
+            "@other:x @exit:0",
+        ] {
+            let query = parse_history(raw).unwrap();
+            assert!(!query.has_filters());
+            assert_eq!(query.text, raw);
+        }
+        let literal = parse_history("@@tree:/work  ").unwrap();
+        assert_eq!(literal.text, "@tree:/work  ");
+        assert!(!literal.has_filters());
+        let query = parse_history("@exit:>=1　@@cwd:/work  ").unwrap();
+        assert_eq!(query.text, "@cwd:/work  ");
+        assert!(!query.matches_history(0, Some("/work")));
+        assert!(query.matches_history(1, None));
+        let missing = parse_history("@cwd:unknown @id:4 @exit:2").unwrap();
+        assert_eq!(missing.text, "@id:4 @exit:2");
+        assert!(missing.matches_history(0, None));
+        assert!(!missing.matches_history(2, Some("unknown")));
+        assert!(!parse_history("@exit:unknown")
+            .unwrap()
+            .matches_history(0, None));
+    }
+
+    #[test]
+    fn directory_aliases_share_one_field_and_reject_broken_quotes() {
+        for raw in [
+            "@tree:",
+            "@tree:unknown",
+            "@目录树:/work @tree:/work",
+            "@tree:/work @目录:unknown",
+            "@cwd:/work @tree:/work",
+            "@目录树：“/my dir",
+            "@cwd:“/work”suffix",
+            "@tree:“/work\"",
+            "@cwd:\"/work”",
+            "@tree:”/work”",
+            "@exit:1 @退出码：2",
+        ] {
+            assert!(parse(raw).is_err(), "{raw:?}");
+            assert!(parse_history(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn ideographic_separators_only_change_in_valid_filter_prefixes() {
+        for normalize in [normalize_block_spaces, normalize_history_spaces] {
+            let mut input = String::from("@目录树：“/my dir”　@退出码：1　git　log");
+            normalize(&mut input);
+            assert_eq!(input, "@目录树：“/my dir” @退出码：1 git　log");
+            let mut input = String::from("@exit:1　");
+            normalize(&mut input);
+            assert_eq!(input, "@exit:1 ");
+            for raw in [
+                "git　log",
+                "　@tree:/work",
+                "@@exit:1　git",
+                "@exit:1　@cwd:\"/my　dir\"",
+                "@目录树：“/my　dir”",
+                "@exit:0　@退出码：1",
+            ] {
+                let mut input = raw.to_string();
+                normalize(&mut input);
+                assert_eq!(input, raw);
+            }
+        }
+        let mut input = String::from("@编号：1　@耗时：1s");
+        normalize_history_spaces(&mut input);
+        assert_eq!(input, "@编号：1　@耗时：1s");
+        normalize_block_spaces(&mut input);
+        assert_eq!(input, "@编号：1 @耗时：1s");
     }
 
     #[test]

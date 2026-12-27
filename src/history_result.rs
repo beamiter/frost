@@ -123,7 +123,7 @@ impl Frost {
             tooltip(
                 button(self.popup_text(label))
                     .padding([3, 7])
-                    .style(button::secondary)
+                    .style(self.picker_control_style(false))
                     .on_press_maybe(
                         state
                             .copy_request(part)
