@@ -34360,7 +34360,7 @@ impl Frost {
         let placeholder = if picker.is_some() {
             "Filter, e.g. ext:rs line:7-20 col:3…"
         } else {
-            "Type to filter…"
+            "Filter by name or command ID, e.g. pane:…"
         };
         let query = text_input(placeholder, self.palette.query())
             .style(self.popup_input_style())

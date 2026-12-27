@@ -189,12 +189,24 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
         "查找文本" | "查找终端" | "搜索终端" | "终端查找" | "终端搜索" => {
             Some(PaletteAction::OpenSearch)
         }
+        "查找替换" | "查找并替换" | "搜索替换" => {
+            Some(PaletteAction::OpenSearchReplace)
+        }
         "跨块搜索" | "跨块查找" | "搜索命令块" | "查找命令块" => {
             Some(PaletteAction::BlockSearch)
         }
         "命令历史" | "历史命令" | "搜索命令历史" | "查找历史命令" => {
             Some(PaletteAction::CommandHistory)
         }
+        "复制上次输出" | "复制上条命令输出" => Some(PaletteAction::CopyLastOutput),
+        "上一个书签" | "上一书签" => Some(PaletteAction::BlockJumpPrevBookmark),
+        "下一个书签" | "下一书签" => Some(PaletteAction::BlockJumpNextBookmark),
+        "比较命令块" | "对比命令块" | "对比选中输出" => {
+            Some(PaletteAction::BlockCompareSelected)
+        }
+        "工作流" | "打开工作流" => Some(PaletteAction::OpenWorkflows),
+        "快捷键" | "键盘快捷键" | "快捷键列表" => Some(PaletteAction::OpenHelp),
+        "切换标签" | "切换标签页" => Some(PaletteAction::QuickTabSwitch),
         "新建标签" | "新建标签页" | "新标签页" => Some(PaletteAction::NewTab),
         "上一个标签" | "上一个标签页" | "上一标签页" => {
             Some(PaletteAction::PrevTab)
@@ -214,15 +226,32 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
     }
 }
 
+fn binding_query(query: &str) -> Option<(&str, &str)> {
+    let query = query.trim_matches(' ');
+    let query = query
+        .strip_prefix('>')
+        .unwrap_or(query)
+        .trim_start_matches(' ');
+    query.split_once([':', '：'])
+}
+
 // An IME can commit a whole phrase with ideographic spaces. Normalize
-// only recognized local commands, before the general review-text filter.
-// Keep prompt text, Quick Select values and other Unicode controls untouched.
-fn terminal_query(query: &str) -> String {
-    if query.len() <= MAX_PALETTE_QUERY_BYTES
-        && query.contains('　')
-        && chinese_terminal_action(query).is_some()
-    {
-        return query.replace('　', " ");
+// only recognized local commands and ID namespaces. Never apply this
+// substitution to prompts, Quick Select values or other Unicode controls.
+fn terminal_query(query: &str, items: &[PaletteItem]) -> String {
+    if query.len() <= MAX_PALETTE_QUERY_BYTES && query.contains('　') {
+        let normalized = query.replace('　', " ");
+        if chinese_terminal_action(&normalized).is_some()
+            || binding_query(&normalized).is_some_and(|(namespace, _)| {
+                items.iter().any(|item| {
+                    item.binding
+                        .and_then(|id| id.split_once(':'))
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(namespace))
+                })
+            })
+        {
+            return bound_input_line(&normalized, MAX_PALETTE_QUERY_BYTES);
+        }
     }
     bound_input_line(query, MAX_PALETTE_QUERY_BYTES)
 }
@@ -1096,6 +1125,42 @@ impl PaletteState {
         &self.query
     }
 
+    /// A known keybindings.toml namespace selects command IDs directly.
+    /// The first token is a prefix. Additional words narrow the command
+    /// within that namespace, so "block: json export" works in either order.
+    /// A typo must never fall through to an unrelated fuzzy action.
+    fn filter_binding_ids(&mut self) -> bool {
+        let Some((namespace, rest)) = binding_query(&self.query) else {
+            return false;
+        };
+        let mut normalized = rest.replace('：', ":");
+        normalized.make_ascii_lowercase();
+        let (prefix, terms) = normalized.split_once(' ').unwrap_or((&normalized, ""));
+        let mut known = false;
+        self.filtered_indices.clear();
+        for (index, item) in self.all.iter().enumerate() {
+            let Some((name, command)) = item.binding.and_then(|id| id.split_once(':')) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(namespace) {
+                continue;
+            }
+            known = true;
+            if command.starts_with(prefix)
+                && terms
+                    .split_ascii_whitespace()
+                    .all(|word| command.contains(word))
+            {
+                if command == normalized {
+                    self.filtered_indices.insert(0, index);
+                } else {
+                    self.filtered_indices.push(index);
+                }
+            }
+        }
+        known
+    }
+
     /// Matching belongs to query/MRU changes, never repaint, navigation or
     /// activation. Names/descriptions are immutable and prepared only once.
     fn rebuild_filtered(&mut self) {
@@ -1132,6 +1197,9 @@ impl PaletteState {
             self.filtered_indices.clear();
             return;
         }
+        if self.filter_binding_ids() {
+            return;
+        }
         let preferred =
             chinese_terminal_action(&self.query).or_else(|| preferred_cli_action(&self.query));
         let mut scored: Vec<(i64, usize)> = self
@@ -1147,8 +1215,12 @@ impl PaletteState {
                     .map(|score| (score, i))
             })
             .collect();
-        scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        self.filtered_indices = scored.into_iter().map(|(_, i)| i).collect();
+        // Preserve declaration order for tied scores without a stable-sort
+        // scratch allocation, and reuse the previous result buffer.
+        scored.sort_unstable_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
+        self.filtered_indices.clear();
+        self.filtered_indices
+            .extend(scored.into_iter().map(|(_, i)| i));
     }
 
     /// 高亮项下移（在过滤结果中循环）。
@@ -1269,7 +1341,7 @@ impl PaletteState {
         let query = if self.quick_select.is_some() {
             bound_input_line(&raw, MAX_PALETTE_QUERY_BYTES)
         } else {
-            terminal_query(&raw)
+            terminal_query(&raw, &self.all)
         };
         if contains_spoofing_or_replacement(&query) {
             return;
@@ -1369,24 +1441,33 @@ mod tests {
 
     #[test]
     fn chinese_terminal_phrases_select_existing_actions_by_layout() {
-        assert_eq!(terminal_query("上下　分屏"), "上下 分屏");
+        let mut palette = PaletteState::new();
+        assert_eq!(terminal_query("上下　分屏", &palette.all), "上下 分屏");
         for text in [
+            "unknown:　focus",
             "打开　Codex",
             "?查询　文本",
             "上下　分屏\u{200b}",
             "新建　标签页 2",
         ] {
             assert_eq!(
-                terminal_query(text),
+                terminal_query(text, &palette.all),
                 bound_input_line(text, MAX_PALETTE_QUERY_BYTES)
             );
         }
-        let mut palette = PaletteState::new();
         for (text, action) in [
             ("快速提取", PaletteAction::QuickSelect),
             ("查找文本", PaletteAction::OpenSearch),
+            ("查找并　替换", PaletteAction::OpenSearchReplace),
             ("跨块 搜索", PaletteAction::BlockSearch),
             ("命令历史", PaletteAction::CommandHistory),
+            ("复制上次输出", PaletteAction::CopyLastOutput),
+            ("上一个书签", PaletteAction::BlockJumpPrevBookmark),
+            ("下一个书签", PaletteAction::BlockJumpNextBookmark),
+            ("对比选中输出", PaletteAction::BlockCompareSelected),
+            ("工作流", PaletteAction::OpenWorkflows),
+            ("键盘快捷键", PaletteAction::OpenHelp),
+            ("切换标签页", PaletteAction::QuickTabSwitch),
             ("新建标签页", PaletteAction::NewTab),
             ("上一个标签页", PaletteAction::PrevTab),
             ("下一个标签", PaletteAction::NextTab),
@@ -1416,6 +1497,99 @@ mod tests {
         ] {
             assert_eq!(chinese_terminal_action(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn every_configurable_action_can_be_found_by_its_id_even_when_unbound() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let epoch = palette.epoch();
+        for index in 0..palette.all.len() {
+            let item = palette.all[index];
+            let Some(id) = item.binding else { continue };
+            palette.set_query(id);
+            assert_eq!(palette.selected_action(), Some(item.action), "{id}");
+            assert_eq!(palette.action_at(&epoch, index), Some(item.action));
+        }
+    }
+
+    #[test]
+    fn command_id_prefixes_and_terms_narrow_without_changing_row_identity() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let epoch = palette.epoch();
+        palette.record_use(PaletteAction::BlockExportSelectedJson);
+        for query in [
+            "block:export_ json",
+            "block: json export",
+            "> BLOCK：  EXPORT  JSON ",
+            "　>　block：　json　export　",
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.query(), query.replace('　', " "));
+            assert_eq!(
+                palette
+                    .filtered()
+                    .iter()
+                    .map(|(_, item)| item.action)
+                    .collect::<Vec<_>>(),
+                [
+                    PaletteAction::BlockExportSessionJson,
+                    PaletteAction::BlockExportSelectedJson
+                ],
+                "{query}"
+            );
+        }
+        let stale = palette.filtered()[0].0;
+        palette.set_query("pane: right focus");
+        assert_eq!(palette.result_count(), 1);
+        assert_eq!(
+            palette.selected_action(),
+            Some(PaletteAction::FocusPaneRight)
+        );
+        assert_eq!(palette.action_at(&epoch, stale), None);
+        palette.set_query("agent：resume：");
+        assert_eq!(palette.result_count(), 2);
+        assert_eq!(palette.selected_action(), Some(PaletteAction::ResumeCodex));
+        palette.select_next();
+        assert_eq!(palette.selected_action(), Some(PaletteAction::ResumeAgy));
+        palette.set_query("agent:resume:extra");
+        assert_eq!(palette.selected_action(), None);
+        palette.set_query("session:");
+        assert!(palette.result_count() > 1);
+        assert!(palette
+            .filtered()
+            .iter()
+            .all(|(_, item)| item.binding.unwrap().starts_with("session:")));
+        palette.set_query("Ask AI: Generate Command");
+        assert_eq!(
+            palette.selected_action(),
+            Some(PaletteAction::AskAiGenerate)
+        );
+        palette.set_query("");
+        assert_eq!(
+            palette.selected_action(),
+            Some(PaletteAction::BlockExportSelectedJson)
+        );
+    }
+
+    #[test]
+    fn command_ids_enter_through_paste_but_stay_literal_in_quick_select() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let token = palette.begin_opening_paste().unwrap();
+        assert!(palette.finish_opening_paste(&token, Some("edit:quick_select".into())));
+        assert_eq!(palette.selected_action(), Some(PaletteAction::QuickSelect));
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("https://example.org/edit:quick_select https://example.org/other");
+        palette.set_quick_select(picker);
+        assert_eq!(palette.selected_action(), None);
+        assert_eq!(
+            palette
+                .copy_matches(&palette.quick_epoch(), palette.query(), MatchFormat::Lines)
+                .as_deref(),
+            Some("https://example.org/edit:quick_select")
+        );
     }
 
     #[test]
