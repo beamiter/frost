@@ -17988,6 +17988,48 @@ impl Frost {
         };
         self.search
             .refresh_matches(&sess.terminal, sess.id, preserve_match);
+        self.search.panel_below = self.search_panel_below();
+    }
+
+    // Only the active pane's exact visible highlight can move the bar. Keep
+    // the chosen edge during PTY updates or while a match is off-screen.
+    fn search_panel_below(&self) -> bool {
+        let Some(session) = self.sessions.get(self.active) else {
+            return self.search.panel_below;
+        };
+        if !self.search.can_present(session.id, self.search_dirty) {
+            return self.search.panel_below;
+        }
+        let Some(hit) = self
+            .search
+            .current_match()
+            .and_then(|m| project_search_match(&session.terminal, &session.projection, &m))
+        else {
+            return self.search.panel_below;
+        };
+        let pane_top = if self.is_split() && !self.pane_zoomed() {
+            let Some(pane) = self
+                .pane_rects()
+                .into_iter()
+                .find(|pane| pane.session == self.active)
+            else {
+                return self.search.panel_below;
+            };
+            pane.rect.y + self.pane_header_height()
+        } else {
+            0.0
+        };
+        let canvas = transcript_canvas::CanvasGeometry::for_view(
+            &session.transcript_canvas,
+            session.projection.has_canvas_head(),
+            session.projection.chat_rows(),
+        );
+        let center = canvas.y(
+            pane_top + self.metrics.padding,
+            hit.line,
+            self.metrics.cell_h,
+        ) + self.metrics.cell_h * 0.5;
+        pane_layout::find_panel_below(self.search.panel_below, center, self.term_height())
     }
 
     fn navigate_search(&mut self, movement: search::FindMove) {
@@ -18056,6 +18098,7 @@ impl Frost {
                 terminal::ProjectedRawCellLocation::Unmapped => {}
             }
         }
+        self.search.panel_below = self.search_panel_below();
         self.links_cache_key = None;
     }
 
@@ -35299,6 +35342,12 @@ impl Frost {
     /// editable `text_input`; Enter/Esc/arrows are still handled at the app level
     /// (the input deliberately has no `on_submit` so Shift+Enter can mean "prev").
     fn search_bar(&self) -> Element<'_, Message> {
+        let below = self.search_panel_below();
+        let hint_position = if below {
+            iced::widget::tooltip::Position::Top
+        } else {
+            iced::widget::tooltip::Position::Bottom
+        };
         let reveal = self.sessions.get(self.active).and_then(|session| {
             search_reveal_target(
                 &self.search,
@@ -35354,7 +35403,7 @@ impl Frost {
             } else {
                 "Whole word"
             },
-            iced::widget::tooltip::Position::Bottom,
+            hint_position,
         );
         use keyboard::{key::Named, Modifiers};
         use search::FindMove;
@@ -35373,7 +35422,7 @@ impl Frost {
                     .padding([3, 7])
                     .style(button::secondary),
                 text(hint).size(self.effective_font_size()),
-                iced::widget::tooltip::Position::Bottom,
+                hint_position,
             )
             .style(self.popup_style())
         };
@@ -35503,7 +35552,7 @@ impl Frost {
                             .on_press(Message::SearchRevealMatch(Box::new(target)))
                             .padding([4, 8]),
                         "Reveal match (Ctrl+Enter)",
-                        iced::widget::tooltip::Position::Bottom,
+                        hint_position,
                     ),
                 ]
                 .spacing(8)
@@ -35514,11 +35563,12 @@ impl Frost {
         let inner = container(content)
             .padding([4, 10])
             .style(self.popup_style());
-        container(inner)
-            .align_right(Length::Fill)
-            .align_top(Length::Fill)
-            .padding(8)
-            .into()
+        let panel = container(inner).align_right(Length::Fill).padding(8);
+        if below {
+            panel.align_bottom(Length::Fill).into()
+        } else {
+            panel.align_top(Length::Fill).into()
+        }
     }
 
     /// Centered Find & Replace modal (Ctrl+Alt+R). The scrollback is read-only
