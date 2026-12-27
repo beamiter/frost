@@ -35,6 +35,9 @@ pub(super) fn mark_key(key: &Key, mods: Modifiers, selected: usize) -> Option<Ma
         Key::Character(c) if mods == Modifiers::CTRL && c.eq_ignore_ascii_case("m") => {
             Some(MarkAction::ToggleVisible)
         }
+        Key::Character(c) if mods == Modifiers::CTRL && c.eq_ignore_ascii_case("r") => {
+            Some(MarkAction::ToggleReview)
+        }
         Key::Character(c) if mods == Modifiers::CTRL && c.eq_ignore_ascii_case("u") => {
             Some(MarkAction::Clear)
         }
@@ -112,22 +115,35 @@ impl Frost {
         let marked = picker.marked_count();
         let visible = picker.visible_marked_count();
         let all = visible != 0 && visible == picker.len();
+        let review = picker.reviewing();
         let size = (self.effective_font_size() - 1.0).max(10.0);
-        let mark = |label: &'static str, action, enabled: bool, hint: &'static str| {
-            tooltip(
-                button(self.popup_text(label).size(size))
-                    .padding([3, 7])
-                    .style(self.picker_control_style(false))
-                    .on_press_maybe(
-                        enabled.then(|| Message::QuickSelectMark(batch.clone(), action)),
-                    ),
-                hint,
-                tooltip::Position::Top,
-            )
-            .style(self.popup_style())
-        };
+        let mark =
+            |label: &'static str, action, enabled: bool, hint: &'static str| {
+                tooltip(
+                    button(self.popup_text(label).size(size))
+                        .padding([3, if small { 5 } else { 7 }])
+                        .style(self.picker_control_style(
+                            review && matches!(action, MarkAction::ToggleReview),
+                        ))
+                        .on_press_maybe(
+                            enabled.then(|| Message::QuickSelectMark(batch.clone(), action)),
+                        ),
+                    hint,
+                    tooltip::Position::Top,
+                )
+                .style(self.popup_style())
+            };
         let summary = self
-            .popup_text(selection_label(marked, visible))
+            .popup_text(if review {
+                if small {
+                    "Filter paused"
+                } else {
+                    "Filter paused · edit to resume"
+                }
+                .to_owned()
+            } else {
+                selection_label(marked, visible)
+            })
             .size(size)
             .wrapping(text::Wrapping::WordOrGlyph)
             .color(if marked == 0 {
@@ -136,9 +152,9 @@ impl Frost {
                 self.c_text()
             })
             .width(Length::Fill);
-        let controls = row![
-            summary,
-            mark(
+        let mut controls = row![summary];
+        if !review {
+            controls = controls.push(mark(
                 match (small, all) {
                     (true, true) => "Unmark",
                     (true, false) => "Mark all",
@@ -148,16 +164,32 @@ impl Frost {
                 MarkAction::ToggleVisible,
                 picker.len() != 0,
                 "Toggle all current matches, keeping hidden marks (Ctrl+M)",
-            ),
-            mark(
+            ));
+        }
+        let controls = controls
+            .push(mark(
+                match (small, review) {
+                    (true, true) => "Back",
+                    (false, true) => "Back to filter",
+                    (true, false) => "Review",
+                    (false, false) => "Review marks",
+                },
+                MarkAction::ToggleReview,
+                picker.can_toggle_review(),
+                if review {
+                    "Resume the paused filter (Ctrl+R)"
+                } else {
+                    "Review all marked items, including hidden ones (Ctrl+R)"
+                },
+            ))
+            .push(mark(
                 "Clear",
                 MarkAction::Clear,
                 marked > 0,
                 "Clear all marks, including hidden items (Ctrl+U)",
-            )
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+            ))
+            .spacing(6)
+            .align_y(Alignment::Center);
         widget_identity_scope::scope(batch.revision.clone(), controls)
     }
 }
@@ -211,7 +243,7 @@ mod tests {
         for modifier in [Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT] {
             assert!(mark_key(&insert, modifier, 2).is_none());
         }
-        for key in ["m", "U"] {
+        for key in ["m", "U", "r", "R"] {
             let key = Key::Character(key.into());
             assert!(mark_key(&key, Modifiers::CTRL, 0).is_some());
             assert!(mark_key(&key, Modifiers::NONE, 0).is_none());

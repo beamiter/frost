@@ -690,6 +690,7 @@ pub(crate) enum Action {
     SetMatchCase(bool),
     SetWholeWord(bool),
     SetRegex(bool),
+    SetFindSelection(Option<LineSelection>),
     FindStep {
         previous: bool,
     },
@@ -724,6 +725,8 @@ struct Page {
     selection: Option<LineSelection>,
     column: Option<SelectedColumn>,
     find_open: bool,
+    // Capture absolute rows once. The moving selection also follows Find hits.
+    find_selection: Option<LineSelection>,
     find_query: String,
     match_case: bool,
     whole_word: bool,
@@ -769,6 +772,7 @@ impl Page {
             selection: None,
             column: None,
             find_open: false,
+            find_selection: None,
             find_query: String::new(),
             match_case: true,
             whole_word: false,
@@ -869,9 +873,30 @@ impl Page {
 
     fn set_find_open(&mut self, open: bool) {
         if self.find_open != open {
-            self.reset_find_identity();
             self.find_open = open;
+            if !open && self.find_selection.take().is_some() {
+                self.update_matches();
+            } else {
+                self.reset_find_identity();
+            }
         }
+    }
+
+    fn set_find_selection(&mut self, target: Option<LineSelection>) {
+        if !self.find_open || self.markdown_rendered || self.find_selection == target {
+            return;
+        }
+        if let Some(range) = target {
+            // An earlier click cannot lock a different selection after navigation.
+            if self.find_selection.is_some()
+                || self.selection != Some(range)
+                || self.selected_text().is_none()
+            {
+                return;
+            }
+        }
+        self.find_selection = target;
+        self.update_matches();
     }
 
     fn copyable_line_count(&self) -> Result<usize, &'static str> {
@@ -934,19 +959,37 @@ impl Page {
     fn update_matches(&mut self) {
         self.reset_find_identity();
         self.matches.clear_active();
-        if let Phase::Ready(Preview {
+        self.index_source();
+    }
+
+    fn index_source(&mut self) {
+        let Phase::Ready(Preview {
             content: Content::Text(text),
+            lines,
             ..
         }) = &self.phase
-        {
-            self.matches.index(
-                text,
-                &self.find_query,
-                self.match_case,
-                self.whole_word,
-                self.use_regex,
-            );
-        }
+        else {
+            return;
+        };
+        let (source, first) = if let Some(range) = self.find_selection {
+            // Never widen the scope or reuse earlier hits if a reload removes
+            // an endpoint. Unchecking the range remains possible.
+            let Some(slice) = range.text(text, lines) else {
+                self.matches = SourceMatches::missing_range();
+                return;
+            };
+            (slice, range.first())
+        } else {
+            (text.as_str(), 1)
+        };
+        self.matches.index_from(
+            source,
+            first,
+            &self.find_query,
+            self.match_case,
+            self.whole_word,
+            self.use_regex,
+        );
     }
 
     fn column_range(&self, row: usize, line: &str) -> Option<Range<usize>> {
@@ -1109,13 +1152,6 @@ impl Page {
         match &preview.content {
             Content::Text(text) => {
                 let lang = Language::detect(&preview.path);
-                self.matches.index(
-                    text,
-                    &self.find_query,
-                    self.match_case,
-                    self.whole_word,
-                    self.use_regex,
-                );
                 self.line_states = if text.len() <= 300_000 {
                     let lines =
                         (0..preview.lines.len()).map(|idx| source_line(text, &preview.lines, idx));
@@ -1135,6 +1171,7 @@ impl Page {
             }
             Content::Image { .. } => {
                 self.matches = SourceMatches::default();
+                self.find_selection = None;
                 self.line_states.clear();
                 self.markdown_blocks.clear();
                 self.outline.clear();
@@ -1143,6 +1180,7 @@ impl Page {
         }
         let reveal = preview.location.is_some();
         self.phase = Phase::Ready(preview);
+        self.index_source();
         reveal
     }
 }
@@ -1855,6 +1893,10 @@ impl Frost {
                 page.update_matches();
                 return crate::find_focus::refocus(find_input_id(page.view_token));
             }
+            Action::SetFindSelection(target) if page.find_open && !reading => {
+                page.set_find_selection(target);
+                return crate::find_focus::refocus(find_input_id(page.view_token));
+            }
             Action::FindStep { previous } if page.find_open => {
                 if page.step_find(previous) {
                     return self.reveal_file_preview_line();
@@ -2290,6 +2332,16 @@ impl Frost {
                         if page.find_open {
                             let available = !page.matches.is_empty();
                             let regex_key = self.keybindings.get_command("alt+r").is_none();
+                            let range_key = self.keybindings.get_command("alt+s").is_none();
+                            let scoped = page.find_selection.is_some();
+                            let can_toggle = !reading && (scoped || copy_selection.is_some());
+                            let toggle_selection = move || {
+                                event(Action::SetFindSelection(if scoped {
+                                    None
+                                } else {
+                                    copy_selection
+                                }))
+                            };
                             let copy_key = self.keybindings.get_command("ctrl+shift+y").is_none();
                             let copy_matches = move || {
                                 event(Action::CopyMatchingLines(page.match_identity.clone()))
@@ -2319,6 +2371,16 @@ impl Frost {
                                         && ch.eq_ignore_ascii_case("r") =>
                                     {
                                         Some(event(Action::SetRegex(!page.use_regex)))
+                                    }
+                                    keyboard::Event::KeyPressed {
+                                        key: keyboard::Key::Character(ch),
+                                        modifiers,
+                                        ..
+                                    } if range_key
+                                        && *modifiers == keyboard::Modifiers::ALT
+                                        && ch.eq_ignore_ascii_case("s") =>
+                                    {
+                                        Some(toggle_selection())
                                     }
                                     keyboard::Event::KeyPressed { key, modifiers, .. }
                                         if copy_key
@@ -2373,6 +2435,26 @@ impl Frost {
                                         })
                                         .size(chrome_size - 0.5),
                                         iced::widget::tooltip::Position::Bottom,
+                                    ),
+                                    crate::widget_identity_scope::scope_key(
+                                        (page.token, reading, page.selection, page.find_selection),
+                                        iced::widget::tooltip(
+                                            checkbox(scoped)
+                                                .label(match page.find_selection {
+                                                    Some(s) if s.multiple() => format!("Lines {}–{}", s.first(), s.last()),
+                                                    Some(s) => format!("Line {}", s.first()),
+                                                    None => "In selection".into(),
+                                                })
+                                                .spacing(5)
+                                                .text_size(chrome_size - 1.0)
+                                                .on_toggle_maybe(can_toggle.then_some(move |_| toggle_selection())),
+                                            text(if range_key {
+                                                "Search only selected lines (Alt+S in Find)\nUncheck to search the entire file"
+                                            } else {
+                                                "Search only selected lines\nUncheck to search the entire file"
+                                            }).size(chrome_size - 0.5),
+                                            iced::widget::tooltip::Position::Bottom,
+                                        ),
                                     ),
                                 ]
                                 .spacing(12)
@@ -4069,6 +4151,119 @@ mod tests {
             page.matching_text(&page.match_identity).as_deref(),
             Some("雪\tR1 R2  ")
         );
+    }
+
+    #[test]
+    fn find_selection_freezes_reversed_rows_for_navigation_and_copy() {
+        let mut page = text_page("R0\n雪 R1 R2\r\nignore\nR3\r\nR4");
+        page.set_find_open(true);
+        page.edit_find("R");
+        let all = page.match_identity.clone();
+        page.click_line(4, false);
+        page.click_line(2, true);
+        let range = page.selection;
+        page.set_find_selection(range);
+        assert!(page.matching_text(&all).is_none());
+        assert_eq!(page.matches.status(), "3 matches");
+        assert_eq!(page.copyable_line_count(), Ok(2));
+        let scoped = page.match_identity.clone();
+        for (previous, suffix) in [
+            (false, "2:3"),
+            (false, "2:6"),
+            (false, "4:1"),
+            (false, "2:3"),
+            (true, "4:1"),
+        ] {
+            assert!(page.step_find(previous));
+            assert_eq!(
+                page.location_text(&page.location_identity),
+                Some(format!("/tmp/sample.txt:{suffix}"))
+            );
+            assert_eq!(page.find_selection, range);
+            assert_eq!(
+                page.matching_text(&scoped).as_deref(),
+                Some("雪 R1 R2\r\nR3")
+            );
+        }
+        page.line_input = "5".into();
+        page.jump_to_input().unwrap();
+        page.use_regex = true;
+        page.edit_find(r"R\d+");
+        assert!(page.matching_text(&scoped).is_none());
+        assert!(page.step_find(false));
+        assert_eq!(page.matches.active().unwrap().line, 2);
+        page.set_find_selection(None);
+        assert_eq!(page.matches.status(), "5 matches");
+        assert!(page.find_selection.is_none());
+    }
+
+    #[test]
+    fn find_selection_excludes_unselected_rows_before_spending_search_budgets() {
+        let mut page = text_page(&format!("{}\nx雪 x\nx\u{fffd}", "x".repeat(32 * 1024)));
+        page.set_find_open(true);
+        page.click_line(2, false);
+        let chosen = page.selection;
+        for regex in [false, true] {
+            page.use_regex = regex;
+            page.edit_find("x");
+            assert!(page.copyable_line_count().is_err());
+            page.set_find_selection(chosen);
+            assert_eq!(page.matches.status(), "2 matches");
+            assert_eq!(page.matches.hits(Some(2)).len(), 2);
+            assert_eq!(
+                page.matching_text(&page.match_identity).as_deref(),
+                Some("x雪 x")
+            );
+            page.set_find_open(false);
+            assert!(page.find_selection.is_none());
+            page.set_find_open(true);
+            assert!(page.copyable_line_count().is_err());
+        }
+        // A queued action for a different selection cannot enable a scope.
+        page.click_line(3, false);
+        page.set_find_selection(chosen);
+        assert!(page.find_selection.is_none());
+    }
+
+    #[test]
+    fn find_selection_rechecks_both_endpoints_and_preserves_absolute_hits_on_reload() {
+        let mut page = text_page("hit\nhit\nhit\nhit");
+        page.set_find_open(true);
+        page.line_input = "2-3".into();
+        page.jump_to_input().unwrap();
+        page.set_find_selection(page.selection);
+        page.edit_find("hit");
+        assert!(page.step_find(false));
+        assert!(page.step_find(false));
+        let old = page.match_identity.clone();
+        let reload = |page: &mut Page, data: &str| {
+            page.finish_read(decode_preview(
+                data.as_bytes().to_vec(),
+                "/tmp/sample.txt".into(),
+                None,
+                false,
+            ));
+        };
+        reload(&mut page, "hit long prefix\nhit again\nhit\nhit");
+        assert_eq!(page.matches.active().unwrap().line, 3);
+        assert!(page.matching_text(&old).is_none());
+        assert_eq!(
+            page.matching_text(&page.match_identity).as_deref(),
+            Some("hit again\nhit")
+        );
+        reload(&mut page, "hit\nhit");
+        assert!(page.matches.error().is_some());
+        assert!(!page.step_find(true));
+        assert!(page.matching_text(&page.match_identity).is_none());
+        page.click_line(1, false);
+        page.edit_find("h");
+        assert!(page.matches.is_empty());
+        reload(&mut page, "hit\nrow two\nhit");
+        assert_eq!(page.matches.matching_lines().collect::<Vec<_>>(), [3]);
+        reload(&mut page, "hit");
+        page.set_find_selection(None);
+        assert!(page.matches.error().is_none());
+        assert_eq!(page.copyable_line_count(), Ok(1));
     }
 
     #[test]

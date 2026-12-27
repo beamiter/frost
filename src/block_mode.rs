@@ -1661,6 +1661,7 @@ pub struct BlockSearchSource {
     pub command: Option<String>,
     pub output: Option<String>,
     pub output_partial: bool,
+    pub command_truncated: bool,
 }
 
 impl BlockSearchSource {
@@ -1670,6 +1671,7 @@ impl BlockSearchSource {
             command,
             output,
             output_partial: false,
+            command_truncated: false,
         }
     }
 
@@ -1766,6 +1768,9 @@ pub struct CachedBlockSearchZone {
     /// breaks, so `output.lines()` and `output_lowercase.lines()` stay in
     /// step and hits can report original-case line text.
     pub output_lowercase: Option<String>,
+    /// Bulk copy must account for gaps even in an eligible block with no hits.
+    pub output_partial: bool,
+    pub command_truncated: bool,
 }
 
 impl CachedBlockSearchZone {
@@ -1790,6 +1795,8 @@ impl CachedBlockSearchZone {
             command_lowercase,
             output: source.output,
             output_lowercase,
+            output_partial: source.output_partial,
+            command_truncated: source.command_truncated,
         }
     }
 

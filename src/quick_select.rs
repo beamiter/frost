@@ -683,6 +683,9 @@ pub(crate) struct QuickSelect {
     // Both lists contain unique snapshot indices in ascending order. Filtering
     // changes only visible, so marks can span several disjoint searches.
     marked: Vec<usize>,
+    // Reviewing marks temporarily substitutes the sorted mark index for
+    // the filtered index. Keep the original highlight for a no-rescan return.
+    review_origin: Option<usize>,
     remaining: usize,
     limited: bool,
     error: Option<FilterError>,
@@ -695,6 +698,7 @@ impl QuickSelect {
             seen: HashSet::new(),
             visible: Vec::new(),
             marked: Vec::new(),
+            review_origin: None,
             remaining: MAX_BYTES,
             limited: false,
             error: None,
@@ -876,6 +880,7 @@ impl QuickSelect {
     }
 
     pub(crate) fn reject_input(&mut self) {
+        self.review_origin = None;
         self.visible.clear();
         if self.error != Some(FilterError::Unavailable) {
             self.error = Some(FilterError::Input);
@@ -885,6 +890,7 @@ impl QuickSelect {
     /// Only the visible index changes when the user types. Pointer identity
     /// stays attached to the original item through filtering and navigation.
     pub fn filter(&mut self, query: &str) {
+        self.review_origin = None;
         self.visible.clear();
         if self.error == Some(FilterError::Unavailable) {
             return;
@@ -1115,8 +1121,45 @@ impl QuickSelect {
         }
     }
 
+    pub(crate) fn reviewing(&self) -> bool {
+        self.review_origin.is_some()
+    }
+
+    pub(crate) fn can_toggle_review(&self) -> bool {
+        self.error.is_none() && (self.reviewing() || !self.marked.is_empty())
+    }
+
+    /// The paused query remains editable. Enter review on the highlighted
+    /// mark if possible, otherwise on the first item in snapshot order.
+    pub(crate) fn toggle_review(&mut self, selected: &mut usize) -> bool {
+        if !self.can_toggle_review() {
+            return false;
+        }
+        if let Some(origin) = self.review_origin.take() {
+            *selected = origin.min(self.visible.len().saturating_sub(1));
+        } else {
+            self.review_origin = Some(*selected);
+            *selected = self
+                .visible
+                .get(*selected)
+                .and_then(|id| self.marked.binary_search(id).ok())
+                .unwrap_or(0);
+        }
+        true
+    }
+
+    fn displayed(&self) -> &[usize] {
+        if self.error.is_some() {
+            &[]
+        } else if self.reviewing() {
+            &self.marked
+        } else {
+            &self.visible
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.visible.len()
+        self.displayed().len()
     }
 
     pub(crate) fn snapshot_len(&self) -> usize {
@@ -1124,7 +1167,7 @@ impl QuickSelect {
     }
 
     pub fn results(&self) -> impl ExactSizeIterator<Item = (usize, &Item)> {
-        self.visible.iter().map(|&id| (id, &self.items[id]))
+        self.displayed().iter().map(|&id| (id, &self.items[id]))
     }
 
     pub(crate) fn is_marked(&self, id: usize) -> bool {
@@ -1136,7 +1179,7 @@ impl QuickSelect {
     }
 
     pub(crate) fn visible_marked_count(&self) -> usize {
-        if self.marked.is_empty() || self.len() == self.snapshot_len() {
+        if self.marked.is_empty() || self.len() == self.snapshot_len() || self.reviewing() {
             return self.marked_count();
         }
         self.visible
@@ -1146,7 +1189,7 @@ impl QuickSelect {
     }
 
     pub(crate) fn toggle_at(&mut self, position: usize) -> bool {
-        let Some(&id) = self.visible.get(position) else {
+        let Some(&id) = self.displayed().get(position) else {
             return false;
         };
         self.toggle_row(id)
@@ -1154,7 +1197,7 @@ impl QuickSelect {
 
     /// A delayed gesture cannot add or remove a row hidden by a new filter.
     pub(crate) fn toggle_row(&mut self, id: usize) -> bool {
-        if self.error.is_some() || self.visible.binary_search(&id).is_err() {
+        if self.displayed().binary_search(&id).is_err() {
             return false;
         }
         match self.marked.binary_search(&id) {
@@ -1169,6 +1212,9 @@ impl QuickSelect {
     /// Complete a partial selection, or unmark just these matches when all
     /// are selected. Neither action touches marks outside the current filter.
     pub(crate) fn toggle_visible(&mut self) -> bool {
+        if self.reviewing() && self.error.is_none() {
+            return self.clear_marks();
+        }
         if self.error.is_some() || self.visible.is_empty() {
             return false;
         }
@@ -1251,17 +1297,20 @@ impl QuickSelect {
         if let Some(error) = self.filter_error() {
             return format!("{error}{scope}");
         }
+        if self.reviewing() {
+            return format!("{} marked{scope}", self.marked_count());
+        }
         format!("{} of {}{scope}", self.len(), self.items.len())
     }
 
     /// Single-row gestures target only a visible row, regardless of marks.
     pub fn copy_row(&self, id: usize) -> Option<String> {
-        self.visible.binary_search(&id).ok()?;
+        self.displayed().binary_search(&id).ok()?;
         Some(self.items[id].value.to_string())
     }
 
     pub fn copy_at(&self, position: usize) -> Option<String> {
-        self.copy_row(*self.visible.get(position)?)
+        self.copy_row(*self.displayed().get(position)?)
     }
 
     /// All formats operate on the same frozen selection. A valid filter with
@@ -1271,7 +1320,9 @@ impl QuickSelect {
         let ids: &[usize] = if self.error.is_some() {
             &[]
         } else if self.marked.is_empty() {
-            &self.visible
+            // Empty review is intentionally empty, even with a paused query
+            // that would normally export every item in the snapshot.
+            self.displayed()
         } else {
             &self.marked
         };

@@ -105,9 +105,7 @@ pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
 }
 
 pub(crate) fn is_picker_copy_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
-    use keyboard::Modifiers;
-    is_copy_key(key)
-        && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
+    find_copy_chord(key, modifiers).is_some()
 }
 
 pub(crate) fn find_copy_chord(
@@ -116,13 +114,14 @@ pub(crate) fn find_copy_chord(
 ) -> Option<crate::search::FindCopy> {
     use crate::search::FindCopy;
     use keyboard::Modifiers;
-    if is_picker_copy_chord(key, modifiers) {
-        Some(if modifiers.shift() {
-            FindCopy::Line
-        } else {
-            FindCopy::Match
-        })
-    } else if modifiers == (Modifiers::CTRL | Modifiers::ALT) && is_copy_key(key) {
+    if !is_copy_key(key) {
+        return None;
+    }
+    if modifiers == Modifiers::CTRL {
+        Some(FindCopy::Match)
+    } else if modifiers == (Modifiers::CTRL | Modifiers::SHIFT) {
+        Some(FindCopy::Line)
+    } else if modifiers == (Modifiers::CTRL | Modifiers::ALT) {
         Some(FindCopy::Rows)
     } else {
         None
@@ -976,6 +975,7 @@ mod tests {
             (PickerKeys::TerminalFind, "v", Code::KeyV),
             (PickerKeys::QuickSelect, "m", Code::KeyM),
             (PickerKeys::QuickSelect, "u", Code::KeyU),
+            (PickerKeys::QuickSelect, "r", Code::KeyR),
             (PickerKeys::History, "t", Code::KeyT),
             (PickerKeys::History, "d", Code::KeyD),
             (PickerKeys::History, "o", Code::KeyO),

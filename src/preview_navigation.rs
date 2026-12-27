@@ -58,9 +58,31 @@ impl SourceMatches {
         self.index(source, query, match_case, whole_word, false);
     }
 
-    pub fn index(
+    #[cfg(test)]
+    fn index(
         &mut self,
         source: &str,
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+        use_regex: bool,
+    ) {
+        self.index_from(source, 1, query, match_case, whole_word, use_regex);
+    }
+
+    pub fn missing_range() -> Self {
+        Self {
+            error: Some("Range no longer available. Uncheck it to search the file.".into()),
+            ..Self::default()
+        }
+    }
+
+    /// Scan just the requested slice. Absolute source rows are needed for
+    /// navigation, highlighting, copying and retaining an active hit on reload.
+    pub fn index_from(
+        &mut self,
+        source: &str,
+        first_line: usize,
         query: &str,
         match_case: bool,
         whole_word: bool,
@@ -94,7 +116,7 @@ impl SourceMatches {
                     .build()
             });
             match pattern {
-                Ok(pattern) => self.index_regex(source, &pattern),
+                Ok(pattern) => self.index_regex(source, first_line, &pattern),
                 Err(regex::Error::CompiledTooBig(_)) => {
                     self.error = Some("Regex exceeds the 2 MiB compiler limit.".into());
                 }
@@ -109,12 +131,12 @@ impl SourceMatches {
                 }
             }
         } else {
-            self.index_literal(source, query, match_case, whole_word);
+            self.index_literal(source, first_line, query, match_case, whole_word);
         }
         self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
     }
 
-    fn index_regex(&mut self, source: &str, pattern: &regex::Regex) {
+    fn index_regex(&mut self, source: &str, first_line: usize, pattern: &regex::Regex) {
         let mut budget = REGEX_SCAN_LIMIT;
         for (row, line) in source.lines().enumerate() {
             if line.is_empty() {
@@ -143,7 +165,7 @@ impl SourceMatches {
                 self.record_hit(
                     line,
                     Occurrence {
-                        line: row + 1,
+                        line: first_line + row,
                         start: hit.start(),
                         end: hit.end(),
                     },
@@ -152,7 +174,14 @@ impl SourceMatches {
         }
     }
 
-    fn index_literal(&mut self, source: &str, query: &str, match_case: bool, whole_word: bool) {
+    fn index_literal(
+        &mut self,
+        source: &str,
+        first_line: usize,
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+    ) {
         let check_left = whole_word && query.chars().next().is_some_and(is_word_char);
         let check_right = whole_word && query.chars().next_back().is_some_and(is_word_char);
         let can_overlap = (check_left || check_right) && !query.chars().all(is_word_char);
@@ -208,7 +237,7 @@ impl SourceMatches {
                 self.record_hit(
                     line,
                     Occurrence {
-                        line: row + 1,
+                        line: first_line + row,
                         start,
                         end,
                     },

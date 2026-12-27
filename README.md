@@ -199,12 +199,20 @@ ascii_organism_care_enabled = false
   （不含行尾换行符）。仅浏览时也可用。
 - 按 `Ctrl+Shift+Y` 或点击 **Copy match**，只复制这条结果的首次匹配。例如，忽略大小写搜索
   `error`，选中 `ERROR: read error` 这一行后，复制到的是 `ERROR`。仅浏览或正则匹配长度为零时，此操作不可用。
+- 按 `Ctrl+Alt+Y` 或点击 **Copy results**，按列表顺序复制全部结果，包括需要滚动才能看到的条目。
+  较新的块在前，同一块中的命令排在输出行前。每项保留完整原文，重复行照常保留，各项间用 LF 分隔。
+  只想收集每次测试的第一条错误时，输入 `@cmd:"cargo test" @exit:>0 error`，选 **Out** 并打开 **1 per block**。
+  只浏览或只写筛选条件时，每块复制列表所用的那一条命令或输出行。
 - 展开上下文后，按 `F3` 或点击 **Copy context**，将完整命令或当前输出行连同上下文一起复制。
   各行用 LF 连接，保留空行，末尾不额外添加换行符。
 
 单次复制上限为 1 MiB。若要复制的内容为空、超限、含有控制字符（LF 换行和制表符除外）、
 Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持原样。**Copy match** 只检查匹配片段，
 整行超限时仍可复制符合条件的片段。结果正在更新或已失效时不会复制。
+
+若还有更多命中超过 500 条上限、有旧块未能编入索引，或当前筛选范围内有相关的命令或输出被截断，
+**Copy results** 会停用。命令范围 **Cmd** 不受输出缺失影响。整批超过 1 MiB 或含不安全文字时，剪贴板保持不变。
+仍可用 `Ctrl+Y` 复制单条安全结果。
 
 按 `F1` 或点击 **Filters** 展开或收起语法示例。把筛选条件放在查询开头，用空格分隔。
 `@exit:1 @time:>=2s @cwd:/work error` 在退出码为 1、耗时至少 2 秒且记录目录为 `/work` 的块中搜索
@@ -362,6 +370,9 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   在行号框或预览查找框内按 `Ctrl+Alt+Y` 也可复制位置，已自定义该快捷键时请用按钮。未提交的行号草稿不会改变复制目标。
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
   勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
+  用行号框选中一行或一段（如 `8-12`），再打开 **Find** 并勾选 **In selection**。查找框内也可按未被自定义的 `Alt+S`。
+  搜索、前后跳转和复制命中行将限定在原行号范围。修改查询或另行跳转不会改变范围，位置仍使用文件原始行号。
+  重载后若文件变短导致范围越界，搜索会暂停。取消勾选或关闭 **Find** 即可恢复全文查找。
   查询最多 256 个字符。无效表达式会显示错误，零长度匹配会跳过。最多索引 4,096 处匹配。正则编译上限为 2 MiB，按每次搜索剩余行长累计的扫描预算为 16 MiB。若显示 **Partial scan**，仍可在已找到的结果间跳转。
   点击 **Copy N lines**，或在查找框有焦点且快捷键未自定义时按 `Ctrl+Shift+Y`，按文件顺序复制所有命中行。同一行只取一次，保留缩进、制表符和行间原有的 LF 或 CRLF，省去最后一行的行尾符。
   结果不完整、命中行含不安全字符或文件重载失败时，批量复制不可用。可以缩小搜索范围，或重新加载文件。
@@ -664,15 +675,18 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 查找框内的下一个 / 上一个匹配 | `F3` / `Shift+F3`，也可用 `Enter` / `Shift+Enter`。自定义的标签或窗格导航快捷键优先 |
 | 跳到上一个 / 下一个命中行 | 终端查找框内按 `Ctrl+↑` / `Ctrl+↓` |
 | 跳到首个 / 末个匹配 | 终端查找框内按 `Ctrl+Home` / `Ctrl+End` |
+| 仅在选中行内查找 | 在文件预览查找框按 `Alt+S` 或勾选 **In selection** |
 | 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
 | 复制预览中的源文件位置 | 行号框或文件预览查找框内按 `Ctrl+Alt+Y` |
 | 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制当前行，`Ctrl+Alt+Y` 复制全部命中行 |
 | 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序、`Ctrl+E` 切换正则，Enter 只回填） |
+| 复制命令历史当前页为 JSON | 在历史面板内按 `Ctrl+Alt+Y` |
 | 复制命令历史中的当前记录 | `Ctrl+Y` 复制完整命令，`Ctrl+Shift+Y` 复制执行时的完整目录路径 |
 | 查找替换（选中文本） | `Ctrl+Alt+R`（替换结果进剪贴板或回填提示符，从不改写 scrollback） |
 | 上/下一个命令提示符 | `Ctrl+Shift+↑` / `Ctrl+Shift+↓`（需 shell 发送 OSC 133 集成序列） |
 | 复制上一条命令输出 | `Ctrl+Shift+G`（同样依赖 OSC 133） |
 | 搜索命令块 | `Ctrl+Alt+F` 打开[命令块浏览器](#命令块浏览器)，`F1` 查看筛选示例，`Ctrl+O` 切换搜索范围，`Ctrl+I` / `Ctrl+R` / `Ctrl+W` 切换大小写敏感、正则和整词匹配 |
+| 复制命令块浏览器中的全部结果 | 在命令块浏览器内按 `Ctrl+Alt+Y` |
 | 复制命令块浏览器中的当前结果 | `Ctrl+Y` 复制完整命令或整条输出行，`Ctrl+Shift+Y` 仅复制首次匹配的原文 |
 | 命令块浏览器中的上下文 | `F2` 展开或收起上下文，展开后按 `F3` 连同上下文复制当前结果 |
 | 添加/移除块书签 | `Ctrl+Shift+B`（仅作用于当前选择；无选择时按键继续交给 PTY；前后书签导航为 `Ctrl+,` / `Ctrl+.`） |
@@ -692,6 +706,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | [Workflow 选择器](#workflow-模板) | `Ctrl+Shift+M` 打开，`F1` 查看标签与参数筛选，`PgUp/PgDn` 翻页，`Ctrl+Home/End` 跳到首条或末条。Enter 打开参数表单或回填命令，不自动执行 |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
 | 命令面板 | `Ctrl+Shift+P` |
+| 复核跨查询勾选项 | 在 Quick Select 内按 `Ctrl+R` 查看所有勾选项，再按一次返回 |
 | 复制 POSIX Shell 路径参数 | Quick Select 内按 `Ctrl+Alt+Enter` |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` 打开，`Insert` 勾选，`Ctrl+Enter` 批量复制，`Ctrl+Shift+Enter` 只复制去重后的路径 |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
@@ -738,6 +753,11 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 如果已全部勾选则只取消当前匹配项。`Ctrl+U` 清空所有勾选。换一个筛选条件可继续勾选，
 例如先选一条网址，再输入 `type:path` 勾选几条路径。看到 **4 marked · 1 hidden** 时，
 批量复制文本和 JSON 时仍包含被当前条件隐藏的那一项。
+
+勾选后按 `Ctrl+R` 或点击 **Review marks** 查看所有勾选项，包含当前筛选隐藏的条目。
+原查询暂时保留。用 `Insert` 或点击复选框移除不需要的项，清空后列表保持为空，批量复制也会停用。
+再次按 `Ctrl+R` 或点击 **Back to filter** 可恢复原查询和选中位置。直接编辑查询也会退出复核。
+窄窗中两个按钮分别简写为 **Review** 和 **Back**。
 
 `Ctrl+Enter` 按原始列表顺序复制勾选项，去重后每行一项。未勾选时复制全部匹配项。
 **Copy JSON**、**Copy paths** 和 **Copy args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
@@ -1025,6 +1045,12 @@ Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败�
 按 `Ctrl+Y` 或点击 **Copy command** 复制选中记录的完整命令。按 `Ctrl+Shift+Y` 或点击
 **Copy directory** 复制执行时的目录。即使列表将主目录显示为 `~`，复制时也会保留记录中的完整路径。
 若记录缺少目录信息，剪贴板内容保持不变。复制后选择器保持打开，查询和终端草稿都不会改变。
+
+要把当前页交给脚本处理，按 `Ctrl+Alt+Y` 或点击 **Copy page JSON**（窄窗为 **Page JSON**）。
+剪贴板中的 JSON 数组按当前筛选和排序列出本页最多 15 条记录。每条包括命令全文 `command`、目录 `cwd`、
+退出码 `exit_code`、结束时间 `end_time_ms`（Unix 毫秒）和执行次数 `runs`。缺失的目录或时间写成 `null`。
+普通列表每行代表一次执行，`runs` 为 1。**Unique** 或 **Frequent** 合并后写入该组的匹配次数。
+加载中、空页、无效查询或编码后超过 1 MiB 时不会写入剪贴板。分享前请检查命令参数和路径。
 
 按 Enter 或点击记录可将完整命令回填到原窗格供审阅，不会自动执行。按 Esc 关闭。
 用于确认历史回填的 Enter 在松开前仍由界面接管，因此长按不会把重复 Enter 送入提示符执行命令。
@@ -1664,6 +1690,13 @@ horizontally. Queries accept up to 256 characters. Invalid expressions show
 an inline error. The preview indexes up to 4,096 matches and adds a plus sign
 when more exist. **Partial scan** indicates that the regex scan budget ran
 out. You can still navigate the matches already indexed. Ctrl+R reloads the file.
+
+To search a section of a file, select one or more lines before enabling
+**In selection**. In the Find field, Alt+S toggles this option when unassigned.
+Edits to the query and jumps between matches keep the original line range.
+**Copy N lines** uses the same scope, and locations retain their original line
+numbers. If a reload removes an endpoint, matching pauses. Uncheck the option
+or close Find to search the whole file again.
 
 Use **Copy location** for the selected source line, column or range. For example,
 `/work/src/lib.rs:12:5` points to character 5 on line 12, while

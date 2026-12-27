@@ -18,6 +18,7 @@ pub(crate) enum CopyError {
     Empty,
     Unsafe,
     TooLarge,
+    Incomplete,
 }
 
 /// The picker checks session, generation and hit identity before calling.
@@ -31,6 +32,13 @@ pub(crate) fn source<'a>(
         .iter()
         .find(|zone| zone.zone_id == hit.zone_id)
         .ok_or(CopyError::Stale)?;
+    Ok((zone, entry_text(zone, hit)?))
+}
+
+fn entry_text<'a>(
+    zone: &'a CachedBlockSearchZone,
+    hit: &BlockSearchHit,
+) -> Result<&'a str, CopyError> {
     let source = if hit.is_output_line {
         zone.output.as_deref()
     } else {
@@ -57,7 +65,7 @@ pub(crate) fn source<'a>(
     } else if hit.line_no != 0 || entry.len() != source.len() {
         return Err(CopyError::Stale);
     }
-    Ok((zone, entry))
+    Ok(entry)
 }
 
 pub(crate) fn extract<'a>(
@@ -96,6 +104,38 @@ pub(crate) fn extract<'a>(
     }
 }
 
+/// The result list is newest block first, with commands before their
+/// matching output lines. Resolve each block at most once, without sorting
+/// the hits or consulting clipped previews. Only publish a complete payload.
+pub(crate) fn results(
+    cache: &[CachedBlockSearchZone],
+    hits: &[BlockSearchHit],
+) -> Result<String, CopyError> {
+    let mut zones = cache.iter().rev();
+    let mut entries = Vec::with_capacity(hits.len());
+    let mut bytes = 0;
+    for block in hits.chunk_by(|a, b| a.zone_id == b.zone_id) {
+        let zone = zones
+            .find(|z| z.zone_id == block[0].zone_id)
+            .ok_or(CopyError::Stale)?;
+        for hit in block {
+            let entry = entry_text(zone, hit)?;
+            bytes += usize::from(!entries.is_empty()) + entry.len();
+            if bytes > MAX_COPY_BYTES {
+                return Err(CopyError::TooLarge);
+            }
+            if crate::review_text::message_is_unsafe(entry) {
+                return Err(CopyError::Unsafe);
+            }
+            entries.push(entry);
+        }
+    }
+    if entries.iter().all(|entry| entry.is_empty()) {
+        return Err(CopyError::Empty);
+    }
+    Ok(entries.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +144,94 @@ mod tests {
         BlockSearchScope,
     };
     use CopyPart::{Entry, Match};
+
+    #[test]
+    fn batch_copies_original_entries_in_picker_order_even_for_identical_rows() {
+        let line = format!("\t{}ERROR  ", "界".repeat(400));
+        let cache = [
+            CachedBlockSearchZone::new(1, Some("older"), Some("first error\r\nnoise".into())),
+            CachedBlockSearchZone::new(3, Some("unrelated"), None),
+            CachedBlockSearchZone::new(
+                4,
+                Some("report error\nsecond line"),
+                Some(format!("{line}\r\n{line}\n")),
+            ),
+        ];
+        let hits = search_blocks(&cache, "error").hits;
+        assert_eq!(hits.len(), 4);
+        assert_ne!(hits[1].line_text, line);
+        assert_eq!(
+            results(&cache, &hits).unwrap(),
+            format!("report error\nsecond line\n{line}\n{line}\nfirst error")
+        );
+        let browse: Vec<_> = cache
+            .iter()
+            .rev()
+            .filter_map(|z| metadata_block_search_hit(z, BlockSearchScope::All))
+            .collect();
+        assert_eq!(
+            results(&cache, &browse).unwrap(),
+            "report error\nsecond line\nunrelated\nolder"
+        );
+    }
+
+    #[test]
+    fn batch_rejects_stale_or_unsafe_tail_without_returning_a_prefix() {
+        let cache = [
+            CachedBlockSearchZone::new(1, None, Some("hit\u{202e}".into())),
+            CachedBlockSearchZone::new(2, None, Some("hit".into())),
+        ];
+        let mut hits = search_blocks(&cache, "hit").hits;
+        assert_eq!(results(&cache, &hits), Err(CopyError::Unsafe));
+        assert_eq!(results(&cache[1..], &hits), Err(CopyError::Stale));
+        assert_eq!(results(&cache, &[]), Err(CopyError::Empty));
+        assert_eq!(extract(&cache, &hits[0], Entry), Ok("hit"));
+        hits[1].source_bytes.end = usize::MAX;
+        assert_eq!(results(&cache, &hits), Err(CopyError::Stale));
+    }
+
+    #[test]
+    fn batch_accounts_for_each_separator_and_never_copies_only_blank_matches() {
+        for extra in [0, 1] {
+            let text = format!("{}\n界", "x".repeat(MAX_COPY_BYTES - 4 + extra));
+            let cache = [CachedBlockSearchZone::new(0, None, Some(text.clone()))];
+            let hits = search_blocks_with_options(
+                &cache,
+                "^",
+                BlockSearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .hits;
+            assert_eq!(
+                results(&cache, &hits),
+                if extra == 0 {
+                    Ok(text)
+                } else {
+                    Err(CopyError::TooLarge)
+                }
+            );
+        }
+        let cache = [CachedBlockSearchZone::new(
+            0,
+            None,
+            Some("\n\r\ntext\n".into()),
+        )];
+        let hits = search_blocks_with_options(
+            &cache,
+            "^",
+            BlockSearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .hits;
+        assert_eq!(results(&cache, &hits[..2]), Err(CopyError::Empty));
+        assert_eq!(results(&cache, &hits).unwrap(), "\n\ntext");
+    }
 
     #[test]
     fn clipped_unicode_hit_uses_the_original_case_and_exact_logical_line() {

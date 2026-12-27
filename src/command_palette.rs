@@ -213,6 +213,7 @@ pub(crate) enum MarkAction {
     /// Stable snapshot row, still required to be visible (pointer).
     ToggleRow(usize),
     ToggleVisible,
+    ToggleReview,
     Clear,
 }
 
@@ -1341,21 +1342,40 @@ impl PaletteState {
             && self.query == query
     }
 
-    /// Apply a key to the live selection without rerunning the filter or
-    /// moving its highlight. Only a real change retires rendered callbacks.
+    /// Apply a key to the live selection without rerunning the filter.
+    /// Only a real change retires rendered callbacks.
     pub(crate) fn mark_quick(&mut self, action: MarkAction) -> bool {
         let Some(picker) = &mut self.quick_select else {
             return false;
         };
+        // A pointer can uncheck a row above the keyboard highlight. Preserve
+        // that highlighted item's identity as the earlier row disappears.
+        let removed_above = picker.reviewing()
+            && match action {
+                MarkAction::ToggleRow(id) => picker
+                    .results()
+                    .nth(self.selected)
+                    .is_some_and(|(selected_id, _)| id < selected_id),
+                MarkAction::ToggleAt(position) => position < self.selected,
+                _ => false,
+            };
         let changed = self.is_open
             && self.opening_paste.is_none()
             && match action {
                 MarkAction::ToggleAt(position) => picker.toggle_at(position),
                 MarkAction::ToggleRow(id) => picker.toggle_row(id),
                 MarkAction::ToggleVisible => picker.toggle_visible(),
+                MarkAction::ToggleReview => picker.toggle_review(&mut self.selected),
                 MarkAction::Clear => picker.clear_marks(),
             };
         if changed {
+            if picker.reviewing() && !matches!(action, MarkAction::ToggleReview) {
+                // Removing the highlight picks the next or last mark.
+                self.selected = self
+                    .selected
+                    .saturating_sub(usize::from(removed_above))
+                    .min(picker.len().saturating_sub(1));
+            }
             self.quick_revision = std::sync::Arc::new(());
         }
         changed
@@ -1653,6 +1673,9 @@ impl PaletteState {
             || !self.query.is_empty()
             || self.selected != 0
             || self.opening_paste.is_some()
+            // Review already owns a live editor. Cancelling a late opener
+            // paste must not turn an empty review into an export of all rows.
+            || self.quick_select.as_ref().is_some_and(|p| p.reviewing())
         {
             return None;
         }
@@ -2594,6 +2617,156 @@ mod tests {
             &identity,
             &palette.row_identity(last).unwrap()
         ));
+    }
+
+    fn quick_review_palette() -> PaletteState {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("https://docs.example/read ./a.rs:2 ./b.rs:4 ./c.rs:6 ./skip.md");
+        palette.set_quick_select(picker);
+        palette
+    }
+
+    #[test]
+    fn quick_review_preserves_query_and_selection_while_unchecking_hidden_marks() {
+        use MarkAction::*;
+        let mut palette = quick_review_palette();
+        assert!(!palette.mark_quick(ToggleReview));
+        palette.set_query("type:url");
+        assert!(palette.mark_quick(ToggleAt(0)));
+        let query = "后缀：rs";
+        palette.set_query(query);
+        assert!(palette.mark_quick(ToggleVisible));
+        palette.select_next();
+        let epoch = palette.quick_epoch();
+        let before = palette.quick_revision();
+        let rebuilds = palette.rebuild_count;
+        assert!(palette.mark_matches(&epoch, &before, query, ToggleReview));
+        assert_eq!(palette.result_count(), 4);
+        assert_eq!(palette.selected, 2);
+        let picker = palette.quick_select.as_ref().unwrap();
+        assert_eq!(picker.status(), "4 marked");
+        assert_eq!(
+            picker.copy_at(palette.selected).as_deref(),
+            Some("./b.rs:4")
+        );
+        assert_eq!(picker.copy_row(4), None);
+        assert_eq!(
+            picker.copy_row(0).as_deref(),
+            Some("https://docs.example/read")
+        );
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./a.rs\n./b.rs\n./c.rs")
+        );
+        assert_eq!(
+            picker.copy_args().as_deref(),
+            Some("'./a.rs' './b.rs' './c.rs'")
+        );
+        assert_eq!(
+            picker.copy_json().as_deref(),
+            Some(r#"["https://docs.example/read","./a.rs:2","./b.rs:4","./c.rs:6"]"#)
+        );
+        let active = palette.quick_revision();
+        assert!(!palette.mark_matches(&epoch, &before, query, ToggleVisible));
+        assert!(!palette.mark_quick(ToggleRow(4)));
+        assert!(palette.mark_matches(&epoch, &active, query, ToggleRow(0)));
+        assert_eq!(palette.selected, 1);
+        assert_eq!(palette.copy_at_row(&epoch, 0), None);
+        assert!(palette.mark_quick(ToggleAt(1)));
+        assert_eq!(palette.selected, 1);
+        assert_eq!(
+            palette.quick_select.as_ref().unwrap().copy_at(1).as_deref(),
+            Some("./c.rs:6")
+        );
+        assert!(palette.mark_quick(ToggleAt(1)));
+        assert_eq!(palette.selected, 0);
+        assert!(palette.mark_quick(ToggleReview));
+        assert_eq!(palette.query(), query);
+        assert_eq!(palette.selected, 1);
+        assert_eq!(palette.result_count(), 3);
+        assert_eq!(palette.rebuild_count, rebuilds);
+        let picker = palette.quick_select.as_ref().unwrap();
+        assert_eq!(
+            picker.copy_at(palette.selected).as_deref(),
+            Some("./b.rs:4")
+        );
+        assert_eq!(picker.copy_all().as_deref(), Some("./a.rs:2"));
+        for format in MATCH_FORMATS {
+            assert_eq!(palette.copy_matches(&epoch, &active, query, format), None);
+            assert_eq!(palette.copy_matches(&epoch, &before, query, format), None);
+        }
+    }
+
+    #[test]
+    fn quick_review_empty_never_copies_the_paused_query() {
+        use MarkAction::*;
+        for action in [ToggleVisible, Clear, ToggleAt(0), ToggleRow(1)] {
+            let mut palette = quick_review_palette();
+            assert!(palette.mark_quick(ToggleRow(1)));
+            assert!(palette.mark_quick(ToggleReview));
+            assert!(palette.mark_quick(action));
+            assert!(palette.begin_opening_paste().is_none());
+            assert_eq!(palette.result_count(), 0);
+            assert_eq!(palette.selected, 0);
+            let picker = palette.quick_select.as_ref().unwrap();
+            assert!(picker.reviewing());
+            assert_eq!(picker.results().len(), 0);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(1), None);
+            assert!(!picker.has_matches());
+            assert!(!picker.has_paths());
+            assert!(!palette.mark_quick(ToggleVisible));
+            for format in MATCH_FORMATS {
+                assert_eq!(
+                    palette.copy_matches(
+                        &palette.quick_epoch(),
+                        &palette.quick_revision(),
+                        "",
+                        format
+                    ),
+                    None
+                );
+            }
+            assert!(palette.mark_quick(ToggleReview));
+            assert_eq!(palette.result_count(), 5);
+        }
+    }
+
+    #[test]
+    fn quick_review_invalid_edits_refresh_and_recovery_never_reuse_old_actions() {
+        use MarkAction::*;
+        let mut palette = quick_review_palette();
+        assert!(palette.mark_quick(ToggleRow(1)));
+        palette.set_query("type:uuid");
+        assert_eq!(palette.result_count(), 0);
+        assert!(palette.mark_quick(ToggleReview));
+        assert_eq!(palette.result_count(), 1);
+        for invalid in ["type:", "type:p\nath"] {
+            palette.set_query(invalid);
+            assert!(!palette.mark_quick(ToggleReview));
+            let picker = palette.quick_select.as_ref().unwrap();
+            assert_eq!(picker.marked_count(), 1);
+            assert_eq!(picker.copy_all(), None);
+            assert!(!picker.reviewing());
+            palette.set_query("type:url");
+            assert_eq!(palette.result_count(), 1);
+            assert!(palette.mark_quick(ToggleReview));
+        }
+        palette.set_query("type:path");
+        assert_eq!(palette.result_count(), 4);
+        assert!(palette.mark_quick(ToggleReview));
+        let epoch = palette.quick_epoch();
+        let review = palette.quick_revision();
+        let mut fresh = crate::quick_select::QuickSelect::new();
+        fresh.scan("./fresh.rs");
+        palette.set_quick_select(fresh);
+        assert!(!palette.mark_matches(&epoch, &review, "type:path", ToggleReview));
+        let picker = palette.quick_select.as_ref().unwrap();
+        assert!(!picker.reviewing());
+        assert_eq!(picker.marked_count(), 0);
+        assert_eq!(picker.copy_all().as_deref(), Some("./fresh.rs"));
     }
 
     #[test]

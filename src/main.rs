@@ -2826,7 +2826,7 @@ struct BlockSearchState {
     /// Whether the first press in the current physical-B lifetime was the
     /// exact picker bookmark chord. Later modifier changes cannot alter it.
     bookmark_key_claimed: bool,
-    /// Ctrl+Y / Ctrl+Shift+Y belong to the picker until Y is released.
+    /// All copy shortcuts belong to the picker until Y is released.
     copy_key_claimed: bool,
     /// Shown inline with the selected result, even in a compact scroller.
     copy_feedback: Option<block_result::Feedback>,
@@ -15643,6 +15643,7 @@ impl Frost {
                 let mut source =
                     block_mode::BlockSearchSource::new(zone.id, zone.command.clone(), output);
                 source.output_partial = incomplete || head_dropped;
+                source.command_truncated = zone.command_truncated;
                 source
             }),
             block_mode::BLOCK_SEARCH_SOURCE_MAX_BYTES,
@@ -26078,9 +26079,13 @@ impl Frost {
                         action,
                     )
                 {
+                    let focus = find_focus::refocus(PALETTE_INPUT_ID.clone());
+                    if matches!(action, command_palette::MarkAction::ToggleReview) {
+                        return focus.chain(self.reveal_palette_selection());
+                    }
                     // Keep the pointer's scroll position when marking a row
                     // away from the keyboard highlight.
-                    return find_focus::refocus(PALETTE_INPUT_ID.clone());
+                    return focus;
                 }
             }
             Message::QuickSelectMatches(batch, format) => {
@@ -35675,6 +35680,9 @@ impl Frost {
         let count = self.palette.result_count();
         if count == 0 {
             let empty = match picker {
+                Some(picker) if picker.reviewing() && picker.filter_error().is_none() => {
+                    "No marks left. Press Ctrl+R to return to the filter."
+                }
                 Some(picker) => picker
                     .filter_hint()
                     .unwrap_or("No matching paths, URLs, addresses, hashes or UUIDs"),
@@ -35811,6 +35819,9 @@ impl Frost {
         };
         let hints = self
             .popup_text(match picker {
+                Some(picker) if picker.reviewing() => {
+                    "Ctrl+R back · Insert unmark · Ctrl+Enter marked · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
+                }
                 Some(picker) if picker.marked_count() > 0 => {
                     "Enter row · Ctrl+Enter marked · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
                 }
@@ -35883,7 +35894,7 @@ impl Frost {
                     "Copy marked items or all matches as a JSON array (Shift+Enter)"
                 ),
                 copy(
-                    if picker.marked_count() == 0 {
+                    if picker.marked_count() == 0 && !picker.reviewing() {
                         "Copy all"
                     } else if small {
                         "Marked"
@@ -35891,7 +35902,7 @@ impl Frost {
                         "Copy marked"
                     },
                     MatchFormat::Lines,
-                    if picker.marked_count() == 0 {
+                    if picker.marked_count() == 0 && !picker.reviewing() {
                         "Copy matching items, one per line (Ctrl+Enter)"
                     } else {
                         "Copy all marked items, including hidden items (Ctrl+Enter)"

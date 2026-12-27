@@ -1,4 +1,4 @@
-//! Display and copy the selected history result without recalling it into a prompt.
+//! Copy a history result or its filtered page without recalling anything into a prompt.
 
 use crate::{
     find_focus,
@@ -58,7 +58,9 @@ impl Frost {
             return Some(Task::none());
         }
         state.copy_key_claimed = true;
-        let part = if mods.shift() {
+        let part = if mods.alt() {
+            CopyPart::PageJson
+        } else if mods.shift() {
             CopyPart::Directory
         } else {
             CopyPart::Command
@@ -78,7 +80,7 @@ impl Frost {
         };
         let previous = state.copy_feedback();
         let Some(value) = state.copy_selected(request) else {
-            // Missing directory feedback should follow the selected row.
+            // A missing directory or oversized page is reported inline.
             // Expired clicks must not even move focus or scroll the new list.
             return if state.copy_feedback() != previous {
                 self.history_picker_snap_task()
@@ -87,7 +89,7 @@ impl Frost {
             };
         };
         Task::batch([
-            iced::clipboard::write(value.to_owned()),
+            iced::clipboard::write(value.into_owned()),
             find_focus::refocus(HISTORY_PICKER_INPUT_ID.clone()),
             self.history_picker_snap_task(),
         ])
@@ -102,14 +104,21 @@ impl Frost {
             CopyFeedback::Command => "Copied command",
             CopyFeedback::Directory => "Copied directory",
             CopyFeedback::NoDirectory => "No recorded directory",
+            CopyFeedback::PageJson => "Copied page JSON",
+            CopyFeedback::PageTooLarge => "Page exceeds 1 MiB",
         };
         Some(
             self.popup_text(label)
-                .style(if feedback == CopyFeedback::NoDirectory {
-                    text::warning
-                } else {
-                    text::success
-                })
+                .style(
+                    if matches!(
+                        feedback,
+                        CopyFeedback::NoDirectory | CopyFeedback::PageTooLarge
+                    ) {
+                        text::warning
+                    } else {
+                        text::success
+                    },
+                )
                 .into(),
         )
     }
@@ -135,16 +144,22 @@ impl Frost {
             )
             .style(self.popup_style())
         };
+        // Leave room for both panel margins and the shared scrollbar.
+        let compact = self.win_size.width < 64.0 + self.effective_font_size() * 26.0;
         let has_directory = state.selected_has_directory();
         let mut controls = row![
             action(
-                "Copy command",
+                if compact { "Copy cmd" } else { "Copy command" },
                 "Copy the full selected command (Ctrl+Y)",
                 CopyPart::Command,
                 true
             ),
             action(
-                "Copy directory",
+                if compact {
+                    "Copy dir"
+                } else {
+                    "Copy directory"
+                },
                 if has_directory {
                     "Copy the recorded working directory (Ctrl+Shift+Y)"
                 } else {
@@ -152,6 +167,16 @@ impl Frost {
                 },
                 CopyPart::Directory,
                 has_directory
+            ),
+            action(
+                if compact {
+                    "Page JSON"
+                } else {
+                    "Copy page JSON"
+                },
+                "Copy this page with full commands and run details (Ctrl+Alt+Y)",
+                CopyPart::PageJson,
+                true
             ),
         ]
         .spacing(6)

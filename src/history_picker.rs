@@ -8,6 +8,7 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::CommandHistoryRecord;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Weak};
@@ -304,6 +305,7 @@ impl HistoryAction {
 pub(crate) enum CopyPart {
     Command,
     Directory,
+    PageJson,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +313,8 @@ pub(crate) enum CopyFeedback {
     Command,
     Directory,
     NoDirectory,
+    PageJson,
+    PageTooLarge,
 }
 
 /// A toolbar click belongs to this selection, even when a later query or
@@ -1069,7 +1073,58 @@ impl HistoryPickerState {
         })
     }
 
-    pub(crate) fn copy_selected(&mut self, request: &CopyRequest) -> Option<&str> {
+    /// Serialize only on a confirmed copy. Page indices already reflect the
+    /// active sort, grouping and filters, including any lazily ranked tail.
+    fn page_json(&self) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Row<'a> {
+            command: &'a str,
+            cwd: Option<&'a str>,
+            exit_code: i32,
+            end_time_ms: Option<u64>,
+            runs: usize,
+        }
+
+        // Count escaped bytes and JSON syntax as well as the source text.
+        // On overflow discard the entire buffer, never copy a partial array.
+        #[derive(Default)]
+        struct PageBuffer(Vec<u8>);
+
+        impl std::io::Write for PageBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > crate::block_hit_copy::MAX_COPY_BYTES - self.0.len() {
+                    return Err(std::io::ErrorKind::FileTooLarge.into());
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rows: Vec<_> = self.candidates[self.page_range()]
+            .iter()
+            .map(|hit| {
+                let record = &self.entries[hit.index];
+                Row {
+                    command: &record.command,
+                    cwd: record_directory(record),
+                    exit_code: record.exit_code,
+                    end_time_ms: record.end_time_ms,
+                    // An @count predicate can show a group total on each
+                    // individual run. Count each represented run only once.
+                    runs: if self.unique() { hit.runs } else { 1 },
+                }
+            })
+            .collect();
+        let mut bytes = PageBuffer::default();
+        serde_json::to_writer(&mut bytes, &rows).ok()?;
+        String::from_utf8(bytes.0).ok()
+    }
+
+    pub(crate) fn copy_selected(&mut self, request: &CopyRequest) -> Option<Cow<'_, str>> {
         let record = &self.entries[self.selected_index()?];
         if !Arc::ptr_eq(&self.copy_selection, &request.selection)
             || !Arc::ptr_eq(record, &request.record)
@@ -1079,10 +1134,17 @@ impl HistoryPickerState {
         // Snapshot records are sanitized on admission. Never copy the bounded
         // preview, the home-abbreviated display path or the invoking pane's cwd.
         let (text, feedback) = match request.part {
-            CopyPart::Command => (Some(record.command.as_str()), CopyFeedback::Command),
+            CopyPart::Command => (
+                Some(Cow::Borrowed(record.command.as_str())),
+                CopyFeedback::Command,
+            ),
             CopyPart::Directory => match record_directory(record) {
-                Some(cwd) => (Some(cwd), CopyFeedback::Directory),
+                Some(cwd) => (Some(Cow::Borrowed(cwd)), CopyFeedback::Directory),
                 None => (None, CopyFeedback::NoDirectory),
+            },
+            CopyPart::PageJson => match self.page_json() {
+                Some(json) => (Some(Cow::Owned(json)), CopyFeedback::PageJson),
+                None => (None, CopyFeedback::PageTooLarge),
             },
         };
         self.copy_feedback = Some(feedback);
@@ -1602,7 +1664,10 @@ mod tests {
         assert_eq!(&preview.text[preview.matched.unwrap()], "目标[");
         assert_eq!(picker.selected_recall(), Some((9, command)));
         let copy = picker.copy_request(CopyPart::Directory).unwrap();
-        assert_eq!(picker.copy_selected(&copy), Some("/my project/sub"));
+        assert_eq!(
+            picker.copy_selected(&copy).as_deref(),
+            Some("/my project/sub")
+        );
         assert!(picker.backspace());
         assert!(picker.copy_selected(&copy).is_none());
         picker.set_query("@tree:“/my project”");
@@ -1676,6 +1741,129 @@ mod tests {
         assert!(state.query().is_empty());
     }
 
+    fn copied_page(state: &mut HistoryPickerState) -> Vec<serde_json::Value> {
+        let request = state.copy_request(CopyPart::PageJson).unwrap();
+        let text = state.copy_selected(&request).unwrap();
+        let rows = serde_json::from_str(&text).unwrap();
+        assert_eq!(state.copy_feedback(), Some(CopyFeedback::PageJson));
+        rows
+    }
+
+    #[test]
+    fn page_json_uses_unclipped_snapshot_text_and_explicit_nulls() {
+        let command = format!("echo \"你好\" {}\\test", "x".repeat(400));
+        let cwd = "/tmp/a \"quoted\" 目录";
+        let mut row = record(&command, Some(cwd), -1);
+        row.end_time_ms = Some(OPENED);
+        let mut state = session_picker(
+            9,
+            vec![
+                row,
+                record("echo ignored\npayload", Some(cwd), 0),
+                record("echo ok", Some("/bad\u{202e}path"), 0),
+            ],
+        );
+        state.set_current_directory(Some("/never-export-this".into()));
+        state.set_query("@cmd:echo");
+        let rows = copied_page(&mut state);
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"command":command,"cwd":cwd,"exit_code":-1,"end_time_ms":OPENED,"runs":1}),
+                serde_json::json!({"command":"echo ok","cwd":null,"exit_code":0,"end_time_ms":null,"runs":1}),
+            ]
+        );
+        assert_eq!(state.selected_recall(), Some((9, command)));
+        assert_eq!(state.query(), "@cmd:echo");
+    }
+
+    #[test]
+    fn page_json_respects_filter_group_and_page_order_and_retires_old_clicks() {
+        let mut entries = Vec::new();
+        for i in 0..=MAX_RESULTS {
+            let cwd = format!("/project/{i}");
+            entries.push(record("build", Some(&cwd), 1));
+            entries.push(record("build", Some(&cwd), 2));
+            entries.push(record("build", Some(&cwd), 0));
+        }
+        entries.push(record("build", Some("/project/5"), 3));
+        let mut state = session_picker(7, entries);
+        state.set_query("@exit:>0 @count:>=2");
+        let rows = copied_page(&mut state);
+        assert_eq!(rows.len(), MAX_RESULTS);
+        assert!(rows
+            .iter()
+            .all(|row| row["runs"] == 1 && row["exit_code"] != 0));
+        let old = state.copy_request(CopyPart::PageJson).unwrap();
+        state.apply_action(HistoryAction::ToggleFrequent);
+        assert!(state.copy_selected(&old).is_none());
+        let rows = copied_page(&mut state);
+        assert_eq!(rows.len(), MAX_RESULTS);
+        assert_eq!(rows[0]["cwd"], "/project/5");
+        assert_eq!(rows[0]["runs"], 3);
+        assert_eq!(rows[0]["exit_code"], 1);
+        assert_eq!(rows[1]["cwd"], "/project/0");
+        let first = state.copy_request(CopyPart::PageJson).unwrap();
+        state.apply_action(HistoryAction::NextPage);
+        let last = copied_page(&mut state);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0]["cwd"], format!("/project/{MAX_RESULTS}"));
+        assert_eq!(last[0]["runs"], 2);
+        assert!(state.copy_selected(&first).is_none());
+        assert_eq!(state.copy_feedback(), Some(CopyFeedback::PageJson));
+        state.apply_action(HistoryAction::PreviousPage);
+        assert!(state.copy_selected(&first).is_none());
+    }
+
+    #[test]
+    fn page_json_rejects_loading_invalid_empty_and_reopened_snapshots() {
+        let snapshot = HistorySnapshot {
+            entries: vec![Arc::new(record("build", Some("/work"), 0))],
+            older_not_loaded: false,
+        };
+        let (mut state, load) = HistoryPickerState::begin_load(41, None);
+        assert!(state.copy_request(CopyPart::PageJson).is_none());
+        assert!(state.finish_load(&load, &snapshot));
+        let first = state.copy_request(CopyPart::PageJson).unwrap();
+        let (mut other, next_load) = HistoryPickerState::begin_load(41, None);
+        assert!(other.finish_load(&next_load, &snapshot));
+        assert!(other.copy_selected(&first).is_none());
+        for input in ["@exit:", "missing", "bu\nild"] {
+            state.set_editor_query(input.into());
+            assert!(state.copy_request(CopyPart::PageJson).is_none());
+            assert!(state.copy_selected(&first).is_none());
+            assert_eq!(state.copy_feedback(), None);
+        }
+    }
+
+    #[test]
+    fn page_json_counts_escapes_and_refuses_partial_or_oversize_arrays() {
+        use crate::block_hit_copy::MAX_COPY_BYTES;
+        // Four rows stay within each command's length limit. Substituting
+        // one quote adds exactly one escaped byte to the serialized array.
+        let mut rows = vec![record("x", None, 0); 4];
+        let overhead = HistoryPickerState::new(rows.clone())
+            .page_json()
+            .unwrap()
+            .len()
+            - rows.len();
+        let budget = MAX_COPY_BYTES - overhead;
+        let count = rows.len();
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.command = "x".repeat(budget / count + usize::from(i < budget % count));
+        }
+        let mut exact = HistoryPickerState::new(rows.clone());
+        let request = exact.copy_request(CopyPart::PageJson).unwrap();
+        assert_eq!(exact.copy_selected(&request).unwrap().len(), MAX_COPY_BYTES);
+        rows.last_mut().unwrap().command.replace_range(..1, "\"");
+        let mut overflow = HistoryPickerState::new(rows);
+        let request = overflow.copy_request(CopyPart::PageJson).unwrap();
+        assert!(overflow.copy_selected(&request).is_none());
+        assert_eq!(overflow.copy_feedback(), Some(CopyFeedback::PageTooLarge));
+        let command = overflow.copy_request(CopyPart::Command).unwrap();
+        assert!(overflow.copy_selected(&command).is_some());
+    }
+
     #[test]
     fn copy_borrows_complete_command_and_original_directory_without_recalling() {
         let command = format!("printf {} 目标", "x".repeat(1024));
@@ -1696,7 +1884,10 @@ mod tests {
         assert_eq!(state.copy_feedback(), Some(CopyFeedback::Command));
         assert!(state.selected_has_directory());
         let directory = state.copy_request(CopyPart::Directory).unwrap();
-        assert_eq!(state.copy_selected(&directory), Some(cwd.as_str()));
+        assert_eq!(
+            state.copy_selected(&directory).as_deref(),
+            Some(cwd.as_str())
+        );
         assert_eq!(state.copy_feedback(), Some(CopyFeedback::Directory));
         assert_eq!(state.selected_recall(), Some((41, command)));
         assert_eq!(state.query(), "目标");
@@ -1712,7 +1903,7 @@ mod tests {
             assert_eq!(state.copy_selected(&request), None);
             assert_eq!(state.copy_feedback(), Some(CopyFeedback::NoDirectory));
             let command = state.copy_request(CopyPart::Command).unwrap();
-            assert_eq!(state.copy_selected(&command), Some("ls"));
+            assert_eq!(state.copy_selected(&command).as_deref(), Some("ls"));
             assert_eq!(state.copy_feedback(), Some(CopyFeedback::Command));
             state.set_query("absent");
             assert!(!state.selected_has_directory());
@@ -1734,14 +1925,17 @@ mod tests {
         state.apply_action(HistoryAction::ToggleFrequent);
         assert_eq!(state.match_count(), MAX_RESULTS + 1);
         let first = state.copy_request(CopyPart::Command).unwrap();
-        assert_eq!(state.copy_selected(&first), Some("build"));
+        assert_eq!(state.copy_selected(&first).as_deref(), Some("build"));
         assert!(Arc::ptr_eq(&first.selection, &state.copy_identity()));
         state.apply_action(HistoryAction::NextPage);
         assert!(!Arc::ptr_eq(&first.selection, &state.copy_identity()));
         assert_eq!(state.copy_feedback(), None);
         let directory = state.copy_request(CopyPart::Directory).unwrap();
         let expected = format!("/project/{MAX_RESULTS}");
-        assert_eq!(state.copy_selected(&directory), Some(expected.as_str()));
+        assert_eq!(
+            state.copy_selected(&directory).as_deref(),
+            Some(expected.as_str())
+        );
         assert_eq!(state.copy_selected(&first), None);
         assert_eq!(state.copy_feedback(), Some(CopyFeedback::Directory));
         state.select_prev();
@@ -1761,12 +1955,15 @@ mod tests {
         let (mut state, load) = HistoryPickerState::begin_load(41, None);
         assert!(state.finish_load(&load, &snapshot));
         let before_query = state.copy_request(CopyPart::Command).unwrap();
-        assert_eq!(state.copy_selected(&before_query), Some("build"));
+        assert_eq!(state.copy_selected(&before_query).as_deref(), Some("build"));
         state.set_query("build");
         assert_eq!(state.copy_feedback(), None);
         assert_eq!(state.copy_selected(&before_query), None);
         let before_filter = state.copy_request(CopyPart::Directory).unwrap();
-        assert_eq!(state.copy_selected(&before_filter), Some("/work"));
+        assert_eq!(
+            state.copy_selected(&before_filter).as_deref(),
+            Some("/work")
+        );
         state.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(state.copy_feedback(), None);
         assert_eq!(state.copy_selected(&before_filter), None);
@@ -1778,7 +1975,7 @@ mod tests {
         assert!(reopened.finish_load(&load, &snapshot));
         let current = reopened.copy_request(CopyPart::Directory).unwrap();
         assert!(Arc::ptr_eq(&old.record, &current.record));
-        assert_eq!(reopened.copy_selected(&current), Some("/work"));
+        assert_eq!(reopened.copy_selected(&current).as_deref(), Some("/work"));
         assert_eq!(reopened.copy_selected(&old), None);
         assert_eq!(reopened.copy_feedback(), Some(CopyFeedback::Directory));
     }
@@ -2106,7 +2303,10 @@ mod tests {
         assert!(preview.text.chars().count() <= MAX_DISPLAY_CHARS);
         assert_eq!(&preview.text[preview.matched.unwrap()], "构建CAFÉ-42");
         let copy = state.copy_request(CopyPart::Command).unwrap();
-        assert_eq!(state.copy_selected(&copy), Some(command.as_str()));
+        assert_eq!(
+            state.copy_selected(&copy).as_deref(),
+            Some(command.as_str())
+        );
         assert_eq!(state.selected_recall(), Some((7, command)));
         state.set_query(r"@exit:1 @@count:\d+$");
         assert_eq!(state.match_count(), 1);
@@ -2271,7 +2471,10 @@ mod tests {
         assert!(preview.text.find(state.query()).unwrap() < matched.start);
         assert_eq!(matched.end, preview.text.len());
         let request = state.copy_request(CopyPart::Command).unwrap();
-        assert_eq!(state.copy_selected(&request), Some(command.as_str()));
+        assert_eq!(
+            state.copy_selected(&request).as_deref(),
+            Some(command.as_str())
+        );
     }
 
     #[test]

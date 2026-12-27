@@ -1137,6 +1137,16 @@ fn check_block_navigation(app: &mut Frost) {
     // Each of the three Bash runs matches its command and one output line.
     assert_eq!(ready.hits.len(), 6);
     let intent = ready.intent();
+    let batch = Modifiers::CTRL | Modifiers::ALT;
+    let _ = app.update(press_y(batch | Modifiers::SHIFT, false));
+    assert_eq!(app.block_search.as_ref().unwrap().copy_feedback, None);
+    let _ = app.update(release_y());
+    let _ = app.update(press_y(batch, false));
+    let copied = app.block_search.as_ref().unwrap();
+    assert_eq!(copied.copy_feedback, Some(block_result::Feedback::Results));
+    assert_eq!(copied.intent(), intent);
+    assert!(copied.copy_key_claimed);
+    let _ = app.update(release_y());
     assert!(app.overlay_owns_editor_keys());
     let _ = app.update(context_toggle());
     for (named, code, expected) in [
@@ -1858,7 +1868,11 @@ fn history_copy_follows_queued_navigation_and_holds_only_the_copy_key() {
             find_focus::PickerKeys::History,
         )
     };
-    for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+    for mods in [
+        Modifiers::CTRL,
+        Modifiers::CTRL | Modifiers::SHIFT,
+        Modifiers::CTRL | Modifiers::ALT,
+    ] {
         let next = key(named_press(
             Named::ArrowDown,
             Code::ArrowDown,

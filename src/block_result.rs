@@ -15,6 +15,7 @@ use iced::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Hit(CopyPart),
+    Results,
     Context,
 }
 
@@ -47,6 +48,7 @@ pub(super) enum Feedback {
     Command,
     Line,
     Match,
+    Results,
     Context,
     Failed(CopyError),
 }
@@ -57,6 +59,8 @@ impl Feedback {
             Self::Command => "Copied command",
             Self::Line => "Copied line",
             Self::Match => "Copied match",
+            Self::Results => "Copied results",
+            Self::Failed(CopyError::Incomplete) => "Incomplete results · not copied",
             Self::Context => "Copied context",
             Self::Failed(CopyError::Stale) => "Result expired",
             Self::Failed(CopyError::Empty) => "Empty line",
@@ -121,6 +125,33 @@ impl BlockSearchState {
         }
     }
 
+    // Missing output in a different directory, or in Cmd scope, cannot
+    // hide a requested result. A skipped block outside the index might.
+    fn results_complete(&self) -> bool {
+        !self.capped
+            && !self.older_not_indexed
+            && !self.cache.iter().any(|zone| {
+                ((zone.output_partial && self.scope.includes_output())
+                    || (zone.command_truncated && self.scope.includes_command()))
+                    && self.matched_eligible.contains(&zone.zone_id)
+            })
+    }
+
+    fn copy_results(&self, eligible: &std::collections::HashSet<u64>) -> Result<String, CopyError> {
+        // An unselected bookmark can change without advancing the zone
+        // version. Check the entire membership, not just the current hit.
+        if self.matched_intent.as_ref() != Some(&self.intent())
+            || &self.matched_eligible != eligible
+            || self.hits.iter().any(|hit| !eligible.contains(&hit.zone_id))
+        {
+            return Err(CopyError::Stale);
+        }
+        if !self.results_complete() {
+            return Err(CopyError::Incomplete);
+        }
+        block_hit_copy::results(&self.cache, &self.hits)
+    }
+
     fn selected_for_copy(
         &self,
         request: Request,
@@ -170,7 +201,7 @@ impl Frost {
         let Some(session) = self.sessions.get(self.active) else {
             return Task::none();
         };
-        let Some(state) = self.block_search.as_mut() else {
+        let Some(state) = self.block_search.as_ref() else {
             return Task::none();
         };
         let Some(hit) = state.selected_for_copy(
@@ -194,6 +225,12 @@ impl Frost {
             return Task::none();
         }
         let payload = match request.target {
+            Target::Results => {
+                let Ok(query) = super::parsed_block_query(&state.query) else {
+                    return Task::none();
+                };
+                state.copy_results(&self.block_search_eligible(state.filter, &query))
+            }
             Target::Context => block_context::copy(&state.cache, hit),
             Target::Hit(part) => {
                 block_hit_copy::extract(&state.cache, hit, part).map(str::to_owned)
@@ -202,6 +239,7 @@ impl Frost {
         let (feedback, write) = match payload {
             Ok(value) => {
                 let feedback = match request.target {
+                    Target::Results => Feedback::Results,
                     Target::Context => Feedback::Context,
                     Target::Hit(CopyPart::Match) => Feedback::Match,
                     Target::Hit(CopyPart::Entry) if hit.is_output_line => Feedback::Line,
@@ -211,6 +249,7 @@ impl Frost {
             }
             Err(error) => (Feedback::Failed(error), Task::none()),
         };
+        let state = self.block_search.as_mut().expect("current block picker");
         state.copy_feedback = Some(feedback);
         state.bookmark_notice = None;
         Task::batch([write, self.block_search_refocus_task()])
@@ -232,16 +271,18 @@ impl Frost {
         if !crate::find_focus::is_picker_copy_chord(key, mods) {
             return None;
         }
-        let part = if mods.shift() {
-            CopyPart::Match
+        let target = if mods.alt() {
+            Target::Results
+        } else if mods.shift() {
+            Target::Hit(CopyPart::Match)
         } else {
-            CopyPart::Entry
+            Target::Hit(CopyPart::Entry)
         };
         if repeat {
             return Some(Task::none());
         }
         state.copy_key_claimed = true;
-        let request = state.request(Target::Hit(part));
+        let request = state.request(target);
         Some(self.copy_block_result(request))
     }
 
@@ -267,6 +308,7 @@ impl Frost {
             )
             .style(self.popup_style())
         };
+        let complete = !state.busy() && state.results_complete();
         let matched = selected
             .and_then(|h| h.matched_bytes.as_ref())
             .is_some_and(|r| !r.is_empty());
@@ -291,6 +333,16 @@ impl Frost {
                 "Copy only the matched text (Ctrl+Shift+Y)",
                 Target::Hit(CopyPart::Match),
                 matched
+            ),
+            copy(
+                "Copy results",
+                if complete {
+                    "Copy full entries in result order, newest block first (Ctrl+Alt+Y)"
+                } else {
+                    "Incomplete results. Try narrower filters or Cmd scope to copy as a group."
+                },
+                Target::Results,
+                complete && selected.is_some()
             ),
             tooltip(
                 button(text("Context").size(size))
@@ -444,6 +496,50 @@ pub(super) fn line(
 mod tests {
     use super::*;
     use crate::block_mode::{search_blocks, CachedBlockSearchZone};
+
+    #[test]
+    fn batch_requires_current_membership_and_complete_sources_in_the_selected_scope() {
+        use crate::block_mode::BlockSearchScope;
+        let mut state = BlockSearchState {
+            query: "hit".into(),
+            cache: vec![
+                CachedBlockSearchZone::new(1, Some("other"), None),
+                CachedBlockSearchZone::new(2, Some("hit"), Some("out".into())),
+            ],
+            matched_eligible: [1, 2].into_iter().collect(),
+            ..Default::default()
+        };
+        state.hits = search_blocks(&state.cache, "hit").hits;
+        state.matched_intent = Some(state.intent());
+        let both = state.matched_eligible.clone();
+        let newest = [2].into_iter().collect();
+        let incomplete = Err(CopyError::Incomplete);
+        assert_eq!(state.copy_results(&both).unwrap(), "hit");
+        assert_eq!(state.copy_results(&newest), Err(CopyError::Stale));
+        state.capped = true;
+        assert_eq!(state.copy_results(&both), incomplete);
+        state.capped = false;
+        state.older_not_indexed = true;
+        assert_eq!(state.copy_results(&both), incomplete);
+        state.older_not_indexed = false;
+        state.cache[0].output_partial = true;
+        assert_eq!(state.copy_results(&both), incomplete);
+        state.matched_eligible = newest.clone();
+        assert_eq!(state.copy_results(&newest).unwrap(), "hit");
+        state.matched_eligible = both.clone();
+        state.scope = BlockSearchScope::Command;
+        assert_eq!(state.copy_results(&both), Err(CopyError::Stale));
+        state.matched_intent = Some(state.intent());
+        assert_eq!(state.copy_results(&both).unwrap(), "hit");
+        state.cache[1].command_truncated = true;
+        assert_eq!(state.copy_results(&both), incomplete);
+        state.scope = BlockSearchScope::Output;
+        state.query = "out".into();
+        state.matched_intent = Some(state.intent());
+        state.cache[0].output_partial = false;
+        state.hits = search_blocks(&state.cache, "out").hits;
+        assert_eq!(state.copy_results(&both).unwrap(), "out");
+    }
 
     #[test]
     fn queued_copy_cannot_follow_selection_or_a_rebuilt_picker() {
