@@ -226,6 +226,29 @@ pub struct SessionsSnapshot {
     pub active_tab: Option<usize>,
 }
 
+/// The exact bounded bytes used both for change detection and publication.
+/// Only a successful atomic write hands the string back to the save cache.
+pub struct EncodedSnapshot {
+    json: String,
+    warnings: RecoveryReport,
+}
+
+impl EncodedSnapshot {
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+
+    /// Keep the private atomic publisher: pane paths belong in a 0600 file
+    /// under a 0700 directory, with both file and parent synced on replacement.
+    pub fn save(self, path: &Path) -> std::io::Result<String> {
+        for warning in self.warnings.messages() {
+            log::warn!("[SessionPersistence] {warning}");
+        }
+        crate::persistence::write_snapshot_atomic(path, self.json.as_bytes(), MAX_SNAPSHOT_BYTES)?;
+        Ok(self.json)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Allocation-bounded snapshot decoding
 // ---------------------------------------------------------------------------
@@ -1646,26 +1669,6 @@ impl SessionsSnapshot {
         }
     }
 
-    /// 序列化为 JSON 字符串（也用于变更去重）。
-    pub fn to_json(&self) -> Option<String> {
-        self.bounded_json().ok().map(|(json, _warnings)| json)
-    }
-
-    /// 原子写入到文件。
-    ///
-    /// 之前这里是 `fs::write` + `rename`，注释却写着“原子写入”：临时文件没有
-    /// `sync_all`，父目录也没有 fsync，所以掉电后 rename 可能已经生效而内容还没
-    /// 落盘，重启后读到的是一份被截断的快照。`write_atomic_private` 连带把目录
-    /// 建成 0700、文件 0600 —— 快照里每个 pane 的 cwd 就是用户文件系统的地图。
-    pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let (json, warnings) = self.bounded_json()?;
-        for warning in warnings.messages() {
-            log::warn!("[SessionPersistence] {warning}");
-        }
-        crate::persistence::write_snapshot_atomic(path, json.as_bytes(), MAX_SNAPSHOT_BYTES)?;
-        Ok(())
-    }
-
     /// 从文件加载。文件不存在与文件读不动是两种结果，见 [`SnapshotLoad`]。
     pub fn load(path: &Path) -> SnapshotLoad {
         // Let the no-follow reader distinguish a missing entry from an
@@ -1696,10 +1699,11 @@ impl SessionsSnapshot {
         }
     }
 
-    fn bounded_json(&self) -> Result<(String, RecoveryReport), Box<dyn std::error::Error>> {
-        let mut bounded = self.clone();
-        let warnings = bounded.sanitize();
-        let json = serde_json::to_string_pretty(&bounded)?;
+    /// Sanitize this transient layout in place so completed-history ownership
+    /// is bound to exactly the pane IDs that are written to disk.
+    pub fn encode(&mut self) -> Result<EncodedSnapshot, Box<dyn std::error::Error>> {
+        let warnings = self.sanitize();
+        let json = serde_json::to_string_pretty(self)?;
         if json.len() as u64 > MAX_SNAPSHOT_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
@@ -1710,7 +1714,7 @@ impl SessionsSnapshot {
             )
             .into());
         }
-        Ok((json, warnings))
+        Ok(EncodedSnapshot { json, warnings })
     }
 
     /// Reconcile persisted indices with the shells that actually spawned.
@@ -1893,6 +1897,32 @@ impl SessionsSnapshot {
     }
 }
 
+/// Apply the restart budget *before* remapping pane trees. Truncating the
+/// session and tab vectors independently drops the wrong tabs after a reorder
+/// and can leave even the active split pointing past the end of `sessions`.
+/// Preserve eligible panes in the current tab, filling the remaining slots in
+/// session order. Never re-enable a session excluded by the caller.
+pub fn limit_saved_sessions(keep: &mut [bool], active_panes: &[usize]) -> usize {
+    let omitted = keep
+        .iter()
+        .filter(|&&eligible| eligible)
+        .count()
+        .saturating_sub(MAX_RESTORED_SESSIONS);
+    // A live tab has at most 12 panes. Bound the preference list as well so
+    // even an oversized input cannot prevent us from enforcing the limit.
+    let preferred = &active_panes[..active_panes.len().min(MAX_RESTORED_SESSIONS)];
+    for (_, eligible) in keep
+        .iter_mut()
+        .enumerate()
+        .rev()
+        .filter(|(index, eligible)| **eligible && !preferred.contains(index))
+        .take(omitted)
+    {
+        *eligible = false;
+    }
+    omitted
+}
+
 /// 按索引剔除会话后的快照重映射结果。
 ///
 /// 任务终端（Agent / 校验）只存在于运行时：它们的任务元数据不进快照，重启后
@@ -1910,7 +1940,7 @@ pub struct PrunedSessions {
 /// 从快照中剔除 `keep` 为 `false` 的会话（按下标），并重映射所有指向会话索引
 /// 的引用。`keep` 短于 `sessions` 时按剔除处理（宁缺毋滥）。只剩一个幸存子节点
 /// 的 Split 塌缩为该子节点；全部子节点被剔除的标签页整体移除。活动会话/标签页
-/// 被剔除时回退到第一个幸存者。
+/// 被剔除时优先跟随幸存标签页的焦点，否则回退到第一个幸存者。
 pub fn prune_sessions(
     sessions: Vec<SessionSnapshot>,
     tabs: Vec<TabSnapshot>,
@@ -1952,12 +1982,13 @@ pub fn prune_sessions(
         });
     }
 
-    let active_index = active_index
-        .and_then(|index| remap.get(index).copied().flatten())
-        .or((!kept_sessions.is_empty()).then_some(0));
     let active_tab = active_tab
         .and_then(|index| tab_remap.get(index).copied().flatten())
         .or((!kept_tabs.is_empty()).then_some(0));
+    let active_index = active_index
+        .and_then(|index| remap.get(index).copied().flatten())
+        .or_else(|| active_tab.and_then(|index| kept_tabs[index].focus))
+        .or((!kept_sessions.is_empty()).then_some(0));
     PrunedSessions {
         sessions: kept_sessions,
         tabs: kept_tabs,
@@ -2208,7 +2239,7 @@ mod tests {
                 {"cwd": "/fourth", "pane_history_id": "invalid"},
             ],
         });
-        let (snapshot, report) = decoded_report(&contents.to_string());
+        let (mut snapshot, report) = decoded_report(&contents.to_string());
         assert_eq!(report.count(RepairKind::InvalidPaneHistory), 3);
         assert_eq!(snapshot.sessions.len(), 5);
         assert_eq!(snapshot.sessions[0].cwd.as_deref(), Some("/legacy"));
@@ -2220,8 +2251,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![None, None, None, Some(unique), None]
         );
-        let encoded = snapshot.to_json().unwrap();
-        let (restored, report) = decoded_report(&encoded);
+        let encoded = snapshot.encode().unwrap();
+        let (restored, report) = decoded_report(encoded.json());
         assert_eq!(restored.sessions[3].pane_history_id, Some(unique));
         assert_eq!(report.count(RepairKind::InvalidPaneHistory), 0);
     }
@@ -2648,22 +2679,29 @@ mod tests {
         let root = scratch("save");
         // A directory level that does not exist yet, so save has to create it.
         let path = root.join("state").join("session_history.json");
-        let snapshot = SessionsSnapshot::new(
+        let mut snapshot = SessionsSnapshot::new(
             vec![SessionSnapshot {
                 cwd: Some("/tmp".to_string()),
-                pane_history_id: None,
+                pane_history_id: Some(uuid::Uuid::nil()),
             }],
             Some(0),
             Vec::new(),
             None,
         );
-        snapshot.save(&path).unwrap();
+        let encoded = snapshot.encode().unwrap();
+        assert_eq!(snapshot.sessions[0].pane_history_id, None);
+        assert_eq!(encoded.warnings.count(RepairKind::InvalidPaneHistory), 1);
+        let expected = encoded.json().to_owned();
+        let cached = encoded.save(&path).unwrap();
+        assert_eq!(cached, expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cached);
 
         let SnapshotLoad::Loaded { snapshot: back, .. } = SessionsSnapshot::load(&path) else {
             panic!("a snapshot this app just wrote must load");
         };
         assert_eq!(back.sessions.len(), 1);
         assert_eq!(back.sessions[0].cwd.as_deref(), Some("/tmp"));
+        assert_eq!(back.sessions[0].pane_history_id, None);
 
         // The cwd of every pane is a map of the user's filesystem.
         assert_eq!(
@@ -2870,7 +2908,7 @@ mod tests {
     #[test]
     fn tree_layout_round_trips_through_json() {
         // V[ 0, H[2, 1] ] — a genuinely nested tmux-style layout.
-        let snap = SessionsSnapshot::new(
+        let mut snap = SessionsSnapshot::new(
             vec![
                 SessionSnapshot::default(),
                 SessionSnapshot::default(),
@@ -2902,8 +2940,8 @@ mod tests {
             }],
             Some(0),
         );
-        let json = snap.to_json().unwrap();
-        let (back, warnings) = decode_and_sanitize(&json);
+        let encoded = snap.encode().unwrap();
+        let (back, warnings) = decode_and_sanitize(encoded.json());
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(back.tabs.len(), 1);
         assert_eq!(back.tabs[0].focus, Some(1));
@@ -3489,6 +3527,103 @@ mod tests {
                 children.iter().flat_map(tree_sessions).collect()
             }
         }
+    }
+
+    #[test]
+    fn over_budget_save_keeps_active_split_and_reordered_tabs_without_dangling_references() {
+        // Tabs are in reverse session order. The last tab has two eligible
+        // panes beyond the cap, with a runtime-only pane between them.
+        let mut keep = vec![true; 36];
+        keep[34] = false;
+        let active_tree = PaneTreeSnapshot::Split {
+            axis: "vertical".into(),
+            ratios: vec![0.2, 0.5, 0.3],
+            children: vec![leaf(35), leaf(34), leaf(33)],
+        };
+        assert_eq!(
+            limit_saved_sessions(&mut keep, &tree_sessions(&active_tree)),
+            3
+        );
+        assert_eq!(&keep[29..], &[true, false, false, false, true, false, true]);
+        let mut tabs: Vec<_> = (0..33).rev().map(|i| tab(leaf(i), Some(i))).collect();
+        let mut active = tab(active_tree, Some(35));
+        active.title = Some("工作区".into());
+        active.private_title = true;
+        active.marked = true;
+        tabs.push(active);
+        let sessions = (0..36)
+            .map(|i| SessionSnapshot {
+                cwd: Some(format!("/project-{i}")),
+                pane_history_id: None,
+            })
+            .collect();
+        let pruned = prune_sessions(sessions, tabs, Some(35), Some(33), &keep);
+        let mut snapshot = SessionsSnapshot::new(
+            pruned.sessions,
+            pruned.active_index,
+            pruned.tabs,
+            pruned.active_tab,
+        );
+        let encoded = snapshot.encode().unwrap();
+        assert!(encoded.warnings.is_empty());
+        let (back, report) = decoded_report(encoded.json());
+        assert!(report.is_empty());
+        assert_eq!(back.sessions.len(), MAX_RESTORED_SESSIONS);
+        assert_eq!(back.sessions[31].cwd.as_deref(), Some("/project-35"));
+        assert_eq!(back.sessions[30].cwd.as_deref(), Some("/project-33"));
+        assert_eq!(back.tabs.len(), 31);
+        assert_eq!(back.active_tab, Some(30));
+        assert_eq!(back.active_index, Some(31));
+        assert_eq!(back.tabs[0].focus, Some(29));
+        let current = &back.tabs[30];
+        assert_eq!(current.focus, back.active_index);
+        assert_eq!(current.title.as_deref(), Some("工作区"));
+        assert!(current.private_title && current.marked);
+        assert_eq!(tree_sessions(&current.tree), vec![31, 30]);
+        assert_eq!(tree_sessions(back.tree.as_ref().unwrap()), vec![31, 30]);
+        let PaneTreeSnapshot::Split { ratios, .. } = &current.tree else {
+            panic!("expected surviving split");
+        };
+        assert_eq!(ratios, &[0.2, 0.3]);
+        let mut leaves: Vec<_> = back
+            .tabs
+            .iter()
+            .flat_map(|tab| tree_sessions(&tab.tree))
+            .collect();
+        leaves.sort_unstable();
+        assert_eq!(leaves, (0..MAX_RESTORED_SESSIONS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn save_budget_counts_only_eligible_sessions_and_never_reenables_exclusions() {
+        let mut keep = vec![true; MAX_RESTORED_SESSIONS + 1];
+        keep[0] = false;
+        let before = keep.clone();
+        assert_eq!(limit_saved_sessions(&mut keep, &[0, 1]), 0);
+        assert_eq!(keep, before);
+        keep.push(true);
+        assert_eq!(limit_saved_sessions(&mut keep, &[]), 1);
+        assert_eq!(&keep[..before.len()], before);
+        assert_eq!(keep.last(), Some(&false));
+    }
+
+    #[test]
+    fn excluded_active_pane_follows_the_surviving_split_instead_of_session_zero() {
+        let split = PaneTreeSnapshot::Split {
+            axis: "horizontal".into(),
+            ratios: vec![0.5, 0.5],
+            children: vec![leaf(1), leaf(2)],
+        };
+        let pruned = prune_sessions(
+            vec![SessionSnapshot::default(); 3],
+            vec![tab(leaf(0), Some(0)), tab(split, Some(1))],
+            Some(1),
+            Some(1),
+            &[true, false, true],
+        );
+        assert_eq!(pruned.active_tab, Some(1));
+        assert_eq!(pruned.tabs[1].focus, Some(1));
+        assert_eq!(pruned.active_index, pruned.tabs[1].focus);
     }
 
     #[test]

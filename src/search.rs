@@ -1,6 +1,6 @@
 /// 搜索功能模块
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
-use crate::terminal::{Color, RawRowId, SearchLine, TerminalCell, TerminalState};
+use crate::terminal::{Color, FindLine, RawRowId, SearchLine, TerminalCell, TerminalState};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -148,36 +148,23 @@ impl SearchState {
         let selected = self.current_match_anchor.filter(|(_, found)| {
             !criteria_changed && preserve_match && self.current_match() == Some(*found)
         });
-        let mut window = (!self.query.is_empty()).then(|| {
-            terminal.retained_find_window(MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES)
-        });
-        let visited = std::cell::Cell::new(0usize);
-        let (mut matches, error) = if let Some(window) = &window {
-            SearchEngine::search_with_mode(
-                terminal
-                    .retained_find_lines(window)
-                    .rev()
-                    .inspect(|_| visited.set(visited.get() + 1)),
-                &self.query,
-                self.mode(),
-                &mut self.regex_cache,
-            )
-        } else {
-            (Vec::new(), None)
-        };
-        if let Some(window) = &mut window {
-            // Spend the match budget on recent rows first, then present hits
-            // in terminal order so Next and Previous keep their direction.
-            for found in &mut matches {
-                found.line = window.end - 1 - found.line;
-            }
-            matches.reverse();
-            for row in matches.chunk_by_mut(|left, right| left.line == right.line) {
-                row.reverse();
-            }
-            window.rows_visited = visited.get();
+        // Delay even the metadata pass until the query is valid. Invalid
+        // regex drafts should never inspect thousands of history rows.
+        let mut window = terminal.retained_find_scope(MAX_RETAINED_FIND_ROWS);
+        let lines = terminal.retained_find_lines(&mut window, MAX_RETAINED_FIND_SOURCE_BYTES);
+        let (mut matches, error) =
+            SearchEngine::search_with_mode(lines, &self.query, self.mode(), &mut self.regex_cache);
+        // Spend the match budget on recent rows first, then present hits
+        // in terminal order so Next and Previous keep their direction.
+        for found in &mut matches {
+            found.line = window.end - 1 - found.line;
         }
-        self.coverage = window;
+        matches.reverse();
+        for row in matches.chunk_by_mut(|left, right| left.line == right.line) {
+            row.reverse();
+        }
+        self.coverage = (!self.query.is_empty() && (error.is_none() || window.rows_visited != 0))
+            .then_some(window);
         if criteria_changed {
             self.results_criteria = Some((self.query.clone(), self.mode()));
         }
@@ -390,23 +377,26 @@ impl SearchState {
     /// Replace the find query; the current-match highlight resets. Control
     /// characters are dropped and the byte budget is enforced on a char
     /// boundary so iced `text_input` and the raw-key path share one contract.
-    pub fn set_query(&mut self, query: impl Into<String>) {
+    /// Return false for rejected edits so the caller can preserve the
+    /// diagnostic instead of immediately searching the old query again.
+    pub fn set_query(&mut self, query: impl Into<String>) -> bool {
         let query = bound_input_line(&query.into(), MAX_SEARCH_QUERY_BYTES);
         if contains_spoofing_or_replacement(&query) {
             self.error_message = Some(crate::review_text::bound_query_error(
                 "Query contains control or visual-spoofing characters and was not saved",
             ));
-            return;
+            return false;
         }
         if self.query == query {
             self.error_message = None;
-            return;
+            return true;
         }
         self.query = query;
         self.history_draft = None;
         self.history_nav_index = None;
         self.current_match_index = 0;
         self.error_message = None;
+        true
     }
 
     /// Append typed text. Returns whether the stored query changed.
@@ -609,6 +599,31 @@ impl SearchRow<'_> {
             self.columns.get(index).copied()
         }
     }
+
+    /// A regex like `.` can match several scalars of a single displayed
+    /// grapheme. Navigate each physical span once, before applying the cap.
+    fn record(
+        &self,
+        line: usize,
+        start: usize,
+        end: usize,
+        matches: &mut Vec<SearchMatch>,
+    ) -> bool {
+        let (Some((col_start, _)), Some((_, col_end))) =
+            (self.span_at(start), self.span_at(end - 1))
+        else {
+            return false;
+        };
+        let found = SearchMatch {
+            line,
+            col_start,
+            col_end,
+        };
+        if matches.last() != Some(&found) {
+            matches.push(found);
+        }
+        matches.len() >= MAX_SEARCH_MATCHES
+    }
 }
 
 // Observe actual capacities without a global allocator or cross-test interference.
@@ -682,19 +697,24 @@ impl SearchScratch {
     fn push(&mut self, column: usize, cell: TerminalCell, fold_case: bool) {
         if !cell.flags.wide_continuation() {
             let end = column + usize::from(cell.flags.wide()) + 1;
-            if fold_case && !cell.character.is_ascii() {
-                for ch in cell.character.to_lowercase() {
-                    self.text.push(ch);
-                    self.columns.push((column, end));
-                }
-            } else {
-                self.text.push(if fold_case {
-                    cell.character.to_ascii_lowercase()
-                } else {
-                    cell.character
-                });
-                self.columns.push((column, end));
+            self.push_scalar(cell.character, (column, end), fold_case);
+        }
+    }
+
+    #[inline]
+    fn push_scalar(&mut self, ch: char, span: (usize, usize), fold_case: bool) {
+        if fold_case && !ch.is_ascii() {
+            for lower in ch.to_lowercase() {
+                self.text.push(lower);
+                self.columns.push(span);
             }
+        } else {
+            self.text.push(if fold_case {
+                ch.to_ascii_lowercase()
+            } else {
+                ch
+            });
+            self.columns.push(span);
         }
     }
 
@@ -705,6 +725,33 @@ impl SearchScratch {
             || cell.foreground != Color::Default
             || cell.flags.wide()
             || cell.flags.wide_continuation()
+    }
+
+    fn find_row<'a>(&'a mut self, line: &'a FindLine<'_>, fold_case: bool) -> SearchRow<'a> {
+        match line {
+            FindLine::Scalar(line) => self.row(line, fold_case),
+            FindLine::Rich(row) => {
+                self.clear();
+                // Use the engine's committed cell spans, even when the glyph
+                // has multiple scalars or a different Unicode display width.
+                for glyph in row.graphemes() {
+                    let span = (glyph.column, glyph.column + glyph.cells.len());
+                    for ch in glyph.text().chars() {
+                        self.push_scalar(ch, span, fold_case);
+                    }
+                    if glyph.text() != " " || glyph.cells.iter().any(Self::meaningful) {
+                        self.meaningful_text_len = self.text.len();
+                        self.meaningful_columns_len = self.columns.len();
+                    }
+                }
+                self.text.truncate(self.meaningful_text_len);
+                self.columns.truncate(self.meaningful_columns_len);
+                SearchRow {
+                    text: &self.text,
+                    columns: &self.columns,
+                }
+            }
+        }
     }
 
     fn row<'a>(&'a mut self, line: &'a SearchLine<'_>, fold_case: bool) -> SearchRow<'a> {
@@ -877,7 +924,7 @@ impl SearchEngine {
     /// history uses bulk decoding, and live rows borrow their cells. Match row
     /// indices follow iterator order.
     fn search_with_mode<'a>(
-        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        lines: impl IntoIterator<Item = impl Into<FindLine<'a>>>,
         query: &str,
         mode: FindMode,
         regex_cache: &mut Option<RegexCache>,
@@ -894,6 +941,7 @@ impl SearchEngine {
             );
         }
 
+        let lines = lines.into_iter().map(Into::into);
         if mode.use_regex {
             Self::search_regex(lines, query, mode, regex_cache)
         } else {
@@ -904,7 +952,7 @@ impl SearchEngine {
 
     /// 普通文本搜索
     fn search_plaintext<'a>(
-        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        lines: impl IntoIterator<Item = FindLine<'a>>,
         query: &str,
         mode: FindMode,
     ) -> (Vec<SearchMatch>, bool) {
@@ -925,7 +973,7 @@ impl SearchEngine {
         'lines: for (line_idx, line) in lines.into_iter().enumerate() {
             let hit_cap = Self::collect_plaintext_line(
                 line_idx,
-                scratch.row(&line, !mode.case_sensitive),
+                scratch.find_row(&line, !mode.case_sensitive),
                 &search_query,
                 query_chars,
                 mode.whole_word,
@@ -982,22 +1030,9 @@ impl SearchEngine {
                 // match makes column mapping quadratic on densely matching rows.
                 let char_start = start_char + search_line[start_byte..match_byte].chars().count();
                 let char_end = char_start + query_chars;
-                if let (Some((col_start, _)), Some((_, col_end))) = (
-                    row.span_at(char_start),
-                    row.span_at(char_end.saturating_sub(1)),
-                ) {
-                    matches.push(SearchMatch {
-                        line: line_idx,
-                        col_start,
-                        col_end,
-                    });
-                    if matches.len() >= MAX_SEARCH_MATCHES {
-                        return true;
-                    }
-                }
                 start_byte = search_line.ceil_char_boundary(match_byte + 1);
                 start_char = char_start + 1;
-                false
+                row.record(line_idx, char_start, char_end, matches)
             },
         )
     }
@@ -1013,7 +1048,7 @@ impl SearchEngine {
 
     /// 正则表达式搜索
     fn search_regex<'a>(
-        lines: impl IntoIterator<Item = SearchLine<'a>>,
+        lines: impl IntoIterator<Item = FindLine<'a>>,
         pattern: &str,
         mode: FindMode,
         cache: &mut Option<RegexCache>,
@@ -1040,8 +1075,12 @@ impl SearchEngine {
 
         let mut scratch = SearchScratch::default();
         'lines: for (line_idx, line) in lines.into_iter().enumerate() {
-            let hit_cap =
-                Self::collect_regex_line(line_idx, scratch.row(&line, false), regex, &mut matches);
+            let hit_cap = Self::collect_regex_line(
+                line_idx,
+                scratch.find_row(&line, false),
+                regex,
+                &mut matches,
+            );
             // Release large rows even when the next row is plain or live.
             scratch.release_oversized();
             if hit_cap {
@@ -1075,18 +1114,8 @@ impl SearchEngine {
             let char_end = char_start + mat.as_str().chars().count();
             previous_byte = mat.end();
             previous_char = char_end;
-            if let (Some((col_start, _)), Some((_, col_end))) = (
-                row.span_at(char_start),
-                row.span_at(char_end.saturating_sub(1)),
-            ) {
-                matches.push(SearchMatch {
-                    line: line_idx,
-                    col_start,
-                    col_end,
-                });
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    return true;
-                }
+            if row.record(line_idx, char_start, char_end, matches) {
+                return true;
             }
         }
         false
@@ -1514,6 +1543,8 @@ mod tests {
             assert_eq!(state.error_message.as_deref(), Some(MATCH_LIMIT_MESSAGE));
             let coverage = state.coverage.as_ref().unwrap();
             assert!(coverage.rows_visited < coverage.rows());
+            let admitted = terminal.retained_find_window(coverage.rows_visited, usize::MAX);
+            assert_eq!(coverage.source_bytes_upper, admitted.source_bytes_upper);
             let feedback = state.feedback(false, false);
             assert!(feedback.can_navigate && feedback.error.is_none());
             assert_eq!(
@@ -1598,6 +1629,7 @@ mod tests {
         search.set_query("[");
         search.toggle_regex();
         search.refresh_matches(&terminal, 7, false);
+        assert!(search.coverage.is_none());
         let invalid = search.feedback(true, false);
         assert!(invalid.error.is_some());
         assert!(!invalid.can_navigate);
@@ -1753,6 +1785,131 @@ mod tests {
 
     use super::*;
     use crate::terminal::search_history_row;
+
+    #[test]
+    fn native_find_maps_original_clusters_to_live_and_retained_columns() {
+        let mut terminal = TerminalState::new(64, 3);
+        assert!(terminal
+            .enable_native_grapheme_layout(crate::terminal::NativeGraphemeLayout::ReversibleWrap));
+        // Plain and styled history can both have original text annotations.
+        for byte in "e\u{301}X\r\nstandard\r\n\x1b[32m界👍🏽Y\x1b[0m".as_bytes() {
+            terminal.process_input(&[*byte]);
+        }
+        let mut state = SearchState::new();
+        for archived in [false, true] {
+            if archived {
+                terminal.process_input(b"\r\n\r\n\r\n");
+                assert_eq!(terminal.scrollback_len(), 3);
+            }
+            for regex in [false, true] {
+                state.use_regex = regex;
+                for (query, line, col_start, col_end) in [
+                    ("E\u{301}x", 0, 0, 2),
+                    ("\u{301}", 0, 0, 1),
+                    ("x", 0, 1, 2),
+                    ("standard", 1, 0, 8),
+                    ("界👍🏽", 2, 0, 4),
+                    ("🏽", 2, 2, 4),
+                    ("👍🏽y", 2, 2, 5),
+                    ("Y", 2, 4, 5),
+                ] {
+                    state.set_query(query);
+                    state.refresh_matches(&terminal, 1, false);
+                    assert_eq!(
+                        state.matches,
+                        [SearchMatch {
+                            line,
+                            col_start,
+                            col_end
+                        }],
+                        "query={query:?}, regex={regex}, archived={archived}"
+                    );
+                }
+                // Omitting the combining mark must not join nonadjacent text.
+                state.set_query("ex");
+                state.refresh_matches(&terminal, 1, false);
+                assert!(state.matches.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn native_find_navigates_each_physical_span_once_and_honors_word_boundaries() {
+        let mut terminal = TerminalState::new(32, 2);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_input("e\u{301}👍🏽👩\u{200d}💻".as_bytes());
+        let mut state = SearchState::new();
+        state.use_regex = true;
+        state.set_query(".");
+        state.refresh_matches(&terminal, 1, false);
+        assert_eq!(
+            state.matches,
+            [(0, 1), (1, 3), (3, 5)].map(|(col_start, col_end)| SearchMatch {
+                line: 0,
+                col_start,
+                col_end
+            })
+        );
+        let mut dirty = false;
+        state.navigate(&terminal, &mut dirty, 1, false);
+        assert_eq!(state.current_match().unwrap().col_start, 1);
+        terminal.process_input(b"\r\n\r\n");
+        assert!(state.refresh_matches(&terminal, 1, true));
+        assert_eq!(state.current_match().unwrap().col_start, 1);
+        state.navigate(&terminal, &mut dirty, 1, false);
+        assert_eq!(state.current_match().unwrap().col_start, 3);
+        state.whole_word = true;
+        for regex in [false, true] {
+            state.use_regex = regex;
+            state.set_query("e");
+            state.refresh_matches(&terminal, 1, false);
+            assert!(state.matches.is_empty());
+            state.set_query("e\u{301}");
+            state.refresh_matches(&terminal, 1, false);
+            assert_eq!(state.matches.len(), 1);
+        }
+        assert!(!state.set_query("👩\u{200d}💻"));
+        assert!(state.error_message.is_some());
+        assert_eq!(state.query, "e\u{301}");
+    }
+
+    #[test]
+    fn native_find_keeps_clusters_after_dense_wide_history() {
+        let mut terminal = TerminalState::new(256, 2);
+        assert!(terminal.enable_native_grapheme_model());
+        let prefix = "界".repeat(96);
+        terminal.process_input(format!("{prefix}\r\n{prefix}e\u{301}\r\n\r\n").as_bytes());
+        let mut state = SearchState::new();
+        state.set_query("e\u{301}");
+        state.refresh_matches(&terminal, 1, false);
+        assert_eq!(
+            state.matches,
+            [SearchMatch {
+                line: 1,
+                col_start: 192,
+                col_end: 193
+            }]
+        );
+    }
+
+    #[test]
+    fn native_find_accounts_for_cluster_text_before_decoding_history() {
+        let mut terminal = TerminalState::new(32, 2);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_input("e\u{301}\r\nok\r\n👍🏽\r\n".as_bytes());
+        let recent = 2 * 32 * 4 + "👍🏽".len();
+        let total = recent + "ok".len() + 32 * 4 + "e\u{301}".len();
+        for (budget, rows, bytes) in [
+            (recent - 1, 1, 32 * 4),
+            (recent, 2, recent),
+            (total - 1, 3, recent + "ok".len()),
+            (total, 4, total),
+        ] {
+            let window = terminal.retained_find_window(4, budget);
+            assert_eq!((window.rows(), window.source_bytes_upper), (rows, bytes));
+            assert_eq!(window.partial(), rows != 4);
+        }
+    }
 
     #[test]
     fn history_navigation_restores_draft_and_modes() {

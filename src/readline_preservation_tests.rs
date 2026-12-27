@@ -190,6 +190,15 @@ fn run_child(root: &Path) {
             .unwrap();
         let _ = app.update(Message::SearchInput("needle".into()));
         assert!(!app.search.matches.is_empty());
+        // A rejected IME edit must leave the diagnostic visible and the
+        // previous query intact until the next accepted edit.
+        let selected = app.search.current_match();
+        let _ = app.update(Message::SearchInput("👩\u{200d}💻".into()));
+        assert_eq!(app.search.query, "needle");
+        assert_eq!(app.search.current_match(), selected);
+        assert!(app.search.feedback(false, false).error.is_some());
+        let _ = app.update(Message::SearchInput("needle".into()));
+        assert!(app.search.feedback(false, false).error.is_none());
         // A retained Find field yields keys to this fallback on blur.
         // Neither the search nor the shell may act on a late press.
         {
@@ -317,6 +326,7 @@ fn run_child(root: &Path) {
             "Undo stayed with original PTY"
         );
         check_paste_order(&mut app, root, &undone);
+        check_pane_switcher(&mut app, root, &undone);
 
         // Resize the live grid without changing width. No history-reflow
         // tick is scheduled, and we deliberately do not pump PTY output.
@@ -1154,6 +1164,59 @@ fn check_tab_menu_retirement(app: &mut Frost) {
     assert_eq!(app.tabs[0].presentation, Some(config::TerminalMode::Shell));
 }
 
+fn check_pane_switcher(app: &mut Frost, root: &Path, first: &(usize, String)) {
+    let second = snapshot(app, 1, root);
+    let tab = app.tabs[0].id;
+    let pane = tab_filter::Target {
+        tab_id: tab,
+        session_id: Some(app.sessions[1].id),
+    };
+    app.toggle_pane_zoom();
+    let state = TabSwitcherState::default();
+    let opening = Arc::clone(&state.identity);
+    app.tab_switcher = Some(state);
+    let edit = |q: &str| Message::TabSwitcherInput(opening.clone(), q.into());
+
+    // Neither a click from tab mode nor one on a formerly matching pane
+    // may dismiss a newer, more specific selection.
+    let previous_task = Some(jterm_core::agent_task::TaskId::new());
+    app.agent_sessions.workspace_task = previous_task;
+    app.agent_sessions.workspace_pending = true;
+    let _ = app.update(edit("#1.1"));
+    for stale in [tab_filter::Target::tab(tab), pane] {
+        let _ = app.update(Message::TabSwitcherJump(opening.clone(), stale));
+        assert!(app.tab_switcher.is_some());
+        assert_eq!(app.active, 0);
+        assert_eq!(app.agent_sessions.workspace_task, previous_task);
+        assert!(app.agent_sessions.workspace_pending);
+    }
+    let _ = app.update(edit("状态：放大 #1.2"));
+    let _ = app.update(Message::TabSwitcherJump(opening.clone(), pane));
+    assert!(app.tab_switcher.is_none());
+    assert!(app.pane_zoomed());
+    assert!(app.agent_sessions.workspace_task.is_none());
+    assert!(!app.agent_sessions.workspace_pending);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs[0].focus, 1);
+
+    let _ = app.open_command_palette();
+    app.palette.set_query("切换窗格");
+    let action = app.palette.selected_action();
+    let _ = app.finish_command_palette(action);
+    assert_eq!(app.tab_switcher.as_ref().unwrap().query, "pane:");
+    let _ = app.handle_tab_switcher_key(
+        &keyboard::Key::Named(keyboard::key::Named::Enter),
+        keyboard::Modifiers::NONE,
+        None,
+    );
+    assert!(app.tab_switcher.is_none());
+    assert!(app.pane_zoomed());
+    assert_eq!(app.active, 0);
+    app.toggle_pane_zoom();
+    assert_eq!(&snapshot(app, 0, root), first);
+    assert_eq!(snapshot(app, 1, root), second);
+}
+
 fn check_tab_switcher(app: &mut Frost) {
     use keyboard::{
         key::{Code, Named, Physical},
@@ -1202,8 +1265,15 @@ fn check_tab_switcher(app: &mut Frost) {
         )
     };
 
-    let id = app.tabs[0].id;
+    // A native editor can finish opening after a terminal picker. Keep
+    // queued editor events out of the picker and release focus on dismissal.
+    let _ = app.open_command_palette();
+    assert!(app.overlay_owns_editor_keys());
+    let _ = app.finish_command_palette(None);
+    assert!(!app.overlay_owns_editor_keys());
+    let id = tab_filter::Target::tab(app.tabs[0].id);
     let _ = app.update(toggle(false));
+    assert!(app.overlay_owns_editor_keys());
     let old = Arc::clone(&app.tab_switcher.as_ref().unwrap().identity);
     let _ = app.update(toggle(true));
     assert!(app.tab_switcher.is_some());
@@ -1242,6 +1312,7 @@ fn check_tab_switcher(app: &mut Frost) {
     let _ = app.update(enter(true));
     let _ = app.update(release());
     assert_eq!(app.prompt_recall_enter_latch.owned, 0);
+    assert!(!app.overlay_owns_editor_keys());
     app.tabs[0].private_title = false;
     app.tabs[0].title = saved_title;
 }
@@ -1531,7 +1602,10 @@ fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
         // A queued click or dismissal must not send the still-unhandled
         // Return to a terminal, even if the old row is a valid target.
         let opening = app.tab_switcher.as_ref().unwrap().identity.clone();
-        direct.push(Message::TabSwitcherJump(opening.clone(), app.tabs[1].id));
+        direct.push(Message::TabSwitcherJump(
+            opening.clone(),
+            tab_filter::Target::tab(app.tabs[1].id),
+        ));
         direct.push(Message::TabSwitcherClose(opening));
         for message in direct.into_iter().chain(subscription) {
             let _ = app.update(message);
@@ -1551,4 +1625,22 @@ fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
             assert_eq!(snapshot(app, 1, root), before);
         }
     }
+
+    // A jump into another tab must target the requested pane directly,
+    // even if the tab previously showed only a different, zoomed pane.
+    let _ = app.dispatch_command(keybindings::Command::TerminalSplitVertical);
+    assert_eq!(app.tabs[1].sessions().len(), 2);
+    let destination = app.tabs[1].sessions()[0];
+    assert_ne!(app.active, destination);
+    let draft = snapshot(app, destination, root);
+    app.toggle_pane_zoom();
+    app.activate_tab(0);
+    let mut state = TabSwitcherState::default();
+    state.set_query("#2.1");
+    app.tab_switcher = Some(state);
+    let _ = app.handle_tab_switcher_key(&Key::Named(Named::Enter), Modifiers::NONE, None);
+    assert!(app.tab_switcher.is_none());
+    assert_eq!((app.active_tab, app.active), (1, destination));
+    assert!(app.pane_zoomed());
+    assert_eq!(snapshot(app, destination, root), draft);
 }

@@ -2265,7 +2265,7 @@ struct TabSwitcherState {
     query: String,
     /// The first hit is implicit until the user navigates. A shell title
     /// update can change fuzzy rank without changing tab identity.
-    selected_id: Option<usize>,
+    selected_id: Option<tab_filter::Target>,
 }
 
 #[derive(Clone, Copy)]
@@ -2312,21 +2312,19 @@ impl TabSwitcherState {
         true
     }
 
-    fn selected_position(&self, tabs: &[Tab], filtered: &[(usize, usize)]) -> Option<usize> {
+    fn selected_position(&self, filtered: &[tab_filter::Hit]) -> Option<usize> {
         match self.selected_id {
-            Some(id) => filtered
-                .iter()
-                .position(|&(_, index)| tabs.get(index).is_some_and(|tab| tab.id == id)),
+            Some(id) => filtered.iter().position(|hit| hit.target == id),
             None => (!filtered.is_empty()).then_some(0),
         }
     }
 
-    fn step(&mut self, tabs: &[Tab], filtered: &[(usize, usize)], step: TabSwitcherStep) {
+    fn step(&mut self, filtered: &[tab_filter::Hit], step: TabSwitcherStep) {
         use TabSwitcherStep::*;
         let Some(last) = filtered.len().checked_sub(1) else {
             return;
         };
-        let current = self.selected_position(tabs, filtered);
+        let current = self.selected_position(filtered);
         let next = match step {
             Next => current.map_or(0, |i| (i + 1) % filtered.len()),
             Previous => current.and_then(|i| i.checked_sub(1)).unwrap_or(last),
@@ -2335,7 +2333,7 @@ impl TabSwitcherState {
             First => 0,
             Last => last,
         };
-        self.selected_id = tab_switcher_target_id(tabs, filtered, next);
+        self.selected_id = Some(filtered[next].target);
     }
 }
 
@@ -5850,8 +5848,8 @@ enum Message {
     TabSwitcherInput(Arc<()>, String),
     /// Cancel the tab switcher overlay.
     TabSwitcherClose(Arc<()>),
-    /// Jump to the given stable tab id from the tab switcher (and close it).
-    TabSwitcherJump(Arc<()>, usize),
+    /// Jump to a stable tab or pane from this opening of the switcher.
+    TabSwitcherJump(Arc<()>, tab_filter::Target),
     /// Filter text changed in the history picker.
     HistoryPickerInput(String),
     HistoryPickerCopy(history_picker::CopyRequest),
@@ -8762,6 +8760,9 @@ struct Frost {
     image_budget_waiting: bool,
     /// Last destination and session snapshot, to skip redundant disk writes.
     last_session_save: Option<(std::path::PathBuf, String)>,
+    /// Warn only when crossing the restore limit, even if the set of
+    /// selected panes changes every time the user switches tabs.
+    session_limit_notified: bool,
     pane_history: completed_history::PaneHistory,
     /// Set when the layout, focus, or an observed working directory changes.
     /// The periodic save skips snapshot construction while this is false.
@@ -9177,6 +9178,7 @@ impl Frost {
             image_presentation_blocked: std::collections::HashSet::new(),
             image_budget_waiting: false,
             last_session_save: None,
+            session_limit_notified: false,
             pane_history: completed_history::PaneHistory::default(),
             session_dirty: true,
             session_writes_blocked: session_writes_blocked || no_restore,
@@ -10085,6 +10087,8 @@ impl Frost {
     /// agreement while a picker or the Tools menu covers the active pane.
     fn overlay_owns_editor_keys(&self) -> bool {
         self.reference_tools_selection.is_some()
+            || self.tab_switcher.is_some()
+            || self.palette.is_open
             || self.agent_sessions.open
             || self.history_picker.is_some()
             || self.workflow_overlay.is_some()
@@ -12011,6 +12015,7 @@ impl Frost {
     fn save_session_snapshot(&mut self) {
         if self.sessions.is_empty() || !self.config.restore_session || !self.is_first_instance {
             self.session_dirty = false;
+            self.session_limit_notified = false;
             return;
         }
         if self.session_writes_blocked {
@@ -12020,24 +12025,13 @@ impl Frost {
         // dirty first. Any serialization, path or write failure must retain
         // this generation for the periodic retry, even after a clean save.
         self.session_dirty = true;
-        let snaps: Vec<session_persistence::SessionSnapshot> = self
-            .sessions
-            .iter_mut()
-            .map(|session| {
-                session.refresh_cwd_cache();
-                session_persistence::SessionSnapshot {
-                    cwd: session.cwd_cache.clone(),
-                    pane_history_id: (!session.command_owned).then_some(session.pane_history_id),
-                }
-            })
-            .collect();
         // Task-bound terminals (Agent CLI fallback, validation runs) and any
         // held-open exited transcript stay out of the snapshot: their task
         // metadata is runtime-only, so restoring one would produce a plain
         // shell that happens to sit in a task worktree. `prune_sessions`
         // rewrites every pane-tree leaf, focus, and active index against the
         // post-filter session indices.
-        let keep: Vec<bool> = self
+        let mut keep: Vec<bool> = self
             .sessions
             .iter()
             .map(|s| {
@@ -12046,6 +12040,33 @@ impl Frost {
                         .task_manager
                         .task_for_terminal_session(&agent_task_ui::terminal_session_id(s.id))
                         .is_none()
+            })
+            .collect();
+        let omitted = if keep.len() > session_persistence::MAX_RESTORED_SESSIONS {
+            let active_panes = self
+                .tabs
+                .get(self.active_tab)
+                .map(Tab::sessions)
+                .unwrap_or_default();
+            session_persistence::limit_saved_sessions(&mut keep, &active_panes)
+        } else {
+            0
+        };
+        let snaps = self
+            .sessions
+            .iter_mut()
+            .zip(&keep)
+            .map(|(session, &eligible)| {
+                // Keep the original indices for pruning, but skip /proc reads
+                // and path copies for panes that will not be restored.
+                if !eligible {
+                    return session_persistence::SessionSnapshot::default();
+                }
+                session.refresh_cwd_cache();
+                session_persistence::SessionSnapshot {
+                    cwd: session.cwd_cache.clone(),
+                    pane_history_id: (!session.command_owned).then_some(session.pane_history_id),
+                }
             })
             .collect();
         let pruned = session_persistence::prune_sessions(
@@ -12068,15 +12089,20 @@ impl Frost {
             Some(self.active_tab),
             &keep,
         );
-        let snapshot = session_persistence::SessionsSnapshot::new(
+        let mut snapshot = session_persistence::SessionsSnapshot::new(
             pruned.sessions,
             pruned.active_index,
             pruned.tabs,
             pruned.active_tab,
         );
-        let Some(json) = snapshot.to_json() else {
-            log::warn!("[SessionPersistence] Cannot serialize the current session snapshot");
-            return;
+        let encoded = match snapshot.encode() {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                log::warn!(
+                    "[SessionPersistence] Cannot serialize the current session snapshot: {error}"
+                );
+                return;
+            }
         };
         let path = match self.config.session_history_path() {
             Ok(path) => path,
@@ -12089,17 +12115,21 @@ impl Frost {
             .last_session_save
             .as_ref()
             .is_some_and(|(previous_path, previous_json)| {
-                previous_path == &path && previous_json == &json
+                previous_path == &path && previous_json == encoded.json()
             })
         {
             self.session_dirty = false;
+            // A new background session can be wholly outside the budget,
+            // leaving the last successful snapshot byte-for-byte unchanged.
+            self.notify_session_limit(snapshot.sessions.len(), omitted);
             return;
         }
-        match snapshot.save(&path) {
-            Ok(()) => {
+        match encoded.save(&path) {
+            Ok(json) => {
                 self.pane_history.bind_layout(&path, &snapshot);
                 self.last_session_save = Some((path, json));
                 self.session_dirty = false;
+                self.notify_session_limit(snapshot.sessions.len(), omitted);
             }
             Err(error) => {
                 // Keep dirty so the periodic tick retries transient I/O
@@ -12109,6 +12139,25 @@ impl Frost {
                     path.display()
                 );
             }
+        }
+    }
+
+    fn notify_session_limit(&mut self, saved: usize, omitted: usize) {
+        if omitted == 0 {
+            self.session_limit_notified = false;
+        } else if !self.session_limit_notified {
+            self.session_limit_notified = true;
+            let eligible = saved + omitted;
+            log::warn!(
+                "[SessionPersistence] Saved {saved} of {eligible} eligible sessions, omitted {omitted}"
+            );
+            self.push_toast_for(
+                format!(
+                    "Saved {saved} of {eligible} eligible terminals for restart. The active tab has priority."
+                ),
+                ToastKind::Warning,
+                std::time::Duration::from_secs(5),
+            );
         }
     }
 
@@ -14428,6 +14477,27 @@ impl Frost {
         }
     }
 
+    /// Complete explicit navigation only after the destination is verified.
+    /// A task or chat occupying the central surface would hide the new focus.
+    fn show_workspace_terminal(&mut self) {
+        self.reference_navigation_drawer = false;
+        if self.ai_chats.is_open {
+            self.ai_chats.close(self.config.ai_redact_secrets);
+        }
+        self.agent_sessions.workspace_task = None;
+        self.agent_sessions.cancel_confirmation();
+    }
+
+    fn tab_switcher_hits(&self, filter: &tab_filter::TabFilter<'_>) -> Vec<tab_filter::Hit> {
+        filter.ranked(
+            &self.tabs,
+            self.active_tab,
+            |index| self.tab_label(index),
+            |index| self.sessions.get(index).map(|s| s.id),
+            |index| self.sessions[index].pane_title(),
+        )
+    }
+
     fn reveal_tab_switcher_selection() -> Task<Message> {
         block_search_layout::reveal_target(
             TAB_SWITCHER_PANEL_ID,
@@ -14494,17 +14564,17 @@ impl Frost {
         let Ok(filter) = tab_filter::TabFilter::parse(&self.tab_switcher.as_ref()?.query) else {
             return Some(Task::none());
         };
-        let filtered = filter.ranked(&self.tabs, self.active_tab, &self.tab_labels());
+        let filtered = self.tab_switcher_hits(&filter);
         let state = self.tab_switcher.as_mut()?;
         if let Some(step) = step {
-            state.step(&self.tabs, &filtered, step);
+            state.step(&filtered, step);
             return Some(Self::reveal_tab_switcher_selection());
         }
         // Keep the query editable when the selected tab vanished or no
         // results remain. Enter must not accept a different tab at its rank.
         let target = state
-            .selected_position(&self.tabs, &filtered)
-            .and_then(|pos| tab_switcher_target_id(&self.tabs, &filtered, pos));
+            .selected_position(&filtered)
+            .map(|pos| filtered[pos].target);
         let opening = Arc::clone(&state.identity);
         Some(match target {
             Some(id) => self.update(Message::TabSwitcherJump(opening, id)),
@@ -18390,23 +18460,10 @@ impl Frost {
         greeting_target: Option<usize>,
     ) -> Task<Message> {
         use command_palette::PaletteAction;
-        if matches!(
-            action,
-            PaletteAction::QuickSelect
-                | PaletteAction::LaunchCodex
-                | PaletteAction::LaunchAgy
-                | PaletteAction::ResumeCodex
-                | PaletteAction::ResumeAgy
-                | PaletteAction::BlockCompareSelected
-                | PaletteAction::BlockComparePrevious
-                | PaletteAction::BlockExportSelectedMarkdown
-                | PaletteAction::BlockExportSelectedJson
-                | PaletteAction::EvaExplainSelection
-        ) && greeting_target.is_none_or(|target| {
-            self.sessions
-                .get(self.active)
-                .is_none_or(|session| session.id != target)
-        }) {
+        if !action.accepts_source(
+            greeting_target,
+            self.sessions.get(self.active).map(|session| session.id),
+        ) {
             self.push_toast(
                 "The source pane changed. Reopen the command palette in the pane to review.",
                 ToastKind::Warning,
@@ -18458,13 +18515,16 @@ impl Frost {
                 Task::none()
             }
             PaletteAction::LaunchClaude => {
-                Task::done(Message::AgentLaunch(agent_task::AgentProvider::Claude))
+                self.agent_launch_in_tab(agent_task::AgentProvider::Claude);
+                Task::none()
             }
             PaletteAction::LaunchOpenCode => {
-                Task::done(Message::AgentLaunch(agent_task::AgentProvider::OpenCode))
+                self.agent_launch_in_tab(agent_task::AgentProvider::OpenCode);
+                Task::none()
             }
             PaletteAction::LaunchKimi => {
-                Task::done(Message::AgentLaunch(agent_task::AgentProvider::Kimi))
+                self.agent_launch_in_tab(agent_task::AgentProvider::Kimi);
+                Task::none()
             }
             PaletteAction::CloseTab => self.request_close_tab(self.active_tab),
             PaletteAction::NextTab => {
@@ -18579,8 +18639,12 @@ impl Frost {
                 self.set_config_panel_open(true);
                 Task::none()
             }
-            PaletteAction::QuickTabSwitch => {
-                self.tab_switcher = Some(TabSwitcherState::default());
+            PaletteAction::QuickTabSwitch | PaletteAction::QuickPaneSwitch => {
+                let mut switcher = TabSwitcherState::default();
+                if action == PaletteAction::QuickPaneSwitch {
+                    switcher.set_query("pane:");
+                }
+                self.tab_switcher = Some(switcher);
                 iced::widget::operation::focus(TAB_SWITCHER_INPUT_ID.clone())
             }
             PaletteAction::OpenHelp => {
@@ -22354,22 +22418,14 @@ impl Frost {
                 self.activate_workspace_session(reference);
             }
             Message::WorkspaceNewTerminal => {
-                self.reference_navigation_drawer = false;
-                self.ai_chats.close(self.config.ai_redact_secrets);
-                self.agent_sessions.workspace_task = None;
-                self.agent_sessions.workspace_pending = false;
-                self.agent_sessions.cancel_confirmation();
+                self.show_workspace_terminal();
                 return self
                     .dispatch_command(keybindings::Command::SessionNew)
                     .unwrap_or_else(Task::none);
             }
             Message::WorkspaceTerminal(id) => {
                 if let Some(index) = self.session_index_by_id(id) {
-                    self.reference_navigation_drawer = false;
-                    self.ai_chats.close(self.config.ai_redact_secrets);
-                    self.agent_sessions.workspace_task = None;
-                    self.agent_sessions.workspace_pending = false;
-                    self.agent_sessions.cancel_confirmation();
+                    self.show_workspace_terminal();
                     self.focus_session(index);
                     self.relayout();
                     self.refresh_active_context();
@@ -25812,8 +25868,9 @@ impl Frost {
                 }
             }
             Message::SearchInput(value) => {
-                self.search.set_query(value);
-                self.recompute_search();
+                if self.search.set_query(value) {
+                    self.recompute_search();
+                }
             }
             Message::SearchPrevMatch => {
                 if self.search.is_open {
@@ -26605,22 +26662,35 @@ impl Frost {
                 }
             }
             Message::TabSwitcherJump(opening, id) => {
-                if let Some(tab) = self.tab_index_by_id(id).filter(|&tab| {
-                    self.tab_switcher.as_ref().is_some_and(|state| {
-                        Arc::ptr_eq(&state.identity, &opening)
-                            && !state.keys.pending()
-                            && tab_filter::TabFilter::parse(&state.query).is_ok_and(|filter| {
-                                filter.accepts(
-                                    &self.tabs[tab],
-                                    tab,
-                                    self.active_tab,
-                                    &self.tab_label(tab),
-                                )
+                let Some(tab) = self.tab_index_by_id(id.tab_id) else {
+                    return Task::none();
+                };
+                let valid = self.tab_switcher.as_ref().is_some_and(|state| {
+                    Arc::ptr_eq(&state.identity, &opening)
+                        && !state.keys.pending()
+                        && tab_filter::TabFilter::parse(&state.query)
+                            .ok()
+                            .and_then(|filter| filter.restrict_to(tab))
+                            .is_some_and(|filter| {
+                                self.tab_switcher_hits(&filter)
+                                    .iter()
+                                    .any(|hit| hit.target == id)
                             })
-                    })
-                }) {
+                });
+                if valid {
                     self.tab_switcher = None;
-                    if tab != self.active_tab {
+                    self.show_workspace_terminal();
+                    if let Some(session) = id.session_id.and_then(|id| self.session_index_by_id(id))
+                    {
+                        if tab != self.active_tab {
+                            // Activate directly at the destination. In a zoomed
+                            // split this avoids resizing the previous focus.
+                            self.tabs[tab].focus = session;
+                            self.activate_tab(tab);
+                        } else if session != self.active {
+                            self.focus_pane_for_navigation(session);
+                        }
+                    } else if tab != self.active_tab {
                         self.activate_tab(tab);
                     }
                 }
@@ -28658,22 +28728,27 @@ impl Frost {
 
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
-        let mut labels = self.tab_labels();
-        let (filtered, empty_hint) = match tab_filter::TabFilter::parse(&state.query) {
+        let (filtered, panes, empty_hint) = match tab_filter::TabFilter::parse(&state.query) {
             Ok(filter) => (
-                filter.ranked(&self.tabs, self.active_tab, &labels),
-                "No tabs match",
+                self.tab_switcher_hits(&filter),
+                filter.panes(),
+                if filter.panes() {
+                    "No panes match"
+                } else {
+                    "No tabs match"
+                },
             ),
-            Err(hint) => (Vec::new(), hint),
+            Err(hint) => (Vec::new(), false, hint),
         };
-        let selected_position = state.selected_position(&self.tabs, &filtered);
+        let selected_position = state.selected_position(&filtered);
+        let count = filtered.len();
         let opening = Arc::clone(&state.identity);
         let accent = self.c_accent();
 
         let query: Element<'_, Message> = find_focus::switcher_input(
             TAB_SWITCHER_INPUT_ID.clone(),
             &state.query,
-            text_input("Tab title, #3, is:pinned or is:split…", &state.query)
+            text_input("Tab title, #3.2, pane: or is:split…", &state.query)
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
@@ -28693,56 +28768,80 @@ impl Frost {
                     .center_x(Length::Fill),
             );
         } else {
-            for &(pos, idx) in filtered.iter() {
+            for (pos, hit) in filtered.into_iter().enumerate() {
+                let idx = hit.tab_index;
                 let selected = Some(pos) == selected_position;
                 let Some(tab) = self.tabs.get(idx) else {
                     continue;
                 };
-                let label = std::mem::take(&mut labels[idx]);
-                let id = tab.id;
-                let index_chip = container(
-                    self.popup_text(format!("{}", idx + 1))
-                        .font(iced::Font::MONOSPACE)
-                        .color(if selected { accent } else { self.c_text_dim() }),
-                )
-                .padding([1, 6])
-                .style(move |_| container::Style {
-                    background: Some(
+                let id = hit.target;
+                let number = match hit.pane_position {
+                    Some(pane) => format!("{}.{}", idx + 1, pane + 1),
+                    None => (idx + 1).to_string(),
+                };
+                let index_chip =
+                    container(self.popup_text(number).font(iced::Font::MONOSPACE).color(
                         if selected {
-                            Color { a: 0.26, ..accent }
+                            self.c_text()
                         } else {
-                            Color::from_rgba8(255, 255, 255, 0.07)
-                        }
-                        .into(),
-                    ),
-                    border: iced::Border {
-                        radius: 4.0.into(),
+                            self.c_text_dim()
+                        },
+                    ))
+                    .padding([1, 6])
+                    .style(move |_| container::Style {
+                        background: Some(
+                            if selected {
+                                Color { a: 0.26, ..accent }
+                            } else {
+                                Color::from_rgba8(255, 255, 255, 0.07)
+                            }
+                            .into(),
+                        ),
+                        border: iced::Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                });
-                let mut title = column![self.popup_text(label).width(Length::Fill)].spacing(1);
+                    });
+                let mut title = column![self
+                    .popup_text(hit.label)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)]
+                .spacing(1);
                 if tab.pinned || tab.marked || !tab.tree.is_leaf() {
-                    let mut details = Vec::with_capacity(3);
+                    let mut details = Vec::with_capacity(4);
+                    if panes && !tab.tree.is_leaf() && !tab.private_title {
+                        if let Some(name) = &tab.title {
+                            details.push(name.clone());
+                        }
+                    }
                     if tab.pinned {
                         details.push("Pinned".to_string());
                     }
                     if tab.marked {
                         details.push("Marked".to_string());
                     }
+                    if tab.zoomed {
+                        details.push("Zoomed".to_string());
+                    }
                     if !tab.tree.is_leaf() {
                         details.push(format!("{} panes", tab.tree.leaf_count()));
                     }
                     title = title.push(
                         self.popup_text(details.join(" · "))
+                            .wrapping(text::Wrapping::WordOrGlyph)
                             .color(self.c_text_dim()),
                     );
                 }
                 let mut info = row![index_chip, title.width(Length::Fill)]
                     .spacing(10)
                     .align_y(iced::Alignment::Center);
-                if idx == self.active_tab {
-                    info = info.push(self.popup_text("Active").color(accent));
+                if idx == self.active_tab
+                    && id
+                        .session_id
+                        .is_none_or(|id| self.sessions.get(self.active).is_some_and(|s| s.id == id))
+                {
+                    info = info.push(self.popup_text("Active").color(self.c_text()));
                 }
                 let row_btn = button(info)
                     .width(Length::Fill)
@@ -28762,15 +28861,20 @@ impl Frost {
 
         let size = tab_switcher_panel_size(self.win_size);
         let hint_size = (self.effective_font_size() - 2.0).max(9.0);
-        let count_text = match (filtered.len(), self.tabs.len()) {
-            (n, total) if n < total && total > 1 => format!("{n} of {total} tabs"),
-            (1, _) => "1 tab".to_owned(),
-            (n, _) => format!("{n} tabs"),
+        let (total, noun) = if panes {
+            (self.sessions.len(), "pane")
+        } else {
+            (self.tabs.len(), "tab")
         };
-        let hint = if filtered.is_empty() {
+        let count_text = match count {
+            n if n < total && total > 1 => format!("{n} of {total} {noun}s"),
+            1 => format!("1 {noun}"),
+            n => format!("{n} {noun}s"),
+        };
+        let hint = if count == 0 {
             "Edit the filter · Esc close"
         } else if selected_position.is_none() {
-            "Selection unavailable · ↑↓ choose a tab · Esc close"
+            "Selection unavailable · ↑↓ choose again · Esc close"
         } else if size.width < 32.0 * hint_size {
             "↑↓ select · Enter switch · Esc close"
         } else {
@@ -35150,7 +35254,7 @@ impl Frost {
         let placeholder = if picker.is_some() {
             "Filter, e.g. dir:src ext:rs col:3…"
         } else {
-            "Filter by name or command ID, e.g. pane:…"
+            "Search words or ID, e.g. json export or pane:…"
         };
         let query = text_input(placeholder, self.palette.query())
             .style(self.popup_input_style())
@@ -35183,8 +35287,8 @@ impl Frost {
             widget_identity_scope::scope(identity, row_btn)
         };
         let mut list = column![].spacing(3);
-        let filtered = self.palette.filtered();
-        if self.palette.result_count() == 0 {
+        let count = self.palette.result_count();
+        if count == 0 {
             let empty = match picker {
                 Some(picker) => picker
                     .filter_hint()
@@ -35231,7 +35335,7 @@ impl Frost {
                 }
             }
         } else {
-            for (pos, (idx, item)) in filtered.iter().enumerate() {
+            for (pos, (idx, item)) in self.palette.filtered_rows().enumerate() {
                 let selected = pos == self.palette.selected;
                 let mut labels = column![self
                     .popup_text(item.name)
@@ -35308,17 +35412,11 @@ impl Frost {
 
         let count_text = if let Some(picker) = picker {
             picker.status()
-        } else if filtered.len() == 1 {
+        } else if count == 1 {
             "1 command".to_owned()
         } else {
-            format!("{} commands", filtered.len())
+            format!("{count} commands")
         };
-        let divider = container(Space::new().height(1))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(border_color.into()),
-                ..Default::default()
-            });
         let hints = self
             .popup_text(if picker.is_some() {
                 "F5 refresh · ↑↓ navigate · Enter copy · Ctrl+Enter copy matches · Shift+Enter JSON · Esc close"
@@ -35333,7 +35431,7 @@ impl Frost {
             .size((font_size - 2.0).max(9.0))
             .color(self.c_text_dim());
         let results = scrollable(list).id(PALETTE_LIST_ID);
-        let (body, height) = if let Some(picker) = picker {
+        let body = if let Some(picker) = picker {
             use command_palette::MatchFormat;
             let copy = |label: &'static str, format| {
                 button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
@@ -35392,15 +35490,12 @@ impl Frost {
             }
             // Let the list claim only the space needed by the filtered rows.
             // Keeping it last reserves the controls even with a very long URL.
-            (
-                body.push(widget_identity_scope::scope(
-                    snapshot,
-                    results.spacing(4).height(Length::Shrink),
-                )),
-                Length::Shrink,
-            )
+            body.push(widget_identity_scope::scope(
+                snapshot,
+                results.spacing(4).height(Length::Shrink),
+            ))
         } else {
-            let footer: Element<'_, Message> = if compact {
+            let help: Element<'_, Message> = if compact {
                 tooltip(count, hints, tooltip::Position::Top)
                     .style(self.popup_style())
                     .into()
@@ -35410,15 +35505,13 @@ impl Frost {
                     .align_y(iced::Alignment::Center)
                     .into()
             };
-            (
-                column![query_line, results.height(Length::Fill), divider, footer],
-                Length::Fixed(panel_height),
-            )
+            // As in the tab switcher, reserve the controls before measuring
+            // the scrollable. Short lists leave the terminal visible.
+            column![query_line, help, results.spacing(4).height(Length::Shrink)]
         };
         let inner = container(body.spacing(8))
             .id(PALETTE_PANEL_ID)
             .width(Length::Fixed(panel_width))
-            .height(height)
             .max_height(panel_height)
             .padding(12)
             .style(self.popup_style());
@@ -36779,7 +36872,7 @@ impl Frost {
             ),
             bound("session:last", "Jump to last tab"),
             bound("session:recent", "Switch to last used tab"),
-            kb("Ctrl+Shift+L", "Fuzzy tab switcher"),
+            kb("Ctrl+Shift+L", "Find tabs or panes (pane: or #3.2)"),
             section("Splits / Panes"),
             bound(
                 "terminal:split_vertical",
@@ -42902,23 +42995,6 @@ fn run_sidebar_op(
             }
         }
     }
-}
-
-/// Score and sort tabs against the switcher query. Empty query returns all in
-/// strip order; otherwise returns matches highest score first as
-/// `(filtered_position, tab_index)` tuples. Used by both the renderer and the
-/// key handler so navigation matches the visible list.
-///
-/// `labels` holds one entry per tab, taken from that tab's selected pane.
-/// Picker positions belong to the filtered tab order, never the sessions
-/// vector: split panes and pinned/reordered tabs make those indices diverge.
-fn tab_switcher_target_id(
-    tabs: &[Tab],
-    filtered: &[(usize, usize)],
-    selected: usize,
-) -> Option<usize> {
-    let (_, tab_index) = filtered.get(selected)?;
-    tabs.get(*tab_index).map(|tab| tab.id)
 }
 
 /// Resident set size of this process in MB (Linux /proc), for the debug panel.
@@ -49649,7 +49725,7 @@ expect(b'.')
             let mut session_id = 7;
             let mut dirty = false;
             match stale {
-                "query" => fixture.search.set_query("changed"),
+                "query" => assert!(fixture.search.set_query("changed")),
                 "session" => session_id = 8,
                 "selection" => fixture.search.current_match_index = 1,
                 "lost_match" => fixture.search.matches.clear(),
@@ -56208,7 +56284,7 @@ expect(b'.')
     #[test]
     fn tab_switcher_query_drops_controls_and_truncates_on_a_char_boundary() {
         let mut state = TabSwitcherState {
-            selected_id: Some(3),
+            selected_id: Some(tab_filter::Target::tab(3)),
             ..Default::default()
         };
         assert!(state.push_query_text("ta\nb\u{1b}"));
@@ -56245,9 +56321,12 @@ expect(b'.')
             tab_filter::TabFilter::parse(&state.query).unwrap().ranked(
                 &[Tab::new(3, 0), Tab::new(4, 1)],
                 0,
-                &["build".into(), "tab two".into()]
-            ),
-            [(0, 1)]
+                |i| ["build", "tab two"][i].into(),
+                |_| panic!("unexpected session lookup"),
+                |_| panic!("unexpected pane lookup"),
+            )[0]
+            .target,
+            tab_filter::Target::tab(4)
         );
         state.set_query("tab\u{fffd}");
         assert_eq!(state.query, "tab");
@@ -56835,7 +56914,7 @@ expect(b'.')
             .unwrap()
             .0;
         assert!(inactive.contains("self.session_dirty = false;"));
-        assert!(!inactive.contains("snapshot.save("));
+        assert!(!inactive.contains("encoded.save("));
         for (start, end) in [
             ("    fn new_session_at(", "    /// Run the jsh installer"),
             ("    fn close_session(", "    /// Reconcile every tab"),
@@ -56864,29 +56943,24 @@ expect(b'.')
             .1;
         let pending = eligible.find("self.session_dirty = true;").unwrap();
         for failure_boundary in [
-            "snapshot.to_json()",
+            "snapshot.encode()",
             "self.config.session_history_path()",
-            "snapshot.save(&path)",
+            "encoded.save(&path)",
         ] {
             assert!(pending < eligible.find(failure_boundary).unwrap());
         }
         // After admission only a cached exact match or a successful save may
         // clear pending work; all error returns retain it for ConfigTick.
         assert_eq!(eligible.matches("self.session_dirty = false;").count(), 2);
-        let write = eligible
-            .split_once("match snapshot.save(&path) {")
-            .unwrap()
-            .1;
-        assert!(write
-            .split_once("            Err(error) => {")
-            .unwrap()
-            .0
-            .contains("self.session_dirty = false;"));
-        assert!(!write
-            .split_once("            Err(error) => {")
-            .unwrap()
-            .1
-            .contains("self.session_dirty = false;"));
+        let (cached, write) = eligible.split_once("match encoded.save(&path) {").unwrap();
+        let (success, failure) = write.split_once("            Err(error) => {").unwrap();
+        // An extra background pane can leave the bytes unchanged. In both
+        // success paths report the limit, but never claim a failed write.
+        for action in ["self.session_dirty = false;", "self.notify_session_limit("] {
+            assert!(cached.contains(action));
+            assert!(success.contains(action));
+            assert!(!failure.contains(action));
+        }
     }
 
     #[test]
@@ -57026,52 +57100,69 @@ expect(b'.')
         split.pinned = true;
         split.title = Some("work".to_string());
         let mut tabs = vec![split, Tab::new(4, 0)];
-        assert_eq!(tab_switcher_target_id(&tabs, &[(0, 0), (1, 1)], 0), Some(8));
+        let results = |tabs: &[Tab]| {
+            tab_filter::TabFilter::parse("work").unwrap().ranked(
+                tabs,
+                0,
+                |i| tabs[i].title.clone().unwrap_or_default(),
+                |_| panic!("unexpected session lookup"),
+                |_| panic!("unexpected pane lookup"),
+            )
+        };
+        assert_eq!(results(&tabs)[0].target, tab_filter::Target::tab(8));
         tabs.reverse();
-        assert_eq!(tab_switcher_target_id(&tabs, &[(0, 1)], 0), Some(8));
-        assert_eq!(tab_switcher_target_id(&tabs, &[(0, 9)], 0), None);
-        assert_eq!(tab_switcher_target_id(&tabs, &[(0, 1)], 2), None);
+        assert_eq!(results(&tabs)[0].target, tab_filter::Target::tab(8));
+        assert_eq!(results(&tabs)[0].tab_index, 1);
     }
 
     #[test]
     fn tab_switcher_follows_manual_choice_across_ranking_reorder_and_removal() {
+        use tab_filter::Target;
         use TabSwitcherStep::*;
         let mut state = TabSwitcherState::default();
         let mut tabs = vec![Tab::new(9, 0), Tab::new(7, 1), Tab::new(2, 2)];
+        let rank = |tabs: &[Tab], labels: [&str; 3]| {
+            tab_filter::TabFilter::parse("a").unwrap().ranked(
+                tabs,
+                0,
+                |i| labels[i].to_owned(),
+                Some,
+                |_| unreachable!(),
+            )
+        };
         assert!(state.set_query("a"));
-        let results = [(0, 0), (1, 1), (2, 2)];
-        assert_eq!(state.selected_position(&tabs, &results), Some(0));
-        state.step(&tabs, &results, Next);
-        assert_eq!(state.selected_id, Some(7));
+        let results = rank(&tabs, ["a"; 3]);
+        assert_eq!(state.selected_position(&results), Some(0));
+        state.step(&results, Next);
+        assert_eq!(state.selected_id, Some(Target::tab(7)));
         assert!(!state.set_query("a"));
         assert!(!state.push_query_text("\n"));
-        assert_eq!(state.selected_id, Some(7));
-        let reranked = [(0, 1), (1, 0), (2, 2)];
-        assert_eq!(state.selected_position(&tabs, &reranked), Some(0));
+        assert_eq!(state.selected_id, Some(Target::tab(7)));
+        let labels = ["xya", "a", "xxxa"];
+        assert_eq!(state.selected_position(&rank(&tabs, labels)), Some(0));
         tabs.swap(1, 2);
-        assert_eq!(state.selected_position(&tabs, &reranked), Some(2));
+        assert_eq!(state.selected_position(&rank(&tabs, labels)), Some(2));
 
         // The old rank still names another valid row. Reject it until
         // the next explicit navigation or a genuine query change.
-        let reduced = [(0, 1), (1, 0)];
-        assert_eq!(state.selected_position(&tabs, &reduced), None);
+        let reduced = rank(&tabs, ["xya", "a", "b"]);
+        assert_eq!(state.selected_position(&reduced), None);
         tabs.pop();
-        assert_eq!(state.selected_position(&tabs, &reduced), None);
-        state.step(&tabs, &reduced, Previous);
-        assert_eq!(state.selected_id, Some(9));
-        state.step(&tabs, &reduced, Next);
-        assert_eq!(state.selected_id, Some(2));
-        state.step(&tabs, &reduced, PageDown);
-        assert_eq!(state.selected_id, Some(9));
-        state.step(&tabs, &reduced, PageUp);
-        assert_eq!(state.selected_id, Some(2));
-        state.step(&tabs, &reduced, Last);
-        assert_eq!(state.selected_id, Some(9));
-        state.step(&tabs, &reduced, First);
-        assert_eq!(state.selected_id, Some(2));
+        assert_eq!(state.selected_position(&rank(&tabs, labels)), None);
+        for (step, id) in [
+            (Previous, 9),
+            (Next, 2),
+            (PageDown, 9),
+            (PageUp, 2),
+            (Last, 9),
+            (First, 2),
+        ] {
+            state.step(&reduced, step);
+            assert_eq!(state.selected_id, Some(Target::tab(id)));
+        }
         assert!(state.set_query("ab"));
         assert_eq!(state.selected_id, None);
-        assert_eq!(state.selected_position(&tabs, &[]), None);
+        assert_eq!(state.selected_position(&[]), None);
     }
 
     #[test]
@@ -57085,8 +57176,8 @@ expect(b'.')
             .unwrap()
             .0;
         assert!(view.contains("self.tabs.get(idx)"));
-        assert!(view.contains("let mut labels = self.tab_labels();"));
-        assert!(view.contains("let id = tab.id;"));
+        assert!(view.contains("self.tab_switcher_hits(&filter)"));
+        assert!(view.contains("let id = hit.target;"));
         assert!(view.contains("widget_identity_scope::scope_key(id, row_btn)"));
         assert!(!view.contains("self.sessions.get(idx)"));
         let handler = source
@@ -57096,7 +57187,7 @@ expect(b'.')
             .split_once("    fn open_history_picker(")
             .unwrap()
             .0;
-        assert!(handler.contains("tab_switcher_target_id(&self.tabs, &filtered, pos)"));
+        assert!(handler.contains("filtered[pos].target"));
         let jump = source
             .split_once("            Message::TabSwitcherJump(opening, id) => {")
             .unwrap()
@@ -57104,7 +57195,8 @@ expect(b'.')
             .split_once("            Message::HistoryPickerClose")
             .unwrap()
             .0;
-        assert!(jump.contains("self.tab_index_by_id(id)"));
+        assert!(jump.contains("self.tab_index_by_id(id.tab_id)"));
+        assert!(jump.contains("filter.restrict_to(tab)"));
         assert!(!jump.contains("self.sessions.iter()"));
         let palette = source
             .split_once("    fn execute_palette_action(")

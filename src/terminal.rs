@@ -8,6 +8,7 @@ use jterm_core::screen_replay::{CapturedExecutionSource, RunningExecutionSource}
 use jterm_engine::archived_text::{ArchiveAnnotationBuilder, ArchiveAnnotations, ArchiveStyle};
 use jterm_engine::command_blocks::{ShellMarkerClock, ShellMarkerPosition};
 use jterm_engine::grid::{RegionDirection, StyleFlags};
+use jterm_engine::native_rich_text::NativeRichRow;
 use jterm_engine::protocol_state::{ProtocolState, TerminalModes};
 use jterm_engine::retained_history::RetainedHistory;
 use jterm_engine::screen::{ScreenState, VerticalMotion};
@@ -255,6 +256,17 @@ impl RetainedFindWindow {
     }
     pub fn rows(&self) -> usize {
         self.end - self.start
+    }
+}
+
+pub(crate) enum FindLine<'a> {
+    Scalar(SearchLine<'a>),
+    Rich(NativeRichRow<'a>),
+}
+
+impl<'a> From<SearchLine<'a>> for FindLine<'a> {
+    fn from(line: SearchLine<'a>) -> Self {
+        Self::Scalar(line)
     }
 }
 
@@ -2338,7 +2350,6 @@ fn native_copy_cluster<'a>(
     absolute: usize,
     column: usize,
 ) -> Option<&'a str> {
-    use jterm_engine::native_rich_text::NativeRichRow;
     if absolute < history.len() {
         NativeRichRow::retained_cluster(&history[absolute], column)
     } else {
@@ -7484,7 +7495,7 @@ impl TerminalState {
         columns: std::ops::Range<usize>,
         max_bytes: usize,
     ) -> Result<String, jterm_engine::native_rich_text::CopyError> {
-        use jterm_engine::native_rich_text::{CopyError, NativeRichRow};
+        use jterm_engine::native_rich_text::CopyError;
         if !self.native_rich_enabled {
             return Err(CopyError::MissingRow);
         }
@@ -7821,70 +7832,139 @@ impl TerminalState {
         )
     }
 
-    /// Choose a bounded newest contiguous window before any history decode,
-    /// UTF-8 conversion, case folding or regex scan. Plain history already
-    /// stores UTF-8 without implicit padding. Encoded and live rows still
-    /// require a conservative four-byte bound per physical cell.
+    /// Admit one newest-first row before decoding it. The pinned engine
+    /// accounts for annotations separately from both the row and its scalar
+    /// payload, even for inline clusters. Ordinary logs skip per-column
+    /// probes. Extra storage alone (e.g. reflow geometry) proves nothing.
+    fn find_row_cost(&self, absolute: usize) -> (usize, bool) {
+        use jterm_engine::retained_history::RetainedRow;
+        use jterm_engine::ScrollbackContent;
+        if let Some(line) = self.scrollback.get(absolute) {
+            let cells = line.columns().saturating_mul(4);
+            let (ordinary, payload) = match line.content() {
+                ScrollbackContent::Plain(text, _) => (text.len(), text.len()),
+                ScrollbackContent::Encoded(data) => (cells, data.len()),
+            };
+            if !self.native_rich_enabled {
+                return (ordinary, false);
+            }
+            let header = std::mem::size_of::<ScrollbackLine>();
+            let extra_storage = line.retained_bytes().saturating_sub(header + payload);
+            if extra_storage == 0 {
+                return (ordinary, false);
+            }
+            // Dense CJK rows also own a wide-cell index. If it is larger
+            // than the entire header, it cannot be inline. Deduct only
+            // these proven external bytes, never a guessed capacity.
+            let geometry = std::mem::size_of_val(line.reflow_wide_continuations());
+            if geometry > header && extra_storage <= geometry {
+                return (ordinary, false);
+            }
+            let extra: usize = (0..line.reflow_content_len())
+                .filter_map(|col| NativeRichRow::retained_cluster(line, col))
+                .map(str::len)
+                .sum();
+            if extra == 0 {
+                (ordinary, false)
+            } else {
+                (cells.saturating_add(extra), true)
+            }
+        } else {
+            let grid = &self.vt.screen.grid;
+            let row = absolute - self.scrollback.len();
+            let cells = grid.row_len().saturating_mul(4);
+            let extra = if self.native_rich_enabled {
+                (0..grid.row_len())
+                    .filter_map(|col| NativeRichRow::live_cluster(grid, row, col))
+                    .map(str::len)
+                    .sum()
+            } else {
+                0
+            };
+            (cells.saturating_add(extra), extra > 0)
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn retained_find_window(
         &self,
         max_rows: usize,
         max_bytes: usize,
     ) -> RetainedFindWindow {
+        let mut window = self.retained_find_scope(max_rows);
+        self.retained_find_rows(&mut window, max_bytes)
+            .for_each(drop);
+        window
+    }
+
+    pub(crate) fn retained_find_scope(&self, max_rows: usize) -> RetainedFindWindow {
         // Fullscreen applications own only their live grid. Keep absolute
-        // coordinates for paint/reveal, but never scan inaccessible history
-        // or include it in the coverage denominator on the alternate screen.
-        let end = self
-            .scrollback
-            .len()
-            .saturating_add(self.vt.screen.grid.rows());
-        let first = if self.is_alt_buffer_active() {
-            self.scrollback.len()
+        // coordinates for paint/reveal, but exclude inaccessible history
+        // from both the scan and the coverage denominator.
+        let live = self.vt.screen.grid.rows();
+        let end = self.scrollback.len().saturating_add(live);
+        let total_rows = if self.is_alt_buffer_active() {
+            live
         } else {
-            0
+            end
         };
-        let mut start = end;
-        let mut bytes = 0usize;
-        while start > first && end - start < max_rows {
-            let absolute = start - 1;
-            let cost = if let Some(line) = self.scrollback.get(absolute) {
-                match line.content() {
-                    jterm_engine::ScrollbackContent::Plain(text, _) => text.len(),
-                    jterm_engine::ScrollbackContent::Encoded(_) => line.columns().saturating_mul(4),
-                }
-            } else {
-                self.vt.screen.grid.row_len().saturating_mul(4)
-            };
-            let Some(next) = bytes.checked_add(cost).filter(|value| *value <= max_bytes) else {
-                break;
-            };
-            bytes = next;
-            start = absolute;
-        }
         RetainedFindWindow {
-            start,
+            start: end - total_rows.min(max_rows),
             end,
-            total_rows: end - first,
-            source_bytes_upper: bytes,
+            total_rows,
+            source_bytes_upper: 0,
             rows_visited: 0,
         }
     }
 
-    pub(crate) fn retained_find_lines(
-        &self,
-        window: &RetainedFindWindow,
-    ) -> impl DoubleEndedIterator<Item = SearchLine<'_>> + '_ {
-        let range = window.start..window.end;
-        range.map(|absolute| {
-            if absolute < self.scrollback.len() {
-                search_history_row(&self.scrollback[absolute])
-            } else {
-                #[cfg(test)]
-                FIND_SOURCE_ROWS.with(|count| count.set(count.get() + 1));
-                SearchLine::Cells(Cow::Borrowed(
-                    &self.vt.screen.grid[absolute - self.scrollback.len()],
-                ))
+    /// Only inspect as many rows as the matcher actually requests. The row
+    /// cap sets the initial candidate range. Stop at the first row that
+    /// exceeds the remaining byte budget, keeping a contiguous suffix.
+    fn retained_find_rows<'a>(
+        &'a self,
+        window: &'a mut RetainedFindWindow,
+        max_bytes: usize,
+    ) -> impl Iterator<Item = (usize, bool)> + 'a {
+        (window.start..window.end).rev().map_while(move |absolute| {
+            let (cost, rich) = self.find_row_cost(absolute);
+            if cost > max_bytes.saturating_sub(window.source_bytes_upper) {
+                window.start = absolute + 1;
+                return None;
             }
+            window.source_bytes_upper += cost;
+            window.rows_visited += 1;
+            Some((absolute, rich))
         })
+    }
+
+    pub(crate) fn retained_find_lines<'a>(
+        &'a self,
+        window: &'a mut RetainedFindWindow,
+        max_bytes: usize,
+    ) -> impl Iterator<Item = FindLine<'a>> + 'a {
+        self.retained_find_rows(window, max_bytes)
+            .map(move |(absolute, rich)| {
+                if rich {
+                    #[cfg(test)]
+                    FIND_SOURCE_ROWS.with(|count| count.set(count.get() + 1));
+                    // The row budget already includes all cells and cluster text.
+                    let row = if let Some(line) = self.scrollback.get(absolute) {
+                        NativeRichRow::retained(line, line.columns())
+                    } else {
+                        let grid = &self.vt.screen.grid;
+                        NativeRichRow::live(grid, absolute - self.scrollback.len(), grid.row_len())
+                    };
+                    FindLine::Rich(row.expect("admitted find row in immutable window"))
+                } else if absolute < self.scrollback.len() {
+                    FindLine::Scalar(search_history_row(&self.scrollback[absolute]))
+                } else {
+                    #[cfg(test)]
+                    FIND_SOURCE_ROWS.with(|count| count.set(count.get() + 1));
+                    FindLine::Scalar(SearchLine::Cells(Cow::Borrowed(
+                        &self.vt.screen.grid[absolute - self.scrollback.len()],
+                    )))
+                }
+            })
     }
 
     /// Absolute buffer row represented by viewport row zero.

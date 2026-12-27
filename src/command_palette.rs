@@ -52,6 +52,7 @@ pub enum PaletteAction {
     ShowCodexIde,
     OpenSettings,
     QuickTabSwitch,
+    QuickPaneSwitch,
     OpenHelp,
     ZoomIn,
     ZoomOut,
@@ -102,6 +103,45 @@ pub enum PaletteAction {
     LaunchClaude,
     LaunchOpenCode,
     LaunchKimi,
+}
+
+impl PaletteAction {
+    fn opens_cli_tab(self) -> bool {
+        matches!(
+            self,
+            Self::LaunchCodex
+                | Self::LaunchAgy
+                | Self::ResumeCodex
+                | Self::ResumeAgy
+                | Self::LaunchClaude
+                | Self::LaunchOpenCode
+                | Self::LaunchKimi
+        )
+    }
+
+    pub(crate) fn accepts_source(self, opening: Option<usize>, active: Option<usize>) -> bool {
+        // A shell can exit while the palette is open. Only window-level
+        // controls may still run after focus moves to a different session.
+        (opening.is_some() && opening == active)
+            || matches!(
+                self,
+                Self::OpenHelp
+                    | Self::OpenSettings
+                    | Self::QuickTabSwitch
+                    | Self::QuickPaneSwitch
+                    | Self::ToggleSidebar
+                    | Self::ToggleTasks
+                    | Self::ToggleAiChats
+                    | Self::AgentSessions
+                    | Self::EvaNeedsYou
+                    | Self::EvaPauseCloud
+                    | Self::ZoomIn
+                    | Self::ZoomOut
+                    | Self::ZoomReset
+                    | Self::OpacityIncrease
+                    | Self::OpacityDecrease
+            )
+    }
 }
 
 /// 面板中的一条命令项（展示信息 + 关联动作）。
@@ -160,13 +200,91 @@ pub struct PaletteState {
     // Stable semantic row identities; filtering/navigation never rotates them.
     row_identities: Vec<std::sync::Arc<()>>,
     matcher: SkimMatcherV2,
-    haystacks: Vec<String>,
+    search: Vec<CommandSearch>,
     filtered_indices: Vec<usize>,
     #[cfg(test)]
     rebuild_count: usize,
     /// Most-recent-first list of actions the user has executed. Drives the
     /// empty-query order so frequent commands surface first. Capped to 16.
     mru: Vec<PaletteAction>,
+}
+
+// Prefer the words the user can see in a compact palette. If a description
+// supplies some of the terms, more matches in the title still rank higher.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CommandRank {
+    Fuzzy(i64),
+    Terms(usize),
+    NamePhrase,
+    NameWord,
+    Initials(i64),
+    NamePrefix,
+    ExactName,
+    Preferred,
+}
+
+struct CommandSearch {
+    text: String,
+    folded: String,
+    initials: String,
+    rank: Option<CommandRank>,
+}
+
+impl CommandSearch {
+    fn new(item: &PaletteItem) -> Self {
+        // Skim's smart-case mode needs the original capitals for e.g. FR.
+        let text = format!("{} {}", item.name, item.description);
+        let folded = text.to_ascii_lowercase();
+        let initials = folded[..item.name.len()]
+            .split_ascii_whitespace()
+            .filter_map(|word| word.chars().next())
+            .collect();
+        Self {
+            text,
+            folded,
+            initials,
+            rank: None,
+        }
+    }
+
+    fn literal_rank(
+        &self,
+        name_len: usize,
+        query: &str,
+        words: &[&str],
+        smart_case: bool,
+    ) -> Option<CommandRank> {
+        // ASCII folding preserves the byte offsets of the original title.
+        let name = &self.folded[..name_len];
+        if name == query {
+            return Some(CommandRank::ExactName);
+        }
+        if name
+            .strip_prefix(query)
+            .is_some_and(|rest| !smart_case || rest.starts_with(' '))
+        {
+            return Some(CommandRank::NamePrefix);
+        }
+        // Match "IDE" as a word before considering the "ide" in Sidebar.
+        if words.len() == 1 && name.split_ascii_whitespace().any(|word| word == query) {
+            return Some(CommandRank::NameWord);
+        }
+        if smart_case {
+            return None;
+        }
+        if name.contains(query) {
+            return Some(CommandRank::NamePhrase);
+        }
+        let mut title_hits = 0;
+        for &word in words {
+            if name.contains(word) {
+                title_hits += 1;
+            } else if !self.folded[name_len..].contains(word) {
+                return None;
+            }
+        }
+        Some(CommandRank::Terms(title_hits))
+    }
 }
 
 impl Default for PaletteState {
@@ -200,6 +318,17 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
             Some(PaletteAction::CommandHistory)
         }
         "复制上次输出" | "复制上条命令输出" => Some(PaletteAction::CopyLastOutput),
+        "复制块命令" | "复制命令行" => Some(PaletteAction::BlockCopyCommand),
+        "复制块输出" | "复制命令块输出" => Some(PaletteAction::BlockCopyOutput),
+        "切换书签" | "切换命令块书签" => Some(PaletteAction::BlockToggleBookmark),
+        "切换输出折叠" | "切换命令块折叠" => Some(PaletteAction::BlockToggleCollapse),
+        "第一个失败块" | "首个失败命令块" => Some(PaletteAction::BlockJumpFirstFailed),
+        "上一个失败块" | "上一个失败命令块" => {
+            Some(PaletteAction::BlockJumpPrevFailed)
+        }
+        "下一个失败块" | "下一个失败命令块" => {
+            Some(PaletteAction::BlockJumpNextFailed)
+        }
         "上一个书签" | "上一书签" => Some(PaletteAction::BlockJumpPrevBookmark),
         "下一个书签" | "下一书签" => Some(PaletteAction::BlockJumpNextBookmark),
         "比较命令块" | "对比命令块" | "对比选中输出" => {
@@ -211,6 +340,7 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
         "工作流" | "打开工作流" => Some(PaletteAction::OpenWorkflows),
         "快捷键" | "键盘快捷键" | "快捷键列表" => Some(PaletteAction::OpenHelp),
         "切换标签" | "切换标签页" => Some(PaletteAction::QuickTabSwitch),
+        "切换窗格" | "查找窗格" => Some(PaletteAction::QuickPaneSwitch),
         "新建标签" | "新建标签页" | "新标签页" => Some(PaletteAction::NewTab),
         "上一个标签" | "上一个标签页" | "上一标签页" => {
             Some(PaletteAction::PrevTab)
@@ -222,6 +352,13 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
         "左右分屏" | "左右拆分" | "左右分栏" => Some(PaletteAction::SplitVertical),
         "上下分屏" | "上下拆分" | "上下分栏" => Some(PaletteAction::SplitHorizontal),
         "缩放窗格" | "缩放分屏" | "最大化窗格" => Some(PaletteAction::ZoomPane),
+        "交换窗格" | "交换分屏" => Some(PaletteAction::SwapPanes),
+        "均分窗格" | "均分分屏" => Some(PaletteAction::EqualizePanes),
+        "切换侧栏" | "切换侧边栏" => Some(PaletteAction::ToggleSidebar),
+        "滚动到顶部" | "滚到顶部" => Some(PaletteAction::ScrollToTop),
+        "滚动到底部" | "滚到底部" => Some(PaletteAction::ScrollToBottom),
+        "上一个提示符" | "上一提示符" => Some(PaletteAction::PromptJumpPrev),
+        "下一个提示符" | "下一提示符" => Some(PaletteAction::PromptJumpNext),
         "放大字体" | "增大字号" | "字体放大" => Some(PaletteAction::ZoomIn),
         "缩小字体" | "减小字号" | "字体缩小" => Some(PaletteAction::ZoomOut),
         "重置字体" | "重置字号" | "恢复字号" => Some(PaletteAction::ZoomReset),
@@ -230,13 +367,16 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
     }
 }
 
-fn binding_query(query: &str) -> Option<(&str, &str)> {
+fn command_text(query: &str) -> &str {
     let query = query.trim_matches(' ');
-    let query = query
+    query
         .strip_prefix('>')
         .unwrap_or(query)
-        .trim_start_matches(' ');
-    query.split_once([':', '：'])
+        .trim_start_matches(' ')
+}
+
+fn binding_query(query: &str) -> Option<(&str, &str)> {
+    command_text(query).split_once([':', '：'])
 }
 
 // An IME can commit a whole phrase with ideographic spaces. Normalize
@@ -262,15 +402,14 @@ fn terminal_query(query: &str, items: &[PaletteItem]) -> String {
 
 // A short, explicit CLI query can put the provider before or after
 // the action. Avoid letting a word in a resume description outrank
-// the requested new session. All other queries keep their fuzzy order.
+// the requested new session.
 fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
     if query.chars().any(char::is_control) {
         return None;
     }
-    let lower = query.to_ascii_lowercase();
     // A Chinese verb can touch either end of the product name. Move only
     // one verb to the front so the exact grammar still rejects extra words.
-    let text = lower.trim_matches(' ');
+    let text = query.trim_matches(' ');
     let (verb, rest) = [
         ("打开", "open"),
         ("新建", "new"),
@@ -304,6 +443,9 @@ fn preferred_cli_action(query: &str) -> Option<PaletteAction> {
     match (provider, action) {
         ("codex", "" | "sidebar") => Some(PaletteAction::ShowCodexCli),
         ("codex", "new" | "open") => Some(PaletteAction::LaunchCodex),
+        ("claude", "new" | "open") => Some(PaletteAction::LaunchClaude),
+        ("opencode", "new" | "open") => Some(PaletteAction::LaunchOpenCode),
+        ("kimi", "new" | "open") => Some(PaletteAction::LaunchKimi),
         ("codex", "resume" | "continue" | "--last") => Some(PaletteAction::ResumeCodex),
         ("agy" | "antigravity", "" | "new" | "open") => Some(PaletteAction::LaunchAgy),
         ("agy" | "antigravity", "resume" | "continue" | "--continue") => {
@@ -584,6 +726,13 @@ impl PaletteState {
                 binding: None,
                 shortcut: "Ctrl+Shift+L",
                 action: PaletteAction::QuickTabSwitch,
+            },
+            PaletteItem {
+                name: "Switch Pane",
+                description: "Find a pane by title across all open tabs",
+                binding: None,
+                shortcut: "",
+                action: PaletteAction::QuickPaneSwitch,
             },
             PaletteItem {
                 name: "Keyboard Shortcuts",
@@ -979,10 +1128,7 @@ impl PaletteState {
             },
         ];
         let row_identities = all.iter().map(|_| std::sync::Arc::new(())).collect();
-        let haystacks = all
-            .iter()
-            .map(|item| format!("{} {}", item.name, item.description))
-            .collect();
+        let search = all.iter().map(CommandSearch::new).collect();
         let filtered_indices = (0..all.len()).collect();
         Self {
             epoch: std::sync::Arc::new(()),
@@ -996,7 +1142,7 @@ impl PaletteState {
             all,
             row_identities,
             matcher: SkimMatcherV2::default(),
-            haystacks,
+            search,
             filtered_indices,
             #[cfg(test)]
             rebuild_count: 0,
@@ -1010,13 +1156,7 @@ impl PaletteState {
     pub fn record_use(&mut self, action: PaletteAction) {
         // Keep CLI actions in the list without making an empty palette's
         // default Enter action start a new process.
-        if matches!(
-            action,
-            PaletteAction::LaunchCodex
-                | PaletteAction::LaunchAgy
-                | PaletteAction::ResumeCodex
-                | PaletteAction::ResumeAgy
-        ) {
+        if action.opens_cli_tab() {
             return;
         }
         if self.mru.first() == Some(&action) {
@@ -1123,13 +1263,16 @@ impl PaletteState {
         }
     }
 
-    /// 当前过滤结果，元素为 `(all 中的索引, 命令项)`。空查询时按 MRU 排序(最近使用
-    /// 优先,其余按声明顺序);否则按模糊匹配分数降序排列,丢弃不匹配项。
-    pub fn filtered(&self) -> Vec<(usize, &PaletteItem)> {
+    /// Borrow the already ranked rows so a repaint never copies the list.
+    pub(crate) fn filtered_rows(&self) -> impl ExactSizeIterator<Item = (&usize, &PaletteItem)> {
         self.filtered_indices
             .iter()
-            .map(|&index| (index, &self.all[index]))
-            .collect()
+            .map(|index| (index, &self.all[*index]))
+    }
+
+    #[cfg(test)]
+    pub fn filtered(&self) -> Vec<(usize, &PaletteItem)> {
+        self.filtered_rows().map(|(&i, item)| (i, item)).collect()
     }
 
     pub fn query(&self) -> &str {
@@ -1211,27 +1354,60 @@ impl PaletteState {
         if self.filter_binding_ids() {
             return;
         }
-        let preferred =
-            chinese_terminal_action(&self.query).or_else(|| preferred_cli_action(&self.query));
-        let mut scored: Vec<(i64, usize)> = self
-            .haystacks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, haystack)| {
-                if preferred == Some(self.all[i].action) {
-                    return Some((i64::MAX, i));
-                }
-                self.matcher
-                    .fuzzy_match(haystack, &self.query)
-                    .map(|score| (score, i))
-            })
-            .collect();
-        // Preserve declaration order for tied scores without a stable-sort
-        // scratch allocation, and reuse the previous result buffer.
-        scored.sort_unstable_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
         self.filtered_indices.clear();
+        let raw = command_text(&self.query);
+        let query = raw.to_ascii_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        let preferred =
+            chinese_terminal_action(&self.query).or_else(|| preferred_cli_action(&query));
+        let words: Vec<_> = query.split_ascii_whitespace().collect();
+        let smart_case = words.len() == 1 && raw != query;
+        // Keep prefix collisions together. "CB" includes Copy Block Command
+        // as well as Clear Blocks. A mixed-case fragment retains Skim's case.
+        let initials = (words.len() == 1
+            && query.len() > 1
+            && (!smart_case || raw.bytes().all(|b| b.is_ascii_uppercase()))
+            && self.search.iter().any(|entry| entry.initials == query))
+        .then(|| query.to_ascii_uppercase());
+        let mut best = None;
+        for (i, (entry, item)) in self.search.iter_mut().zip(&self.all).enumerate() {
+            entry.rank = if preferred == Some(item.action) {
+                Some(CommandRank::Preferred)
+            } else if let Some(caps) = &initials {
+                entry.initials.starts_with(&query).then(|| {
+                    CommandRank::Initials(
+                        self.matcher
+                            .fuzzy_match(&entry.text, caps)
+                            .unwrap_or_default(),
+                    )
+                })
+            } else {
+                entry.literal_rank(item.name.len(), &query, &words, smart_case)
+            };
+            if entry.rank.is_some() {
+                best = best.max(entry.rank);
+                self.filtered_indices.push(i);
+            }
+        }
+        // Exact initials are useful only if incidental substrings do not
+        // flood the list. Keep fuzzy alternatives for less specific short
+        // queries, and fall back to fuzzy phrases if no words matched.
+        if best.is_none() || (words.len() == 1 && best < Some(CommandRank::NameWord)) {
+            for (i, entry) in self.search.iter_mut().enumerate() {
+                if entry.rank.is_some() || query.len() > entry.text.len() {
+                    continue;
+                }
+                if let Some(score) = self.matcher.fuzzy_match(&entry.text, raw) {
+                    entry.rank = Some(CommandRank::Fuzzy(score));
+                    self.filtered_indices.push(i);
+                }
+            }
+        }
+        // Reuse the result buffer and retain declaration order for ties.
         self.filtered_indices
-            .extend(scored.into_iter().map(|(_, i)| i));
+            .sort_unstable_by_key(|&i| (std::cmp::Reverse(self.search[i].rank), i));
     }
 
     /// 高亮项下移（在过滤结果中循环）。
@@ -1346,7 +1522,8 @@ impl PaletteState {
     /// Replace the query; the highlight returns to the first row. Control
     /// characters are dropped and the byte budget is enforced on a char
     /// boundary so iced `text_input` and the raw-key path share one contract.
-    pub fn set_query(&mut self, query: impl Into<String>) {
+    /// Returns whether the stored query changed.
+    pub fn set_query(&mut self, query: impl Into<String>) -> bool {
         self.cancel_opening_paste();
         let raw = query.into();
         let query = if self.quick_select.is_some() {
@@ -1355,22 +1532,22 @@ impl PaletteState {
             terminal_query(&raw, &self.all)
         };
         if contains_spoofing_or_replacement(&query) {
-            return;
+            return false;
         }
         self.selected = 0;
-        if self.query != query {
-            self.query = query;
-            self.rebuild_filtered();
+        if self.query == query {
+            return false;
         }
+        self.query = query;
+        self.rebuild_filtered();
+        true
     }
 
     /// Append typed text. Returns whether the stored query changed.
     pub fn push_query_text(&mut self, text: &str) -> bool {
-        let previous = self.query.clone();
-        let mut query = previous.clone();
+        let mut query = self.query.clone();
         query.push_str(text);
-        self.set_query(query);
-        self.query != previous
+        self.set_query(query)
     }
 
     /// Delete the last character of the query. Returns whether anything was
@@ -1391,6 +1568,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn palette_actions_never_retarget_a_neighbor_after_source_exit() {
+        use PaletteAction::*;
+        let mut palette = PaletteState::new();
+        palette.open();
+        for (query, action) in [
+            ("json export", BlockExportSessionJson),
+            (
+                "Export Session Blocks as Markdown",
+                BlockExportSessionMarkdown,
+            ),
+            ("复制命令块输出", BlockCopyOutput),
+            ("Paste", Paste),
+            ("Close Focused Pane", ClosePane),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(action), "{query}");
+            assert!(action.accepts_source(Some(7), Some(7)));
+            assert!(!action.accepts_source(Some(7), Some(8)));
+            assert!(!action.accepts_source(Some(7), None));
+            assert!(!action.accepts_source(None, None));
+        }
+        assert!(QuickPaneSwitch.accepts_source(Some(7), Some(8)));
+        assert!(OpenSettings.accepts_source(None, None));
+    }
+
+    #[test]
     fn cli_tabs_never_become_the_default_on_reopen() {
         let mut palette = PaletteState::new();
         palette.open();
@@ -1400,7 +1603,15 @@ mod tests {
             PaletteAction::LaunchAgy,
             PaletteAction::ResumeCodex,
             PaletteAction::ResumeAgy,
+            PaletteAction::LaunchClaude,
+            PaletteAction::LaunchOpenCode,
+            PaletteAction::LaunchKimi,
         ] {
+            assert!(action.accepts_source(Some(7), Some(7)));
+            assert!(!action.accepts_source(Some(7), Some(8)));
+            assert!(!action.accepts_source(None, Some(7)));
+            assert!(!action.accepts_source(None, None));
+            assert!(!action.accepts_source(Some(7), None));
             palette.set_query("cli");
             palette.record_use(action);
             palette.close();
@@ -1416,6 +1627,111 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn words_in_any_order_find_titles_and_descriptions_without_extra_fuzzy_rows() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        for query in ["> JSON  export  ", "export json", "json export"] {
+            palette.set_query(query);
+            assert_eq!(
+                palette
+                    .filtered_rows()
+                    .map(|(_, item)| item.action)
+                    .collect::<Vec<_>>(),
+                [
+                    PaletteAction::BlockExportSessionJson,
+                    PaletteAction::BlockExportSelectedJson,
+                ],
+                "{query}"
+            );
+        }
+        palette.set_query("nt");
+        assert_eq!(palette.result_count(), 2);
+        assert_eq!(palette.selected_action(), Some(PaletteAction::NewTab));
+        palette.select_next();
+        assert_eq!(palette.selected_action(), Some(PaletteAction::NextTab));
+        for (query, expected) in [
+            (
+                "selected JSON export",
+                PaletteAction::BlockExportSelectedJson,
+            ),
+            ("export metadata", PaletteAction::BlockExportSelectedJson),
+            ("pane right focus", PaletteAction::FocusPaneRight),
+            ("divider right", PaletteAction::ResizePaneRight),
+            ("hashes select", PaletteAction::QuickSelect),
+            ("tab new", PaletteAction::NewTab),
+            (
+                "SHELL TAB NEW",
+                PaletteAction::NewTabMode(crate::config::TerminalMode::Shell),
+            ),
+            ("NT", PaletteAction::NewTab),
+            ("fpr", PaletteAction::FocusPaneRight),
+            ("Qck Slct", PaletteAction::QuickSelect),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(expected), "{query}");
+            let (&index, _) = palette.filtered_rows().next().unwrap();
+            assert_eq!(palette.action_at(&palette.epoch(), index), Some(expected));
+        }
+        for query in [
+            "  ",
+            ">",
+            "block:export no_such_format",
+            "json export zzzzz",
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn short_queries_keep_smart_case_and_prioritize_whole_title_words() {
+        let mut palette = PaletteState::new();
+        for (query, action) in [
+            (
+                "NS",
+                PaletteAction::NewTabMode(crate::config::TerminalMode::Shell),
+            ),
+            ("FR", PaletteAction::OpenSearchReplace),
+            ("CB", PaletteAction::BlockCopyCommand),
+            ("SP", PaletteAction::SwapPanes),
+            ("ST", PaletteAction::QuickTabSwitch),
+            ("ide", PaletteAction::ShowCodexIde),
+            ("IDE", PaletteAction::ShowCodexIde),
+            ("Switch Pane", PaletteAction::QuickPaneSwitch),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(action), "{query}");
+        }
+        palette.set_query("SSH");
+        assert_eq!(palette.selected_action(), None);
+    }
+
+    #[test]
+    fn complete_titles_win_and_filtered_rows_reuse_their_original_identities() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        for index in 0..palette.all.len() {
+            let item = palette.all[index];
+            palette.set_query(item.name.to_ascii_uppercase());
+            assert_eq!(
+                palette.selected_action(),
+                Some(item.action),
+                "{}",
+                item.name
+            );
+            assert_eq!(palette.filtered_rows().next().unwrap().0, &index);
+            assert_eq!(palette.filtered_rows().len(), palette.result_count());
+        }
+        palette.set_query("copy");
+        assert_eq!(palette.selected_action(), Some(PaletteAction::Copy));
+        palette.set_query("copy block");
+        assert_eq!(
+            palette.selected_action(),
+            Some(PaletteAction::BlockCopyBlock)
+        );
     }
 
     #[test]
@@ -1473,6 +1789,13 @@ mod tests {
             ("跨块 搜索", PaletteAction::BlockSearch),
             ("命令历史", PaletteAction::CommandHistory),
             ("复制上次输出", PaletteAction::CopyLastOutput),
+            ("复制命令块输出", PaletteAction::BlockCopyOutput),
+            ("复制块命令", PaletteAction::BlockCopyCommand),
+            ("切换书签", PaletteAction::BlockToggleBookmark),
+            ("切换命令块折叠", PaletteAction::BlockToggleCollapse),
+            ("首个失败命令块", PaletteAction::BlockJumpFirstFailed),
+            ("上一个失败块", PaletteAction::BlockJumpPrevFailed),
+            ("下一个失败命令块", PaletteAction::BlockJumpNextFailed),
             ("上一个书签", PaletteAction::BlockJumpPrevBookmark),
             ("下一个书签", PaletteAction::BlockJumpNextBookmark),
             ("对比选中输出", PaletteAction::BlockCompareSelected),
@@ -1481,6 +1804,8 @@ mod tests {
             ("工作流", PaletteAction::OpenWorkflows),
             ("键盘快捷键", PaletteAction::OpenHelp),
             ("切换标签页", PaletteAction::QuickTabSwitch),
+            ("切换窗格", PaletteAction::QuickPaneSwitch),
+            ("查找窗格", PaletteAction::QuickPaneSwitch),
             ("新建标签页", PaletteAction::NewTab),
             ("上一个标签页", PaletteAction::PrevTab),
             ("下一个标签", PaletteAction::NextTab),
@@ -1488,6 +1813,13 @@ mod tests {
             ("左右分屏", PaletteAction::SplitVertical),
             ("上下　分屏", PaletteAction::SplitHorizontal),
             ("缩放窗格", PaletteAction::ZoomPane),
+            ("交换分屏", PaletteAction::SwapPanes),
+            ("均分　窗格", PaletteAction::EqualizePanes),
+            ("切换侧边栏", PaletteAction::ToggleSidebar),
+            ("滚动到顶部", PaletteAction::ScrollToTop),
+            ("滚到底部", PaletteAction::ScrollToBottom),
+            ("上一个提示符", PaletteAction::PromptJumpPrev),
+            ("下一提示符", PaletteAction::PromptJumpNext),
             ("放大字体", PaletteAction::ZoomIn),
             ("减小字号", PaletteAction::ZoomOut),
             ("重置字号", PaletteAction::ZoomReset),
@@ -1618,6 +1950,9 @@ mod tests {
             "打开 Codex IDE extra",
             "继续 agy --continue",
             "恢复codex 项目",
+            "恢复claude",
+            "新建opencode extra",
+            "kimi --continue",
             "恢复\ncodex",
             "? 新建 agy",
         ] {
@@ -1657,6 +1992,12 @@ mod tests {
         }
         for (query, action) in [
             ("新建Codex CLI", PaletteAction::LaunchCodex),
+            ("打开Claude", PaletteAction::LaunchClaude),
+            ("> new claude cli", PaletteAction::LaunchClaude),
+            ("新建 OpenCode", PaletteAction::LaunchOpenCode),
+            ("OpenCode CLI open", PaletteAction::LaunchOpenCode),
+            ("Kimi CLI打开", PaletteAction::LaunchKimi),
+            ("KIMI NEW", PaletteAction::LaunchKimi),
             ("恢复 Codex", PaletteAction::ResumeCodex),
             ("打开 AGY", PaletteAction::LaunchAgy),
             ("继续Antigravity CLI", PaletteAction::ResumeAgy),

@@ -470,7 +470,7 @@ fn keyboard_message_revalidates_stale_identity_before_expansion() {
         let mut session = 7;
         let mut dirty = false;
         match stale {
-            "query" => fixture.search.set_query("changed"),
+            "query" => assert!(fixture.search.set_query("changed")),
             "session" => session = 8,
             "selection" => fixture.search.current_match_index = 1,
             "lost_match" => fixture.search.matches.clear(),
