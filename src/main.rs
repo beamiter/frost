@@ -319,7 +319,7 @@ fn review_layout(panel: Size, font_size: f32, has_changes: bool) -> ReviewLayout
     };
     if width >= min_width && height >= min_height {
         ReviewLayout::Standard
-    } else if has_changes && width >= 280.0 && height >= 240.0 {
+    } else if has_changes && width >= 280.0 && height >= 310.0 {
         ReviewLayout::PinnedNavigation
     } else {
         ReviewLayout::ScrollAll
@@ -2268,6 +2268,7 @@ struct TabSwitcherState {
     identity: Arc<()>,
     keys: find_focus::SwitcherKeys,
     query: String,
+    rejected_input: bool,
     /// The first hit is implicit until the user navigates. A shell title
     /// update can change fuzzy rank without changing tab identity.
     selected_id: Option<tab_filter::Target>,
@@ -2288,19 +2289,48 @@ impl TabSwitcherState {
     const MAX_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
     fn set_query(&mut self, query: impl Into<String>) -> bool {
+        self.update_query(query.into(), false)
+    }
+
+    fn update_query(&mut self, mut raw: String, editor: bool) -> bool {
         // This field only selects a tab. Accept IME word separators as
         // spaces without allowing other hidden characters into the query.
-        let mut raw = query.into();
         if raw.len() <= Self::MAX_QUERY_BYTES && raw.contains('　') {
             raw = raw.replace('　', " ");
         }
-        let query = crate::review_text::bound_input_line(&raw, Self::MAX_QUERY_BYTES);
-        if query == self.query || crate::review_text::contains_spoofing_or_replacement(&query) {
+        // A paste or IME commit can replace the entire selection. Do not
+        // activate an earlier match or a valid prefix of a rejected filter.
+        let query = if editor {
+            if raw.len() > Self::MAX_QUERY_BYTES
+                || raw.contains(char::is_control)
+                || crate::review_text::contains_spoofing_or_replacement(&raw)
+            {
+                self.selected_id = None;
+                self.rejected_input = true;
+                return true;
+            }
+            raw
+        } else {
+            let line = crate::review_text::bound_input_line(&raw, Self::MAX_QUERY_BYTES);
+            if crate::review_text::contains_spoofing_or_replacement(&line) {
+                return false;
+            }
+            line
+        };
+        if !self.rejected_input && query == self.query {
             return false;
         }
+        self.rejected_input = false;
         self.query = query;
         self.selected_id = None;
         true
+    }
+
+    fn filter(&self) -> Result<tab_filter::TabFilter<'_>, &'static str> {
+        if self.rejected_input {
+            return Err("Query too long or contains unsupported characters. Edit to resume.");
+        }
+        tab_filter::TabFilter::parse(&self.query)
     }
 
     fn push_query_text(&mut self, text: &str) -> bool {
@@ -2313,6 +2343,7 @@ impl TabSwitcherState {
         if self.query.pop().is_none() {
             return false;
         }
+        self.rejected_input = false;
         self.selected_id = None;
         true
     }
@@ -2622,8 +2653,8 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_FILTER_HELP: &str = "Try @exit:1 @time:>=2s @tree:/work @id:0..9 error. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h, unknown for missing values and @@ for a literal @.";
-const HISTORY_FILTER_HELP: &str = "Try @tree:/work @exit:1 @age:<24h build. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
+const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:\"cargo test\" @age:<24h @exit:>0 panic. @cmd matches literal leading words. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values and @@ for a literal @.";
+const HISTORY_FILTER_HELP: &str = "Try @cmd:git @tree:/work @exit:1 @age:<24h push. @cmd:\"cargo test\" matches literal leading words. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
 const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args for templates with parameters, has:required for required input, or -has:args for no parameters. Prefix a literal field with \."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
@@ -2708,6 +2739,7 @@ impl BlockSearchIntent {
     fn state_for(&self, session_id: usize) -> BlockSearchState {
         BlockSearchState {
             session_id,
+            opened_at_ms: block_query::opened_at_ms(),
             query: self.query.clone(),
             case_sensitive: self.options.case_sensitive,
             regex: self.options.regex,
@@ -2722,6 +2754,8 @@ impl BlockSearchIntent {
 
 #[derive(Default)]
 struct BlockSearchState {
+    /// Age is measured once per opening, independently of cache refreshes.
+    opened_at_ms: Option<u64>,
     /// Pane identity owning the cache. Zone ids are only pane-local.
     session_id: usize,
     /// Monotonic window-wide generation of the background operation owned by
@@ -2799,13 +2833,18 @@ struct BlockSearchState {
 }
 
 impl block_query::Query<'_> {
-    fn includes(&self, zone: &terminal::CommandZone) -> bool {
+    fn includes(&self, zone: &terminal::CommandZone, opened_at_ms: Option<u64>) -> bool {
         self.matches(
             zone.id,
             zone.exit_code,
             zone.duration_ms,
             zone.cwd.as_deref(),
-        )
+        ) && self.matches_age(block_query::age_ms(opened_at_ms, zone.finished_at_ms))
+            && self.matches_command(if zone.command_truncated {
+                None
+            } else {
+                zone.command.as_deref()
+            })
     }
 
     /// Restrict retained records before counting chips or scanning index rows.
@@ -2813,11 +2852,12 @@ impl block_query::Query<'_> {
     fn zones<'a>(
         &'a self,
         terminal: &'a terminal::TerminalState,
+        opened_at_ms: Option<u64>,
     ) -> impl Iterator<Item = &'a terminal::CommandZone> {
         terminal
             .command_zones
             .iter()
-            .filter(|zone| self.includes(zone))
+            .filter(move |zone| self.includes(zone, opened_at_ms))
     }
 }
 
@@ -5916,8 +5956,11 @@ enum Message {
     BlockComparisonFinished(block_compare::ComparisonResult),
     BlockComparisonCopy(u64),
     BlockComparisonStep(u64, bool),
-    BlockComparisonCopyChange(u64, usize),
-    BlockComparisonCopySide(u64, usize, block_compare::ChangeSide),
+    BlockComparisonFilter(u64, block_compare::ChangeFilter),
+    BlockComparisonCopyChange(
+        block_compare::ChangeTarget,
+        Option<block_compare::ChangeSide>,
+    ),
     BlockComparisonToggle(u64),
     BlockReadingNavigate(bool),
     ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
@@ -9146,7 +9189,7 @@ impl Frost {
             search: search::SearchState::new(),
             search_dirty: false,
             search_replace: search_replace_panel::SearchReplacePanelState::new(),
-            palette: command_palette::PaletteState::new(),
+            palette: command_palette::PaletteState::with_bindings(&keybindings_load.bindings),
             palette_composer_revision: None,
             block_export_in_flight: false,
             host_clipboard_read_owner: None,
@@ -14514,6 +14557,7 @@ impl Frost {
         filter.ranked(
             &self.tabs,
             self.active_tab,
+            self.config.default_terminal_mode(),
             |index| self.tab_label(index),
             |index| self.sessions.get(index).map(|s| s.id),
             |index| self.sessions[index].pane_title(),
@@ -14583,7 +14627,7 @@ impl Frost {
                 });
             }
         };
-        let Ok(filter) = tab_filter::TabFilter::parse(&self.tab_switcher.as_ref()?.query) else {
+        let Ok(filter) = self.tab_switcher.as_ref()?.filter() else {
             return Some(Task::none());
         };
         let filtered = self.tab_switcher_hits(&filter);
@@ -15764,7 +15808,12 @@ impl Frost {
             .get(self.active)
             .map(|sess| {
                 query
-                    .zones(&sess.terminal)
+                    .zones(
+                        &sess.terminal,
+                        self.block_search
+                            .as_ref()
+                            .and_then(|state| state.opened_at_ms),
+                    )
                     .filter(|zone| {
                         filter.matches(
                             zone,
@@ -18369,8 +18418,12 @@ impl Frost {
                         quick_select_panel::enter_copy(picker, self.palette.selected, mods, repeat);
                     return Some(self.finish_quick_select(value));
                 }
-                let action = self.palette.selected_action();
-                return Some(self.finish_command_palette(action));
+                let Some(action) = self.palette.selected_action() else {
+                    // Keep invalid and unmatched queries editable. Repeated
+                    // Enter presses must not reach the underlying terminal.
+                    return Some(Task::none());
+                };
+                return Some(self.finish_command_palette(Some(action)));
             }
             Key::Named(Named::ArrowUp) => {
                 self.palette.select_prev();
@@ -20767,8 +20820,8 @@ impl Frost {
             | Message::BlockReviewAction(..)
             | Message::BlockComparisonCopy(..)
             | Message::BlockComparisonStep(..)
+            | Message::BlockComparisonFilter(..)
             | Message::BlockComparisonCopyChange(..)
-            | Message::BlockComparisonCopySide(..)
             | Message::BlockComparisonToggle(..)
             | Message::BlockReadingNavigate(..)
             | Message::BlockGoLive => self.sessions.get(self.active).map(|s| s.id),
@@ -23944,8 +23997,9 @@ impl Frost {
                         // This applies even when a side is unavailable.
                         if review.comparison.is_some()
                             && !repeat
-                            && (modifiers.alt() || modifiers.control())
-                            && matches!(key, keyboard::Key::Character(_))
+                            && (matches!(key, keyboard::Key::Named(keyboard::key::Named::F7))
+                                || ((modifiers.alt() || modifiers.control())
+                                    && matches!(key, keyboard::Key::Character(_))))
                         {
                             self.clipboard_key_hold.claim(physical_key);
                         }
@@ -26591,6 +26645,7 @@ impl Frost {
                         revision,
                     } = keybindings::KeyBindings::load_with_diagnostics();
                     if usable {
+                        self.palette.update_bindings(&bindings);
                         self.keybindings = bindings;
                     }
                     if let Some(revision) = revision {
@@ -26732,7 +26787,7 @@ impl Frost {
             }
             Message::TabSwitcherInput(opening, q) => {
                 if self.tab_switcher.as_mut().is_some_and(|state| {
-                    Arc::ptr_eq(&state.identity, &opening) && state.set_query(q)
+                    Arc::ptr_eq(&state.identity, &opening) && state.update_query(q, true)
                 }) {
                     return Self::reveal_tab_switcher_selection();
                 }
@@ -26744,7 +26799,8 @@ impl Frost {
                 let valid = self.tab_switcher.as_ref().is_some_and(|state| {
                     Arc::ptr_eq(&state.identity, &opening)
                         && !state.keys.pending()
-                        && tab_filter::TabFilter::parse(&state.query)
+                        && state
+                            .filter()
                             .ok()
                             .and_then(|filter| filter.restrict_to(tab))
                             .is_some_and(|filter| {
@@ -27027,21 +27083,22 @@ impl Frost {
             }
             Message::BlockComparisonFinished(result) => self.finish_block_comparison(result),
             Message::BlockComparisonCopy(id) => return self.copy_block_comparison(id),
-            Message::BlockComparisonCopyChange(id, selected) => {
-                if let Some(text) = self
+            Message::BlockComparisonFilter(id, filter) => {
+                if self
                     .block_review
-                    .as_ref()
-                    .and_then(|review| review.copy_change_text(id, selected))
+                    .as_mut()
+                    .and_then(|review| review.comparison.as_mut())
+                    .is_some_and(|state| state.set_filter(id, filter))
                 {
-                    return iced::clipboard::write(text);
+                    return self.reveal_comparison_change();
                 }
             }
-            Message::BlockComparisonCopySide(id, selected, side) => {
+            Message::BlockComparisonCopyChange(target, side) => {
                 if self.focused && !self.native_enter_ownership.lock().ime_composing() {
                     if let Some(value) = self
                         .block_review
                         .as_ref()
-                        .and_then(|review| review.copy_change_side(id, selected, side))
+                        .and_then(|review| review.copy_current_change(&target, side))
                     {
                         return iced::clipboard::write(value);
                     }
@@ -28863,7 +28920,7 @@ impl Frost {
 
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
-        let (filtered, panes, empty_hint) = match tab_filter::TabFilter::parse(&state.query) {
+        let (filtered, panes, empty_hint) = match state.filter() {
             Ok(filter) => (
                 self.tab_switcher_hits(&filter),
                 filter.panes(),
@@ -28883,7 +28940,7 @@ impl Frost {
         let query: Element<'_, Message> = find_focus::switcher_input(
             TAB_SWITCHER_INPUT_ID.clone(),
             &state.query,
-            text_input("Tab title, #3.2, pane: or is:split…", &state.query)
+            text_input("Title, #3.2, pane:, is:split or mode:shell…", &state.query)
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
@@ -28968,16 +29025,19 @@ impl Frost {
                             .color(self.c_text_dim()),
                     );
                 }
-                let mut info = row![index_chip, title.width(Length::Fill)]
-                    .spacing(10)
-                    .align_y(iced::Alignment::Center);
+                let mut status =
+                    column![self.popup_text(hit.mode.label()).color(self.c_text_dim())]
+                        .align_x(iced::Alignment::End);
                 if idx == self.active_tab
                     && id
                         .session_id
                         .is_none_or(|id| self.sessions.get(self.active).is_some_and(|s| s.id == id))
                 {
-                    info = info.push(self.popup_text("Active").color(self.c_text()));
+                    status = status.push(self.popup_text("Active").color(self.c_text()));
                 }
+                let info = row![index_chip, title.width(Length::Fill), status]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
                 let row_btn = button(info)
                     .width(Length::Fill)
                     .padding([5, 9])
@@ -30135,7 +30195,7 @@ impl Frost {
         let query = parsed.unwrap_or_default();
         let filter_counts = owner.map_or_else(Default::default, |sess| {
             BlockSearchFilter::counts(
-                query.zones(&sess.terminal),
+                query.zones(&sess.terminal, state.opened_at_ms),
                 &sess.block_bookmarks,
                 sess.block_reading.seen_through,
                 self.config.notify_long_block_threshold_ms,
@@ -30181,10 +30241,13 @@ impl Frost {
                 find_focus::picker_input(
                     BLOCK_SEARCH_INPUT_ID.clone(),
                     &state.query,
-                    text_input("Search blocks · try @exit:1 @time:>=2s error", &state.query)
-                        .style(self.popup_input_style())
-                        .on_input(Message::BlockSearchInput)
-                        .size(self.effective_font_size()),
+                    text_input(
+                        "Search blocks · try @cmd:cargo @exit:>0 error",
+                        &state.query
+                    )
+                    .style(self.popup_input_style())
+                    .on_input(Message::BlockSearchInput)
+                    .size(self.effective_font_size()),
                     find_focus::PickerKeys::Blocks,
                 )
             ]
@@ -30378,7 +30441,7 @@ impl Frost {
                                 && sess
                                     .terminal
                                     .zone_by_id(id)
-                                    .is_some_and(|zone| query.includes(zone))
+                                    .is_some_and(|zone| query.includes(zone, state.opened_at_ms))
                         },
                         state.scope,
                     )
@@ -30461,6 +30524,13 @@ impl Frost {
                             match zone.duration_ms {
                                 Some(ms) => badge.push_str(&format!(" · {ms}ms")),
                                 None => badge.push_str(" · time unknown"),
+                            }
+                        }
+                        if query.filters_age() {
+                            badge.push_str(" · age ");
+                            match block_query::age_ms(state.opened_at_ms, zone.finished_at_ms) {
+                                Some(ms) => badge.push_str(&block_query::age_label(ms)),
+                                None => badge.push_str("unknown"),
                             }
                         }
                         Some(badge)
@@ -31304,11 +31374,40 @@ impl Frost {
         state: &block_compare::ComparisonState,
         short: bool,
     ) -> Element<'_, Message> {
+        use block_compare::ChangeFilter;
+
         let size = self.effective_font_size();
         let id = state.request_id;
-        let selected = state.selected();
+        let selected = state.target();
+        let mut filters = row![].spacing(4).align_y(iced::Alignment::Center);
+        for filter in ChangeFilter::OPTIONS {
+            let count = state.count(filter);
+            let active = state.filter() == filter;
+            let mut choice = button(text(format!("{} {count}", filter.label())).size(size))
+                .padding([4, 7])
+                .on_press_maybe((count > 0).then_some(Message::BlockComparisonFilter(id, filter)));
+            choice = if active {
+                choice.style(button::primary)
+            } else {
+                choice.style(self.ghost_btn_style())
+            };
+            filters = filters.push(
+                tooltip(
+                    choice,
+                    "Navigate the change groups shown in the report (Ctrl+F7 / Ctrl+Shift+F7)",
+                    tooltip::Position::Top,
+                )
+                .style(self.popup_style()),
+            );
+        }
+        let filter_help = match (short, state.limited()) {
+            (_, true) => "Shown groups only · Ctrl+F7",
+            (true, false) => "Ctrl+F7",
+            (false, false) => "Ctrl+F7 to filter",
+        };
+        filters = filters.push(text(filter_help).size(size).color(self.c_text_dim()));
         let copy_side = |side, label: &'static str, hint: &'static str| {
-            let enabled = selected.filter(|_| state.can_copy_side(side));
+            let enabled = selected.as_ref().filter(|_| state.can_copy_side(side));
             let help = if selected.is_none() {
                 "Select a change with F7 first"
             } else if enabled.is_none() {
@@ -31320,13 +31419,15 @@ impl Frost {
                 button(text(label).size(size))
                     .padding([5, 7])
                     .style(button::secondary)
-                    .on_press_maybe(enabled.map(|i| Message::BlockComparisonCopySide(id, i, side))),
+                    .on_press_maybe(enabled.map(|target| {
+                        Message::BlockComparisonCopyChange(target.clone(), Some(side))
+                    })),
                 help,
                 tooltip::Position::Top,
             )
             .style(self.popup_style())
         };
-        let controls = row![
+        let mut controls = row![
             tooltip(
                 button(
                     text(if short {
@@ -31360,7 +31461,11 @@ impl Frost {
                     .size(size)
                 )
                 .style(button::secondary)
-                .on_press_maybe(selected.map(|i| Message::BlockComparisonCopyChange(id, i))),
+                .on_press_maybe(
+                    selected
+                        .clone()
+                        .map(|target| Message::BlockComparisonCopyChange(target, None))
+                ),
                 "Copy just the selected change (Ctrl+C)",
                 tooltip::Position::Top,
             )
@@ -31375,12 +31480,21 @@ impl Frost {
                 if short { "After" } else { "Copy after" },
                 "Copy updated lines, including line endings (Alt+2)"
             ),
-            text(state.position_label()).size(size).color(self.c_text()),
         ]
         .align_y(iced::Alignment::Center)
-        .spacing(6)
-        .wrap();
-        widget_identity_scope::scope_key((id, selected, short), controls)
+        .spacing(6);
+        // Leave room for both source ranges. A switch between one-sided
+        // edits and replacements should not shift the report by a row.
+        let position = text(state.position_label()).size(size).color(self.c_text());
+        if short {
+            controls = controls.push(position);
+        } else {
+            filters = filters.push(container(position).padding([0, 10]));
+        }
+        widget_identity_scope::scope_key(
+            (id, selected, short),
+            column![filters.wrap(), controls.wrap()].spacing(6),
+        )
     }
 
     fn block_review_view<'a>(&'a self, review: &'a BlockReview) -> Element<'a, Message> {
@@ -35511,8 +35625,10 @@ impl Frost {
         let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
             "Filter, e.g. glob:**/src/*.rs line:8…"
+        } else if compact {
+            "Commands or key:ctrl"
         } else {
-            "Search words or ID, e.g. json export or pane:…"
+            "Search commands, IDs like pane: or key:ctrl+shift+f"
         };
         let query = text_input(placeholder, self.palette.query())
             .style(self.popup_input_style())
@@ -35535,7 +35651,12 @@ impl Frost {
                 ),
             )
         } else {
-            query.into()
+            find_focus::picker_input(
+                PALETTE_INPUT_ID.clone(),
+                self.palette.query(),
+                query,
+                find_focus::PickerKeys::Commands,
+            )
         };
         let query_line = row![self.popup_text("›").color(accent), query]
             .spacing(8)
@@ -35557,7 +35678,7 @@ impl Frost {
                 Some(picker) => picker
                     .filter_hint()
                     .unwrap_or("No matching paths, URLs, addresses, hashes or UUIDs"),
-                None => "No commands match",
+                None => self.palette.empty_command_hint(),
             };
             list = list.push(
                 container(self.popup_text(empty).color(self.c_text_dim()))
@@ -35624,16 +35745,20 @@ impl Frost {
                         font_size + 3.0,
                     ));
                 }
-                // Read from the live binding table, not from a baked-in
-                // default: a user who rebound or unbound this command must be
-                // shown what they actually have.
-                if let Some(shortcut) = (!compact)
-                    .then(|| item.shortcut_label(&self.keybindings))
+                // A shortcut search should show the matching alias even in
+                // compact mode, where ordinary hints would be hidden.
+                if let Some(shortcut) = (!compact || self.palette.filtering_shortcuts())
+                    .then(|| self.palette.shortcut_label(*idx))
                     .flatten()
                 {
                     let keycap = container(
                         self.popup_text(shortcut)
                             .font(iced::Font::MONOSPACE)
+                            .size(if compact {
+                                (font_size - 2.0).max(10.0)
+                            } else {
+                                font_size
+                            })
                             .wrapping(text::Wrapping::WordOrGlyph)
                             .color(if selected {
                                 Color::from_rgb8(196, 218, 255)
@@ -35641,7 +35766,7 @@ impl Frost {
                                 Color::from_rgb8(168, 198, 248)
                             }),
                     )
-                    .max_width(panel_width * 0.32)
+                    .max_width(panel_width * if compact { 0.55 } else { 0.32 })
                     .padding([2, 6])
                     .style(move |_| container::Style {
                         background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
@@ -35691,6 +35816,9 @@ impl Frost {
                 }
                 Some(_) => {
                     "Enter row · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
+                }
+                None if self.palette.filtering_shortcuts() => {
+                    "key:ctrl · key:f · key:unbound · Enter run · Esc close"
                 }
                 None => "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close",
             })
@@ -56637,6 +56765,7 @@ expect(b'.')
             tab_filter::TabFilter::parse(&state.query).unwrap().ranked(
                 &[Tab::new(3, 0), Tab::new(4, 1)],
                 0,
+                config::TerminalMode::Shell,
                 |i| ["build", "tab two"][i].into(),
                 |_| panic!("unexpected session lookup"),
                 |_| panic!("unexpected pane lookup"),
@@ -57406,6 +57535,31 @@ expect(b'.')
     }
 
     #[test]
+    fn tab_switcher_rejected_editor_changes_suspend_selection_until_valid_input() {
+        let mut state = TabSwitcherState::default();
+        assert!(state.update_query("模式：终端　窗格：".into(), true));
+        let previous = "模式：终端 窗格：";
+        assert_eq!(state.query, previous);
+        for invalid in [
+            "mode:sh\nell".into(),
+            "mode:sh\u{fffd}ell".into(),
+            "mode:shell\u{202e}".into(),
+            format!(
+                "mode:chat{}-mode:chat",
+                " ".repeat(TabSwitcherState::MAX_QUERY_BYTES)
+            ),
+        ] {
+            state.selected_id = Some(tab_filter::Target::tab(1));
+            assert!(state.update_query(invalid, true));
+            assert_eq!(state.query, previous);
+            assert_eq!(state.selected_id, None);
+            assert!(state.filter().is_err());
+            assert!(state.update_query(previous.into(), true));
+            assert!(state.filter().unwrap().panes());
+        }
+    }
+
+    #[test]
     fn tab_switcher_targets_tab_ids_when_split_and_strip_order_diverge() {
         let mut split = Tab::new(8, 3);
         split.tree = PaneTree::Split {
@@ -57420,6 +57574,7 @@ expect(b'.')
             tab_filter::TabFilter::parse("work").unwrap().ranked(
                 tabs,
                 0,
+                config::TerminalMode::Shell,
                 |i| tabs[i].title.clone().unwrap_or_default(),
                 |_| panic!("unexpected session lookup"),
                 |_| panic!("unexpected pane lookup"),
@@ -57441,6 +57596,7 @@ expect(b'.')
             tab_filter::TabFilter::parse("a").unwrap().ranked(
                 tabs,
                 0,
+                config::TerminalMode::Shell,
                 |i| labels[i].to_owned(),
                 Some,
                 |_| unreachable!(),

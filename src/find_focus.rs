@@ -31,6 +31,7 @@ pub(crate) enum PickerKeys {
     PreviewFind,
     QuickSelect,
     Workflows,
+    Commands,
     History,
     Blocks,
     Sessions { editing: bool },
@@ -144,7 +145,7 @@ impl PickerKeys {
         // Home/End/Insert keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
-            Self::TerminalFind | Self::PreviewFind => false,
+            Self::TerminalFind | Self::PreviewFind | Self::Commands => false,
             Self::Workflows | Self::History | Self::Blocks => edge && *modifiers == Modifiers::CTRL,
             Self::QuickSelect => {
                 // Preserve the base letter for Ctrl+M/U, but distinguish a
@@ -496,7 +497,12 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         if owns_input
             && matches!(
                 self.picker,
-                Some(PickerKeys::Workflows | PickerKeys::QuickSelect | PickerKeys::History)
+                Some(
+                    PickerKeys::Workflows
+                        | PickerKeys::Commands
+                        | PickerKeys::QuickSelect
+                        | PickerKeys::History
+                )
             )
             && matches!(
                 event,
@@ -700,17 +706,19 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             _ => {}
         }
         let mut guarded;
-        let clipboard: &mut dyn Clipboard = if matches!(
-            self.picker,
-            Some(
-                PickerKeys::TerminalFind
-                    | PickerKeys::PreviewFind
-                    | PickerKeys::History
-                    | PickerKeys::Blocks
-                    | PickerKeys::QuickSelect
-                    | PickerKeys::Workflows
-            )
-        ) {
+        let clipboard: &mut dyn Clipboard = if self.switcher.is_some()
+            || matches!(
+                self.picker,
+                Some(
+                    PickerKeys::TerminalFind
+                        | PickerKeys::PreviewFind
+                        | PickerKeys::History
+                        | PickerKeys::Blocks
+                        | PickerKeys::QuickSelect
+                        | PickerKeys::Workflows
+                        | PickerKeys::Commands
+                )
+            ) {
             guarded = QueryClipboard(clipboard);
             &mut guarded
         } else {
@@ -906,6 +914,13 @@ mod tests {
                 0,
                 "dir:a\nb",
                 "dir:a\u{fffd}b",
+            ),
+            (
+                Some(PickerKeys::Commands),
+                "",
+                0,
+                "key:ctrl+sh\nift+f",
+                "key:ctrl+sh\u{fffd}ift+f",
             ),
             (None, "", 0, "a\nb", "ab"),
         ] {
@@ -1471,6 +1486,21 @@ mod keyboard_cursor_tests {
     }
 
     #[test]
+    fn command_palette_edges_stay_with_the_editor() {
+        for (named, code, edge) in [(Named::Home, Code::Home, 0), (Named::End, Code::End, 4)] {
+            for mods in [Modifiers::NONE, Modifiers::CTRL] {
+                check_cursor(
+                    Some(PickerKeys::Commands),
+                    Key::Named(named),
+                    code,
+                    mods,
+                    Some(edge),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn session_picker_leaves_edges_and_ctrl_l_to_window_keys() {
         let mode = Some(PickerKeys::Sessions { editing: false });
         for (named, code) in [(Named::Home, Code::Home), (Named::End, Code::End)] {
@@ -1596,7 +1626,12 @@ mod keyboard_cursor_tests {
             };
             if matches!(
                 mode,
-                Some(PickerKeys::Workflows | PickerKeys::QuickSelect | PickerKeys::History)
+                Some(
+                    PickerKeys::Workflows
+                        | PickerKeys::Commands
+                        | PickerKeys::QuickSelect
+                        | PickerKeys::History
+                )
             ) {
                 for press in [
                     Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),

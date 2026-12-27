@@ -3,7 +3,7 @@
 //! 记录与检索都建立在家族共享的 `jterm_core::command_history` JSONL 索引上
 //! （与 anvil/forge 同名配置键、同文件格式），因此几个兄弟终端可以指向同
 //! 一份历史文件。Enter 只把选中的命令回填到打开选择器的 pane，从不执行。
-use crate::block_numbers::{DAY_MS, HOUR_MS, MINUTE_MS};
+use crate::block_numbers::DAY_MS;
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
@@ -11,7 +11,6 @@ use jterm_core::command_history::CommandHistoryRecord;
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // Await admission without consuming a blocking-pool thread. Keep this permit
 // inside the actual reader so even cancellation of its async task cannot admit
@@ -448,10 +447,7 @@ pub(crate) fn accept_clicked_record(
 
 impl HistoryPickerState {
     pub fn new(entries: Vec<CommandHistoryRecord>) -> Self {
-        let opened_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
+        let opened_at_ms = crate::block_query::opened_at_ms();
         let mut state = Self {
             loading: None,
             opened_at_ms,
@@ -659,21 +655,11 @@ impl HistoryPickerState {
     }
 
     fn age_ms(&self, record: &CommandHistoryRecord) -> Option<u64> {
-        // Both values are Unix milliseconds. A missing timestamp or a clock
-        // ahead of the opening instant cannot establish an elapsed duration.
-        self.opened_at_ms?.checked_sub(record.end_time_ms?)
+        crate::block_query::age_ms(self.opened_at_ms, record.end_time_ms)
     }
 
-    /// Display completed units only. Matching always uses raw milliseconds.
     pub fn age_label(&self, record: &CommandHistoryRecord) -> Option<String> {
-        let age = self.age_ms(record)?;
-        Some(match age {
-            0..=999 => "now".into(),
-            n if n < MINUTE_MS => format!("{}s", n / 1000),
-            n if n < HOUR_MS => format!("{}m", n / MINUTE_MS),
-            n if n < DAY_MS => format!("{}h", n / HOUR_MS),
-            n => format!("{}d", n / DAY_MS),
-        })
+        self.age_ms(record).map(crate::block_query::age_label)
     }
 
     pub fn status(&self) -> HistoryStatus {
@@ -828,6 +814,7 @@ impl HistoryPickerState {
                     let age = self.age_ms(record);
                     if (self.recent && age.is_none_or(|ms| ms >= DAY_MS))
                         || !query.matches_history(record.exit_code, record_directory(record), age)
+                        || !query.matches_command(Some(&record.command))
                     {
                         continue;
                     }
@@ -1189,6 +1176,7 @@ impl HistoryPickerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_numbers::{HOUR_MS, MINUTE_MS};
 
     fn write_private(path: &std::path::Path, contents: impl AsRef<[u8]>) {
         std::fs::write(path, contents).unwrap();
@@ -1388,6 +1376,47 @@ mod tests {
         assert_eq!(state.matching_runs(), 1);
         assert_eq!(state.selected_recall(), Some((4, "job-0".into())));
         assert_eq!(state.filtered()[0].end_time_ms, Some(OPENED - 1));
+    }
+
+    #[test]
+    fn leading_command_words_limit_counts_regex_and_recall() {
+        let mut state = session_picker(
+            4,
+            vec![
+                record("cargo test --lib", Some("/work"), 1),
+                record("cargo test --lib", Some("/work"), 1),
+                record("cargo test --doc", Some("/work"), 0),
+                record("cargo test-next --lib", Some("/work"), 1),
+                record("echo cargo test --lib", Some("/work"), 1),
+                record("cargo-nextest run", Some("/work"), 0),
+            ],
+        );
+        state.set_query("@cmd:cargo");
+        assert_eq!(state.match_count(), 4);
+        state.set_query("@cmd:cargo-nextest");
+        assert_eq!(
+            state.selected_command().as_deref(),
+            Some("cargo-nextest run")
+        );
+        state.set_query("@命令：“cargo test”　@次数：>=2");
+        assert_eq!(state.match_count(), 2);
+        assert_eq!(
+            state.selected_recall(),
+            Some((4, "cargo test --lib".into()))
+        );
+        let old = state.copy_request(CopyPart::Command).unwrap();
+        state.set_query("@cmd:\"cargo test");
+        assert!(state.query_error().is_some());
+        assert!(state.copy_selected(&old).is_none());
+        assert!(state.selected_recall().is_none());
+        state.apply_action(HistoryAction::ToggleRegex);
+        state.set_query(r#"@cmd:"cargo test" --d.c$"#);
+        assert_eq!(
+            state.selected_command().as_deref(),
+            Some("cargo test --doc")
+        );
+        state.set_query(r#"@cmd:"cargo test" --lib$"#);
+        assert_eq!(state.match_count(), 2);
     }
 
     #[test]

@@ -26,6 +26,57 @@ pub(crate) enum ChangeSide {
     After,
 }
 
+/// Classify one contiguous edit group, independently of whether its raw
+/// lines can be copied. A replacement may add and remove different counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChangeFilter {
+    #[default]
+    All,
+    Added,
+    Removed,
+    Replaced,
+}
+
+impl ChangeFilter {
+    pub const OPTIONS: [Self; 4] = [Self::All, Self::Added, Self::Removed, Self::Replaced];
+
+    fn kind(change: &Change) -> Self {
+        if change.deletions == 0 {
+            Self::Added
+        } else if change.additions == 0 {
+            Self::Removed
+        } else {
+            Self::Replaced
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Added => "Added",
+            Self::Removed => "Removed",
+            Self::Replaced => "Replaced",
+        }
+    }
+}
+
+/// A queued copy belongs to the exact selection that created it. Switching
+/// filters, even away and back to the same ordinal, retires the old target.
+#[derive(Clone, Debug)]
+pub(crate) struct ChangeTarget {
+    request_id: u64,
+    index: usize,
+    generation: Arc<()>,
+}
+
+impl PartialEq for ChangeTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.index == other.index
+            && Arc::ptr_eq(&self.generation, &other.generation)
+    }
+}
+
 /// Source line numbers refer to the retained snapshot, not the escaped
 /// report. Keep the LF (or CRLF) on each terminated line and never infer a
 /// final newline from the diff's own line endings.
@@ -96,7 +147,12 @@ struct Changes {
     originals: Arc<[OriginalChange]>,
     compact: Option<(Arc<str>, Arc<[Change]>)>,
     focused: bool,
-    selected: Option<usize>,
+    // Build the sorted ordinals once on the worker. Both rendered views
+    // and all clipboard payloads keep their original full-report indices.
+    groups: [Arc<[usize]>; 4],
+    filter: ChangeFilter,
+    position: Option<usize>,
+    generation: Arc<()>,
     limit_note: Option<Arc<str>>,
 }
 
@@ -108,6 +164,19 @@ impl Changes {
             }
         }
         &self.full
+    }
+
+    fn ordinals(&self) -> &[usize] {
+        &self.groups[self.filter as usize]
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.ordinals().get(self.position?).copied()
+    }
+
+    fn select(&mut self, position: usize) {
+        self.position = Some(position);
+        self.generation = Arc::new(());
     }
 }
 
@@ -162,16 +231,77 @@ impl ComparisonState {
 
     pub fn selected(&self) -> Option<usize> {
         match &self.phase {
-            ComparisonPhase::Ready(changes) => changes.selected,
+            ComparisonPhase::Ready(changes) => changes.selected(),
             _ => None,
         }
+    }
+
+    pub fn target(&self) -> Option<ChangeTarget> {
+        let ComparisonPhase::Ready(changes) = &self.phase else {
+            return None;
+        };
+        Some(ChangeTarget {
+            request_id: self.request_id,
+            index: changes.selected()?,
+            generation: changes.generation.clone(),
+        })
+    }
+
+    pub fn filter(&self) -> ChangeFilter {
+        match &self.phase {
+            ComparisonPhase::Ready(changes) => changes.filter,
+            _ => ChangeFilter::All,
+        }
+    }
+
+    pub fn count(&self, filter: ChangeFilter) -> usize {
+        match &self.phase {
+            ComparisonPhase::Ready(changes) => changes.groups[filter as usize].len(),
+            _ => 0,
+        }
+    }
+
+    pub fn limited(&self) -> bool {
+        matches!(&self.phase, ComparisonPhase::Ready(changes) if changes.limit_note.is_some())
+    }
+
+    pub fn set_filter(&mut self, request_id: u64, filter: ChangeFilter) -> bool {
+        let Some(changes) = self.ready_mut(request_id) else {
+            return false;
+        };
+        let ordinals = &changes.groups[filter as usize];
+        if filter == changes.filter || ordinals.is_empty() {
+            return false;
+        }
+        let position = changes
+            .selected()
+            .and_then(|index| ordinals.binary_search(&index).ok())
+            .unwrap_or(0);
+        changes.filter = filter;
+        changes.select(position);
+        true
+    }
+
+    fn next_filter(&self, reverse: bool) -> Option<ChangeFilter> {
+        let options = ChangeFilter::OPTIONS;
+        let current = self.filter() as usize;
+        (1..options.len())
+            .map(|offset| {
+                let delta = if reverse {
+                    options.len() - offset
+                } else {
+                    offset
+                };
+                options[(current + delta) % options.len()]
+            })
+            .find(|&filter| self.count(filter) > 0)
     }
 
     fn side_text(&self, side: ChangeSide) -> Option<&str> {
         let ComparisonPhase::Ready(changes) = &self.phase else {
             return None;
         };
-        let original = changes.originals.get(changes.selected?)?;
+        let original = changes.originals.get(changes.selected()?)?;
         match side {
             ChangeSide::Before => original.before.as_deref(),
             ChangeSide::After => original.after.as_deref(),
@@ -186,11 +316,11 @@ impl ComparisonState {
         let Some(changes) = self.ready_mut(request_id) else {
             return false;
         };
-        let count = changes.full.len();
+        let count = changes.ordinals().len();
         if count == 0 {
             return false;
         }
-        changes.selected = Some(match (changes.selected, previous) {
+        changes.select(match (changes.position, previous) {
             (None | Some(0), true) => count - 1,
             (Some(i), true) => i - 1,
             (None, false) => 0,
@@ -212,7 +342,16 @@ impl ComparisonState {
         let id = self.request_id;
         match key {
             Key::Named(Named::F7)
-                if !self.changes().is_empty()
+                if modifiers == Modifiers::CTRL
+                    || modifiers == (Modifiers::CTRL | Modifiers::SHIFT) =>
+            {
+                Some(Message::BlockComparisonFilter(
+                    id,
+                    self.next_filter(modifiers.shift())?,
+                ))
+            }
+            Key::Named(Named::F7)
+                if self.count(self.filter()) > 0
                     && (modifiers.is_empty() || modifiers == Modifiers::SHIFT) =>
             {
                 Some(Message::BlockComparisonStep(id, modifiers.shift()))
@@ -225,7 +364,7 @@ impl ComparisonState {
                 Some(Message::BlockComparisonToggle(id))
             }
             Key::Character(c) if modifiers == Modifiers::CTRL && c.eq_ignore_ascii_case("c") => {
-                Some(Message::BlockComparisonCopyChange(id, self.selected()?))
+                Some(Message::BlockComparisonCopyChange(self.target()?, None))
             }
             Key::Character(c) if modifiers == Modifiers::ALT => {
                 let side = match c.as_str() {
@@ -233,25 +372,27 @@ impl ComparisonState {
                     "2" => ChangeSide::After,
                     _ => return None,
                 };
-                let selected = self.selected()?;
                 self.can_copy_side(side)
-                    .then_some(Message::BlockComparisonCopySide(id, selected, side))
+                    .then_some(Message::BlockComparisonCopyChange(
+                        self.target()?,
+                        Some(side),
+                    ))
             }
             _ => None,
         }
     }
 
     pub fn position_label(&self) -> String {
-        let count = self.changes().len();
-        let Some(i) = self.selected() else {
-            return if count == 1 {
-                "1 change".into()
-            } else {
-                format!("{count} changes")
-            };
+        let ComparisonPhase::Ready(changes) = &self.phase else {
+            return String::new();
         };
-        let change = &self.changes()[i];
-        let mut label = format!("{} / {count}", i + 1);
+        let Some(position) = changes.position else {
+            return "Select a change with F7".into();
+        };
+        let ordinals = changes.ordinals();
+        let change = &changes.full[ordinals[position]];
+        let kind = ChangeFilter::kind(change).label();
+        let mut label = format!("{} / {}  ·  {kind}", position + 1, ordinals.len());
         if change.deletions > 0 {
             label.push_str(&format!(
                 "  ·  Before L{} −{}",
@@ -369,6 +510,12 @@ fn comparison_report(snapshot: &SessionExportSnapshot) -> Result<ComparisonRepor
     let mut changes = Changes::default();
     if let Some(layout) = comparison_context::analyze(&comparison.text) {
         changes.full = report_offsets(layout.full, body.len());
+        let mut groups: [Vec<usize>; 4] = Default::default();
+        for (index, change) in changes.full.iter().enumerate() {
+            groups[ChangeFilter::All as usize].push(index);
+            groups[ChangeFilter::kind(change) as usize].push(index);
+        }
+        changes.groups = groups.map(Arc::from);
         changes.compact = layout.compact.map(|(diff, index)| {
             (
                 Arc::from(format!("{body}{diff}")),
@@ -629,12 +776,26 @@ impl BlockReview {
         }
     }
 
-    pub(crate) fn copy_change_text(&self, request_id: u64, selected: usize) -> Option<String> {
+    pub(crate) fn copy_current_change(
+        &self,
+        target: &ChangeTarget,
+        side: Option<ChangeSide>,
+    ) -> Option<String> {
+        if self.comparison.as_ref()?.target().as_ref() != Some(target) {
+            return None;
+        }
+        match side {
+            Some(side) => self.copy_change_side(target.request_id, target.index, side),
+            None => self.copy_change_text(target.request_id, target.index),
+        }
+    }
+
+    fn copy_change_text(&self, request_id: u64, selected: usize) -> Option<String> {
         let state = self.comparison.as_ref()?;
         let ComparisonPhase::Ready(changes) = &state.phase else {
             return None;
         };
-        if state.request_id != request_id || changes.selected != Some(selected) {
+        if state.request_id != request_id || changes.selected() != Some(selected) {
             return None;
         }
         let change = changes.full.get(selected)?;
@@ -645,7 +806,7 @@ impl BlockReview {
         })
     }
 
-    pub(crate) fn copy_change_side(
+    fn copy_change_side(
         &self,
         request_id: u64,
         selected: usize,
@@ -793,7 +954,8 @@ mod tests {
             assert!(!state.can_copy_side(missing_side));
             assert!(matches!(
                 state.shortcut(&key, Modifiers::ALT, false),
-                Some(Message::BlockComparisonCopySide(9, i, s)) if i == selected && s == side
+                Some(Message::BlockComparisonCopyChange(target, Some(s)))
+                    if target.request_id == 9 && target.index == selected && s == side
             ));
             assert!(state.shortcut(&missing, Modifiers::ALT, false).is_none());
             assert!(state.shortcut(&key, Modifiers::ALT, true).is_none());
@@ -872,10 +1034,11 @@ mod tests {
             );
         }
         assert!(state.step(9, false));
-        assert_eq!(state.position_label(), "1 / 1  ·  After L2 +1");
+        assert_eq!(state.position_label(), "1 / 1  ·  Added  ·  After L2 +1");
         assert!(matches!(
             state.shortcut(&copy, Modifiers::CTRL, false),
-            Some(Message::BlockComparisonCopyChange(9, 0))
+            Some(Message::BlockComparisonCopyChange(target, None))
+                if target.request_id == 9 && target.index == 0
         ));
         assert!(state
             .shortcut(&copy, Modifiers::CTRL | Modifiers::SHIFT, false)
@@ -892,6 +1055,135 @@ mod tests {
             assert!(state.shortcut(&f7, Modifiers::NONE, false).is_none());
             assert!(!state.step(9, true));
             assert!(review.copy_change_text(9, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn filters_use_edit_groups_and_keep_source_ordinals_in_both_views() {
+        use ChangeFilter::{Added, All, Removed, Replaced};
+        use ChangeSide::{After, Before};
+        let gap = "same\n".repeat(18);
+        let mut review = review_for_output(
+            &format!("old\n{gap}deleted\nalso deleted\nmiddle\nend\nfinish\n"),
+            &format!("new\nand new\n{gap}middle\nadded\nend\nsecond\nfinish\n"),
+            false,
+        );
+        let report = review.comparison_copy(9).unwrap();
+        let state = review.comparison.as_mut().unwrap();
+        assert_eq!(state.filter(), All);
+        assert_eq!(ChangeFilter::OPTIONS.map(|f| state.count(f)), [4, 2, 1, 1]);
+        assert!(!state.limited());
+        assert!(state.target().is_none());
+        assert!(!state.set_filter(8, Added));
+        assert!(state.set_filter(9, Added));
+        assert_eq!(state.selected(), Some(2));
+        assert!(state.position_label().starts_with("1 / 2  ·  Added"));
+        for (previous, index, line) in [(true, 3, "second\n"), (false, 2, "added\n")] {
+            let state = review.comparison.as_mut().unwrap();
+            assert!(state.step(9, previous));
+            assert_eq!(state.selected(), Some(index));
+            let target = state.target().unwrap();
+            for _ in 0..2 {
+                assert!(review.comparison.as_mut().unwrap().toggle_context(9));
+                let state = review.comparison.as_ref().unwrap();
+                let change = &state.changes()[index];
+                let report = state.focused_text().unwrap_or(&review.body);
+                let expected = format!("+{line}");
+                assert_eq!(&report[change.added.clone()], expected);
+                assert_eq!(review.copy_current_change(&target, None), Some(expected));
+                assert_eq!(
+                    review.copy_current_change(&target, Some(After)).as_deref(),
+                    Some(line)
+                );
+                assert!(review.copy_current_change(&target, Some(Before)).is_none());
+            }
+        }
+        let state = review.comparison.as_mut().unwrap();
+        assert!(state.set_filter(9, Removed));
+        assert_eq!(state.selected(), Some(1));
+        assert!(state.can_copy_side(Before));
+        assert!(!state.can_copy_side(After));
+        assert!(state.set_filter(9, Replaced));
+        assert_eq!(state.selected(), Some(0));
+        assert_eq!(
+            state.position_label(),
+            "1 / 1  ·  Replaced  ·  Before L1 −1  ·  After L1 +2"
+        );
+        assert!(state.can_copy_side(Before));
+        assert!(state.can_copy_side(After));
+        assert_eq!(review.comparison_copy(9).as_deref(), Some(report.as_str()));
+    }
+
+    #[test]
+    fn filter_changes_retire_old_copies_even_when_the_same_group_survives() {
+        use ChangeFilter::{Added, All};
+        let mut review = review_for_output("line\nsplit\n", "one\nline\ntwo\nsplit\n", false);
+        let state = review.comparison.as_mut().unwrap();
+        assert!(state.step(9, true));
+        let old = state.target().unwrap();
+        assert_eq!(old.index, 1);
+        assert!(state.set_filter(9, Added));
+        assert_eq!(state.selected(), Some(1));
+        let filtered = state.target().unwrap();
+        assert!(state.set_filter(9, All));
+        assert_eq!(state.selected(), Some(1));
+        let current = state.target().unwrap();
+        for stale in [old, filtered] {
+            assert!(review.copy_current_change(&stale, None).is_none());
+            assert!(review
+                .copy_current_change(&stale, Some(ChangeSide::After))
+                .is_none());
+        }
+        assert_eq!(
+            review.copy_current_change(&current, None).as_deref(),
+            Some("+two\n")
+        );
+        let other = review_for_output("line\nsplit\n", "one\nline\ntwo\nsplit\n", false);
+        assert!(other.copy_current_change(&current, None).is_none());
+    }
+
+    #[test]
+    fn filter_shortcuts_skip_empty_types_and_respect_limits_and_pending_reports() {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        use ChangeFilter::{Added, All, Removed, Replaced};
+        let f7 = Key::Named(Named::F7);
+        let ctrl = Modifiers::CTRL;
+        let reverse = ctrl | Modifiers::SHIFT;
+        let mut review = review_for_output("gone\nsame\n", "same\nnew\n", true);
+        let state = review.comparison.as_mut().unwrap();
+        assert!(state.limited());
+        assert!(!state.set_filter(9, Replaced));
+        assert!(state.shortcut(&f7, ctrl, true).is_none());
+        assert!(state.shortcut(&f7, ctrl | Modifiers::ALT, false).is_none());
+        for (mods, expected) in [
+            (ctrl, Added),
+            (ctrl, Removed),
+            (ctrl, All),
+            (reverse, Removed),
+        ] {
+            let Some(Message::BlockComparisonFilter(id, filter)) = state.shortcut(&f7, mods, false)
+            else {
+                panic!("expected a filter action");
+            };
+            assert_eq!(filter, expected);
+            assert!(state.set_filter(id, filter));
+        }
+        let target = state.target().unwrap();
+        assert!(review
+            .copy_current_change(&target, None)
+            .unwrap()
+            .contains("partial captured output"));
+        assert!(review
+            .copy_current_change(&target, Some(ChangeSide::Before))
+            .is_none());
+        for mut review in [
+            review_for_output("same", "same", false),
+            BlockReview::comparing(42, &[0, 1], 9, ComparisonSource::Selected),
+        ] {
+            let state = review.comparison.as_mut().unwrap();
+            assert!(state.shortcut(&f7, ctrl, false).is_none());
+            assert!(!state.set_filter(9, Added));
+            assert!(state.target().is_none());
         }
     }
 

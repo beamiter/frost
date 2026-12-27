@@ -213,11 +213,22 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
 
 | 字段 | 中文写法 | 匹配规则 |
 | --- | --- | --- |
+| `@cmd` | `@命令：“cargo test”` | 按命令开头的完整词匹配，多个词用英文或中文双引号括起 |
+| `@age` | `@距今：<1天` | 从命令结束到打开面板时的间隔，可用 `ms`、`s`、`m`、`h`、`d` 或对应中文单位 |
 | `@id` | `@编号：4..9` | 块编号，可从 0 开始 |
 | `@exit` | `@退出码：-1` | 整数退出码，可为负数 |
 | `@time` | `@耗时：500ms..1.5s` | 每个值都须带 `ms`、`s`、`m` 或 `h`。秒最多支持三位小数 |
 | `@cwd` | `@目录："/my dir"` | 精确匹配记录的工作目录。含空格的路径用双引号括起 |
 | `@tree` | `@目录树：“/my dir”` | 匹配指定目录及所有子目录。与 `@cwd` 二选一 |
+
+要查最近一天失败的测试，输入 `@cmd:"cargo test" @age:<24h @exit:>0 panic`，再把 **Scope** 切到
+**Out**，即可只在这些命令的输出里查找 `panic`。`@cmd` 忽略行首空白，区分大小写，保留词间原有空格。
+它匹配 `cargo test --lib`，排除 `cargo test-next`、`echo cargo test` 和命令缺失或被截断的块。
+不展开别名或路径。正则、大小写和整词开关只控制筛选条件后面的搜索文字。用 `@@cmd:git` 搜索字面量 `@cmd:git`。
+
+`@age` 的基准时间在打开面板时固定，重新打开时更新。结果显示已过的整秒、分钟、小时或天数，
+比较时使用原始毫秒值。`@age:unknown` 匹配结束时间缺失或晚于打开面板的记录。
+`@time:>=2s` 仍只看命令执行耗时，可以与 `@age` 组合。
 
 例如，`@tree:/work` 匹配 `/work` 和 `/work/app`，排除 `/worker`。
 目录树按记录的绝对路径逐段比较，不访问文件系统，也不解析符号链接。
@@ -271,6 +282,11 @@ Frost 在同一窗格的保留记录中查找最近一次匹配。原始命令�
 按 `F7` 跳到下一处，`Shift+F7` 跳到上一处，到达边界后循环。首次向前跳到第一处，反向跳到
 最后一处。高亮区显示当前变化，工具栏显示序号和各侧的起始行号，行号从 1 开始。
 
+想逐处查看新出现的输出时，点击 **Added**。**Removed** 只看删除，**Replaced** 只看同时有增删的组，
+**All** 恢复全部。按 `Ctrl+F7` 向前切换类型，`Ctrl+Shift+F7` 反向切换，跳过计数为零的类型。
+当前变化仍符合条件时保留选择，否则选中第一处。此时 `F7` 和 `Shift+F7` 只在所选类型内循环。
+计数以报告显示的组为准。切换类型不隐藏正文，也不改变 **Copy comparison** 复制的完整报告。
+
 较长的相同片段默认折叠，标出省略行数，每处变化前后保留三行上下文。按 `Ctrl+G` 切换
 **Show all lines** 和 **Focus changes** 时保留当前变化。选定变化后，按 `Ctrl+C` 或点击
 **Copy change** 只复制本处增删行及相关的行尾提示。报告有限制时，会在片段开头附上比较摘要。
@@ -316,6 +332,7 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   - 输入 `#12` 可定位标签栏中从左数第 12 个标签。输入 `is:split -is:active build` 可在其他分屏标签中按标题搜索 `build`。
   - 输入 `#3.2` 可直接切到第 3 个标签的第 2 个窗格，编号与分屏标题栏一致。切换时保留窗格的放大状态。
   - 输入 `窗格：` 或 `pane:` 列出所有窗格。加上标题可查找未聚焦的窗格，例如 `#3 pane:build` 在第 3 个标签内查找，`状态：当前 窗格：日志` 只查当前标签。分屏按窗格标题匹配，单窗格标签沿用标签名。隐藏标题时两者都只匹配 `Private`。
+  - 用 `mode:shell`、`mode:block`、`mode:unified` 或 `mode:chat` 筛选标签的显示模式。同一标签下的窗格共用该模式。`模式：统一 窗格：日志` 查找统一模式下的日志窗格，`-mode:chat is:split` 排除聊天模式。`pane: mode:block` 列出命令块模式的窗格，`pane:mode:block` 则按标题查找字面量 `mode:block`。
   - 状态条件放在标题前，可组合 `is:pinned`（置顶）、`is:marked`（标记）、`is:split`（分屏）、`is:zoomed`（放大）、`is:active`（当前）和 `is:private`（隐藏标题）。中文写法如 `状态：分屏 -状态：当前`。
   - 用 `title:#12` 或 `标题：is:pinned` 搜索含有这些文字的标题。无效编号或互相矛盾的条件会显示提示。
 - 启用 `restore_session` 后，重启时最多恢复 32 个可保存的终端。超过上限时会提示一次，优先保留当前标签的窗格，其余按会话原顺序补足。保留下来的标签维持原来的相对顺序和分屏关系。这个上限不影响正在运行的终端。
@@ -667,6 +684,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 撤销最近一次清空 | 命令面板 **Undo Clear Blocks**（可配置 `block:undo_clear`；不恢复书签或选区） |
 | 审阅所选命令 | `Ctrl+Shift+I`（先打开只读审阅；显式点击 Insert 才回填，不执行） |
 | 滚动审阅或比较报告 | `↑` / `↓` 逐行滚动，`PageUp` / `PageDown` 翻页，`Home` / `End` 跳到开头或末尾，`Esc` 关闭 |
+| 切换输出变化类型 | `Ctrl+F7` / `Ctrl+Shift+F7` 循环切换全部、新增、删除和替换 |
 | 跳到下一处 / 上一处变化 | `F7` / `Shift+F7`（仅在比较报告内） |
 | 复制当前变化 | `Ctrl+C`（仅在比较报告已定位变化后） |
 | 复制当前变化的旧行 / 新行 | `Alt+1` / `Alt+2`（仅在比较报告已定位变化后，保留原始行尾） |
@@ -703,6 +721,13 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 如果已知 `keybindings.toml` 中的命令 ID，可直接输入 `edit:quick_select`。
 用 `pane:` 列出窗格命令，再加空格分隔的关键词缩小范围。例如 `pane: right focus` 会选中向右切换焦点的命令。
 也可以用全角冒号和空格输入 `pane：　right　focus`。
+
+也可按当前生效的快捷键反查命令面板中的操作。用空格将一个 `key:` 条件与命令名、中文别名或命令 ID 组合。
+`shortcut:` 和 `快捷键：` 也可用。修改并重载按键配置后，提示和查询都会更新。
+
+- `key:ctrl+shift+f` 或 `快捷键：Ctrl＋Shift＋F` 精确匹配整个组合。
+- `key:f` 查找主键为 F 的操作。`key:ctrl+shift pane:` 查找同时包含 Ctrl 和 Shift 的窗格快捷键，允许额外修饰键。
+- `key:bound`（`快捷键：已绑定`）只看有快捷键的操作。`key:unbound`（`快捷键：未绑定`）也会列出仅能从面板调用的操作。
 
 按 `Ctrl+Shift+Space` 打开 **Quick Select**，也可按 `Ctrl+Shift+P`，搜索 `Quick Select` 后按 `Enter`。
 从当前窗格复制路径、链接、网络地址、哈希或 UUID 时，输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
@@ -940,8 +965,10 @@ JSON 使用版本化的 `frost.block-session` v1 envelope，记录 pane session�
 Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败。
 
 按 `F1` 或点击 **Filters** 查看示例。查询开头支持与[命令块浏览器](#命令块浏览器)相同的
-`@tree`、`@cwd` 和 `@exit` 条件，可叠加面板上的筛选按钮。先筛选执行记录，再折叠和统计次数。
+`@cmd`、`@age`、`@tree`、`@cwd` 和 `@exit` 条件，可叠加面板上的筛选按钮。先筛选执行记录，再折叠和统计次数。
 
+- `@命令：git @次数：>=2 status` 在同一目录至少执行两次的 `git` 命令中搜索 `status`。
+- `@cmd:"cargo test" @age:<1d` 保留过去一天以 `cargo test` 开头的命令，包括带其他参数的记录。
 - `@tree:/work @exit:1 build` 在 `/work` 及其子目录中，查找退出码为 1 且匹配 `build` 的记录。
 - `@目录树：“/my dir” @退出码：1..3 build` 使用带空格的目录名，退出码范围包含两端。
 - `@cwd:/work` 只查该目录，`@cwd:unknown` 只查缺少目录的记录。
@@ -1707,6 +1734,12 @@ F7 and Shift+F7 cycle through the changes shown in the report. The first press
 selects the first or last change. Each group of adjacent removed (`-`) and added
 (`+`) lines counts as one change. The toolbar shows the current position and the
 first changed line on each affected side, counting from 1.
+
+Select **Added**, **Removed** or **Replaced** to navigate just that type of
+change. Replacements contain both added and removed lines. Ctrl+F7 and
+Ctrl+Shift+F7 cycle through the nonempty types and **All**. F7 and Shift+F7
+then visit only the matching groups. Counts cover the groups shown in the
+report. The filter leaves the report and **Copy comparison** unchanged.
 
 Long unchanged sections fold by default, leaving three lines of context around
 each change. Ctrl+G toggles the full view while keeping the same change selected.

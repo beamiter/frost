@@ -1,5 +1,6 @@
 /// 快捷键可配置化系统
 use crate::persistence::{self, FileRevision};
+use jterm_core::keybindings::{parse, Chord, Mods, ParseError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -446,6 +447,80 @@ pub struct KeyBindingsLoad {
 }
 
 const MAX_SHORTCUT_DISPLAY_BYTES: usize = 256;
+const MAX_SHOWN_CHORDS: usize = 3;
+
+/// A bare key ignores modifiers, a set of modifiers can be a subset, and
+/// a complete chord must match exactly. Never combine two aliases of a row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShortcutFilter {
+    Bound,
+    Unbound,
+    Chord(Chord),
+    Modifiers(Mods),
+}
+
+impl ShortcutFilter {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("bound") || value == "已绑定" {
+            return Some(Self::Bound);
+        }
+        if value.eq_ignore_ascii_case("unbound") || value == "未绑定" {
+            return Some(Self::Unbound);
+        }
+        let value = value.replace('＋', "+");
+        match parse(&value) {
+            Ok(chord) => Some(Self::Chord(chord)),
+            // Core rejects modifiers without a key. Add a temporary key to
+            // validate the entire set with the same aliases and duplicates
+            // as keybindings.toml. An unfinished "ctrl+" stays invalid.
+            Err(ParseError::MissingKey) if !value.ends_with('+') => parse(&format!("{value}+x"))
+                .ok()
+                .map(|chord| Self::Modifiers(chord.mods)),
+            _ => None,
+        }
+    }
+
+    fn matches(self, chord: Chord) -> bool {
+        match self {
+            Self::Bound => true,
+            Self::Unbound => false,
+            Self::Chord(want) => {
+                want.key == chord.key && (want.mods == Mods::default() || want.mods == chord.mods)
+            }
+            Self::Modifiers(want) => {
+                (!want.ctrl || chord.mods.ctrl)
+                    && (!want.shift || chord.mods.shift)
+                    && (!want.alt || chord.mods.alt)
+                    && (!want.sup || chord.mods.sup)
+            }
+        }
+    }
+
+    pub(crate) fn matches_row(self, chords: &[Chord]) -> bool {
+        if self == Self::Unbound {
+            chords.is_empty()
+        } else {
+            chords.iter().any(|&chord| self.matches(chord))
+        }
+    }
+
+    pub(crate) fn label(self, chords: &[Chord]) -> Option<String> {
+        let matches = chords.iter().copied().filter(|&chord| self.matches(chord));
+        shortcut_display(matches)
+    }
+}
+
+fn shortcut_display(chords: impl Iterator<Item = Chord>) -> Option<String> {
+    let labels = displayed_chords(chords);
+    (!labels.is_empty()).then(|| bound_shortcut_display(labels.join(" / ")))
+}
+
+fn displayed_chords(chords: impl Iterator<Item = Chord>) -> Vec<String> {
+    chords
+        .take(MAX_SHOWN_CHORDS)
+        .map(|chord| chord.display())
+        .collect()
+}
 
 pub(crate) fn bound_shortcut_display(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_SHORTCUT_DISPLAY_BYTES)
@@ -702,7 +777,11 @@ impl KeyBindings {
     /// aliases than this has a legible label instead of a row that grows
     /// without bound.
     pub fn chords_for(&self, command_id: &str) -> Vec<String> {
-        const MAX_SHOWN_CHORDS: usize = 3;
+        displayed_chords(self.all_chords_for(command_id))
+    }
+
+    /// The palette indexes every alias before applying the display cap.
+    pub(crate) fn all_chords_for(&self, command_id: &str) -> impl Iterator<Item = Chord> + '_ {
         let mut bound: Vec<&String> = self
             .bindings
             .iter()
@@ -710,15 +789,7 @@ impl KeyBindings {
             .map(|(chord, _)| chord)
             .collect();
         bound.sort_unstable();
-        bound
-            .into_iter()
-            .filter_map(|chord| {
-                jterm_core::keybindings::parse(chord)
-                    .ok()
-                    .map(|chord| chord.display())
-            })
-            .take(MAX_SHOWN_CHORDS)
-            .collect()
+        bound.into_iter().filter_map(|chord| parse(chord).ok())
     }
 
     /// One display label for a command id, or `None` when nothing is bound.
@@ -727,8 +798,7 @@ impl KeyBindings {
     /// to the shipped default: the default is exactly the wrong answer for a
     /// user who removed the binding.
     pub fn shortcut_label(&self, command_id: &str) -> Option<String> {
-        let chords = self.chords_for(command_id);
-        (!chords.is_empty()).then(|| bound_shortcut_display(chords.join(" / ")))
+        shortcut_display(self.all_chords_for(command_id))
     }
 
     /// 获取快捷键对应的命令
@@ -1081,6 +1151,54 @@ mod tests {
             Some(Command::SessionNew),
             "the Alt-less base keeps its own command"
         );
+    }
+
+    #[test]
+    fn shortcut_search_uses_the_binding_grammar_and_one_chord_at_a_time() {
+        let chords = [
+            "ctrl+a",
+            "alt+b",
+            "super+ctrl+alt+shift+left",
+            "shift++",
+            "ctrl+ю",
+        ]
+        .map(|s| parse(s).unwrap());
+        for (value, label) in [
+            ("Control", "Ctrl+A / Ctrl+Shift+Alt+Super+Left / Ctrl+Ю"),
+            ("A", "Ctrl+A"),
+            ("option+WIN", "Ctrl+Shift+Alt+Super+Left"),
+            (
+                "meta＋shift＋control＋alt＋arrowleft",
+                "Ctrl+Shift+Alt+Super+Left",
+            ),
+            ("cmd+SHIFT", "Ctrl+Shift+Alt+Super+Left"),
+            ("plus", "Shift++"),
+            ("shift++", "Shift++"),
+            ("ctrl+Ю", "Ctrl+Ю"),
+        ] {
+            let filter = ShortcutFilter::parse(value).unwrap();
+            assert!(filter.matches_row(&chords), "{value}");
+            assert_eq!(filter.label(&chords).as_deref(), Some(label), "{value}");
+        }
+        for value in ["ctrl+left", "ctrl+b", "shift+a", "ctrl+alt+a"] {
+            let filter = ShortcutFilter::parse(value).unwrap();
+            assert!(!filter.matches_row(&chords), "{value}");
+            assert_eq!(filter.label(&chords), None);
+        }
+        assert!(!ShortcutFilter::parse("ctrl+alt")
+            .unwrap()
+            .matches_row(&chords[..2]));
+        for value in [
+            "",
+            "ctrl+",
+            "ctrl++x",
+            "ctrl+control",
+            "alt+option+b",
+            "ctrl+f25",
+            "none+",
+        ] {
+            assert_eq!(ShortcutFilter::parse(value), None, "{value}");
+        }
     }
 
     #[test]

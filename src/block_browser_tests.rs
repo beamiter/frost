@@ -419,6 +419,55 @@ fn filters_count_retained_metadata_and_never_infer_success() {
 }
 
 #[test]
+fn command_and_age_use_complete_zone_metadata_before_counting() {
+    let mut terminal = TerminalState::new(80, 24);
+    for (command, end) in [
+        ("cargo test --lib", Some(1001)),
+        ("cargo test-next", Some(1001)),
+        ("echo cargo test", Some(1001)),
+        ("cargo test --old", Some(1000)),
+        ("cargo test --unknown", None),
+        ("cargo test --future", Some(2001)),
+        ("cargo test --cut", Some(1001)),
+    ] {
+        let encoded = command.replace(' ', "%20");
+        terminal.process_input(
+            format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\
+             \x1b]133;C;cmdline_url={encoded}\x07panic\r\n\
+             \x1b]133;D;exit_code=101\x07"
+            )
+            .as_bytes(),
+        );
+        terminal.command_zones.back_mut().unwrap().finished_at_ms = end;
+    }
+    terminal.command_zones.back_mut().unwrap().command_truncated = true;
+    let opened = Some(2000);
+    let query = parsed_block_query("@命令：“cargo test” @距今：<1秒 @exit:>0 panic").unwrap();
+    assert_eq!(query.text, "panic");
+    let counts = BlockSearchFilter::counts(
+        query.zones(&terminal, opened),
+        &block_mode::BlockBookmarks::default(),
+        None,
+        1000,
+    );
+    assert_eq!(counts[BlockSearchFilter::All as usize], 1);
+    assert_eq!(counts[BlockSearchFilter::Failed as usize], 1);
+    assert_eq!(query.zones(&terminal, opened).next().unwrap().id, 0);
+    assert_eq!(query.zones(&terminal, None).count(), 0);
+    let missing = parsed_block_query("@cmd:cargo @age:unknown").unwrap();
+    assert_eq!(
+        missing
+            .zones(&terminal, opened)
+            .map(|z| z.id)
+            .collect::<Vec<_>>(),
+        [4, 5]
+    );
+    let age_only = parsed_block_query("@age:<1s").unwrap();
+    assert_eq!(age_only.zones(&terminal, opened).count(), 4);
+}
+
+#[test]
 fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
     let mut terminal = TerminalState::new(80, 16);
     for (cwd, exit) in [
@@ -445,19 +494,19 @@ fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
     assert_eq!(terminal.command_zones.len(), 4);
     for zone in &terminal.command_zones {
         assert_eq!(
-            query.includes(zone),
+            query.includes(zone, None),
             history.matches_history(zone.exit_code.unwrap(), zone.cwd.as_deref(), None),
         );
     }
     assert_eq!(
         query
-            .zones(&terminal)
+            .zones(&terminal, None)
             .map(|zone| zone.id)
             .collect::<Vec<_>>(),
         [0, 1]
     );
     let counts = BlockSearchFilter::counts(
-        query.zones(&terminal),
+        query.zones(&terminal, None),
         &block_mode::BlockBookmarks::default(),
         None,
         1000,
@@ -467,7 +516,7 @@ fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
     assert_eq!(
         parsed_block_query("@cwd:/work")
             .unwrap()
-            .zones(&terminal)
+            .zones(&terminal, None)
             .count(),
         1
     );
@@ -511,13 +560,14 @@ fn real_block_metadata_limits_chips_and_precedes_the_output_regex_hit_cap() {
     bookmarks.toggle(0);
     bookmarks.toggle(4);
     let query = parsed_block_query("@exit:1 @time:>=2s @cwd:/work ^ERR-[0-9]+$").unwrap();
-    let counts = BlockSearchFilter::counts(query.zones(&terminal), &bookmarks, Some(2), 5000);
+    let counts = BlockSearchFilter::counts(query.zones(&terminal, None), &bookmarks, Some(2), 5000);
     // #3 matches the metadata even though only its command matches the regex.
     assert_eq!(
         BlockSearchFilter::ORDER.map(|f| counts[f as usize]),
         [2, 2, 0, 1, 1, 1, 0]
     );
-    let eligible: std::collections::HashSet<_> = query.zones(&terminal).map(|z| z.id).collect();
+    let eligible: std::collections::HashSet<_> =
+        query.zones(&terminal, None).map(|z| z.id).collect();
     assert_eq!(eligible, [0, 3].into_iter().collect());
 
     let search = |filtered: bool| {

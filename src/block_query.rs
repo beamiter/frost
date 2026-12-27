@@ -43,12 +43,43 @@ pub(crate) struct Query<'a> {
     exit: Option<NumberFilter>,
     time: Option<NumberFilter>,
     age: Option<NumberFilter>,
+    command: Option<&'a str>,
     /// Applied by the history picker after per-run predicates.
     pub(crate) count: Option<NumberFilter>,
     cwd: Option<Directory<'a>>,
 }
 
+/// Freeze elapsed-time filters for one picker lifetime, even across a refresh.
+pub(crate) fn opened_at_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+}
+
+/// Both values are Unix milliseconds. If the clock appears to run backwards,
+/// the elapsed time is unknown, even for a new completion while the picker is open.
+pub(crate) fn age_ms(opened_at_ms: Option<u64>, end_time_ms: Option<u64>) -> Option<u64> {
+    opened_at_ms?.checked_sub(end_time_ms?)
+}
+
+/// Display completed units only. Matching always uses raw milliseconds.
+pub(crate) fn age_label(age: u64) -> String {
+    use crate::block_numbers::{DAY_MS, HOUR_MS, MINUTE_MS};
+    match age {
+        0..=999 => "now".into(),
+        n if n < MINUTE_MS => format!("{}s", n / 1000),
+        n if n < HOUR_MS => format!("{}m", n / MINUTE_MS),
+        n if n < DAY_MS => format!("{}h", n / HOUR_MS),
+        n => format!("{}d", n / DAY_MS),
+    }
+}
+
 impl Query<'_> {
+    pub fn filters_age(&self) -> bool {
+        self.age.is_some()
+    }
+
     pub fn filters_time(&self) -> bool {
         self.time.is_some()
     }
@@ -58,6 +89,7 @@ impl Query<'_> {
             || self.exit.is_some()
             || self.time.is_some()
             || self.age.is_some()
+            || self.command.is_some()
             || self.count.is_some()
             || self.cwd.is_some()
     }
@@ -78,10 +110,23 @@ impl Query<'_> {
     }
 
     pub fn matches_history(&self, exit: i32, cwd: Option<&str>, age_ms: Option<u64>) -> bool {
+        self.matches_age(age_ms) && self.matches_context(Some(exit), cwd)
+    }
+
+    pub fn matches_age(&self, age_ms: Option<u64>) -> bool {
         self.age
             .as_ref()
             .is_none_or(|f| f.matches(age_ms.map(i128::from)))
-            && self.matches_context(Some(exit), cwd)
+    }
+
+    /// Literal leading words, independent of how the suffix is searched.
+    /// Do not interpret shell syntax, aliases, assignments or executable paths.
+    pub fn matches_command(&self, command: Option<&str>) -> bool {
+        self.command.is_none_or(|prefix| {
+            command
+                .and_then(|line| line.trim_start().strip_prefix(prefix))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        })
     }
 
     fn matches_context(&self, exit: Option<i32>, cwd: Option<&str>) -> bool {
@@ -110,34 +155,58 @@ fn valid_tree_tail(tail: &str) -> bool {
         })
 }
 
+// Quotes delimit a whole value. Never expand escapes or resolve aliases.
+fn quoted_value<'a>(
+    input: &'a str,
+    invalid: &'static str,
+) -> Result<(&'a str, &'a str), &'static str> {
+    let quoted = input
+        .strip_prefix('"')
+        .map(|s| (s, '"'))
+        .or_else(|| input.strip_prefix('“').map(|s| (s, '”')));
+    if let Some((quoted, closing)) = quoted {
+        let (value, rest) = quoted.split_once(closing).ok_or(invalid)?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return Err(invalid);
+        }
+        Ok((value, rest))
+    } else {
+        let (value, rest) = word(input);
+        if value.contains('"') {
+            return Err(invalid);
+        }
+        Ok((value, rest))
+    }
+}
+
+fn command(input: &str) -> Result<(&str, &str), &'static str> {
+    let invalid = r#"Use @cmd:git or @cmd:"cargo test" for literal leading words."#;
+    let (value, rest) = quoted_value(input, invalid)?;
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().any(|ch| {
+            ch.is_control()
+                || ch == '\u{fffd}'
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
+                || (ch.is_whitespace() && ch != ' ')
+        })
+        || (!input.starts_with(['"', '“']) && value.contains(['“', '”']))
+    {
+        return Err(invalid);
+    }
+    Ok((value, rest))
+}
+
 fn directory(input: &str, tree: bool) -> Result<(Directory<'_>, &str), &'static str> {
     let invalid = if tree {
         r#"Use @tree:/work or @tree:"/my dir" without . or .. components or repeated slashes."#
     } else {
         r#"Use @cwd:/work, @cwd:"/my dir" or @cwd:unknown."#
     };
-    // Quotes delimit the entire path. Never expand escapes, resolve aliases,
-    // or interpret a recorded directory on the machine running the browser.
-    let quoted = input
-        .strip_prefix('"')
-        .map(|s| (s, '"'))
-        .or_else(|| input.strip_prefix('“').map(|s| (s, '”')));
-    let (path, rest) = if let Some((quoted, closing)) = quoted {
-        let (path, rest) = quoted.split_once(closing).ok_or(invalid)?;
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return Err(invalid);
-        }
-        (path, rest)
-    } else {
-        let (path, rest) = word(input);
-        if !tree && path == "unknown" {
-            return Ok((Directory::Missing, rest));
-        }
-        if path.contains('"') {
-            return Err(invalid);
-        }
-        (path, rest)
-    };
+    let (path, rest) = quoted_value(input, invalid)?;
+    if !tree && path == "unknown" && input.starts_with("unknown") {
+        return Ok((Directory::Missing, rest));
+    }
     if path.trim().is_empty()
         || path.contains('\u{fffd}')
         || !jterm_core::execution_journal::is_valid_jsh_cwd(path)
@@ -183,8 +252,8 @@ pub(crate) fn normalize_block_spaces(input: &mut String) {
 }
 
 // Call only on inputs within the picker's byte budget, before the single-line
-// sanitizer. A valid prefix can contain U+3000 only as a separator: directory
-// validation rejects it in quoted values. Never rewrite the search text.
+// sanitizer. A valid prefix can contain U+3000 only as a separator. Both
+// directory and command validation reject it in quoted values. Never rewrite the search text.
 fn normalize_prefix_spaces(input: &mut String, blocks: bool) {
     if !input.contains('　') {
         return;
@@ -224,6 +293,10 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
             let (dir, rest) = directory(input, tree)?;
             query.cwd = Some(dir);
             rest
+        } else if matches!(field, "cmd" | "命令") {
+            let (prefix, rest) = command(input)?;
+            set_once(&mut query.command, prefix)?;
+            rest
         } else {
             let (value, rest) = word(input);
             match field {
@@ -231,7 +304,7 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
                 "exit" | "退出码" => set_once(&mut query.exit, parse_exit(value)?)?,
                 "time" | "耗时" if blocks => set_once(&mut query.time, parse_time(value)?)?,
                 "count" | "次数" if !blocks => set_once(&mut query.count, parse_count(value)?)?,
-                "age" | "距今" if !blocks => set_once(&mut query.age, parse_age(value)?)?,
+                "age" | "距今" => set_once(&mut query.age, parse_age(value)?)?,
                 _ => break,
             }
             rest
@@ -467,7 +540,64 @@ mod tests {
     }
 
     #[test]
-    fn age_intersects_history_filters_but_is_literal_in_blocks() {
+    fn command_words_are_anchored_literal_and_keep_the_suffix_verbatim() {
+        for parse in [parse, parse_history] {
+            let raw = r#"@命令：“cargo test”　@exit:1 ^panic\s+.*$  "#;
+            let query = parse(raw).unwrap();
+            assert!(query.has_filters());
+            assert_eq!(query.text, r"^panic\s+.*$  ");
+            for good in ["cargo test", "  cargo test --lib", "cargo test\t--release"] {
+                assert!(query.matches_command(Some(good)), "{good}");
+            }
+            for bad in [
+                "cargo Test",
+                "cargo test-all",
+                "echo cargo test",
+                "cargo  test",
+                "/bin/cargo test",
+            ] {
+                assert!(!query.matches_command(Some(bad)), "{bad}");
+            }
+            assert!(!query.matches_command(None));
+            assert!(parse("@cmd:g.t").unwrap().matches_command(Some("g.t show")));
+            assert!(!parse("@cmd:g.t").unwrap().matches_command(Some("git show")));
+            let literal = parse("@@cmd:git").unwrap();
+            assert!(literal.matches_command(None));
+            assert_eq!(literal.text, "@cmd:git");
+            assert_eq!(parse("@cmd:git @@age:2h").unwrap().text, "@age:2h");
+        }
+    }
+
+    #[test]
+    fn command_prefix_requires_complete_visible_values_and_separators() {
+        for raw in [
+            "@cmd:",
+            "@命令：  ls",
+            "@cmd:\"\"",
+            "@cmd:\"git",
+            "@cmd:git\"",
+            "@cmd:“git”x",
+            "@cmd:git”",
+            "@cmd:\" git\"",
+            "@cmd:\"git \"",
+            "@cmd:“cargo　test”",
+            "@cmd:\"cargo\ntest\"",
+            "@cmd:g\u{200b}it",
+            "@cmd:g\u{fffd}it",
+            "@cmd:ls @命令：ls",
+        ] {
+            assert!(parse(raw).is_err(), "{raw:?}");
+            assert!(parse_history(raw).is_err(), "{raw:?}");
+        }
+        for normalize in [normalize_history_spaces, normalize_block_spaces] {
+            let mut raw = String::from("@cmd:\"cargo test\"　@距今：<1天　two　words");
+            normalize(&mut raw);
+            assert_eq!(raw, "@cmd:\"cargo test\" @距今：<1天 two　words");
+        }
+    }
+
+    #[test]
+    fn age_intersects_both_history_and_block_filters() {
         let input = "@距今：<24小时　@tree:/work @exit:2 @@age:1d";
         let query = parse_history(input).unwrap();
         assert_eq!(query.text, "@age:1d");
@@ -476,8 +606,12 @@ mod tests {
         assert!(!query.matches_history(1, cwd, Some(0)));
         assert!(!query.matches_history(2, Some("/worker"), Some(0)));
         assert!(!query.matches_history(2, cwd, None));
-        assert_eq!(parse(input).unwrap().text, input);
-        assert_eq!(parse("@exit:1 @age:1d").unwrap().text, "@age:1d");
+        let blocks = parse(input).unwrap();
+        assert_eq!(blocks.text, "@age:1d");
+        assert!(blocks.matches_age(Some(86_399_999)));
+        assert!(!blocks.matches_age(Some(86_400_000)));
+        assert!(!blocks.matches_age(None));
+        assert!(parse("@age:1d @距今：1天").is_err());
         assert_eq!(parse_history("@@age:1d").unwrap().text, "@age:1d");
         assert!(parse_history("@age:1d @距今：1天").is_err());
         let missing = parse_history("@age:unknown").unwrap();

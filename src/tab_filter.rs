@@ -1,7 +1,7 @@
 //! Ctrl+Shift+L matches tab strip positions and state before scoring the
 //! displayed title. Only explicit pane queries can use split header titles.
 //! Resolve the privacy mask before asking for any label.
-use super::Tab;
+use super::{config::TerminalMode, Tab};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use std::sync::LazyLock;
 
@@ -27,6 +27,7 @@ pub(super) struct Hit {
     pub target: Target,
     pub tab_index: usize,
     pub pane_position: Option<usize>,
+    pub mode: TerminalMode,
     pub label: String,
     score: i64,
 }
@@ -42,10 +43,37 @@ pub(super) struct TabFilter<'a> {
     split: Option<bool>,
     private: Option<bool>,
     active: Option<bool>,
+    excluded_modes: [bool; TerminalMode::PRESENTATIONS.len()],
     title: &'a str,
 }
 
 impl<'a> TabFilter<'a> {
+    fn filter_mode(&mut self, value: &str, positive: bool) -> Result<(), &'static str> {
+        let wanted = match value {
+            "终端" | "命令行" => TerminalMode::Shell,
+            "块" | "命令块" => TerminalMode::Block,
+            "统一" => TerminalMode::Unified,
+            "聊天" | "对话" => TerminalMode::Chat,
+            _ => TerminalMode::PRESENTATIONS
+                .into_iter()
+                .find(|mode| mode.label().eq_ignore_ascii_case(value))
+                .ok_or("Use mode:shell, mode:block, mode:unified or mode:chat")?,
+        };
+        // Intersect constraints instead of letting a later filter override
+        // an earlier one. Repeating a filter in either language is harmless.
+        for (excluded, mode) in self
+            .excluded_modes
+            .iter_mut()
+            .zip(TerminalMode::PRESENTATIONS)
+        {
+            *excluded |= (mode == wanted) != positive;
+        }
+        if self.excluded_modes.iter().all(|excluded| *excluded) {
+            return Err("Conflicting mode filters");
+        }
+        Ok(())
+    }
+
     /// Only leading operators are special. Keep the rest of the title intact
     /// so typing spaces in a normal fuzzy query preserves its ranking.
     pub(super) fn parse(query: &'a str) -> Result<Self, &'static str> {
@@ -76,6 +104,12 @@ impl<'a> TabFilter<'a> {
             } else if let Some((field, value)) = token.split_once([':', '：']) {
                 if field.eq_ignore_ascii_case("pane") || field == "窗格" {
                     filter.panes = true;
+                    // A standalone pane: can precede other filters. An
+                    // attached title like pane:mode:chat always stays literal.
+                    if value.is_empty() {
+                        rest = tail.trim_start_matches(' ');
+                        continue;
+                    }
                     rest = rest[token.len() - value.len()..].trim_start_matches(' ');
                     break;
                 }
@@ -89,6 +123,11 @@ impl<'a> TabFilter<'a> {
                 let (field, positive) = field
                     .strip_prefix('-')
                     .map_or((field, true), |name| (name, false));
+                if field.eq_ignore_ascii_case("mode") || field == "模式" {
+                    filter.filter_mode(value, positive)?;
+                    rest = tail.trim_start_matches(' ');
+                    continue;
+                }
                 if !field.eq_ignore_ascii_case("is") && field != "状态" {
                     break;
                 }
@@ -158,6 +197,7 @@ impl<'a> TabFilter<'a> {
         &self,
         tabs: &[Tab],
         active: usize,
+        default_mode: TerminalMode,
         tab_label: impl Fn(usize) -> String,
         session_id: impl Fn(usize) -> Option<usize>,
         pane_label: impl Fn(usize) -> String,
@@ -165,6 +205,19 @@ impl<'a> TabFilter<'a> {
         let mut hits = Vec::new();
         for (index, tab) in tabs.iter().enumerate() {
             if !self.includes(tab, index, active) {
+                continue;
+            }
+            // sync_tab_presentation applies the owner's mode to every pane
+            // on activation. A parked PTY can still hold an older projection.
+            let mode = match tab.presentation.unwrap_or(default_mode) {
+                TerminalMode::Normal => TerminalMode::Block,
+                mode => mode,
+            };
+            if TerminalMode::PRESENTATIONS
+                .into_iter()
+                .zip(self.excluded_modes)
+                .any(|(candidate, excluded)| candidate == mode && excluded)
+            {
                 continue;
             }
             let mut add = |pane_position, session| {
@@ -191,6 +244,7 @@ impl<'a> TabFilter<'a> {
                     target,
                     tab_index: index,
                     pane_position,
+                    mode,
                     label,
                     score,
                 });
@@ -244,6 +298,7 @@ mod tests {
         filter.ranked(
             tabs,
             1,
+            TerminalMode::Unified,
             |i| labels[i].clone(),
             |s| Some(90 - s),
             |s| format!("worker {s}"),
@@ -299,6 +354,7 @@ mod tests {
             let rows = TabFilter::parse(query).unwrap().ranked(
                 &tabs,
                 1,
+                TerminalMode::Unified,
                 |_| panic!("masked tab"),
                 Some,
                 |_| panic!("masked pane"),
@@ -369,6 +425,82 @@ mod tests {
     }
 
     #[test]
+    fn modes_use_each_destination_tab_even_for_parked_or_zoomed_panes() {
+        use TerminalMode::*;
+        let (mut tabs, labels) = fixture();
+        tabs[0].presentation = Some(Shell);
+        tabs[0].zoomed = true;
+        // The active tab has no explicit presentation, so it inherits Unified.
+        tabs[2].presentation = Some(Chat);
+        let rows = |query: &str| hits(TabFilter::parse(query).unwrap(), &tabs, &labels);
+        for (query, mode, positions) in [
+            ("#1 mode:shell is:split bld", Shell, vec![None]),
+            (
+                "模式：命令行 -模式：对话 窗格：",
+                Shell,
+                vec![Some(0), Some(1)],
+            ),
+            ("pane: MODE:Shell #1.2 -is:active", Shell, vec![Some(1)]),
+            ("-mode:chat is:active 模式：统一", Unified, vec![None]),
+            ("-mode:shell -模式：块 -mode:unified", Chat, vec![None]),
+            (
+                "模式：聊天 mode:chat is:private pane:Pri",
+                Chat,
+                vec![Some(0)],
+            ),
+        ] {
+            let matches = rows(query);
+            assert_eq!(
+                matches
+                    .iter()
+                    .map(|hit| hit.pane_position)
+                    .collect::<Vec<_>>(),
+                positions,
+                "{query}"
+            );
+            assert!(matches.iter().all(|hit| hit.mode == mode), "{query}");
+        }
+        assert!(rows("#1.1 -mode:shell").is_empty());
+        assert!(rows("mode:chat sensitive").is_empty());
+        assert!(rows("mode:unified pane:worker").is_empty());
+        assert!(rows("mode:chat pane:worker").is_empty());
+        assert_eq!(
+            rows("模式：终端 窗格：worker 2")[0].target.session_id,
+            Some(88)
+        );
+    }
+
+    #[test]
+    fn mode_changes_reject_stale_pane_targets_before_reading_masked_labels() {
+        let (mut tabs, _) = fixture();
+        tabs[0].private_title = true;
+        let matching = |tabs: &[Tab]| {
+            TabFilter::parse("模式：命令块 #1.2 Private")
+                .unwrap()
+                .restrict_to(0)
+                .unwrap()
+                .ranked(
+                    tabs,
+                    1,
+                    TerminalMode::Chat,
+                    |_| panic!("private tab"),
+                    Some,
+                    |_| panic!("private pane"),
+                )
+        };
+        tabs[0].presentation = Some(TerminalMode::Normal);
+        let original = matching(&tabs);
+        assert_eq!(original[0].mode, TerminalMode::Block);
+        assert_eq!(original[0].target.session_id, Some(2));
+        tabs[0].presentation = Some(TerminalMode::Block);
+        assert_eq!(matching(&tabs)[0].target, original[0].target);
+        tabs[0].presentation = Some(TerminalMode::Unified);
+        assert!(matching(&tabs).is_empty());
+        tabs[0].presentation = None;
+        assert!(matching(&tabs).is_empty());
+    }
+
+    #[test]
     fn malformed_selectors_never_fall_through_to_an_unrelated_title() {
         for query in [
             "#",
@@ -386,6 +518,14 @@ mod tests {
             "-状态：",
             "is:typo",
             "is:pinned -is:pinned",
+            "mode:",
+            "-模式：",
+            "mode:normal",
+            "mode:bloc",
+            "模式：终端 -mode:SHELL",
+            "mode:unified mode:chat",
+            "pane: mode:shell -模式：命令行",
+            "-mode:shell -mode:block -模式：统一 -模式：聊天",
             "title:",
             "is:split\u{202e}",
         ] {
@@ -396,6 +536,9 @@ mod tests {
             ("title:#42", "#42"),
             ("title:#1.2", "#1.2"),
             ("title:pane:hi", "pane:hi"),
+            ("title:mode:chat", "mode:chat"),
+            ("pane:mode:chat", "mode:chat"),
+            ("窗格： 标题：-模式：聊天", "-模式：聊天"),
             ("标题：is:pinned", "is:pinned"),
             ("#docs", "#docs"),
             ("ssh:work", "ssh:work"),
