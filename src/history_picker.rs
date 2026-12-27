@@ -56,9 +56,13 @@ fn use_linear_history_match(haystack: &str, query: &str) -> bool {
     haystack.len().saturating_mul(query.len()) > MAX_HISTORY_FUZZY_WORK
 }
 
-/// 一次渲染/导航的最大结果数。键盘选择与绘制共用 `filtered()`，因此上限
-/// 同时约束两者——更早的命令通过输入查询来召回。
+/// Only construct widgets and click payloads for the current page.
 pub const MAX_RESULTS: usize = 15;
+
+fn rank(&(score, index): &(i64, usize)) -> (std::cmp::Reverse<i64>, usize) {
+    (std::cmp::Reverse(score), index)
+}
+
 /// The cwd budget the shared writer enforces (`MAX_CWD_BYTES` in
 /// `jterm_core::command_history`, 16 KiB — it is private there, so the number
 /// is mirrored rather than imported). Reading with a stricter bound than the
@@ -148,7 +152,9 @@ impl HistoryStatus {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum HistoryFilterAction {
+pub enum HistoryAction {
+    PreviousPage,
+    NextPage,
     ToggleDirectory,
     SetStatus(HistoryStatus),
     ToggleUnique,
@@ -162,8 +168,8 @@ pub struct HistoryPickerState {
     /// The session that opened the picker, never the later active pane.
     target_session_id: Option<usize>,
     query: String,
-    /// 当前过滤结果中的高亮位置。
-    pub selected: usize,
+    /// Rank across all pages. Only the view translates this to a local row.
+    selected: usize,
     entries: Vec<Arc<CommandHistoryRecord>>,
     matcher: SkimMatcherV2,
     linear_matcher: SkimMatcherV2,
@@ -171,13 +177,10 @@ pub struct HistoryPickerState {
     directory_only: bool,
     status: HistoryStatus,
     unique: bool,
-    /// Indices into the immutable entry snapshot. Query/filter changes do the
-    /// expensive matching once; drawing, navigation and acceptance reuse it.
-    // Keep every matching index, including rows outside the visible top 15.
-    // A longer query can promote any of them without reviving a non-match.
+    /// (score, snapshot index) for all matches, including hits outside the
+    /// first page. Keep the usual type-to-filter path linear in hit count.
     candidates: Vec<(i64, usize)>,
-    results: Vec<usize>,
-    match_count: usize,
+    tail_unranked: bool,
     older_not_loaded: bool,
     #[cfg(test)]
     rebuild_count: usize,
@@ -246,8 +249,7 @@ impl HistoryPickerState {
             status: HistoryStatus::All,
             unique: false,
             candidates: Vec::new(),
-            results: Vec::new(),
-            match_count: 0,
+            tail_unranked: false,
             older_not_loaded: false,
             #[cfg(test)]
             rebuild_count: 0,
@@ -332,25 +334,30 @@ impl HistoryPickerState {
         state
     }
 
-    /// 当前过滤结果（最多 [`MAX_RESULTS`] 条）。空查询保持最新在前；否则按
-    /// 模糊匹配分数降序，同分保持新旧顺序（稳定排序），命令与 cwd 一起参与
-    /// 匹配，便于按项目目录召回。
-    pub fn filtered(&self) -> Vec<&CommandHistoryRecord> {
-        self.results
-            .iter()
-            .map(|&index| self.entries[index].as_ref())
+    pub fn page_range(&self) -> std::ops::Range<usize> {
+        let start = self.selected - self.page_selection();
+        start..(start + MAX_RESULTS).min(self.match_count())
+    }
+
+    pub fn page_selection(&self) -> usize {
+        self.selected % MAX_RESULTS
+    }
+
+    fn page_indices(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.candidates[self.page_range()].iter().map(|&(_, i)| i)
+    }
+
+    #[cfg(test)]
+    fn filtered(&self) -> Vec<&CommandHistoryRecord> {
+        self.page_indices()
+            .map(|i| self.entries[i].as_ref())
             .collect()
     }
 
-    /// Immutable click payloads share the loaded snapshot. Rebuilding the iced
-    /// view must not clone up to fifteen 256 KiB commands on every keypress.
-    /// A queued click still owns exactly the original row even if the query or
-    /// picker changes before dispatch; only acceptance copies the raw command.
-    pub fn shared_filtered(&self) -> Vec<Arc<CommandHistoryRecord>> {
-        self.results
-            .iter()
-            .map(|&index| Arc::clone(&self.entries[index]))
-            .collect()
+    /// Queued clicks retain the original row across page and query changes.
+    /// Only acceptance copies the raw command.
+    pub fn page_records(&self) -> impl ExactSizeIterator<Item = &Arc<CommandHistoryRecord>> {
+        self.page_indices().map(|i| &self.entries[i])
     }
 
     pub fn query(&self) -> &str {
@@ -396,29 +403,33 @@ impl HistoryPickerState {
     }
 
     pub fn match_count(&self) -> usize {
-        self.match_count
+        self.candidates.len()
     }
 
     pub fn older_not_loaded(&self) -> bool {
         self.older_not_loaded
     }
 
-    pub fn apply_filter(&mut self, action: HistoryFilterAction) {
+    pub fn apply_action(&mut self, action: HistoryAction) {
         match action {
-            HistoryFilterAction::ToggleDirectory => {
+            HistoryAction::PreviousPage => {
+                return self.select(self.selected.saturating_sub(MAX_RESULTS))
+            }
+            HistoryAction::NextPage => return self.select(self.selected + MAX_RESULTS),
+            HistoryAction::ToggleDirectory => {
                 if self.current_directory.is_none() {
                     return;
                 }
                 self.directory_only = !self.directory_only;
             }
-            HistoryFilterAction::SetStatus(status) => {
+            HistoryAction::SetStatus(status) => {
                 if self.status == status {
                     return;
                 }
                 self.status = status;
             }
-            HistoryFilterAction::ToggleUnique => self.unique = !self.unique,
-            HistoryFilterAction::Reset => {
+            HistoryAction::ToggleUnique => self.unique = !self.unique,
+            HistoryAction::Reset => {
                 self.directory_only = false;
                 self.status = HistoryStatus::All;
                 self.unique = false;
@@ -434,6 +445,7 @@ impl HistoryPickerState {
             self.rebuild_count += 1;
         }
         self.selected = 0;
+        self.tail_unranked = false;
         if !extending {
             self.candidates.clear();
             let mut seen = HashSet::new();
@@ -452,10 +464,6 @@ impl HistoryPickerState {
             }
         }
         if self.query.is_empty() {
-            self.match_count = self.candidates.len();
-            self.results.clear();
-            self.results
-                .extend(self.candidates.iter().take(MAX_RESULTS).map(|&(_, i)| i));
             return;
         }
 
@@ -487,72 +495,48 @@ impl HistoryPickerState {
         });
         // Recompute every score. Explicit index ties preserve newest-first
         // order even after the previous query partitioned the candidates.
-        let rank = |&(score, index): &(i64, usize)| (std::cmp::Reverse(score), index);
         let visible = self.candidates.len().min(MAX_RESULTS);
         if self.candidates.len() > visible {
             self.candidates.select_nth_unstable_by_key(visible, rank);
+            self.tail_unranked = true;
         }
         self.candidates[..visible].sort_unstable_by_key(rank);
-        self.results.clear();
-        self.results
-            .extend(self.candidates[..visible].iter().map(|&(_, index)| index));
-        self.match_count = self.candidates.len();
     }
 
-    /// 高亮项下移（在过滤结果中循环）。
+    fn select(&mut self, index: usize) {
+        self.selected = index.min(self.match_count().saturating_sub(1));
+        // The first page was already partitioned above. Sort the remaining
+        // indices once, on demand, without re-scoring or reading more history.
+        if self.selected >= MAX_RESULTS && self.tail_unranked {
+            self.candidates[MAX_RESULTS..].sort_unstable_by_key(rank);
+            self.tail_unranked = false;
+        }
+    }
+
     pub fn select_next(&mut self) {
-        let len = self.results.len();
-        if len == 0 {
-            self.selected = 0;
-        } else {
-            self.selected = (self.selected + 1) % len;
-        }
+        self.select((self.selected + 1) % self.match_count().max(1));
     }
 
-    /// 高亮项上移（在过滤结果中循环）。
     pub fn select_prev(&mut self) {
-        let len = self.results.len();
-        if len == 0 {
-            self.selected = 0;
-        } else {
-            self.selected = if self.selected == 0 {
-                len - 1
-            } else {
-                self.selected - 1
-            };
-        }
-    }
-
-    pub fn select_page(&mut self, delta: isize) {
-        let len = self.results.len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        self.selected = if delta >= 0 {
-            self.selected.saturating_add(delta as usize).min(len - 1)
-        } else {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        };
+        self.select(
+            self.selected
+                .checked_sub(1)
+                .unwrap_or_else(|| self.match_count().saturating_sub(1)),
+        );
     }
 
     pub fn select_first(&mut self) {
-        if !self.results.is_empty() {
-            self.selected = 0;
-        }
+        self.select(0);
     }
 
     pub fn select_last(&mut self) {
-        if !self.results.is_empty() {
-            self.selected = self.results.len() - 1;
-        }
+        self.select(self.match_count().saturating_sub(1));
     }
 
-    /// 当前高亮的命令文本（按过滤结果中的位置）。
     pub fn selected_command(&self) -> Option<String> {
-        self.results
+        self.candidates
             .get(self.selected)
-            .and_then(|&index| sanitized_command(&self.entries[index].command))
+            .and_then(|&(_, index)| sanitized_command(&self.entries[index].command))
             .map(str::to_string)
     }
 
@@ -631,9 +615,9 @@ mod tests {
         assert!(picker.is_loading());
         assert!(picker.selected_command().is_none());
         picker.set_query("test");
-        picker.apply_filter(HistoryFilterAction::ToggleDirectory);
-        picker.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
-        picker.apply_filter(HistoryFilterAction::ToggleUnique);
+        picker.apply_action(HistoryAction::ToggleDirectory);
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        picker.apply_action(HistoryAction::ToggleUnique);
         let snapshot = HistorySnapshot {
             entries: vec![
                 Arc::new(record("cargo test", Some("/elsewhere"), 1)),
@@ -654,7 +638,7 @@ mod tests {
         assert_eq!(picker.selected_command().as_deref(), Some("cargo test"));
         assert_eq!(picker.selected_recall(), Some((41, "cargo test".into())));
         assert!(Arc::ptr_eq(
-            &picker.shared_filtered()[0],
+            picker.page_records().next().unwrap(),
             &snapshot.entries[2]
         ));
         assert!(!picker.finish_load(&request, &HistorySnapshot::default()));
@@ -831,7 +815,10 @@ mod tests {
         entries.push(record("BUILD", Some("/目标X"), 88));
         let mut picker = HistoryPickerState::new(entries);
         picker.set_query("build");
-        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        assert_eq!(
+            picker.page_indices().collect::<Vec<_>>(),
+            (0..MAX_RESULTS).collect::<Vec<_>>()
+        );
         assert_eq!(picker.candidates.len(), MAX_RESULTS + 7);
         picker.set_query("build 目标");
         assert_eq!(picker.candidates.len(), 2);
@@ -841,9 +828,15 @@ mod tests {
         picker.set_query("build 目标XYZ");
         assert!(picker.filtered().is_empty());
         picker.set_query("build");
-        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        assert_eq!(
+            picker.page_indices().collect::<Vec<_>>(),
+            (0..MAX_RESULTS).collect::<Vec<_>>()
+        );
         picker.set_query("");
-        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        assert_eq!(
+            picker.page_indices().collect::<Vec<_>>(),
+            (0..MAX_RESULTS).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -859,16 +852,16 @@ mod tests {
             ..Default::default()
         };
         assert!(picker.finish_load(&request, &snapshot));
-        picker.apply_filter(HistoryFilterAction::ToggleDirectory);
+        picker.apply_action(HistoryAction::ToggleDirectory);
         picker.set_query("编译 乙");
         assert_eq!(picker.match_count(), 0);
         picker.set_current_directory(Some("/乙".into()));
         assert_eq!(picker.match_count(), 2);
-        picker.apply_filter(HistoryFilterAction::ToggleUnique);
+        picker.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(picker.match_count(), 1);
-        picker.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Success));
+        picker.apply_action(HistoryAction::SetStatus(HistoryStatus::Success));
         assert_eq!(picker.match_count(), 0);
-        picker.apply_filter(HistoryFilterAction::Reset);
+        picker.apply_action(HistoryAction::Reset);
         assert_eq!(picker.match_count(), 3);
         picker.set_query("编译 甲");
         assert_eq!(picker.match_count(), 1);
@@ -895,7 +888,7 @@ mod tests {
     #[test]
     fn clicked_history_record_requires_current_open_snapshot_and_is_one_shot() {
         let state = session_picker(41, vec![record("cargo test", None, 0)]);
-        let clicked = state.shared_filtered().remove(0);
+        let clicked = state.page_records().next().unwrap().clone();
         let keyboard = state.selected_recall();
         let mut picker = Some(state);
         assert_eq!(accept_clicked_record(&mut picker, &clicked), keyboard);
@@ -904,7 +897,13 @@ mod tests {
         picker = Some(session_picker(73, vec![record("cargo test", None, 0)]));
         assert!(accept_clicked_record(&mut picker, &clicked).is_none());
         assert!(picker.is_some());
-        let reopened = picker.as_ref().unwrap().shared_filtered().remove(0);
+        let reopened = picker
+            .as_ref()
+            .unwrap()
+            .page_records()
+            .next()
+            .unwrap()
+            .clone();
         assert_eq!(
             accept_clicked_record(&mut picker, &reopened),
             Some((73, "cargo test".into()))
@@ -914,7 +913,13 @@ mod tests {
     #[test]
     fn clicked_history_record_survives_query_edit_but_not_explicit_close() {
         let mut picker = Some(session_picker(41, vec![record("cargo test", None, 0)]));
-        let clicked = picker.as_ref().unwrap().shared_filtered().remove(0);
+        let clicked = picker
+            .as_ref()
+            .unwrap()
+            .page_records()
+            .next()
+            .unwrap()
+            .clone();
         picker.as_mut().unwrap().set_query("not matching");
         assert!(picker.as_ref().unwrap().filtered().is_empty());
         assert_eq!(
@@ -922,7 +927,7 @@ mod tests {
             Some((41, "cargo test".into()))
         );
         let state = HistoryPickerState::new(vec![record("git status", None, 0)]);
-        let closed = state.shared_filtered().remove(0);
+        let closed = state.page_records().next().unwrap().clone();
         drop(state);
         assert!(accept_clicked_record(&mut picker, &closed).is_none());
     }
@@ -942,7 +947,7 @@ mod tests {
         let keyboard = state.selected_recall().unwrap();
         assert_eq!(keyboard, (41, "cargo test".into()));
         assert!(!remaining_session_ids.contains(&keyboard.0));
-        let clicked = state.shared_filtered().remove(0);
+        let clicked = state.page_records().next().unwrap().clone();
         state.set_query("no match");
         let mut picker = Some(state);
         assert_eq!(accept_clicked_record(&mut picker, &clicked), Some(keyboard));
@@ -953,7 +958,7 @@ mod tests {
     fn unbound_loader_snapshot_cannot_recall_into_an_arbitrary_session() {
         let state = HistoryPickerState::new(vec![record("cargo test", None, 0)]);
         assert!(state.selected_recall().is_none());
-        let clicked = state.shared_filtered().remove(0);
+        let clicked = state.page_records().next().unwrap().clone();
         let mut picker = Some(state);
         assert!(accept_clicked_record(&mut picker, &clicked).is_none());
         assert!(picker.is_some());
@@ -1006,14 +1011,14 @@ mod tests {
             "x".repeat(MAX_SHARED_HISTORY_COMMAND_BYTES - 7)
         );
         let mut state = HistoryPickerState::new(vec![record(&command, Some("/work/frost"), 0)]);
-        let first = state.shared_filtered().remove(0);
-        let second = state.shared_filtered().remove(0);
+        let first = state.page_records().next().unwrap().clone();
+        let second = state.page_records().next().unwrap().clone();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.command.as_ptr(), state.entries[0].command.as_ptr());
         assert_eq!(first.command, command);
         assert!(display_command(&first.command).len() < first.command.len());
         state.set_query("unmatched");
-        assert!(state.shared_filtered().is_empty());
+        assert!(state.page_records().next().is_none());
         drop(state);
         assert_eq!(
             first.command, command,
@@ -1050,7 +1055,7 @@ mod tests {
             .collect();
         reference.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         assert_eq!(
-            state.results,
+            state.page_indices().collect::<Vec<_>>(),
             reference
                 .into_iter()
                 .map(|(_, index)| index)
@@ -1130,7 +1135,7 @@ mod tests {
             2,
             "a match can cross from command to cwd"
         );
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         assert_eq!(state.match_count(), 1);
         assert_eq!(state.filtered()[0].exit_code, 1);
         state.set_query("TARGET");
@@ -1154,18 +1159,90 @@ mod tests {
     }
 
     #[test]
-    fn results_are_capped_so_navigation_matches_the_drawn_list() {
-        let entries = (0..MAX_RESULTS + 5)
+    fn arrows_reach_every_loaded_record_with_only_one_page_materialized() {
+        let entries = (0..PICKER_MAX_ENTRIES)
             .map(|i| record(&format!("command-{i}"), None, 0))
             .collect();
         let mut state = HistoryPickerState::new(entries);
-        assert_eq!(state.filtered().len(), MAX_RESULTS);
-
-        state.select_prev();
-        assert_eq!(state.selected, MAX_RESULTS - 1);
-        state.select_next();
+        let rebuilds = state.rebuild_count;
+        for i in 0..PICKER_MAX_ENTRIES {
+            let page = state.page_range();
+            assert!(page.len() <= MAX_RESULTS);
+            assert_eq!(page.start + state.page_selection(), i);
+            assert_eq!(
+                state.filtered()[state.page_selection()].command,
+                format!("command-{i}")
+            );
+            state.select_next();
+        }
         assert_eq!(state.selected, 0);
+        state.select_prev();
+        assert_eq!(state.selected, PICKER_MAX_ENTRIES - 1);
+        assert_eq!(state.page_range(), 1995..2000);
+        state.select_next();
         assert_eq!(state.selected_command().as_deref(), Some("command-0"));
+        assert_eq!(state.rebuild_count, rebuilds);
+    }
+
+    #[test]
+    fn ranked_pages_match_full_sort_and_keep_original_click_across_edits() {
+        let entries = (0..MAX_RESULTS * 2 + 3)
+            .map(|i| record(&format!("{}测试-{i}", "a".repeat(i % 4)), None, i as i32))
+            .collect();
+        let mut state = HistoryPickerState::new(entries);
+        state.target_session_id = Some(23);
+        state.set_query("测试");
+        let rebuilds = state.rebuild_count;
+        let mut expected = state.candidates.clone();
+        expected.sort_by_key(rank);
+        assert!(state.tail_unranked);
+        state.apply_action(HistoryAction::NextPage);
+        assert!(!state.tail_unranked);
+        assert_eq!(state.candidates, expected);
+        assert_eq!(state.page_range(), MAX_RESULTS..2 * MAX_RESULTS);
+        let clicked = state.page_records().next().unwrap().clone();
+        let recall = state.selected_recall().unwrap();
+        assert_eq!(recall, (23, clicked.command.clone()));
+        state.select_last();
+        assert_eq!(state.page_selection(), 2);
+        state.apply_action(HistoryAction::NextPage);
+        assert_eq!(state.selected, expected.len() - 1);
+        state.apply_action(HistoryAction::PreviousPage);
+        assert_eq!(state.selected, MAX_RESULTS + 2);
+        state.select_first();
+        state.apply_action(HistoryAction::PreviousPage);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.rebuild_count, rebuilds);
+        state.select_last();
+        state.set_query("测试-32");
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.selected_command().unwrap(), "测试-32");
+        assert_eq!(
+            accept_clicked_record(&mut Some(state), &clicked),
+            Some(recall)
+        );
+    }
+
+    #[test]
+    fn paging_resets_on_filters_and_handles_empty_and_exact_pages() {
+        let mut state = HistoryPickerState::new(
+            (0..2 * MAX_RESULTS)
+                .map(|i| record(&format!("command-{i}"), None, (i % 2) as i32))
+                .collect(),
+        );
+        state.apply_action(HistoryAction::NextPage);
+        assert_eq!(state.page_range(), MAX_RESULTS..2 * MAX_RESULTS);
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
+        assert_eq!(state.page_range(), 0..MAX_RESULTS);
+        assert_eq!(state.selected_command().unwrap(), "command-1");
+        state.set_query("absent");
+        state.select_last();
+        state.select_next();
+        state.select_prev();
+        state.apply_action(HistoryAction::NextPage);
+        state.apply_action(HistoryAction::PreviousPage);
+        assert_eq!(state.page_range(), 0..0);
+        assert_eq!(state.selected_command(), None);
     }
 
     #[test]
@@ -1184,15 +1261,15 @@ mod tests {
         state.set_current_directory(Some("/work/项目".into()));
         state.set_query("cargo");
         state.select_next();
-        state.apply_filter(HistoryFilterAction::ToggleDirectory);
+        state.apply_action(HistoryAction::ToggleDirectory);
         assert_eq!(state.selected, 0);
         assert_eq!(state.match_count(), 2);
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         assert_eq!(state.match_count(), 1);
         assert_eq!(state.selected_command().as_deref(), Some("cargo test"));
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Success));
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Success));
         assert_eq!(state.selected_command().as_deref(), Some("cargo check"));
-        state.apply_filter(HistoryFilterAction::Reset);
+        state.apply_action(HistoryAction::Reset);
         assert_eq!(state.query(), "");
         assert!(!state.directory_only());
         assert_eq!(state.match_count(), MAX_RESULTS + 10);
@@ -1211,11 +1288,11 @@ mod tests {
             record("cargo test", None, 1),
             record("cargo test", None, 1),
         ]);
-        state.apply_filter(HistoryFilterAction::ToggleUnique);
+        state.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(state.match_count(), 3);
         assert_eq!(state.filtered()[0].exit_code, 0);
         state.set_query("cargo");
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         assert_eq!(state.match_count(), 3);
         let filtered = state.filtered();
         let local = filtered
@@ -1229,7 +1306,7 @@ mod tests {
             6,
             "folding never changes persisted records"
         );
-        state.apply_filter(HistoryFilterAction::ToggleUnique);
+        state.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(state.match_count(), 5);
     }
 
@@ -1247,12 +1324,12 @@ mod tests {
             Some("/work/\n"),
         ] {
             state.set_current_directory(cwd.map(str::to_string));
-            state.apply_filter(HistoryFilterAction::ToggleDirectory);
+            state.apply_action(HistoryAction::ToggleDirectory);
             assert!(!state.directory_only());
             assert_eq!(state.match_count(), 2);
         }
         state.set_current_directory(Some("/work/a".into()));
-        state.apply_filter(HistoryFilterAction::ToggleDirectory);
+        state.apply_action(HistoryAction::ToggleDirectory);
         assert_eq!(state.selected_command().as_deref(), Some("local"));
         state.set_current_directory(Some("/work/b".into()));
         assert_eq!(state.selected_command().as_deref(), Some("other"));
@@ -1281,7 +1358,7 @@ mod tests {
         assert_eq!(state.query(), "cargo");
         assert!(state.backspace());
         assert_eq!(state.rebuild_count, rebuilds + 1);
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         assert_eq!(state.rebuild_count, rebuilds + 2);
         assert_eq!(state.selected_command().as_deref(), Some("cargo check"));
         state.set_query("does not match");
@@ -1347,11 +1424,11 @@ mod tests {
         let mut state = HistoryPickerState::load(&path);
         assert_eq!(state.entry_count(), 3);
         assert!(!state.older_not_loaded());
-        state.apply_filter(HistoryFilterAction::ToggleUnique);
+        state.apply_action(HistoryAction::ToggleUnique);
         assert_eq!(state.match_count(), 2);
         state.set_current_directory(Some("/work/a".into()));
-        state.apply_filter(HistoryFilterAction::ToggleDirectory);
-        state.apply_filter(HistoryFilterAction::SetStatus(HistoryStatus::Failed));
+        state.apply_action(HistoryAction::ToggleDirectory);
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Failed));
         assert_eq!(state.match_count(), 1);
         assert_eq!(
             state.filtered()[0].exit_code,

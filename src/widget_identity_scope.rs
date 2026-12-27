@@ -65,16 +65,16 @@ struct State<Key> {
 }
 
 #[derive(Clone)]
-struct Epoch(Arc<()>);
+struct Epoch<T>(Arc<T>);
 
-impl PartialEq for Epoch {
+impl<T> PartialEq for Epoch<T> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
 pub(crate) fn scope<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
-    identity: Arc<()>,
+    identity: Arc<impl Clone + 'static>,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     scope_key(Epoch(identity), content)
@@ -960,6 +960,44 @@ mod tests {
             ),
             [2]
         );
+    }
+
+    #[test]
+    fn pressed_history_row_cannot_follow_the_same_slot_to_the_next_page() {
+        use crate::history_picker::{HistoryAction, HistoryPickerState, MAX_RESULTS};
+        use jterm_core::command_history::CommandHistoryRecord;
+
+        // Even equal commands can refer to distinct executions.
+        let record = CommandHistoryRecord {
+            command: "cargo test".into(),
+            cwd: None,
+            exit_code: 0,
+            end_time_ms: None,
+        };
+        let mut state = HistoryPickerState::new(vec![record; MAX_RESULTS + 1]);
+        let first_row =
+            |state: &HistoryPickerState| -> Element<'static, u8, iced::Theme, TestRenderer> {
+                scope(
+                    state.page_records().next().unwrap().clone(),
+                    button(Space::new().width(40).height(30)).on_press(1),
+                )
+            };
+        let mut first = first_row(&state);
+        let mut tree = Tree::new(first.as_widget());
+        send(
+            &mut first,
+            &mut tree,
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+        );
+        state.apply_action(HistoryAction::NextPage);
+        let mut next = first_row(&state);
+        tree.diff(next.as_widget());
+        assert!(send(
+            &mut next,
+            &mut tree,
+            mouse::Event::ButtonReleased(mouse::Button::Left)
+        )
+        .is_empty());
     }
 
     #[test]

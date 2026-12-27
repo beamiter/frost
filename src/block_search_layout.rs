@@ -188,6 +188,12 @@ mod tests {
             (PANEL_ID, SCROLL_ID, SELECTED_ID, SELECTED_ID),
             (PANEL_ID, SCROLL_ID, SELECTED_ID, FEEDBACK_ID),
             (
+                crate::HISTORY_PICKER_PANEL_ID,
+                crate::HISTORY_PICKER_LIST_ID,
+                crate::HISTORY_PICKER_SELECTED_ID,
+                crate::HISTORY_PICKER_SELECTED_ID,
+            ),
+            (
                 "block-menu-panel",
                 "block-menu-scroll",
                 "block-menu-selected",

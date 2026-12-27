@@ -1784,8 +1784,9 @@ const TAB_SWITCHER_LIST_ID: &str = "jterm-tab-switcher-list";
 const TAB_SWITCHER_SELECTED_ID: &str = "jterm-tab-switcher-selected";
 static HISTORY_PICKER_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-history-picker-input"));
-static HISTORY_PICKER_LIST_ID: once_cell::sync::Lazy<iced::widget::Id> =
-    once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-history-picker-list"));
+const HISTORY_PICKER_PANEL_ID: &str = "jterm-history-picker-panel";
+const HISTORY_PICKER_LIST_ID: &str = "jterm-history-picker-list";
+const HISTORY_PICKER_SELECTED_ID: &str = "jterm-history-picker-selected";
 static WORKFLOW_PICKER_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-workflow-picker-input"));
 /// The first argument input of the workflow form; Tab/Shift+Tab traverse the
@@ -5316,7 +5317,7 @@ enum Message {
     AgentSessionsSort(jterm_core::agent_sessions::SessionSort),
     AgentSessionsClear,
     AgentSessionsStep(isize),
-    AgentSessionsCapturedNavigation(keyboard::Event),
+    PickerCapturedNavigation(keyboard::Event),
     AgentSessionsProvider(Option<jterm_core::agent_sessions::SessionProvider>),
     AgentSessionsStatus(Option<jterm_core::agent_sessions::SessionStatus>),
     AgentSessionsSelect(agent_sessions::SessionKey),
@@ -5667,8 +5668,8 @@ enum Message {
     /// Filter text changed in the history picker.
     HistoryPickerInput(String),
     HistoryPickerLoaded(std::sync::Weak<()>, Arc<history_picker::HistorySnapshot>),
-    /// Change the persisted-history filters and reset the highlighted row.
-    HistoryPickerFilter(history_picker::HistoryFilterAction),
+    /// Filter or page through the loaded history snapshot.
+    HistoryPickerAction(history_picker::HistoryAction),
     /// Cancel the history picker overlay.
     HistoryPickerClose,
     /// Type the clicked command into the opening pane's prompt (and close).
@@ -16059,15 +16060,15 @@ impl Frost {
                     }
                     other => {
                         let action = match other {
-                            "d" => Some(history_picker::HistoryFilterAction::ToggleDirectory),
-                            "o" => Some(history_picker::HistoryFilterAction::SetStatus(
+                            "d" => Some(history_picker::HistoryAction::ToggleDirectory),
+                            "o" => Some(history_picker::HistoryAction::SetStatus(
                                 state.status().next(),
                             )),
-                            "u" => Some(history_picker::HistoryFilterAction::ToggleUnique),
+                            "u" => Some(history_picker::HistoryAction::ToggleUnique),
                             _ => None,
                         };
                         if let Some(action) = action {
-                            state.apply_filter(action);
+                            state.apply_action(action);
                             return Some(self.history_picker_snap_task());
                         }
                     }
@@ -16099,11 +16100,11 @@ impl Frost {
                 return Some(self.history_picker_snap_task());
             }
             Key::Named(Named::PageDown) => {
-                state.select_page(6);
+                state.apply_action(history_picker::HistoryAction::NextPage);
                 return Some(self.history_picker_snap_task());
             }
             Key::Named(Named::PageUp) => {
-                state.select_page(-6);
+                state.apply_action(history_picker::HistoryAction::PreviousPage);
                 return Some(self.history_picker_snap_task());
             }
             Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
@@ -16132,18 +16133,12 @@ impl Frost {
     }
 
     fn history_picker_snap_task(&self) -> Task<Message> {
-        let Some(state) = self.history_picker.as_ref() else {
-            return Task::none();
-        };
-        let len = state.filtered().len();
-        let y = if len <= 1 {
-            0.0
-        } else {
-            state.selected.min(len - 1) as f32 / (len - 1) as f32
-        };
-        iced::widget::operation::snap_to(
-            HISTORY_PICKER_LIST_ID.clone(),
-            iced::widget::operation::RelativeOffset { x: 0.0, y },
+        // Commands and directory names wrap independently. A proportional
+        // offset can leave the actual highlighted row outside the viewport.
+        block_search_layout::reveal_target(
+            HISTORY_PICKER_PANEL_ID,
+            HISTORY_PICKER_LIST_ID,
+            HISTORY_PICKER_SELECTED_ID,
         )
     }
 
@@ -22429,9 +22424,26 @@ impl Frost {
             Message::AgentSessionsTick(scheduled_at) => {
                 return self.poll_agent_sessions(scheduled_at);
             }
-            Message::AgentSessionsCapturedNavigation(event) => {
+            Message::PickerCapturedNavigation(event) => {
                 if self.agent_sessions.open && !self.agent_sessions.editing() {
                     return self.update(Message::Key(event, None));
+                }
+                // Iced captures Home/End to move the input caret. Only forward
+                // Ctrl+Home/End to history, never to the underlying terminal.
+                if let keyboard::Event::KeyPressed {
+                    key:
+                        key @ keyboard::Key::Named(
+                            keyboard::key::Named::Home | keyboard::key::Named::End,
+                        ),
+                    modifiers,
+                    ..
+                } = &event
+                {
+                    if *modifiers == keyboard::Modifiers::CTRL {
+                        return self
+                            .handle_history_picker_key(key, *modifiers, None)
+                            .unwrap_or_else(Task::none);
+                    }
                 }
             }
             Message::AgentSessionsScope(enabled) => {
@@ -26623,10 +26635,11 @@ impl Frost {
                 }
                 return self.history_picker_snap_task();
             }
-            Message::HistoryPickerFilter(action) => {
-                if let Some(state) = self.history_picker.as_mut() {
-                    state.apply_filter(action);
-                }
+            Message::HistoryPickerAction(action) => {
+                let Some(state) = self.history_picker.as_mut() else {
+                    return Task::none();
+                };
+                state.apply_action(action);
                 return Task::batch([
                     self.history_picker_snap_task(),
                     iced::widget::operation::focus(HISTORY_PICKER_INPUT_ID.clone()),
@@ -28922,17 +28935,18 @@ impl Frost {
     }
 
     /// Ctrl+Shift+H persisted-command history picker overlay (palette-style).
-    /// Enter/click types the command into the active pane; nothing executes.
+    /// Enter/click types the command into the opening pane; nothing executes.
     fn history_picker_view(
         &self,
         state: &history_picker::HistoryPickerState,
     ) -> Element<'_, Message> {
-        let filtered = state.shared_filtered();
-        let panel_size = history_picker_panel_size(self.win_size, filtered.len());
+        let page = state.page_range();
+        // Keep the controls stationary when the final page has fewer rows.
+        let panel_size = history_picker_panel_size(self.win_size, state.match_count());
         let panel_width = panel_size.width;
         let panel_height = panel_size.height;
         let compact = panel_width < 440.0;
-        let scroll_panel = self.win_size.height < 244.0;
+        let scroll_panel = panel_height < if compact { 300.0 } else { 220.0 };
         let accent = self.c_accent();
 
         let query: Element<'_, Message> = text_input("Recall a command…", state.query())
@@ -28946,7 +28960,7 @@ impl Frost {
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
-        use history_picker::{HistoryFilterAction as Filter, HistoryStatus};
+        use history_picker::{HistoryAction, HistoryStatus};
         let directory = tooltip(
             button(self.popup_text(if compact {
                 "Directory"
@@ -28956,7 +28970,7 @@ impl Frost {
             .on_press_maybe(
                 state
                     .current_directory()
-                    .map(|_| Message::HistoryPickerFilter(Filter::ToggleDirectory)),
+                    .map(|_| Message::HistoryPickerAction(HistoryAction::ToggleDirectory)),
             )
             .padding([3, 7])
             .style(if state.directory_only() {
@@ -28977,7 +28991,9 @@ impl Frost {
         );
         let status_button = |label: &str, status: HistoryStatus| {
             button(self.popup_text(label.to_string()))
-                .on_press(Message::HistoryPickerFilter(Filter::SetStatus(status)))
+                .on_press(Message::HistoryPickerAction(HistoryAction::SetStatus(
+                    status,
+                )))
                 .padding([3, 7])
                 .style(if state.status() == status {
                     button::primary
@@ -28986,7 +29002,7 @@ impl Frost {
                 })
         };
         let unique = button(self.popup_text("Unique"))
-            .on_press(Message::HistoryPickerFilter(Filter::ToggleUnique))
+            .on_press(Message::HistoryPickerAction(HistoryAction::ToggleUnique))
             .padding([3, 7])
             .style(if state.unique() {
                 button::primary
@@ -28994,7 +29010,7 @@ impl Frost {
                 button::secondary
             });
         let reset = button(self.popup_text("Reset"))
-            .on_press(Message::HistoryPickerFilter(Filter::Reset))
+            .on_press(Message::HistoryPickerAction(HistoryAction::Reset))
             .padding([3, 7])
             .style(button::secondary);
         let filters = row![
@@ -29008,10 +29024,14 @@ impl Frost {
         .spacing(4)
         .align_y(iced::Alignment::Center)
         .wrap();
+        let range = if page.is_empty() {
+            "0".to_owned()
+        } else {
+            format!("{}–{}", page.start + 1, page.end)
+        };
         let summary = self
             .popup_text(format!(
-                "{} of {} matches · {} recent entries{}",
-                filtered.len(),
+                "{range} of {} matches · {} recent entries{}",
                 state.match_count(),
                 state.entry_count(),
                 if state.older_not_loaded() {
@@ -29020,11 +29040,32 @@ impl Frost {
                     ""
                 }
             ))
+            .width(Length::Fill)
             .size(self.effective_font_size())
             .color(self.c_text_dim());
+        let mut summary = row![summary].spacing(4).align_y(iced::Alignment::Center);
+        if state.match_count() > history_picker::MAX_RESULTS {
+            let page_button = |label: &'static str, direction, enabled: bool| {
+                button(self.popup_text(label))
+                    .padding([3, 7])
+                    .style(button::secondary)
+                    .on_press_maybe(enabled.then_some(Message::HistoryPickerAction(direction)))
+            };
+            summary = summary
+                .push(page_button(
+                    "Prev",
+                    HistoryAction::PreviousPage,
+                    page.start > 0,
+                ))
+                .push(page_button(
+                    "Next",
+                    HistoryAction::NextPage,
+                    page.end < state.match_count(),
+                ));
+        }
 
         let mut list = column![].spacing(3);
-        if filtered.is_empty() {
+        if page.is_empty() {
             let hint = if state.is_loading() {
                 "Loading command history… You can type to filter"
             } else if state.entry_count() == 0 {
@@ -29039,8 +29080,8 @@ impl Frost {
                     .center_x(Length::Fill),
             );
         } else {
-            for (pos, record) in filtered.iter().enumerate() {
-                let selected = pos == state.selected;
+            for (pos, record) in state.page_records().enumerate() {
+                let selected = pos == state.page_selection();
                 let (badge_label, badge_bg, badge_fg) = if record.exit_code == 0 {
                     (
                         "✓ 0".to_owned(),
@@ -29097,42 +29138,47 @@ impl Frost {
                     .padding([4, 9])
                     .style(self.overlay_row_button_style(selected))
                     .on_press(Message::HistoryPickerAccept(Arc::clone(record)));
-                list = list.push(row_btn);
+                // A page or filter change must cancel an unfinished click
+                // before another command occupies the same widget slot.
+                let row = container(widget_identity_scope::scope(Arc::clone(record), row_btn));
+                list = list.push(if selected {
+                    row.id(HISTORY_PICKER_SELECTED_ID)
+                } else {
+                    row
+                });
             }
         }
 
         let keys = self.popup_text(if compact {
-            "↑/↓ select · Enter insert · Esc close"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close"
         } else {
-            "↑/↓ select · PgUp/PgDn jump · Enter insert · Esc close · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
+            "↑/↓ select · PgUp/PgDn page · Enter insert · Esc close · Ctrl+D dir · Ctrl+O status · Ctrl+U unique"
         })
         .width(Length::Fill)
         .wrapping(text::Wrapping::Word)
         .color(self.c_text_dim());
-        let list_height = (filtered.len().max(1) as f32 * 44.0).min(300.0);
-        let body = column![
-            query_line,
-            filters,
-            summary,
-            scrollable(list)
-                .id(HISTORY_PICKER_LIST_ID.clone())
-                .height(if scroll_panel {
-                    Length::Fixed(list_height.min(120.0))
-                } else {
-                    Length::Fill
-                }),
-            keys
-        ]
-        .spacing(8);
-        // Reserve the query, filters and footer before giving the result list
-        // the remaining height. Very short windows scroll the whole panel so
-        // no control is clipped offscreen.
+        // Keep the query editable even on a short window. Use a single
+        // measured scroll area so that keyboard navigation can always reveal
+        // the selected row, including when filter controls have wrapped.
         let body: Element<'_, Message> = if scroll_panel {
-            scrollable(body).height(Length::Fill).into()
+            scrollable(column![filters, summary, list, keys].spacing(8))
+                .id(HISTORY_PICKER_LIST_ID)
+                .height(Length::Fill)
+                .into()
         } else {
-            body.into()
+            column![
+                filters,
+                summary,
+                scrollable(list)
+                    .id(HISTORY_PICKER_LIST_ID)
+                    .height(Length::Fill),
+                keys
+            ]
+            .spacing(8)
+            .into()
         };
-        let panel = container(body)
+        let panel = container(column![query_line, body].spacing(8))
+            .id(HISTORY_PICKER_PANEL_ID)
             .width(Length::Fixed(panel_width))
             .height(Length::Fixed(panel_height))
             .padding(12)
@@ -40964,7 +41010,7 @@ impl Frost {
                             // A session picker owns list-edge navigation even when its
                             // search field also handles the caret key. Other surfaces
                             // retain the widget's captured behavior without redispatch.
-                            Some(Message::AgentSessionsCapturedNavigation(event))
+                            Some(Message::PickerCapturedNavigation(event))
                         } else if captured_key_is_enter_release(&event)
                             || matches!(
                                 &event,
