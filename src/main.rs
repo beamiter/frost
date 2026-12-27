@@ -30653,14 +30653,16 @@ impl Frost {
                 .on_press(Message::BlockComparisonStep(id, true)),
                 "Previous change (Shift+F7)",
                 tooltip::Position::Top,
-            ),
+            )
+            .style(self.popup_style()),
             tooltip(
                 button(text(if short { "Next" } else { "Next · F7" }).size(size))
                     .style(self.ghost_btn_style())
                     .on_press(Message::BlockComparisonStep(id, false)),
                 "Next change (F7)",
                 tooltip::Position::Top,
-            ),
+            )
+            .style(self.popup_style()),
             tooltip(
                 button(
                     text(if short {
@@ -30674,7 +30676,8 @@ impl Frost {
                 .on_press_maybe(selected.map(|i| Message::BlockComparisonCopyChange(id, i))),
                 "Copy just the selected change (Ctrl+C)",
                 tooltip::Position::Top,
-            ),
+            )
+            .style(self.popup_style()),
             text(state.position_label()).size(size).color(self.c_text()),
         ]
         .align_y(iced::Alignment::Center)
@@ -30720,13 +30723,16 @@ impl Frost {
             .is_some_and(|state| state.source == ComparisonSource::Previous);
         if let Some(state) = &review.comparison {
             if let Some(label) = state.context_toggle() {
-                actions = actions.push(tooltip(
-                    button(text(label).size(self.effective_font_size()))
-                        .style(button::secondary)
-                        .on_press(Message::BlockComparisonToggle(state.request_id)),
-                    "Toggle three lines of context around each change (Ctrl+G)",
-                    tooltip::Position::Top,
-                ));
+                actions = actions.push(
+                    tooltip(
+                        button(text(label).size(self.effective_font_size()))
+                            .style(button::secondary)
+                            .on_press(Message::BlockComparisonToggle(state.request_id)),
+                        "Toggle three lines of context around each change (Ctrl+G)",
+                        tooltip::Position::Top,
+                    )
+                    .style(self.popup_style()),
+                );
             }
             actions = actions.push(
                 button(text("Copy comparison").size(self.effective_font_size()))
