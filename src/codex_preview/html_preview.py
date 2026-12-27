@@ -178,6 +178,124 @@ class LiveReload:
         return False
 
 
+def icon_button(icon, label, callback, *args):
+    from gi.repository import Gtk
+
+    button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+    button.set_tooltip_text(label)
+    button.get_accessible().set_name(label)
+    button.connect("clicked", callback, *args)
+    return button
+
+
+class PageFind:
+    """Keep the query in GTK and search the rendered document through WebKit."""
+
+    LIMIT = 1000
+
+    def __init__(self, view):
+        from gi.repository import Gdk, Gtk, WebKit2
+
+        self.view = view
+        self.controller = view.get_find_controller()
+        self.options = WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND
+        self.reverse_options = self.options | WebKit2.FindOptions.BACKWARDS
+        self.query = ""
+        self.selecting = False
+        self.bar = Gtk.SearchBar()
+        self.bar.set_show_close_button(True)
+        row = Gtk.Box(spacing=6)
+        self.entry = Gtk.SearchEntry(placeholder_text="Find in page")
+        self.entry.get_accessible().set_name("Find in page")
+        self.status = Gtk.Label(width_chars=14)
+        row.add(self.entry)
+        row.add(self.status)
+        for icon, label, backwards in (
+            ("go-up-symbolic", "Previous match (Shift+Enter)", True),
+            ("go-down-symbolic", "Next match (Enter)", False),
+        ):
+            button = icon_button(icon, label, lambda _, reverse: self.step(reverse), backwards)
+            button.set_focus_on_click(False)
+            row.add(button)
+        self.bar.add(row)
+        self.bar.connect_entry(self.entry)
+        self.bar.connect("notify::search-mode-enabled", self.visibility_changed)
+
+        def shift_enter(_entry, event):
+            if (event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+                    and event.state & Gdk.ModifierType.SHIFT_MASK):
+                self.step(True)
+                return True
+            return False
+
+        # GTK3 activates on plain Enter only. Let the IME handle keys first.
+        self.entry.connect_after("key-press-event", shift_enter)
+        self.entry.connect("activate", lambda _: self.step(False))
+        self.entry.connect("next-match", lambda _: self.step(False))
+        self.entry.connect("previous-match", lambda _: self.step(True))
+        # SearchEntry coalesces edits and emits immediately when cleared.
+        self.entry.connect("search-changed", lambda _: self.search())
+        self.controller.connect("found-text", self.result)
+        self.controller.connect("failed-to-find-text", self.result)
+        self.controller.connect("counted-matches", self.result)
+
+    def show(self, *_):
+        self.bar.set_search_mode(True)
+        self.entry.grab_focus()
+        self.entry.select_region(0, -1)
+
+    def visibility_changed(self, bar, _prop):
+        if not bar.get_search_mode():
+            self.reset()
+            self.view.grab_focus()
+
+    def reset(self):
+        if self.query:
+            self.query = ""
+            self.selecting = False
+            self.controller.search_finish()
+            self.status.set_text("")
+
+    def result(self, _controller, count=0):
+        if not self.query or self.query != self.entry.get_text():
+            return
+        if count > self.LIMIT:
+            label = f"{self.LIMIT}+ matches"
+        elif count == 1:
+            label = "1 match"
+        else:
+            label = f"{count} matches" if count else "No matches"
+        self.status.set_text(label)
+
+    def search(self, backwards=False, count_only=False):
+        text = self.entry.get_text()
+        if not text or not self.bar.get_search_mode():
+            self.reset()
+            return
+        if text == self.query or self.view.is_loading():
+            return
+        self.query = text
+        self.selecting = not count_only
+        self.status.set_text("")
+        if count_only:
+            # Don't jump to the first match over Live's restored position.
+            self.controller.count_matches(text, self.options, self.LIMIT)
+        else:
+            self.controller.search(text, self.reverse_options if backwards else self.options, self.LIMIT)
+
+    def step(self, backwards):
+        if not self.bar.get_search_mode():
+            self.show()
+        elif not self.selecting or self.entry.get_text() != self.query:
+            # Enter can beat the delayed search-changed signal.
+            self.reset()
+            self.search(backwards)
+        elif backwards:
+            self.controller.search_previous()
+        else:
+            self.controller.search_next()
+
+
 def browser(path):
     # Some desktops associate text/html with an editor. Ask for the default
     # web browser explicitly and pass the original file as one encoded URI.
@@ -223,7 +341,11 @@ def preview(path):
         settings.set_enable_webrtc(False)
     settings.set_allow_file_access_from_file_urls(False)
     settings.set_allow_universal_access_from_file_urls(False)
-    window.add(view)
+    find = PageFind(view)
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    content.pack_start(find.bar, False, False, 0)
+    content.pack_start(view, True, True, 0)
+    window.add(content)
     revision = 0
     saved = None
 
@@ -294,18 +416,17 @@ def preview(path):
                 header.set_subtitle("Could not launch the system browser")
 
     def add_button(icon, label, callback, end=False):
-        button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
-        button.set_tooltip_text(label)
-        button.get_accessible().set_name(label)
-        button.connect("clicked", callback)
+        button = icon_button(icon, label, callback)
         (header.pack_end if end else header.pack_start)(button)
         return button
 
     back = add_button("go-previous-symbolic", "Back (Alt+Left)", lambda _: view.go_back())
     forward = add_button("go-next-symbolic", "Forward (Alt+Right)", lambda _: view.go_forward())
     add_button("view-refresh-symbolic", "Reload (Ctrl+R)", lambda _: view.reload_bypass_cache())
+    add_button("edit-find-symbolic", "Find in page (Ctrl+F)", find.show)
     toggle = Gtk.ToggleButton(label="Live")
     toggle.set_tooltip_text("Reload on save (Ctrl+Shift+R)")
+    toggle.set_focus_on_click(False)
 
     def toggle_live(button):
         nonlocal revision, saved
@@ -313,7 +434,8 @@ def preview(path):
         saved = None
         header.set_subtitle("Local web preview")
         live.enable(button.get_active())
-        view.grab_focus()
+        if not find.bar.get_search_mode():
+            view.grab_focus()
 
     toggle.connect("toggled", toggle_live)
     toggle.set_active(True)
@@ -330,6 +452,7 @@ def preview(path):
         nonlocal revision, saved
         if event == WebKit2.LoadEvent.STARTED:
             revision += 1
+            find.reset()
             if saved and saved[0] != view.get_uri():
                 saved = None
             live.reset()
@@ -340,7 +463,10 @@ def preview(path):
                 header.set_title(str(current))
             except (ValueError, KeyError):
                 header.set_title(path.name)
-        elif event == WebKit2.LoadEvent.FINISHED and saved:
+        elif event == WebKit2.LoadEvent.FINISHED:
+            find.search(count_only=True)
+            if not saved:
+                return
             page, position = saved
             saved = None
             if live.enabled and view.get_uri() == page:
@@ -350,7 +476,12 @@ def preview(path):
 
     def key(_window, event):
         if event.keyval == Gdk.KEY_Escape:
-            window.destroy()
+            if find.bar.get_search_mode():
+                find.bar.set_search_mode(False)
+            else:
+                window.destroy()
+        elif event.keyval == Gdk.KEY_F3:
+            find.step(bool(event.state & Gdk.ModifierType.SHIFT_MASK))
         elif event.keyval == Gdk.KEY_F5:
             view.reload_bypass_cache()
         elif event.state & Gdk.ModifierType.MOD1_MASK and event.keyval == Gdk.KEY_Left:
@@ -363,6 +494,8 @@ def preview(path):
             k = Gdk.keyval_to_lower(event.keyval)
             if k == Gdk.KEY_w:
                 window.destroy()
+            elif k == Gdk.KEY_f:
+                find.show()
             elif k == Gdk.KEY_r and event.state & Gdk.ModifierType.SHIFT_MASK:
                 toggle.set_active(not toggle.get_active())
             elif k == Gdk.KEY_r:

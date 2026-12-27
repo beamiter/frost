@@ -22,6 +22,17 @@ sys.dont_write_bytecode = True
 spec.loader.exec_module(viewer)
 
 
+def previews():
+    from gi.repository import Gtk, WebKit2
+
+    for window in Gtk.Window.list_toplevels():
+        content = window.get_child()
+        if isinstance(content, Gtk.Box):
+            for child in content.get_children():
+                if isinstance(child, WebKit2.WebView):
+                    yield window, child
+
+
 class HtmlPreview(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -151,12 +162,9 @@ class HtmlPreview(unittest.TestCase):
 
         def check_page():
             nonlocal saved
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if not isinstance(view, WebKit2.WebView):
-                    continue
+            for window, view in previews():
                 title = view.get_title()
                 if title and title.startswith("rgb(") and title not in titles:
                     titles.append(title)
@@ -208,12 +216,9 @@ class HtmlPreview(unittest.TestCase):
 
         def check_page():
             nonlocal paused
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if not isinstance(view, WebKit2.WebView):
-                    continue
+            for window, view in previews():
                 title = view.get_title()
                 if title and title[:1].isdigit() and title not in titles:
                     titles.append(title)
@@ -236,6 +241,77 @@ class HtmlPreview(unittest.TestCase):
         self.assertEqual(titles, ["800/900", "1100/1200"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_find_navigates_keeps_focus_and_recounts_on_save(self):
+        from gi.repository import GLib
+
+        self.page.write_text(
+            '<!doctype html><body style="height:6000px">中文Alpha'
+            '<p style="margin-top:2000px">中文ALPHA</p>'
+            '<p style="margin-top:2000px">中文alpha</p>'
+            '<script>setInterval(() => document.title = String(scrollY), 60)</script>'
+        )
+        deadline = time.monotonic() + 15
+        steps = []
+        entry = status = None
+
+        def check_page():
+            nonlocal entry, status
+            from gi.repository import Gdk, Gtk
+
+            if time.monotonic() >= deadline:
+                for window, _ in previews():
+                    window.destroy()
+                return False
+
+            for window, view in previews():
+                def press(keyval, state=0, target=window):
+                    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+                    event.set_device(window.get_display().get_default_seat().get_keyboard())
+                    event.window = target.get_window()
+                    event.keyval = keyval
+                    event.state = state
+                    target.emit("key-press-event", event)
+
+                if view.is_loading() or not (view.get_title() or "").isdigit():
+                    continue
+                top = int(view.get_title())
+                if not steps:
+                    press(Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK)
+                    entry = window.get_focus()
+                    if not isinstance(entry, Gtk.SearchEntry):
+                        continue
+                    status = next(c for c in entry.get_parent().get_children() if isinstance(c, Gtk.Label))
+                    entry.set_text("中文alpha")
+                    steps.append("opened")
+                elif steps[-1] == "opened" and status.get_text() == "3 matches":
+                    entry.emit("activate")
+                    steps.append("next")
+                elif steps[-1] == "next" and 1000 < top < 3000:
+                    press(Gdk.KEY_Return, Gdk.ModifierType.SHIFT_MASK, entry)
+                    steps.append("previous")
+                elif steps[-1] == "previous" and top < 100:
+                    press(Gdk.KEY_F3, Gdk.ModifierType.SHIFT_MASK)
+                    steps.append("wrapped")
+                elif steps[-1] == "wrapped" and top > 3000:
+                    self.page.write_text(self.page.read_text() + "<p>中文alpha</p>")
+                    steps.append("saved")
+                elif steps[-1] == "saved" and status.get_text() == "4 matches" and top > 3000:
+                    if window.get_focus() is entry and entry.get_text() == "中文alpha":
+                        entry.set_text("missing")
+                        steps.append("retained")
+                elif steps[-1] == "retained" and status.get_text() == "No matches":
+                    press(Gdk.KEY_Escape)
+                    if window.get_focus() is view and not status.get_text():
+                        steps.append("dismissed")
+                        press(Gdk.KEY_Escape)
+                        return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        self.assertEqual(steps, ["opened", "next", "previous", "wrapped", "saved", "retained", "dismissed"])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_webkit_renders_local_styles_scripts_and_utf8(self):
         from gi.repository import GLib
 
@@ -254,15 +330,13 @@ class HtmlPreview(unittest.TestCase):
         titles = []
 
         def check_page():
-            from gi.repository import Gtk, WebKit2
+            from gi.repository import Gtk
 
-            for window in Gtk.Window.list_toplevels():
-                view = window.get_child()
-                if isinstance(view, WebKit2.WebView):
-                    titles.append(view.get_title())
-                    if titles[-1] == expected or time.monotonic() >= deadline:
-                        window.destroy()
-                        return False
+            for window, view in previews():
+                titles.append(view.get_title())
+                if titles[-1] == expected or time.monotonic() >= deadline:
+                    window.destroy()
+                    return False
             if time.monotonic() >= deadline:
                 Gtk.main_quit()
                 return False
