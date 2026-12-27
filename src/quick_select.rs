@@ -1,12 +1,12 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
-use jterm_core::quick_select::WildcardPattern;
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_ITEMS, MAX_VALUE};
 use jterm_core::quick_select::{
     matches_location, Candidate, FileReference, GridLine, PositionGroup, PositionRange, Scanner,
     SourceSpan, MAX_BYTES,
 };
+use jterm_core::quick_select::{path_components, unique_lines, WildcardPattern};
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -1201,6 +1201,20 @@ impl QuickSelect {
             return None;
         }
         serde_json::to_string(&locations).ok()
+    }
+
+    fn file_names(&self) -> impl Iterator<Item = &str> {
+        self.batch_paths()
+            .filter_map(|item| path_components(item.path_location().path))
+            .map(|p| p.name)
+    }
+
+    pub fn has_file_names(&self) -> bool {
+        self.file_names().next().is_some()
+    }
+
+    pub fn copy_file_names(&self) -> Option<String> {
+        unique_lines(self.file_names())
     }
 
     /// Deduplicate after stripping valid source positions. Both exports
@@ -3435,5 +3449,49 @@ mod tests {
         assert_eq!(picker.results().next().unwrap().1.hint(0), "Alt+1  ·  Path");
         picker.mark_limited();
         assert_eq!(picker.status(), "10 of 128 · Limited snapshot");
+    }
+
+    #[test]
+    fn file_names_are_distinct_after_stripping_only_valid_positions() {
+        let mut picker = QuickSelect::new();
+        assert!(!picker.has_file_names());
+        assert_eq!(picker.copy_file_names(), None);
+        picker.scan("src/İtem.RS:7:4 other/İtem.RS#L9 src/İtem.rs:2 README.md#L7");
+        picker.scan(r#"Program.cs(8,3): error "D:\My Files\主 程序.cs(21)" C:/src/Program.cs:8"#);
+        picker.scan(r#"\\host\share\sub\one.rs:2 //host/share/one.rs:9 C:\src/mixed.rs:3"#);
+        picker
+            .scan("https://site/name.rs#L4 file:///src/skip.rs ./file.rs:0 ./notes:todo ./folder/");
+        let original = picker.copy_all();
+        assert!(picker.has_file_names());
+        assert_eq!(
+            picker.copy_file_names().as_deref(),
+            Some("İtem.RS\nİtem.rs\nREADME.md\nProgram.cs\n主 程序.cs\none.rs\nmixed.rs\nfile.rs:0\nnotes:todo")
+        );
+        assert_eq!(picker.copy_all(), original);
+        for query in ["type:url", "line:7-", "no-such-directory", "-type:typo"] {
+            picker.filter(query);
+            assert!(!picker.has_file_names(), "{query}");
+            assert_eq!(picker.copy_file_names(), None, "{query}");
+        }
+        picker.filter("line:9");
+        assert_eq!(picker.copy_file_names().as_deref(), Some("İtem.RS\none.rs"));
+    }
+
+    #[test]
+    fn file_names_obey_marked_batch_and_filter_errors() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./one.rs:8 ./two.rs:4 sandbox:/mnt/data/My%20Guide.md#ref/other.rs");
+        assert_eq!(
+            picker.copy_file_names().as_deref(),
+            Some("one.rs\ntwo.rs\nMy%20Guide.md")
+        );
+        assert!(picker.toggle_row(1));
+        picker.filter("one.rs");
+        assert_eq!(picker.copy_file_names().as_deref(), Some("two.rs"));
+        picker.filter("-type:typo");
+        assert!(!picker.has_file_names());
+        assert_eq!(picker.copy_file_names(), None);
+        picker.filter("");
+        assert_eq!(picker.copy_file_names().as_deref(), Some("two.rs"));
     }
 }
