@@ -798,7 +798,16 @@ fn check_quick_path_copy(app: &mut Frost) {
     assert!(app.palette.awaiting_opening_paste());
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), args, None, false);
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), locations, None, false);
-    let _ = app.update(Message::QuickSelectSlot(epoch.clone(), 0));
+    let _ = app.update(Message::QuickSelectShortcut(
+        epoch.clone(),
+        widget_identity_scope::QuickShortcut::Slot(0),
+        keyboard::key::Physical::Code(keyboard::key::Code::Digit1),
+    ));
+    let _ = app.update(Message::QuickSelectShortcut(
+        epoch.clone(),
+        widget_identity_scope::QuickShortcut::FileNames,
+        keyboard::key::Physical::Code(keyboard::key::Code::KeyN),
+    ));
     let _ = app.handle_palette_key(&Key::Named(Named::Enter), Modifiers::CTRL, None, false);
     let _ = app.handle_palette_key(&Key::Named(Named::Insert), Modifiers::NONE, None, false);
     assert!(app.palette.is_open);

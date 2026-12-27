@@ -18,10 +18,34 @@ pub(crate) fn transient_overlay<'a, Message: 'a, Theme: 'a, Renderer: renderer::
     iced::widget::Stack::with_children(std::iter::once(content).chain(overlay)).into()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuickShortcut {
+    Slot(usize),
+    FileNames,
+}
+
+impl QuickShortcut {
+    fn resolve(value: &str, mods: keyboard::Modifiers, file_names: bool) -> Option<Self> {
+        if mods != keyboard::Modifiers::ALT {
+            return None;
+        }
+        match value.as_bytes() {
+            [digit @ b'1'..=b'9'] => Some(Self::Slot(usize::from(*digit - b'1'))),
+            [b'n' | b'N'] if file_names => Some(Self::FileNames),
+            _ => None,
+        }
+    }
+}
+
+struct QuickSelectInput<'a, Message> {
+    file_names: bool,
+    on_press: Box<dyn Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a>,
+}
+
 struct Scope<'a, Message, Theme, Renderer, Key> {
     identity: Key,
     close_trace: bool,
-    quick_select_slot: Option<Box<dyn Fn(usize) -> Option<Message> + 'a>>,
+    quick_select: Option<QuickSelectInput<'a, Message>>,
     focus_pair: Option<FocusPair>,
     content: Element<'a, Message, Theme, Renderer>,
 }
@@ -93,7 +117,7 @@ pub(crate) fn scope_key<
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
-        quick_select_slot: None,
+        quick_select: None,
         identity,
         close_trace: false,
         focus_pair: None,
@@ -101,16 +125,20 @@ pub(crate) fn scope_key<
     })
 }
 
-/// iced's TextInput would otherwise append the digit before the application
+/// iced's TextInput would otherwise append the character before the application
 /// can handle the shortcut. Keep this policy local to the requesting editor.
 pub(crate) fn quick_select_input<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
-    on_slot: impl Fn(usize) -> Option<Message> + 'a,
+    file_names: bool,
+    on_press: impl Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
         identity: (),
         close_trace: false,
-        quick_select_slot: Some(Box::new(on_slot)),
+        quick_select: Some(QuickSelectInput {
+            file_names,
+            on_press: Box::new(on_press),
+        }),
         focus_pair: None,
         content: content.into(),
     })
@@ -123,7 +151,7 @@ pub(crate) fn focus_pair<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rendere
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
-        quick_select_slot: None,
+        quick_select: None,
         identity: (),
         close_trace: false,
         focus_pair: Some(FocusPair {
@@ -141,7 +169,7 @@ pub(crate) fn close_button<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rende
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
-        quick_select_slot: None,
+        quick_select: None,
         identity: revision,
         close_trace: true,
         focus_pair: None,
@@ -240,25 +268,24 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
         viewport: &Rectangle,
     ) {
         if let (
-            Some(on_slot),
+            Some(shortcuts),
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(value),
+                physical_key,
                 modifiers,
                 repeat,
                 ..
             }),
-        ) = (&self.quick_select_slot, event)
+        ) = (&self.quick_select, event)
         {
-            if *modifiers == keyboard::Modifiers::ALT {
-                if let [digit @ b'1'..=b'9'] = value.as_bytes() {
-                    if !repeat && !shell.is_event_captured() {
-                        if let Some(message) = on_slot(usize::from(*digit - b'1')) {
-                            shell.publish(message);
-                        }
+            if let Some(action) = QuickShortcut::resolve(value, *modifiers, shortcuts.file_names) {
+                if !repeat && !shell.is_event_captured() {
+                    if let Some(message) = (shortcuts.on_press)(action, *physical_key) {
+                        shell.publish(message);
                     }
-                    shell.capture_event();
-                    return;
                 }
+                shell.capture_event();
+                return;
             }
         }
         let trace = self.close_trace
@@ -381,6 +408,33 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
 mod tests {
     use super::*;
     use iced::widget::{button, Space};
+
+    #[test]
+    fn quick_select_names_and_slots_require_distinct_exact_alt_chords() {
+        use keyboard::Modifiers as Mods;
+        use QuickShortcut::{FileNames, Slot};
+        let resolve = QuickShortcut::resolve;
+
+        assert_eq!(resolve("1", Mods::ALT, true), Some(Slot(0)));
+        assert_eq!(resolve("9", Mods::ALT, false), Some(Slot(8)));
+        for key in ["n", "N"] {
+            assert_eq!(resolve(key, Mods::ALT, true), Some(FileNames));
+            assert_eq!(resolve(key, Mods::ALT, false), None);
+        }
+        for key in ["0", "10", "m", "ñ"] {
+            assert_eq!(resolve(key, Mods::ALT, true), None);
+        }
+        for mods in [
+            Mods::NONE,
+            Mods::ALT | Mods::CTRL,
+            Mods::ALT | Mods::SHIFT,
+            Mods::ALT | Mods::LOGO,
+        ] {
+            for key in ["1", "n"] {
+                assert_eq!(resolve(key, mods, true), None);
+            }
+        }
+    }
 
     #[test]
     fn toast_overlay_preserves_complete_query_and_replacement_input() {

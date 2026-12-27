@@ -192,6 +192,7 @@ pub(crate) enum MatchFormat {
     Lines,
     Json,
     Paths,
+    FileNames,
     Args,
     Locations,
 }
@@ -202,6 +203,7 @@ impl MatchFormat {
             Self::Lines => picker.copy_all(),
             Self::Json => picker.copy_json(),
             Self::Paths => picker.copy_paths(),
+            Self::FileNames => picker.copy_file_names(),
             Self::Args => picker.copy_args(),
             Self::Locations => picker.copy_locations(),
         }
@@ -1835,10 +1837,11 @@ impl PaletteState {
 mod tests {
     use super::*;
 
-    const MATCH_FORMATS: [MatchFormat; 5] = [
+    const MATCH_FORMATS: [MatchFormat; 6] = [
         MatchFormat::Lines,
         MatchFormat::Json,
         MatchFormat::Paths,
+        MatchFormat::FileNames,
         MatchFormat::Args,
         MatchFormat::Locations,
     ];
@@ -2807,6 +2810,12 @@ mod tests {
                 .copy_matches(&epoch, &marked, query, MatchFormat::Paths)
                 .as_deref(),
             Some("./c.rs")
+        );
+        assert_eq!(
+            palette
+                .copy_matches(&epoch, &marked, query, MatchFormat::FileNames)
+                .as_deref(),
+            Some("c.rs")
         );
         palette.set_query("type:uuid");
         assert_eq!(palette.result_count(), 0);

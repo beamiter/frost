@@ -5821,7 +5821,11 @@ enum Message {
     PaletteExecute(std::sync::Arc<()>, usize),
     QuickSelectRefresh(std::sync::Arc<()>),
     QuickSelectCopy(std::sync::Arc<()>, usize),
-    QuickSelectSlot(std::sync::Arc<()>, usize),
+    QuickSelectShortcut(
+        std::sync::Arc<()>,
+        widget_identity_scope::QuickShortcut,
+        keyboard::key::Physical,
+    ),
     QuickSelectMark(quick_select_panel::Batch, command_palette::MarkAction),
     QuickSelectMatches(quick_select_panel::Batch, command_palette::MatchFormat),
     ToggleConfigPanel,
@@ -26094,16 +26098,27 @@ impl Frost {
                     return self.refresh_quick_select();
                 }
             }
-            Message::QuickSelectSlot(epoch, position) => {
-                if self.palette.accepts_quick_epoch(&epoch)
+            Message::QuickSelectShortcut(epoch, shortcut, physical) => {
+                if self.focused
+                    && self.palette.accepts_quick_epoch(&epoch)
                     && !self.palette.awaiting_opening_paste()
                     && !self.native_enter_ownership.lock().ime_composing()
                 {
-                    let value = self
-                        .palette
-                        .quick_select
-                        .as_ref()
-                        .and_then(|picker| picker.copy_at(position));
+                    // The picker can close before the physical key is released.
+                    // Alt may lift first, making its repeats look like PTY text.
+                    self.clipboard_key_hold.claim(physical);
+                    let value =
+                        self.palette
+                            .quick_select
+                            .as_ref()
+                            .and_then(|picker| match shortcut {
+                                widget_identity_scope::QuickShortcut::Slot(position) => {
+                                    picker.copy_at(position)
+                                }
+                                widget_identity_scope::QuickShortcut::FileNames => {
+                                    picker.copy_file_names()
+                                }
+                            });
                     return self.finish_quick_select(value);
                 }
             }
@@ -35723,8 +35738,9 @@ impl Frost {
         let epoch = self.palette.epoch();
         let input_epoch = std::sync::Arc::clone(&epoch);
         let dismiss_epoch = std::sync::Arc::clone(&epoch);
-        // Leave space for the result count even with “Copy marked”.
         let picker = self.palette.quick_select.as_ref();
+        let names_key = picker.is_some() && self.keybindings.get_command("alt+n").is_none();
+        // Leave space for the result count even with “Copy marked”.
         let max_width = if picker.is_some() { 752.0 } else { 640.0 };
         let panel_width = (self.win_size.width - 32.0).clamp(1.0, max_width);
         let panel_height = (self.win_size.height - 32.0).clamp(1.0, 520.0);
@@ -35754,7 +35770,10 @@ impl Frost {
             let epoch = std::sync::Arc::clone(&snapshot);
             let ready = !self.palette.awaiting_opening_paste();
             widget_identity_scope::quick_select_input(
-                move |index| ready.then(|| Message::QuickSelectSlot(epoch.clone(), index)),
+                names_key,
+                move |shortcut, physical| {
+                    ready.then(|| Message::QuickSelectShortcut(epoch.clone(), shortcut, physical))
+                },
                 find_focus::picker_input(
                     PALETTE_INPUT_ID.clone(),
                     self.palette.query(),
@@ -35951,18 +35970,26 @@ impl Frost {
         let body = if let (Some(picker), Some(batch)) = (picker, batch) {
             use command_palette::MatchFormat;
             let small = compact || panel_width < 48.0 * font_size;
+            let button_padding = if panel_width < 20.0 * font_size {
+                2
+            } else if small {
+                4
+            } else {
+                6
+            };
             let copy = |label: &'static str, format, help: &'static str| {
                 let enabled = match format {
                     MatchFormat::Paths | MatchFormat::Args | MatchFormat::Locations => {
                         picker.has_paths()
                     }
+                    MatchFormat::FileNames => picker.has_file_names(),
                     _ => picker.has_matches(),
                 };
                 let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
                     .on_press_maybe(
                         enabled.then(|| Message::QuickSelectMatches(batch.clone(), format)),
                     )
-                    .padding([4, if small { 4 } else { 6 }])
+                    .padding([4, button_padding])
                     .style(self.ghost_btn_style());
                 tooltip(button, help, tooltip::Position::Bottom).style(self.popup_style())
             };
@@ -35983,17 +36010,26 @@ impl Frost {
                     .size((font_size - 1.0).max(9.0)),
             )
             .on_press(Message::QuickSelectRefresh(snapshot.clone()))
-            .padding([4, if small { 4 } else { 6 }])
+            .padding([4, button_padding])
             .style(self.ghost_btn_style());
             let actions = row![
                 refresh,
                 copy(
-                    if small { "Paths" } else { "Copy paths" },
+                    "Paths",
                     MatchFormat::Paths,
                     "Copy unique paths from marked items or all matches (Ctrl+Shift+Enter)"
                 ),
                 copy(
-                    if small { "Args" } else { "Copy args" },
+                    "Names",
+                    MatchFormat::FileNames,
+                    if names_key {
+                        "Copy unique file names from marked items or all matches (Alt+N)"
+                    } else {
+                        "Copy unique file names from marked items or all matches"
+                    }
+                ),
+                copy(
+                    "Args",
                     MatchFormat::Args,
                     "POSIX shells only (Ctrl+Alt+Enter). If a path starts with -, add -- before the paths when supported."
                 ),
@@ -36003,7 +36039,7 @@ impl Frost {
                     "Copy file locations as JSON from marks or all matches (Ctrl+Alt+Shift+Enter)"
                 ),
                 copy(
-                    if small { "JSON" } else { "Copy JSON" },
+                    "JSON",
                     MatchFormat::Json,
                     "Copy marked items or all matches as a JSON array (Shift+Enter)"
                 ),
@@ -36025,7 +36061,7 @@ impl Frost {
             ]
             .spacing(if small { 2 } else { 6 })
             .align_y(iced::Alignment::Center);
-            let header: Element<'_, Message> = if panel_width < 31.0 * font_size {
+            let header: Element<'_, Message> = if panel_width < 37.0 * font_size {
                 column![title, actions.wrap()].spacing(2).into()
             } else {
                 row![title, actions].align_y(iced::Alignment::Center).into()
@@ -36036,7 +36072,7 @@ impl Frost {
                 query_line,
                 self.quick_mark_controls(picker, &batch, small)
             ];
-            if !compact {
+            if !compact && panel_height >= 16.0 * font_size {
                 body = body.push(hints);
             }
             // Let the list claim only the space needed by the filtered rows.

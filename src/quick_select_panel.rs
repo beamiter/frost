@@ -135,6 +135,7 @@ impl Frost {
                 )
                 .style(self.popup_style())
             };
+        let narrow = self.win_size.width - 56.0 < 20.0 * size;
         let summary = self
             .popup_text(if review {
                 if small {
@@ -143,6 +144,12 @@ impl Frost {
                     "Filter paused · edit to resume"
                 }
                 .to_owned()
+            } else if narrow && marked > visible {
+                format!("{visible}/{marked}")
+            } else if narrow && marked > 0 {
+                format!("{marked} ✓")
+            } else if narrow {
+                "Insert".to_owned()
             } else {
                 selection_label(marked, visible)
             })

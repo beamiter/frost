@@ -728,6 +728,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 复制文件位置 JSON 数组 | Quick Select 内按 `Ctrl+Alt+Shift+Enter` 或点击 **Locations** |
 | 复制工作流命令 | 工作流面板内按 `F2`，带参数的模板先打开表单，确认后再次按 `F2` |
 | 复制 POSIX Shell 路径参数 | Quick Select 内按 `Ctrl+Alt+Enter` |
+| 复制去重后的文件名 | Quick Select 内按 `Alt+N` 或点击 **Names** |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` 打开，`Insert` 勾选，`Ctrl+Enter` 批量复制，`Ctrl+Shift+Enter` 只复制去重后的路径 |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
 | 快速切换标签或窗格 | `Ctrl+Shift+L`，输入 `#3.2` 直达窗格，或输入 `窗格：` 后按标题查找 |
@@ -780,8 +781,9 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 窄窗中两个按钮分别简写为 **Review** 和 **Back**。
 
 `Ctrl+Enter` 按原始列表顺序复制勾选项，去重后每行一项。未勾选时复制全部匹配项。
-**Copy JSON**、**Locations**、**Copy paths** 和 **Copy args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
+**JSON**、**Locations**、**Paths**、**Names** 和 **Args** 使用同一范围。只要筛选条件有效，即使列表为空也能复制隐藏的勾选项。
 `Enter`、`Alt+数字` 和点击行正文始终只复制对应的单项。刷新或关闭面板会清空勾选。
+复制后，即使先松开修饰键，仍按住的数字、字母或回车也不会连发到终端。松开后再按即可正常输入。
 
 空格分隔的关键词可按任意顺序输入。用 `type:` 精确限定类型，例如 `type:path src .rs`
 只显示同时包含 `src` 和 `.rs` 的路径。文件行号链接（如 `lib.rs#L7-L9`）和
@@ -848,7 +850,7 @@ Rust 文件位置，同时排除覆盖第 15 行的结果。行号须为正整�
 `col:` 也可写作 `column:`，支持列表、区间和排除，例如 `列号：2、5-9 -col:6`。
 只有明确标出列号的位置才会命中正向列号筛选。复制时保留原文。
 
-需要把结果交给脚本时，按 `Shift+Enter` 或点击 **Copy JSON**，按上述范围复制为
+需要把结果交给脚本时，按 `Shift+Enter` 或点击 **JSON**，按上述范围复制为
 JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 例如 `["./src/main.rs:7:2"]`。没有可复制的项或筛选条件有误时不会改写剪贴板。
 
@@ -866,13 +868,18 @@ JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 `line` 和 `column` 分别为起始行号和列号，`end_line` 只在显式范围里填写。未提供的坐标为 `null`。
 此操作不读取磁盘上的文件。
 
-只需要文件清单时，按 `Ctrl+Shift+Enter` 或点击 **Copy paths**（窄窗口显示 **Paths**）。
+只需要文件清单时，按 `Ctrl+Shift+Enter` 或点击 **Paths**。
 它只复制上述范围中的路径，去掉可识别的行列号，按首次出现顺序去重，每行一条。
 例如，`src/main.rs:7:2` 和 `src/main.rs#L9-L12` 合并为一条 `src/main.rs`。
 路径保留原有大小写、空格和相对路径前缀，不做 Shell 转义。只有网址等非路径结果时，剪贴板保持不变。
 要保留位置或同时复制网址，可用 `Ctrl+Enter`。
-要拿这些路径当作 POSIX Shell 命令的参数，按 `Ctrl+Alt+Enter` 或点击 **Copy args**（窄窗口显示 **Args**）。
-范围和去重规则与 **Copy paths** 相同。每个路径单独用单引号引用，再用空格连接，保留空格、美元符号和单引号等字符。
+只需要文件名时，按 `Alt+N` 或点击 **Names**。Frost 去掉目录和位置后再去重，
+例如 `src/main.rs:7:2` 和 `tests/main.rs#L9` 只复制一行 `main.rs`。
+它优先使用全部勾选项，包含当前筛选隐藏的项。未勾选时使用所有匹配项。
+如果已给 `Alt+N` 绑定其他命令，仍可使用按钮。
+
+要拿这些路径当作 POSIX Shell 命令的参数，按 `Ctrl+Alt+Enter` 或点击 **Args**。
+范围和去重规则与 **Paths** 相同。每个路径单独用单引号引用，再用空格连接，保留空格、美元符号和单引号等字符。
 例如终端中的 `src/app.rs:4 "src/My File.rs:7:2"` 会复制为 `'src/app.rs' 'src/My File.rs'`。
 路径以 `-` 开头时，若命令支持，请先在命令后加 `--`，再粘贴参数。引用格式适用于 Bash、sh 等 POSIX Shell。
 此操作只写入剪贴板，不会回填或执行命令。
