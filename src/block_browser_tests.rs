@@ -99,6 +99,50 @@ fn superseded_query_and_changed_filter_membership_request_only_the_latest_pass()
 }
 
 #[test]
+fn changed_prefix_supersedes_a_worker_even_with_the_same_text_and_eligible_ids() {
+    let (mut state, identity, mut build) = pending_match();
+    state.query = "@id:1 needle".into();
+    build.intent = state.intent();
+    let eligible = build.eligible.clone();
+    assert!(state.apply_query_input("@id:1..1 needle".into()));
+    for raw in [&build.intent.query, &state.query] {
+        let parsed = parsed_block_query(raw).unwrap();
+        assert_eq!(parsed.text, "needle");
+        assert!(parsed.matches(1, None, None, None));
+    }
+    assert!(!state.install_match(identity, build, state.zone_version, &eligible));
+    assert_eq!(state.hits, [hit(99)]);
+    assert!(state.match_pending && !state.matching);
+    assert!(!state.accepts_hit(&hit(99), identity.session_id, state.zone_version));
+}
+
+#[test]
+fn raw_query_is_validated_before_trimming_or_stripping_metadata() {
+    use block_mode::BlockSearchQueryError::{TooLong, Unsafe};
+
+    let prefix = "@id:0 ";
+    let suffix = format!("{}界", "x".repeat(4096 - prefix.len() - "界".len()));
+    let exact = format!("{prefix}{suffix}");
+    assert_eq!(exact.len(), 4096);
+    assert_eq!(parsed_block_query(&exact).unwrap().text, suffix);
+    for raw in [
+        format!("{exact} "),
+        format!("{exact}x"),
+        format!("{prefix}{}", " ".repeat(4096)),
+    ] {
+        assert_eq!(parsed_block_query(&raw).unwrap_err(), TooLong.to_string());
+    }
+    for raw in [
+        "\u{202e}@id:0 needle",
+        "@cwd:/work\u{fffd} needle",
+        "@exit:1\u{00a0}needle",
+        "@time:1s @@id:\u{202e}1",
+    ] {
+        assert_eq!(parsed_block_query(raw).unwrap_err(), Unsafe.to_string());
+    }
+}
+
+#[test]
 fn metadata_changes_refresh_settled_filters_without_acknowledging_input_errors() {
     for (filter, old, new) in [
         (
@@ -366,6 +410,83 @@ fn filters_count_retained_metadata_and_never_infer_success() {
     assert_eq!(unread(None), 4);
     assert_eq!(unread(Some(4)), 0);
     assert_eq!(BlockSearchFilter::counts([], &bookmarks, None, 0), [0; 7]);
+}
+
+#[test]
+fn real_block_metadata_limits_chips_and_precedes_the_output_regex_hit_cap() {
+    use block_mode::{BlockSearchOptions, BlockSearchScope, CachedBlockSearchZone};
+
+    let mut terminal = TerminalState::new(80, 24);
+    let noisy = "ERR-99\r\n".repeat(600);
+    for (id, exit, ms, cwd, output) in [
+        (0, 1, 2000, "work", "quiet\r\nERR-42\r\n"),
+        (1, 0, 3200, "work", "ERR-1\r\n"),
+        (2, 1, 1999, "work", "ERR-2\r\n"),
+        (3, 1, 5500, "work", "quiet\r\n"),
+        (4, 1, 3500, "other", noisy.as_str()),
+    ] {
+        terminal.process_input(
+            format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07ERR-{id}\r\n\
+             \x1b]133;C;cmdline_url=ERR-{id};cwd_url=%2F{cwd}\x07{output}\
+             \x1b]133;D;exit_code={exit};duration_ms={ms};cwd_url=%2F{cwd}\x07"
+            )
+            .as_bytes(),
+        );
+    }
+    let cache: Vec<_> = terminal
+        .command_zones
+        .iter()
+        .map(|zone| {
+            CachedBlockSearchZone::new(
+                zone.id,
+                zone.command.as_deref(),
+                terminal.zone_output_text(zone.id),
+            )
+        })
+        .collect();
+    assert_eq!(cache.len(), 5);
+    let mut bookmarks = block_mode::BlockBookmarks::default();
+    bookmarks.toggle(0);
+    bookmarks.toggle(4);
+    let query = parsed_block_query("@exit:1 @time:>=2s @cwd:/work ^ERR-[0-9]+$").unwrap();
+    let counts = BlockSearchFilter::counts(query.zones(&terminal), &bookmarks, Some(2), 5000);
+    // #3 matches the metadata even though only its command matches the regex.
+    assert_eq!(
+        BlockSearchFilter::ORDER.map(|f| counts[f as usize]),
+        [2, 2, 0, 1, 1, 1, 0]
+    );
+    let eligible: std::collections::HashSet<_> = query.zones(&terminal).map(|z| z.id).collect();
+    assert_eq!(eligible, [0, 3].into_iter().collect());
+
+    let search = |filtered: bool| {
+        block_mode::browse_or_search_blocks(
+            &cache,
+            query.text,
+            BlockSearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+            BlockSearchScope::Output,
+            |id| !filtered || eligible.contains(&id),
+            || true,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let all = search(false);
+    assert!(all.capped);
+    assert_eq!(all.hits.len(), 500);
+    assert!(all.hits.iter().all(|hit| hit.zone_id == 4));
+
+    let filtered = search(true);
+    assert!(!filtered.capped);
+    assert_eq!(filtered.hits.len(), 1);
+    let hit = &filtered.hits[0];
+    assert!(hit.is_output_line);
+    assert_eq!((hit.zone_id, hit.line_no), (0, 2));
+    assert_eq!(hit.line_text, "ERR-42");
+    assert_eq!(hit.match_span, Some(0..6));
 }
 
 #[test]

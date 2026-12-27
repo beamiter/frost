@@ -228,60 +228,7 @@ fn run_child(root: &Path) {
                 "review keys stayed out of readline"
             );
 
-            let _ = app.update(Message::BlockBrowse);
-            let _ = app.update(Message::BlockSearchInput("needle".into()));
-            check_block_group_shortcut(&mut app);
-            let open = app.block_search.as_ref().expect("Block search opened");
-            let identity = BlockSearchBuildIdentity {
-                session_id: open.session_id,
-                epoch: open.epoch,
-            };
-            // Same production cache builder and matcher completion reducers,
-            // without spawning an executor for deterministic fixture results.
-            // The discarded Tasks own their inputs, so retain this tiny fixture
-            // cache explicitly for the second completion.
-            let build = block_mode::build_block_search_cache(
-                Frost::block_search_source_snapshot(&app.sessions[0]),
-                block_mode::BLOCK_SEARCH_CACHE_MAX_BYTES,
-            );
-            let cache = build.zones.clone();
-            let _ = app.update(Message::BlockSearchCacheBuilt(identity, Ok(build)));
-            let open = app.block_search.as_ref().unwrap();
-            assert!(open.matching);
-            assert!(open.hits.is_empty(), "the worker has not published yet");
-            let identity = BlockSearchBuildIdentity {
-                session_id: open.session_id,
-                epoch: open.epoch,
-            };
-            let intent = open.intent();
-            let eligible = app.block_search_eligible(intent.filter);
-            let result = block_mode::browse_or_search_blocks(
-                &cache,
-                &intent.query,
-                intent.options,
-                intent.scope,
-                |zone_id| eligible.contains(&zone_id),
-                || true,
-            );
-            let _ = app.update(Message::BlockSearchMatched(
-                identity,
-                Ok(BlockSearchMatchBuild {
-                    cache,
-                    intent,
-                    eligible,
-                    result,
-                }),
-            ));
-            let hit = app
-                .block_search
-                .as_ref()
-                .unwrap()
-                .hits
-                .first()
-                .unwrap()
-                .clone();
-            let _ = app.update(Message::BlockSearchAccept(hit));
-            assert!(app.block_search.is_none());
+            check_block_query_recovery(&mut app);
             assert_eq!(snapshot(&mut app, 0, root), before);
         }
 
@@ -303,7 +250,7 @@ fn run_child(root: &Path) {
             let _ = app.update(Message::BlockBrowse);
             let open = app.block_search.as_ref().unwrap();
             assert_eq!(open.session_id, app.sessions[1].id);
-            assert_eq!(open.query, "needle");
+            assert_eq!(open.query, "@exit:0 needle");
             assert!(open.one_per_block);
             assert!(open.hits.is_empty());
             let _ = app.update(Message::BlockSearchReset);
@@ -520,6 +467,130 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         );
     }
     let _ = app.update(Message::HistoryPickerClose);
+}
+
+fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
+    let open = app.block_search.as_ref().expect("Block search opened");
+    let identity = BlockSearchBuildIdentity {
+        session_id: open.session_id,
+        epoch: open.epoch,
+    };
+    // Same production cache builder and matcher completion reducers,
+    // without spawning an executor for deterministic fixture results.
+    // The discarded Tasks own their inputs, so retain this tiny fixture
+    // cache explicitly for the second completion.
+    let build = block_mode::build_block_search_cache(
+        Frost::block_search_source_snapshot(&app.sessions[app.active]),
+        block_mode::BLOCK_SEARCH_CACHE_MAX_BYTES,
+    );
+    let cache = build.zones.clone();
+    let _ = app.update(Message::BlockSearchCacheBuilt(identity, Ok(build)));
+    let open = app.block_search.as_ref().unwrap();
+    assert!(open.matching);
+    assert!(open.hits.is_empty(), "the worker has not published yet");
+    let identity = BlockSearchBuildIdentity {
+        session_id: open.session_id,
+        epoch: open.epoch,
+    };
+    let intent = open.intent();
+    let query = parsed_block_query(&intent.query).unwrap();
+    let eligible = app.block_search_eligible(intent.filter, &query);
+    let result = block_mode::browse_or_search_blocks(
+        &cache,
+        query.text,
+        intent.options,
+        intent.scope,
+        |zone_id| eligible.contains(&zone_id),
+        || true,
+    );
+    let _ = app.update(Message::BlockSearchMatched(
+        identity,
+        Ok(BlockSearchMatchBuild {
+            cache,
+            intent,
+            eligible,
+            result,
+        }),
+    ));
+    let ready = app.block_search.as_ref().unwrap();
+    assert!(!ready.busy());
+    assert_eq!(ready.hits.len(), 1, "one result for the needle block");
+    ready.hits[0].clone()
+}
+
+fn check_block_query_recovery(app: &mut Frost) {
+    use keyboard::{key::Named, Key, Modifiers};
+
+    let _ = app.update(Message::BlockBrowse);
+    let _ = app.update(Message::BlockSearchInput("needle".into()));
+    check_block_group_shortcut(app);
+    // Even while the index is loading, invalid prefixes should be actionable
+    // and must not trigger another rebuild on F5.
+    let _ = app.update(Message::BlockSearchInput("@time:".into()));
+    let _ = app.handle_block_search_key(&Key::Named(Named::F5), Modifiers::NONE, None, false);
+    let loading = app.block_search.as_ref().unwrap();
+    assert!(loading.loading && loading.query_error.is_some());
+    assert!(!loading.manual_refresh_pending);
+    let _ = app.update(Message::BlockSearchInput("@exit:0 needle".into()));
+    let hit = finish_block_search(app);
+    let valid = app.block_search.as_ref().unwrap().intent();
+    let failures = parsed_block_query("@exit:1 needle").unwrap();
+    assert!(!app
+        .block_search_eligible(valid.filter, &failures)
+        .contains(&hit.zone_id));
+
+    for (mods, repeat, visible) in [
+        (Modifiers::NONE, false, true),
+        (Modifiers::NONE, true, true),
+        (Modifiers::CTRL, false, true),
+        (Modifiers::NONE, false, false),
+    ] {
+        let _ = app.handle_block_search_key(&Key::Named(Named::F1), mods, None, repeat);
+        let open = app.block_search.as_ref().unwrap();
+        assert_eq!(open.show_query_help, visible);
+        assert_eq!(open.intent(), valid);
+        assert!(!open.busy());
+    }
+
+    // A late key must neither change the query nor reveal a hit after blur.
+    let _ = app.update(Message::Focus(false));
+    for key in [Named::Enter, Named::Backspace, Named::Tab, Named::Escape] {
+        assert!(app
+            .handle_block_search_key(&Key::Named(key), Modifiers::NONE, None, false)
+            .is_some());
+        let open = app
+            .block_search
+            .as_ref()
+            .expect("blur keeps the picker open");
+        assert_eq!(open.intent(), valid);
+        assert!(!open.busy());
+    }
+    let _ = app.update(Message::Focus(true));
+
+    // An invalid prefix blocks queued activation. Escape must remember the
+    // last matched intent even though the edit remains visible until close.
+    let _ = app.update(Message::BlockSearchInput("@time:".into()));
+    let _ = app.update(Message::BlockSearchAccept(hit.clone()));
+    let invalid = app.block_search.as_ref().unwrap();
+    assert_eq!(invalid.query, "@time:");
+    assert!(invalid.query_error.is_some());
+    assert!(!invalid.busy());
+    assert!(app.block_search_job.is_none());
+    let _ = app.handle_block_search_key(&Key::Named(Named::Escape), Modifiers::NONE, None, false);
+    assert!(app.block_search.is_none());
+    let _ = app.update(Message::BlockBrowse);
+    let reopened = app.block_search.as_ref().unwrap();
+    assert_eq!(reopened.intent(), valid);
+    assert!(reopened.hits.is_empty());
+    assert!(reopened.query_error.is_none());
+    let restored = finish_block_search(app);
+    assert_eq!(restored, hit);
+
+    // Correcting the prefix in place can reuse the last valid cache.
+    let _ = app.update(Message::BlockSearchInput("@time:".into()));
+    let _ = app.update(Message::BlockSearchInput(valid.query));
+    let _ = app.update(Message::BlockSearchAccept(restored));
+    assert!(app.block_search.is_none());
 }
 
 fn check_block_group_shortcut(app: &mut Frost) {

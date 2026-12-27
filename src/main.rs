@@ -26,6 +26,8 @@ mod ansi;
 mod block_compare;
 mod block_export;
 mod block_mode;
+mod block_numbers;
+mod block_query;
 mod block_review;
 mod block_search_layout;
 mod chat_mode;
@@ -2609,7 +2611,9 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
+const BLOCK_SEARCH_FILTER_HELP: &str = "Start with @exit:1 @time:>=2s @cwd:/work @id:0..9, then optional search text. Use ms, s, m or h. Quote paths with spaces. Use unknown for missing values and @@ for a literal @.";
+
+const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
 
 fn block_search_bookmarks_have_indexed_text(
@@ -2673,11 +2677,18 @@ fn block_search_refresh_selection_index(
 
 impl BlockSearchIntent {
     fn capture(&mut self, state: &BlockSearchState) {
-        *self = state.intent();
-        if self.query.len() > block_mode::BLOCK_SEARCH_QUERY_MAX_BYTES {
-            // The over-limit sentinel is only for Backspace recovery while
-            // editing. Reopening should never restore an invalid query.
+        if state.query.len() > block_mode::BLOCK_SEARCH_QUERY_MAX_BYTES {
+            // The over-limit sentinel is only for Backspace recovery.
+            *self = state.intent();
             self.query.clear();
+        } else if parsed_block_query(&state.query).is_err() || state.query_error.is_some() {
+            // An incomplete filter must not replace the last usable query.
+            // During a rebuild the previous successful intent lives in memory.
+            if let Some(intent) = &state.matched_intent {
+                self.clone_from(intent);
+            }
+        } else {
+            *self = state.intent();
         }
     }
 
@@ -2721,6 +2732,8 @@ struct BlockSearchState {
     /// Finalized-zone set represented by the current/in-flight cache.
     zone_version: BlockSearchZoneVersion,
     query: String,
+    /// Filter guidance stays local to this opening and does not affect worker identity.
+    show_query_help: bool,
     /// Matching controls are pane-picker state, not global terminal search
     /// settings. They survive index refreshes while the picker stays open.
     case_sensitive: bool,
@@ -2759,6 +2772,37 @@ struct BlockSearchState {
     /// Whether the first press in the current physical-B lifetime was the
     /// exact picker bookmark chord. Later modifier changes cannot alter it.
     bookmark_key_claimed: bool,
+}
+
+impl block_query::Query<'_> {
+    fn includes(&self, zone: &terminal::CommandZone) -> bool {
+        self.matches(
+            zone.id,
+            zone.exit_code,
+            zone.duration_ms,
+            zone.cwd.as_deref(),
+        )
+    }
+
+    /// Restrict retained records before counting chips or scanning index rows.
+    /// Matching a recorded directory never touches the filesystem.
+    fn zones<'a>(
+        &'a self,
+        terminal: &'a terminal::TerminalState,
+    ) -> impl Iterator<Item = &'a terminal::CommandZone> {
+        terminal
+            .command_zones
+            .iter()
+            .filter(|zone| self.includes(zone))
+    }
+}
+
+/// Validate the whole query before consuming prefixes. Worker identity always
+/// retains the original query, even for a metadata-only browse.
+fn parsed_block_query(raw: &str) -> Result<block_query::Query<'_>, String> {
+    let query = block_mode::validated_block_search_query(raw)
+        .map_err(crate::review_text::bound_query_error)?;
+    block_query::parse(query).map_err(crate::review_text::bound_query_error)
 }
 
 impl BlockSearchState {
@@ -2924,11 +2968,12 @@ impl BlockSearchState {
         // Keep regex compilation on the matcher, including F5 coalescing.
         // An already diagnosed expression cannot request another rebuild;
         // a newly edited one is validated by the next bounded worker pass.
-        self.query_error.is_none() && block_mode::validated_block_search_query(&self.query).is_ok()
+        self.query_error.is_none() && parsed_block_query(&self.query).is_ok()
     }
 
     fn reset_intent(&mut self) {
         self.query.clear();
+        self.show_query_help = false;
         self.case_sensitive = false;
         self.regex = false;
         self.whole_word = false;
@@ -3061,12 +3106,13 @@ impl BlockSearchState {
     /// `" · older blocks not searched"` when the run stopped at the hit cap
     /// — which is what `capped` actually means, not that more matches
     /// necessarily exist.
-    fn count_label(&self) -> String {
+    fn count_label(&self, query: &block_query::Query<'_>) -> String {
+        if self.busy() {
+            // The previous list may have different grouping or scope.
+            return "Previous results · updating…".into();
+        }
         let count = self.hits.len();
-        let noun = match (
-            self.one_per_block || self.query.trim().is_empty(),
-            count == 1,
-        ) {
+        let noun = match (self.one_per_block || query.text.is_empty(), count == 1) {
             (true, true) => "block",
             (true, false) => "blocks",
             (false, true) => "match",
@@ -5798,6 +5844,7 @@ enum Message {
     BlockSearchInput(String),
     /// Reset query, matching controls, scope, and metadata filter to defaults.
     BlockSearchReset,
+    BlockSearchToggleHelp,
     /// Restrict cross-block search/browse by block metadata.
     BlockSearchSetFilter(BlockSearchFilter),
     /// Toggle literal/regex matching controls without rebuilding the index.
@@ -15491,8 +15538,10 @@ impl Frost {
             return;
         };
         state.bookmark_notice = None;
-        state.match_pending = true;
-        state.query_error = None;
+        // Report incomplete prefixes immediately, even when a worker owns
+        // the cache. Regex compilation still belongs to the worker.
+        state.query_error = parsed_block_query(&state.query).err();
+        state.match_pending = state.query_error.is_none();
         state.match_anchor = selection_anchor.or_else(|| state.take_refresh_selection_anchor());
         if let Some(job) = &self.block_search_job {
             if job.matching {
@@ -15501,13 +15550,16 @@ impl Frost {
         }
     }
 
-    fn block_search_eligible(&self, filter: BlockSearchFilter) -> std::collections::HashSet<u64> {
+    fn block_search_eligible(
+        &self,
+        filter: BlockSearchFilter,
+        query: &block_query::Query<'_>,
+    ) -> std::collections::HashSet<u64> {
         self.sessions
             .get(self.active)
             .map(|sess| {
-                sess.terminal
-                    .command_zones
-                    .iter()
+                query
+                    .zones(&sess.terminal)
                     .filter(|zone| {
                         filter.matches(
                             zone,
@@ -15557,12 +15609,21 @@ impl Frost {
         if state.loading || !state.match_pending {
             return Task::none();
         }
-        let filter = state.filter;
-        let eligible = self.block_search_eligible(filter);
-        let Some(state) = self.block_search.as_mut() else {
-            return Task::none();
-        };
         let intent = state.intent();
+        let query = match parsed_block_query(&intent.query) {
+            Ok(query) => query,
+            Err(error) => {
+                // Retain the cache and last valid hits for Backspace recovery.
+                // Do not hand a malformed filter to the text/regex worker.
+                state.query_error = Some(error);
+                state.match_pending = false;
+                state.match_anchor = None;
+                return self.block_search_snap_task();
+            }
+        };
+        let text = query.text.to_owned();
+        let eligible = self.block_search_eligible(intent.filter, &query);
+        let state = self.block_search.as_mut().expect("current picker");
         if state.matched_intent.as_ref() == Some(&intent) && state.matched_eligible == eligible {
             state.match_pending = false;
             state.match_anchor = None;
@@ -15591,7 +15652,7 @@ impl Frost {
                 tokio::task::spawn_blocking(move || {
                     let result = block_mode::browse_or_search_blocks(
                         &cache,
-                        &intent.query,
+                        &text,
                         intent.options,
                         intent.scope,
                         |zone_id| eligible.contains(&zone_id),
@@ -15625,6 +15686,35 @@ impl Frost {
         ])
     }
 
+    fn toggle_block_search_help(&mut self) -> Task<Message> {
+        let Some(state) = self.block_search.as_mut() else {
+            return Task::none();
+        };
+        state.show_query_help = !state.show_query_help;
+        if state.show_query_help {
+            Task::batch([
+                iced::widget::operation::focus(BLOCK_SEARCH_INPUT_ID.clone()),
+                iced::widget::operation::snap_to(
+                    block_search_layout::SCROLL_ID,
+                    iced::widget::operation::RelativeOffset::START,
+                ),
+            ])
+        } else {
+            self.block_search_refocus_task()
+        }
+    }
+
+    fn block_search_compact(&self) -> bool {
+        // Let examples scroll away so expanded help never clips the results.
+        self.block_search
+            .as_ref()
+            .is_some_and(|state| state.show_query_help)
+            || block_search_layout::compact(
+                block_search_layout::panel_size(self.win_size),
+                self.effective_font_size(),
+            )
+    }
+
     /// Keep the highlighted hit visible in the picker's scrollable list.
     /// Rows are uniform, so snapping to `selected / (len - 1)` places the
     /// selected row at that same fraction of the viewport — always inside
@@ -15633,10 +15723,7 @@ impl Frost {
         let Some(state) = self.block_search.as_ref() else {
             return Task::none();
         };
-        if block_search_layout::compact(
-            block_search_layout::panel_size(self.win_size),
-            self.effective_font_size(),
-        ) {
+        if self.block_search_compact() {
             return block_search_layout::reveal();
         }
         // The list widget holds only the windowed rows, so the fraction must
@@ -15778,6 +15865,9 @@ impl Frost {
     ) -> Option<Task<Message>> {
         use keyboard::key::Named;
         use keyboard::Key;
+        if !self.focused {
+            return Some(Task::none());
+        }
         if !self.config.supports_command_navigation()
             || self
                 .sessions
@@ -15799,6 +15889,9 @@ impl Frost {
             }
             BlockSearchToggleKeyRoute::SuppressRepeat => return Some(Task::none()),
             BlockSearchToggleKeyRoute::NotToggle => {}
+        }
+        if matches!(key, Key::Named(Named::F1)) && mods.is_empty() && !repeat {
+            return Some(self.toggle_block_search_help());
         }
         if manual_refresh_key(key, mods, repeat) {
             return Some(self.force_block_search_rebuild());
@@ -24567,10 +24660,7 @@ impl Frost {
                 let window_resized = self.glass_geometry_ready;
                 self.glass_geometry_ready = true;
                 let inspector_was_docked = self.reference_layout().inspector.is_some();
-                let search_was_compact = block_search_layout::compact(
-                    block_search_layout::panel_size(self.win_size),
-                    self.effective_font_size(),
-                );
+                let search_was_compact = self.block_search_compact();
                 self.win_size = size;
                 self.reconcile_reference_navigation_drawer();
                 self.dock_width = self.reference_inspector_width();
@@ -24621,11 +24711,7 @@ impl Frost {
                     Task::none()
                 };
                 if self.block_search.is_some()
-                    && (search_was_compact
-                        || block_search_layout::compact(
-                            block_search_layout::panel_size(size),
-                            self.effective_font_size(),
-                        ))
+                    && (search_was_compact || self.block_search_compact())
                 {
                     self.refresh_kitty_handles();
                     return Task::batch([
@@ -26494,12 +26580,17 @@ impl Frost {
                     self.close_block_search();
                     return Task::none();
                 };
-                let filter = self.block_search.as_ref().expect("current picker").filter;
-                let eligible = self.block_search_eligible(filter);
+                let current = self.block_search.as_ref().expect("current picker");
+                let eligible = parsed_block_query(&current.query)
+                    .map(|query| self.block_search_eligible(current.filter, &query))
+                    .unwrap_or_default();
                 let state = self.block_search.as_mut().expect("current picker");
                 match result {
                     Ok(build) => {
                         if state.install_match(identity, build, current_version, &eligible) {
+                            if let Some(intent) = &state.matched_intent {
+                                self.block_search_memory.clone_from(intent);
+                            }
                             return self.block_search_snap_task();
                         }
                     }
@@ -26530,6 +26621,7 @@ impl Frost {
                 // bring the list back to the top with it.
                 return self.block_search_snap_task();
             }
+            Message::BlockSearchToggleHelp => return self.toggle_block_search_help(),
             Message::BlockSearchReset => {
                 if let Some(state) = self.block_search.as_mut() {
                     state.reset_intent();
@@ -29479,14 +29571,17 @@ impl Frost {
     /// a click selects the hit's zone and reveals it; nothing executes.
     fn block_search_view(&self, state: &BlockSearchState) -> Element<'_, Message> {
         let panel_size = block_search_layout::panel_size(self.win_size);
-        let compact = block_search_layout::compact(panel_size, self.effective_font_size());
+        let compact = self.block_search_compact();
         let owner = self
             .sessions
             .iter()
             .find(|sess| sess.id == state.session_id);
+        let parsed = parsed_block_query(&state.query);
+        let invalid_prefix = parsed.is_err();
+        let query = parsed.unwrap_or_default();
         let filter_counts = owner.map_or_else(Default::default, |sess| {
             BlockSearchFilter::counts(
-                &sess.terminal.command_zones,
+                query.zones(&sess.terminal),
                 &sess.block_bookmarks,
                 sess.block_reading.seen_through,
                 self.config.notify_long_block_threshold_ms,
@@ -29541,7 +29636,7 @@ impl Frost {
             let accent = self.c_accent();
             row![
                 text("⌕").size(self.effective_font_size()).color(accent),
-                text_input("Search or browse completed blocks…", &state.query)
+                text_input("Search blocks · try @exit:1 @time:>=2s error", &state.query)
                     .style(self.popup_input_style())
                     .id(BLOCK_SEARCH_INPUT_ID.clone())
                     .on_input(Message::BlockSearchInput)
@@ -29567,13 +29662,27 @@ impl Frost {
             .style(self.popup_style()),
             tooltip::Position::Bottom,
         );
+        let query_help = tooltip(
+            button(text("Filters ?").size(self.effective_font_size()))
+                .padding([3, 7])
+                .style(if state.show_query_help {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::BlockSearchToggleHelp),
+            "Toggle metadata filter examples (F1)",
+            tooltip::Position::Top,
+        )
+        .style(self.popup_style());
         let matching_actions = row![
             case_toggle,
             regex_toggle,
             whole_word_toggle,
             group,
             refresh,
-            reset
+            reset,
+            query_help
         ]
         .spacing(4)
         .align_y(iced::Alignment::Center)
@@ -29664,10 +29773,25 @@ impl Frost {
             column![query_line()]
         }
         .push(matching_actions)
+        .extend(state.show_query_help.then(|| {
+            Element::from(
+                text(BLOCK_SEARCH_FILTER_HELP)
+                    .size(self.effective_font_size())
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .style(text::secondary),
+            )
+        }))
         .push(filters)
         .push(
             text(format!(
-                "Counts: retained blocks · newest first · Slow ≥ {}",
+                "{} · newest first · Slow ≥ {}",
+                if invalid_prefix {
+                    "Unfiltered counts"
+                } else if query.has_filters() {
+                    "Counts after metadata filters"
+                } else {
+                    "Counts for retained blocks"
+                },
                 block_mode::format_duration(self.config.notify_long_block_threshold_ms)
             ))
             .size(self.effective_font_size())
@@ -29676,7 +29800,16 @@ impl Frost {
         )
         .push(folding)
         .spacing(8);
-        if state.busy() && state.hits.is_empty() {
+        if let Some(error) = &state.query_error {
+            body = body.push(
+                container(
+                    text(crate::review_text::bound_query_error(error))
+                        .size(self.effective_font_size())
+                        .style(text::danger),
+                )
+                .id(block_search_layout::FEEDBACK_ID),
+            );
+        } else if state.busy() && state.hits.is_empty() {
             body = body.push(
                 container(
                     text(if state.loading || state.rebuild_pending {
@@ -29689,16 +29822,7 @@ impl Frost {
                 )
                 .id(block_search_layout::FEEDBACK_ID),
             );
-        } else if let Some(error) = &state.query_error {
-            body = body.push(
-                container(
-                    text(crate::review_text::bound_query_error(error))
-                        .size(self.effective_font_size())
-                        .style(text::danger),
-                )
-                .id(block_search_layout::FEEDBACK_ID),
-            );
-        } else if count(BlockSearchFilter::All) == 0 {
+        } else if owner.is_none_or(|sess| sess.terminal.command_zones.is_empty()) {
             body = body.push(
                 container(
                     text(
@@ -29721,18 +29845,23 @@ impl Frost {
                         &state.cache,
                         |id| {
                             sess.block_bookmarks.contains(id)
-                                && sess.terminal.zone_by_id(id).is_some()
+                                && sess
+                                    .terminal
+                                    .zone_by_id(id)
+                                    .is_some_and(|zone| query.includes(zone))
                         },
                         state.scope,
                     )
                 });
-            let mut empty = if state.filter == BlockSearchFilter::Unread
+            let mut empty = if query.has_filters() && count(state.filter) == 0 {
+                "No retained blocks match these filters. Try All or remove a prefix.".to_string()
+            } else if state.filter == BlockSearchFilter::Unread
                 && count(BlockSearchFilter::Unread) == 0
             {
                 "No unread blocks. New completions appear here while you read older output; Go live marks them seen.".to_string()
             } else {
                 block_search_empty_message(
-                    &state.query,
+                    query.text,
                     state.filter,
                     state.scope,
                     has_live_bookmarks,
@@ -29754,17 +29883,13 @@ impl Frost {
             // picker does not blank out, but they must be unmistakably stale:
             // every path that acts on one is refused until the rebuild lands.
             body = body.push(
-                text(if state.busy() {
-                    format!("{} · updating…", state.count_label())
-                } else {
-                    state.count_label()
-                })
-                .size(self.effective_font_size())
-                .style(if state.busy() {
-                    text::warning
-                } else {
-                    text::secondary
-                }),
+                text(state.count_label(&query))
+                    .size(self.effective_font_size())
+                    .style(if state.busy() {
+                        text::warning
+                    } else {
+                        text::secondary
+                    }),
             );
             let stale = state.busy();
             let window = block_mode::block_search_view_window(
@@ -29801,18 +29926,29 @@ impl Frost {
                     bookmarked = zone.is_some()
                         && owner.is_some_and(|sess| sess.block_bookmarks.contains(hit.zone_id));
                     badge = zone.and_then(|zone| {
-                        block_mode::badge_text_with_lifecycle(
+                        // A rounded 2.0s badge could mean 1999ms or 2000ms.
+                        // Show the exact value being compared for time filters.
+                        let exact = query.filters_time();
+                        let mut badge = block_mode::badge_text_with_lifecycle(
                             block_mode::classify(zone.command.as_deref(), zone.exit_code),
-                            zone.duration_ms,
+                            if exact { None } else { zone.duration_ms },
                             zone.start_mark_seen,
                             zone.completion_provenance,
-                        )
+                        )?;
+                        if exact {
+                            match zone.duration_ms {
+                                Some(ms) => badge.push_str(&format!(" · {ms}ms")),
+                                None => badge.push_str(" · time unknown"),
+                            }
+                        }
+                        Some(badge)
                     });
                 }
                 if let Some(badge) = badge.as_deref().filter(|badge| !badge.is_empty()) {
                     context.push_str(" · ");
                     context.push_str(badge);
                 }
+                let context = format!("#{} · {context}", hit.zone_id);
                 let info = column![
                     text(block_mode::display_block_search_text(&hit.line_text))
                         .size(self.effective_font_size())
@@ -29944,7 +30080,7 @@ impl Frost {
                 .style(self.modal_scrim_style()),
         )
         .on_press(Message::BlockSearchClose);
-        let centered = container(panel)
+        let centered = container(iced::widget::opaque(panel))
             .center_x(Length::Fill)
             .center_y(Length::Fill);
         stack![Element::from(dismiss), Element::from(centered)].into()
@@ -34270,7 +34406,7 @@ impl Frost {
             root
         };
         let root: Element<'_, Message> = if let Some(s) = &self.block_search {
-            stack![root, self.block_search_view(s)].into()
+            stack![root, iced::widget::opaque(self.block_search_view(s))].into()
         } else {
             root
         };
@@ -55002,6 +55138,7 @@ expect(b'.')
 
     #[test]
     fn block_search_count_label_reports_all_hits_and_the_cap() {
+        let label = |s: &BlockSearchState| s.count_label(&parsed_block_query(&s.query).unwrap());
         let mut state = BlockSearchState {
             query: "needle".into(),
             hits: vec![block_search_hit(1)],
@@ -55009,31 +55146,28 @@ expect(b'.')
         };
         // The label leads with the highlight's position, so stepping the
         // arrows through a long hit list says how far through it you are.
-        assert_eq!(state.count_label(), "1 of 1 match");
+        assert_eq!(label(&state), "1 of 1 match");
         state.hits.push(block_search_hit(2));
-        assert_eq!(state.count_label(), "1 of 2 matches");
+        assert_eq!(label(&state), "1 of 2 matches");
         state.selected = 1;
-        assert_eq!(state.count_label(), "2 of 2 matches");
+        assert_eq!(label(&state), "2 of 2 matches");
         // A selection left past the end by a shrinking hit list still reports
         // a position inside it.
         state.selected = 9;
-        assert_eq!(state.count_label(), "2 of 2 matches");
+        assert_eq!(label(&state), "2 of 2 matches");
         state.selected = 1;
         // The hit cap uses ember's wording: it means older blocks went
         // unscanned, not that more matches necessarily exist.
         state.capped = true;
-        assert_eq!(
-            state.count_label(),
-            "2 of 2 matches · older blocks not searched"
-        );
+        assert_eq!(label(&state), "2 of 2 matches · older blocks not searched");
         state.older_not_indexed = true;
         assert_eq!(
-            state.count_label(),
+            label(&state),
             "2 of 2 matches · older blocks not searched · older blocks not indexed"
         );
         state.one_per_block = true;
         assert_eq!(
-            state.count_label(),
+            label(&state),
             "2 of 2 blocks · older blocks not searched · older blocks not indexed"
         );
         state.one_per_block = false;
@@ -55041,11 +55175,17 @@ expect(b'.')
         state.hits.clear();
         state.capped = false;
         state.older_not_indexed = false;
-        assert_eq!(state.count_label(), "0 matches");
+        assert_eq!(label(&state), "0 matches");
         state.query.clear();
-        assert_eq!(state.count_label(), "0 blocks");
+        assert_eq!(label(&state), "0 blocks");
         state.hits.push(block_search_hit(1));
-        assert_eq!(state.count_label(), "1 of 1 block");
+        assert_eq!(label(&state), "1 of 1 block");
+        state.query = "@id:1..4".into();
+        assert_eq!(label(&state), "1 of 1 block");
+        state.query.push_str(" error");
+        assert_eq!(label(&state), "1 of 1 match");
+        state.match_pending = true;
+        assert_eq!(label(&state), "Previous results · updating…");
     }
 
     fn sidebar_clipboard(
