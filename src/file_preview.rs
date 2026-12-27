@@ -6,6 +6,7 @@ use crate::preview_syntax::{
     OutlineItem,
 };
 use crate::{native_shell::InspectorTab, remote_fs, sidebar, Frost, Message, ToastKind};
+use iced::advanced::widget::{self, operation, Id, Operation};
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, pick_list, rich_text, row, scrollable,
     span, stack, text, text_input, Space,
@@ -63,6 +64,20 @@ fn line_jump_input(raw: &str) -> String {
     crate::review_text::visible_bounded_chars(raw, 128, 32)
 }
 
+fn strip_line_marker(input: &str) -> &str {
+    input
+        .strip_prefix("#L")
+        .or_else(|| input.strip_prefix("#l"))
+        .or_else(|| input.strip_prefix(['L', 'l']))
+        .unwrap_or(input)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedColumn {
+    Reported(usize),
+    Entered(usize),
+}
+
 /// One-based, inclusive source lines. Retain the original anchor even when
 /// Shift+click crosses it. Display and copy always follow document order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +131,8 @@ fn line_jump_target(
         return Err("No source lines to jump to.".into());
     }
     let input = input.trim();
-    let invalid = || format!("Choose lines within 1 to {count}. Try 1-3, #L1-L3, $, .+N or .-N.");
+    let invalid =
+        || format!("Choose lines within 1 to {count}. Try 1:2, 1-3, #L1-L3, $, .+N or .-N.");
     let target = if input == "$" {
         Some(count)
     } else if let Some(offset) = input
@@ -136,11 +152,7 @@ fn line_jump_target(
         // +42 was already accepted as an absolute line by usize::from_str.
         positive_number(number)
     } else {
-        let digits = input
-            .strip_prefix("#L")
-            .or_else(|| input.strip_prefix("#l"))
-            .or_else(|| input.strip_prefix(['L', 'l']))
-            .unwrap_or(input);
+        let digits = strip_line_marker(input);
         if let Some((first, last)) = digits.split_once('-') {
             let last = last.strip_prefix(['L', 'l']).unwrap_or(last);
             let range = LineSelection {
@@ -706,7 +718,7 @@ struct Page {
     notice: Option<String>,
     line_input: String,
     selection: Option<LineSelection>,
-    reported_column: Option<usize>,
+    column: Option<SelectedColumn>,
     find_open: bool,
     find_query: String,
     match_case: bool,
@@ -747,7 +759,7 @@ impl Page {
             notice: None,
             line_input: String::new(),
             selection: None,
-            reported_column: None,
+            column: None,
             find_open: false,
             find_query: String::new(),
             match_case: true,
@@ -796,13 +808,30 @@ impl Page {
         }
     }
 
-    fn reported_column_range(&self, row: usize, line: &str) -> Option<Range<usize>> {
+    fn column_range(&self, row: usize, line: &str) -> Option<Range<usize>> {
         self.selection
             .filter(|selection| selection.first() == row)?;
-        source_column(line, self.reported_column?)
+        let (SelectedColumn::Reported(column) | SelectedColumn::Entered(column)) = self.column?;
+        source_column(line, column)
     }
 
-    fn reveal_prefix(&self) -> Option<String> {
+    fn step_find(&mut self, previous: bool) -> bool {
+        let anchor = self.selection.map(|selection| {
+            let row = selection.first();
+            let byte = self
+                .selected_text()
+                .and_then(|line| self.column_range(row, line))
+                .map(|range| range.start);
+            (row, byte)
+        });
+        let Some(hit) = self.matches.step(anchor, previous) else {
+            return false;
+        };
+        self.select_line(hit.line);
+        true
+    }
+
+    fn reveal_text(&self) -> Option<(String, &str)> {
         let row = self.selection?.first();
         let line = self.selected_text()?;
         let Phase::Ready(preview) = &self.phase else {
@@ -813,13 +842,55 @@ impl Page {
             .active()
             .filter(|hit| self.find_open && hit.line == row)
             .map(|hit| hit.start)
-            .or_else(|| {
-                self.reported_column_range(row, line)
-                    .map(|column| column.start)
-            })?;
-        let digits = preview.lines.len().to_string().len();
-        let prefix = line.get(..start)?;
-        Some(format!("{row:>digits$}  {prefix}"))
+            .or_else(|| self.column_range(row, line).map(|column| column.start))?;
+        let digits = preview.lines.len().to_string().len().max(2);
+        let (prefix, suffix) = line.split_at_checked(start)?;
+        Some((format!("{row:>digits$} │ {prefix}"), suffix))
+    }
+
+    fn jump_to_input(&mut self) -> Result<(), String> {
+        let Phase::Ready(Preview {
+            content: Content::Text(source),
+            lines,
+            ..
+        }) = &self.phase
+        else {
+            return Err("No source lines to jump to.".into());
+        };
+        let count = lines.len();
+        let input = self.line_input.trim();
+        if let Some((row, column)) = input.split_once(':') {
+            // Only absolute, single-line addresses accept a column. Validate
+            // both coordinates before touching the selection or active hit.
+            let invalid = || format!("Use line:column, e.g. 12:5. Lines range from 1 to {count}.");
+            let row = positive_number(strip_line_marker(row))
+                .filter(|row| *row <= count)
+                .ok_or_else(invalid)?;
+            let column = positive_number(column).ok_or_else(invalid)?;
+            let line = source_line(source, lines, row - 1);
+            if line.is_empty() {
+                return Err(format!(
+                    "Line {row} is empty. Enter {row} without a column."
+                ));
+            }
+            if source_column(line, column).is_none() {
+                return Err(format!(
+                    "Line {row} has columns 1 to {}.",
+                    line.chars().count()
+                ));
+            }
+            self.select_line(row);
+            self.column = Some(SelectedColumn::Entered(column));
+            self.line_input = format!("{row}:{column}");
+        } else {
+            let anchor = self
+                .selection
+                .filter(|s| s.fits(count))
+                .map(LineSelection::first);
+            self.select_lines(line_jump_target(input, anchor, count)?);
+        }
+        self.matches.clear_active();
+        Ok(())
     }
 
     fn select_line(&mut self, line: usize) {
@@ -853,7 +924,7 @@ impl Page {
 
     fn select_lines(&mut self, selection: LineSelection) {
         self.selection = Some(selection);
-        self.reported_column = None;
+        self.column = None;
         self.line_input = if selection.multiple() {
             format!("{}-{}", selection.first(), selection.last())
         } else {
@@ -886,7 +957,7 @@ impl Page {
             // reloads keep the user's selection, just like plain paths.
             self.target.location = None;
             self.select_line(line);
-            self.reported_column = column;
+            self.column = column.map(SelectedColumn::Reported);
         }
         match &preview.content {
             Content::Text(text) => {
@@ -1552,23 +1623,10 @@ impl Frost {
             Action::EditLine(value) => {
                 page.line_input = line_jump_input(&value);
             }
-            Action::Jump => {
-                if let Phase::Ready(preview) = &page.phase {
-                    let count = preview.lines.len();
-                    let anchor = page
-                        .selection
-                        .filter(|s| s.fits(count))
-                        .map(LineSelection::first);
-                    match line_jump_target(&page.line_input, anchor, count) {
-                        Ok(selection) => {
-                            page.select_lines(selection);
-                            page.matches.clear_active();
-                            return self.reveal_file_preview_line();
-                        }
-                        Err(notice) => page.notice = Some(notice),
-                    }
-                }
-            }
+            Action::Jump if matches!(page.phase, Phase::Ready(_)) => match page.jump_to_input() {
+                Ok(()) => return self.reveal_file_preview_line(),
+                Err(notice) => page.notice = Some(notice),
+            },
             Action::JumpToLine(line) => {
                 if let Phase::Ready(preview) = &page.phase {
                     if (1..=preview.lines.len()).contains(&line) {
@@ -1620,11 +1678,7 @@ impl Frost {
                 page.update_matches();
             }
             Action::FindStep { previous } if page.find_open => {
-                if let Some(hit) = page
-                    .matches
-                    .step(page.selection.map(LineSelection::first), previous)
-                {
-                    page.select_line(hit.line);
+                if page.step_find(previous) {
                     return self.reveal_file_preview_line();
                 }
             }
@@ -1697,8 +1751,8 @@ impl Frost {
                 offsets[count],
             )
         } else {
-            page.scroll_x = page.reveal_prefix().map_or(0.0, |prefix| {
-                (source_text_width(&prefix, font_size) - 28.0).max(0.0)
+            page.scroll_x = page.reveal_text().map_or(0.0, |(prefix, _)| {
+                source_reveal_x(&prefix, font_size, page.viewport_width)
             });
             (
                 (selection.first() - 1) as f32 * stride,
@@ -1715,6 +1769,23 @@ impl Frost {
             centered
         };
         page.scroll_y = offset.clamp(0.0, (total - viewport).max(0.0));
+        // The estimated offset brings the target line into the virtual list.
+        // Once laid out, find the actual wrapped row of the requested glyph.
+        if page.wrap_enabled {
+            if let Some((prefix, suffix)) = page.reveal_text() {
+                let reveal = WrappedColumnReveal {
+                    scroll: source_scroll_id(page.view_token),
+                    prefix,
+                    suffix: suffix.to_owned(),
+                    font_size,
+                    viewport: None,
+                    row: None,
+                };
+                return self
+                    .restore_file_preview_scroll()
+                    .chain(widget::operate(reveal));
+            }
+        }
         self.restore_file_preview_scroll()
     }
 
@@ -1984,7 +2055,7 @@ impl Frost {
                             line_input,
                             iced::widget::tooltip(
                                 control("Go", false).on_press(event(Action::Jump)),
-                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line\nShift+click to extend a selection")
+                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n12:5 for the fifth character on line 12\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line\nShift+click to extend a selection")
                                     .size(chrome_size - 0.5),
                                 iced::widget::tooltip::Position::Bottom,
                             ),
@@ -2463,9 +2534,7 @@ impl Frost {
                 Color::from_rgb8(104, 122, 148)
             };
             let mut spans = vec![span(format!("{row:>digits$} │ ")).color(gutter_color)];
-            let reported_col = page
-                .reported_column_range(row, line)
-                .filter(|_| hits.is_empty());
+            let selected_col = page.column_range(row, line);
             let entry_state = page.line_states.get(index).copied().unwrap_or_default();
             push_highlighted_spans(
                 &mut spans,
@@ -2475,14 +2544,14 @@ impl Frost {
                 light,
                 hits,
                 active,
-                reported_col,
+                selected_col,
             );
             let label = rich_text::<(), Message, _, _>(spans)
                 .size(font_size)
                 .font(iced::Font::MONOSPACE)
                 .wrapping(wrapping);
             let mut row_box = container(label)
-                .padding(iced::Padding::new(0.0).left(4.0).right(18.0))
+                .padding(SOURCE_LINE_PADDING)
                 .width(if page.wrap_enabled {
                     Length::Fill
                 } else {
@@ -2491,6 +2560,8 @@ impl Frost {
                 .align_y(iced::alignment::Vertical::Center);
             if !page.wrap_enabled {
                 row_box = row_box.height(row_height + sidebar::SIDEBAR_TREE_ROW_GAP);
+            } else if is_selected && selection.is_some_and(|s| !s.multiple()) {
+                row_box = row_box.id(WRAPPED_TARGET_ID);
             }
             let styled = if is_selected {
                 row_box.style(preview_selected_row_style)
@@ -2693,7 +2764,7 @@ fn push_highlighted_spans<'a>(
     light: bool,
     hits: &[crate::preview_navigation::Occurrence],
     active: Option<crate::preview_navigation::Occurrence>,
-    reported_col: Option<Range<usize>>,
+    selected_col: Option<Range<usize>>,
 ) -> LineLexState {
     if line.is_empty() {
         return entry_state;
@@ -2722,7 +2793,7 @@ fn push_highlighted_spans<'a>(
             (hs < he).then_some((hs, he, *hit))
         });
         let cur_tok = tokens.get(tok_idx);
-        let col = reported_col.as_ref().filter(|r| r.end > cursor);
+        let col = selected_col.as_ref().filter(|r| r.end > cursor);
 
         let mut next = n;
         if let Some((hs, he, _)) = active_hit {
@@ -2747,18 +2818,22 @@ fn push_highlighted_spans<'a>(
             break;
         }
         let chunk = &line[cursor..next];
-        if let Some((_, _, hit)) = active_hit.filter(|(hs, he, _)| cursor >= *hs && next <= *he) {
+        // A direct column jump clears the active search hit, but the other
+        // matches can remain visible on either side of the target character.
+        if col.is_some_and(|r| cursor >= r.start && next <= r.end) {
+            spans.push(
+                span(chunk)
+                    .background(Color::from_rgb8(91, 166, 255))
+                    .color(Color::from_rgb8(8, 24, 43)),
+            );
+        } else if let Some((_, _, hit)) =
+            active_hit.filter(|(hs, he, _)| cursor >= *hs && next <= *he)
+        {
             let [red, green, blue] = match_background_themed(active == Some(hit), light);
             spans.push(
                 span(chunk)
                     .background(Color::from_rgb8(red, green, blue))
                     .color(Color::from_rgb8(35, 23, 8)),
-            );
-        } else if col.is_some_and(|r| cursor >= r.start && next <= r.end) {
-            spans.push(
-                span(chunk)
-                    .background(Color::from_rgb8(91, 166, 255))
-                    .color(Color::from_rgb8(8, 24, 43)),
             );
         } else if let Some(tok) = cur_tok.filter(|t| cursor >= t.range.start && next <= t.range.end)
         {
@@ -3096,9 +3171,91 @@ impl canvas::Program<Message> for CheckerboardCanvas {
     }
 }
 
-fn source_text_width(value: &str, font_size: f32) -> f32 {
+const WRAPPED_TARGET_ID: &str = "file-preview-wrapped-target";
+const SOURCE_LINE_PADDING: iced::Padding = iced::Padding {
+    left: 4.0,
+    right: 18.0,
+    top: 0.0,
+    bottom: 0.0,
+};
+
+// A wrapped logical line can be many screens tall. Measure only the requested
+// line, at the width actually given to its rich text, on explicit navigation.
+// Including the suffix lets the shaper move whole words across a wrap boundary.
+struct WrappedColumnReveal {
+    scroll: Id,
+    prefix: String,
+    suffix: String,
+    font_size: f32,
+    viewport: Option<iced::Rectangle>,
+    row: Option<iced::Rectangle>,
+}
+
+impl Operation<Message> for WrappedColumnReveal {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: iced::Rectangle,
+        _content: iced::Rectangle,
+        _translation: iced::Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(&self.scroll) {
+            self.viewport = Some(bounds);
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: iced::Rectangle) {
+        if id == Some(&Id::new(WRAPPED_TARGET_ID)) {
+            self.row = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<Message> {
+        let (Some(viewport), Some(row)) = (self.viewport, self.row) else {
+            return operation::Outcome::None;
+        };
+        let width = (row.width - SOURCE_LINE_PADDING.x()).max(1.0);
+        let Some(center) = wrapped_column_center(&self.prefix, &self.suffix, width, self.font_size)
+        else {
+            return operation::Outcome::None;
+        };
+        let y = (row.y - viewport.y + center - viewport.height * 0.5).max(0.0);
+        operation::Outcome::Chain(Box::new(operation::scrollable::scroll_to(
+            self.scroll.clone(),
+            operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            },
+        )))
+    }
+}
+
+fn wrapped_column_center(prefix: &str, suffix: &str, width: f32, font_size: f32) -> Option<f32> {
     use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
-    <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+    let (glyph, tail) = suffix.split_at(suffix.chars().next()?.len_utf8());
+    let spans = [span::<(), _>(prefix), span(glyph), span(tail)];
+    let paragraph = <iced::Renderer as Renderer>::Paragraph::with_spans(Text {
+        content: &spans,
+        bounds: iced::Size::new(width, f32::INFINITY),
+        size: iced::Pixels(font_size),
+        line_height: Default::default(),
+        font: iced::Font::MONOSPACE,
+        align_x: Default::default(),
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Shaping::Advanced,
+        wrapping: Wrapping::WordOrGlyph,
+    });
+    paragraph.span_bounds(1).first().map(|rect| rect.center_y())
+}
+
+fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32) -> f32 {
+    use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
+    let width = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
         content: value,
         bounds: iced::Size::INFINITE,
         size: iced::Pixels(font_size),
@@ -3109,7 +3266,11 @@ fn source_text_width(value: &str, font_size: f32) -> f32 {
         shaping: Shaping::Advanced,
         wrapping: Wrapping::None,
     })
-    .min_width()
+    .min_width();
+    // Keep the gutter visible for nearby targets. Leave room to read past
+    // distant hits even before the first scroll reports the actual width.
+    let context = (viewport_width * 0.4).min(font_size * 8.0);
+    (width + SOURCE_LINE_PADDING.left - context).max(0.0)
 }
 
 fn source_status(page: &Page, count: usize) -> String {
@@ -3119,7 +3280,22 @@ fn source_status(page: &Page, count: usize) -> String {
     let label = if selection.multiple() {
         format!("Lines {}–{}", selection.first(), selection.last())
     } else {
-        location_label(selection.first(), page.reported_column)
+        let row = selection.first();
+        match page.column {
+            Some(SelectedColumn::Entered(column)) => {
+                if selection.fits(count)
+                    && page
+                        .selected_text()
+                        .and_then(|line| source_column(line, column))
+                        .is_none()
+                {
+                    return format!("Line {row} no longer has column {column} · {count} lines");
+                }
+                format!("Line {row}, column {column}")
+            }
+            Some(SelectedColumn::Reported(column)) => location_label(row, Some(column)),
+            None => location_label(row, None),
+        }
     };
     if selection.fits(count) {
         format!("{label} · {count} lines")
@@ -3302,8 +3478,8 @@ mod tests {
             assert!(line_jump_target(".+1", selected, 10).is_err());
         }
         for input in [
-            "", "0", "+0", "11", "#4", "L", "L+3", "#L3-L", "2:3", ".+0", ".--3", ".++3", ".+6",
-            ".-5", "-1", "３", "$1",
+            "", "0", "+0", "11", "#4", "L", "L+3", "#L3-L", ".+0", ".--3", ".++3", ".+6", ".-5",
+            "-1", "３", "$1",
         ] {
             assert!(line_jump_target(input, Some(5), 10).is_err(), "{input}");
         }
@@ -3332,6 +3508,173 @@ mod tests {
         assert_eq!(source_column(line, 0), None);
         assert_eq!(source_column(line, 5), None);
         assert_eq!(source_column("", 1), None);
+    }
+
+    #[test]
+    fn horizontal_reveal_keeps_nearby_line_numbers_and_reaches_distant_columns() {
+        assert_eq!(source_reveal_x(" 4 │ ab中", 14.0, 260.0), 0.0);
+        let long = "12 │ ".to_owned() + &"a".repeat(1500);
+        let narrow = source_reveal_x(&long, 14.0, 160.0);
+        let wide = source_reveal_x(&long, 14.0, 460.0);
+        assert!(narrow > wide && wide > 1000.0);
+    }
+
+    #[test]
+    fn wrapped_column_uses_visual_rows_and_actual_width() {
+        let prefix = "word ".repeat(100);
+        let first = wrapped_column_center(" 1 │ ", &prefix, 140.0, 14.0).unwrap();
+        let last = wrapped_column_center(&prefix, "雪 trailing text", 140.0, 14.0).unwrap();
+        let wider = wrapped_column_center(&prefix, "雪 trailing text", 280.0, 14.0).unwrap();
+        assert!(last > wider && wider > first);
+        assert!(wrapped_column_center(&prefix, "", 140.0, 14.0).is_none());
+    }
+
+    #[test]
+    fn line_jump_to_column_reveals_unicode_and_preserves_line_copy() {
+        let mut page = text_page("head\r\na雪🗂z\r\ntail");
+        page.find_open = true;
+        page.find_query = "雪🗂".into();
+        page.update_matches();
+        assert!(page.matches.step(None, false).is_some());
+        for input in ["2:3", "L2:3", " #L02:03 ", "#l2:3"] {
+            page.line_input = line_jump_input(input);
+            page.jump_to_input().unwrap();
+            assert_eq!(page.line_input, "2:3");
+            assert_eq!(page.selected_text(), Some("a雪🗂z"));
+            assert_eq!(page.column_range(2, "a雪🗂z"), Some(4..8));
+            assert_eq!(page.column_range(1, "head"), None);
+            assert_eq!(
+                page.reveal_text().map(|(prefix, _)| prefix).as_deref(),
+                Some(" 2 │ a雪")
+            );
+            assert_eq!(source_status(&page, 3), "Line 2, column 3 · 3 lines");
+            assert!(page.matches.active().is_none());
+            assert_eq!(page.matches.hits(Some(2)).len(), 1);
+        }
+        page.click_line(1, true);
+        assert_eq!(page.selected_text(), Some("head\r\na雪🗂z"));
+        assert_eq!(page.column, None);
+        page.line_input = "2:4".into();
+        page.jump_to_input().unwrap();
+        page.line_input = ".+1".into();
+        page.jump_to_input().unwrap();
+        assert_eq!(page.selected_text(), Some("tail"));
+        assert_eq!(page.column, None);
+    }
+
+    #[test]
+    fn line_jump_starts_find_at_the_unicode_column_then_cycles_active_hits() {
+        let mut page = text_page("雪🌱foo middle foo\r\nfoo");
+        page.find_query = "foo".into();
+        page.find_open = true;
+        page.update_matches();
+        for (input, previous, expected_byte) in [
+            ("1:7", false, 18),
+            ("1:7", true, 7),
+            ("1:4", false, 7),
+            ("1:4", true, 7),
+            ("1", false, 7),
+            ("1", true, 18),
+        ] {
+            page.line_input = input.into();
+            page.jump_to_input().unwrap();
+            assert!(page.step_find(previous));
+            let hit = page.matches.active().unwrap();
+            assert_eq!((hit.line, hit.start), (1, expected_byte), "{input}");
+            assert_eq!(page.column, None);
+        }
+        assert!(page.step_find(false));
+        assert_eq!(page.matches.active().unwrap().line, 2);
+        assert!(page.step_find(false));
+        assert_eq!(page.matches.active().unwrap().start, 7);
+        assert!(page.step_find(true));
+        assert_eq!(page.matches.active().unwrap().line, 2);
+    }
+
+    #[test]
+    fn line_jump_find_uses_reported_columns_and_falls_back_to_the_whole_line() {
+        let mut page = text_page("foo middle foo\nfoo");
+        page.find_query = "foo".into();
+        page.update_matches();
+        for (column, previous, expected_byte) in [
+            (6, false, 11),
+            (6, true, 0),
+            (usize::MAX, false, 0),
+            (usize::MAX, true, 11),
+        ] {
+            page.matches.clear_active();
+            page.select_line(1);
+            page.column = Some(SelectedColumn::Reported(column));
+            assert!(page.step_find(previous));
+            assert_eq!(page.matches.active().unwrap().start, expected_byte);
+        }
+    }
+
+    #[test]
+    fn line_jump_to_invalid_column_keeps_selection_and_active_match() {
+        let mut page = text_page("a雪\r\n\r\nother\n");
+        page.find_open = true;
+        page.find_query = "other".into();
+        page.update_matches();
+        let hit = page.matches.step(None, false).unwrap();
+        page.select_line(hit.line);
+        let clipped = format!("1:{:031}2", 0);
+        let overflow = format!("1:{}0", usize::MAX);
+        for input in [
+            "0:1",
+            "1:0",
+            "1:3",
+            "2:1",
+            "4:1",
+            "5:1",
+            ":",
+            "1:",
+            ":2",
+            "1:1:2",
+            "1-1:1",
+            "#L1-L3:2",
+            ".-2:1",
+            "$:1",
+            "+1:1",
+            "1:+1",
+            "1: 1",
+            "1:１",
+            "1:1\n",
+            "1:1\u{202e}",
+            &clipped,
+            &overflow,
+        ] {
+            page.line_input = line_jump_input(input);
+            assert!(page.jump_to_input().is_err(), "{input}");
+            assert_eq!(page.selected_text(), Some("other"));
+            assert_eq!(page.matches.active(), Some(hit));
+        }
+    }
+
+    #[test]
+    fn line_jump_rechecks_entered_column_after_reload() {
+        let mut page = text_page("head\na雪🗂z");
+        page.line_input = "2:3".into();
+        page.jump_to_input().unwrap();
+        for source in ["head\n雪", "head\n雪a🗂"] {
+            page.finish_read(decode_preview(
+                source.as_bytes().to_vec(),
+                "/tmp/sample.txt".into(),
+                None,
+                false,
+            ));
+            assert_eq!(page.line_input, "2:3");
+            if source.ends_with('雪') {
+                assert!(page.reveal_text().is_none());
+                assert!(source_status(&page, 2).contains("no longer has column 3"));
+            } else {
+                assert_eq!(
+                    page.reveal_text().map(|(prefix, _)| prefix).as_deref(),
+                    Some(" 2 │ 雪a")
+                );
+                assert_eq!(source_status(&page, 2), "Line 2, column 3 · 2 lines");
+            }
+        }
     }
 
     struct Fixture(PathBuf);
@@ -3367,7 +3710,8 @@ mod tests {
         assert!(!reload(&mut page));
         std::fs::write(&path, "one\ntwo\nthree").unwrap();
         assert!(reload(&mut page));
-        assert_eq!(page.reported_column, Some(2));
+        assert_eq!(page.column, Some(SelectedColumn::Reported(2)));
+        assert!(source_status(&page, 3).contains("(reported)"));
         assert_eq!(page.selected_text(), Some("one"));
         let selection = LineSelection {
             anchor: 2,
@@ -3380,7 +3724,7 @@ mod tests {
         std::fs::write(&path, "one\nchanged\nthree").unwrap();
         assert!(!reload(&mut page));
         assert_eq!(page.selection, Some(selection));
-        assert_eq!(page.reported_column, None);
+        assert_eq!(page.column, None);
         assert_eq!(page.selected_text(), Some("changed\nthree"));
         std::fs::write(&path, "one\nchanged").unwrap();
         assert!(!reload(&mut page));

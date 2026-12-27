@@ -134,7 +134,14 @@ impl SourceMatches {
         self.hits.is_empty()
     }
 
-    pub fn step(&mut self, line: Option<usize>, previous: bool) -> Option<Occurrence> {
+    /// The first step starts at a one-based line and optional zero-based
+    /// UTF-8 byte offset. A hit containing that character counts in either
+    /// direction. Once active, navigation always advances from the hit.
+    pub fn step(
+        &mut self,
+        anchor: Option<(usize, Option<usize>)>,
+        previous: bool,
+    ) -> Option<Occurrence> {
         let count = self.hits.len();
         if count == 0 {
             return None;
@@ -142,14 +149,20 @@ impl SourceMatches {
         let index = match (self.current, previous) {
             (Some(index), true) => index.checked_sub(1).unwrap_or(count - 1),
             (Some(index), false) => (index + 1) % count,
-            (None, true) => line
-                .map_or(count, |line| {
-                    self.hits.partition_point(|hit| hit.line <= line)
+            (None, true) => anchor
+                .map_or(count, |(line, byte)| {
+                    let cursor = (line, byte.unwrap_or(usize::MAX));
+                    self.hits
+                        .partition_point(|hit| (hit.line, hit.start) <= cursor)
                 })
                 .checked_sub(1)
                 .unwrap_or(count - 1),
             (None, false) => {
-                line.map_or(0, |line| self.hits.partition_point(|hit| hit.line < line)) % count
+                anchor.map_or(0, |(line, byte)| {
+                    let cursor = (line, byte.unwrap_or(0));
+                    self.hits
+                        .partition_point(|hit| (hit.line, hit.end) <= cursor)
+                }) % count
             }
         };
         self.current = Some(index);
@@ -293,7 +306,7 @@ mod tests {
         };
         assert_eq!(matches.hits(Some(1)), &[first, second]);
         assert_eq!(matches.step(None, false), Some(first));
-        assert_eq!(matches.step(Some(1), false), Some(second));
+        assert_eq!(matches.step(Some((1, None)), false), Some(second));
         assert_eq!(matches.step(None, false), Some(third));
         assert_eq!(matches.step(None, false), Some(first));
         assert_eq!(matches.step(None, true), Some(third));
@@ -301,10 +314,28 @@ mod tests {
         assert_eq!(matches.active(), Some(third));
         assert_eq!(matches.status(), "Match 3 of 3");
         matches.clear_active();
-        assert_eq!(matches.step(Some(1), true), Some(second));
+        assert_eq!(matches.step(Some((1, None)), true), Some(second));
         matches.update(source, "σ", false);
         assert_eq!(matches.hits(None).len(), 2);
         assert_eq!(matches.active(), None);
+    }
+
+    #[test]
+    fn initial_column_navigation_crosses_lines_and_wraps_at_both_ends() {
+        let mut matches = SourceMatches::default();
+        matches.update(" x x \n x x ", "x", true);
+        for (row, offset, previous, expected) in [
+            (1, 0, true, (2, 3)),
+            (1, 4, false, (2, 1)),
+            (2, 0, true, (1, 3)),
+            (2, 4, false, (1, 1)),
+            (1, 2, true, (1, 1)),
+            (1, 2, false, (1, 3)),
+        ] {
+            matches.clear_active();
+            let hit = matches.step(Some((row, Some(offset))), previous).unwrap();
+            assert_eq!((hit.line, hit.start), expected);
+        }
     }
 
     #[test]
