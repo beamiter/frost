@@ -39,6 +39,24 @@ pub(crate) fn reveal_target<T: Send + 'static>(
     ))
 }
 
+/// Reveal a selected group with surrounding text in the same scroll area.
+pub(crate) fn reveal_with_context<T: Send + 'static>(
+    panel: &'static str,
+    scroll: &'static str,
+    selected: &'static str,
+    context: f32,
+) -> Task<T> {
+    widget::operate(operation::scope(
+        Id::new(panel),
+        Reveal {
+            scroll_id: Some(scroll),
+            selected_id: Some(selected),
+            context: Some(context),
+            ..Reveal::default()
+        },
+    ))
+}
+
 pub(crate) fn reveal_operation<T: 'static>(
     scroll: &'static str,
     selected: &'static str,
@@ -54,6 +72,8 @@ pub(crate) fn reveal_operation<T: 'static>(
 struct Reveal {
     scroll_id: Option<&'static str>,
     selected_id: Option<&'static str>,
+    context: Option<f32>,
+    content_height: f32,
     viewport: Option<(Rectangle, Vector)>,
     selected: Option<Rectangle>,
     feedback: Option<Rectangle>,
@@ -90,12 +110,13 @@ impl<T: 'static> Operation<T> for Reveal {
         &mut self,
         id: Option<&Id>,
         bounds: Rectangle,
-        _content_bounds: Rectangle,
+        content_bounds: Rectangle,
         translation: Vector,
         _state: &mut dyn operation::Scrollable,
     ) {
         if id == Some(&Id::new(self.scroll_id.unwrap_or(SCROLL_ID))) {
             self.viewport = Some((bounds, translation));
+            self.content_height = content_bounds.height;
         }
     }
 
@@ -106,7 +127,17 @@ impl<T: 'static> Operation<T> for Reveal {
         let Some(target) = self.selected.or(self.feedback) else {
             return operation::Outcome::None;
         };
-        match reveal_offset(viewport, translation.y, target) {
+        let offset = match self.context {
+            Some(context) => context_offset(
+                viewport,
+                translation.y,
+                target,
+                self.content_height,
+                context,
+            ),
+            None => reveal_offset(viewport, translation.y, target),
+        };
+        match offset {
             Some(y) => operation::Outcome::Chain(Box::new(operation::scrollable::scroll_to(
                 Id::new(self.scroll_id.unwrap_or(SCROLL_ID)),
                 operation::scrollable::AbsoluteOffset {
@@ -117,6 +148,29 @@ impl<T: 'static> Operation<T> for Reveal {
             None => operation::Outcome::None,
         }
     }
+}
+
+fn context_offset(
+    viewport: Rectangle,
+    offset: f32,
+    target: Rectangle,
+    content_height: f32,
+    context: f32,
+) -> Option<f32> {
+    let start = target.y - viewport.y;
+    let spare = viewport.height - target.height;
+    let margin = context.max(0.0);
+    let desired = if spare <= 0.0 {
+        // Oversized changes must start on screen, even when moving backwards.
+        start
+    } else if spare <= 2.0 * margin {
+        start - spare * 0.5
+    } else {
+        // Move only as far as needed to fit both context windows.
+        offset.clamp(start - (spare - margin), start - margin)
+    };
+    let y = desired.clamp(0.0, (content_height - viewport.height).max(0.0));
+    ((y - offset).abs() > 0.5).then_some(y)
 }
 
 fn reveal_offset(viewport: Rectangle, offset: f32, target: Rectangle) -> Option<f32> {
@@ -174,6 +228,48 @@ mod tests {
             reveal_offset(viewport, 0.0, target(200.0, 180.0)),
             Some(136.0)
         );
+    }
+
+    #[test]
+    fn context_moves_only_enough_to_keep_both_windows_visible() {
+        let viewport = Rectangle::new(iced::Point::new(20.0, 60.0), Size::new(224.0, 200.0));
+        let target = Rectangle {
+            y: 460.0,
+            height: 40.0,
+            ..viewport
+        };
+        let reveal = |offset| context_offset(viewport, offset, target, 1000.0, 54.0);
+        // The group starts at content y=400. Allow three 18px rows on each side.
+        assert_eq!(reveal(0.0), Some(294.0));
+        assert_eq!(reveal(700.0), Some(346.0));
+        for offset in [294.0, 320.0, 346.0] {
+            assert_eq!(reveal(offset), None);
+        }
+    }
+
+    #[test]
+    fn context_shrinks_for_tall_groups_and_stops_at_scroll_limits() {
+        let viewport = Rectangle::new(iced::Point::new(20.0, 60.0), Size::new(224.0, 200.0));
+        let reveal = |offset, y, height| {
+            context_offset(
+                viewport,
+                offset,
+                Rectangle {
+                    y,
+                    height,
+                    ..viewport
+                },
+                1000.0,
+                54.0,
+            )
+        };
+        assert_eq!(reveal(0.0, 460.0, 160.0), Some(380.0));
+        assert_eq!(reveal(700.0, 460.0, 300.0), Some(400.0));
+        assert_eq!(reveal(400.0, 460.0, 300.0), None);
+        assert_eq!(reveal(700.0, 66.0, 20.0), Some(0.0));
+        assert_eq!(reveal(0.0, 66.0, 20.0), None);
+        assert_eq!(reveal(0.0, 1030.0, 20.0), Some(800.0));
+        assert_eq!(reveal(800.0, 1030.0, 20.0), None);
     }
 
     #[test]

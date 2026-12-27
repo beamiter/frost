@@ -1,6 +1,10 @@
 //! Read-only command comparison and exact selection export from native Review.
 
-use super::{block_export, block_review, BlockReview, Frost, Message, ToastKind};
+use super::{
+    block_export, block_review,
+    comparison_context::{self, Change},
+    BlockReview, Frost, Message, ToastKind,
+};
 use block_export::{SessionExportFormat, SessionExportSnapshot};
 use iced::Task;
 use jterm_core::output_compare::{compare, OutputSnapshot};
@@ -27,61 +31,179 @@ pub(crate) struct ComparisonState {
 enum ComparisonPhase {
     Pending,
     Failed,
-    Ready {
-        compact: Option<Arc<str>>,
-        focused: bool,
-    },
+    Ready(Changes),
+}
+
+/// All coordinates point into a particular rendered string. Only the ordinal
+/// survives a switch between the full and compact views.
+#[derive(Clone, Debug, Default)]
+struct Changes {
+    full: Arc<[Change]>,
+    compact: Option<(Arc<str>, Arc<[Change]>)>,
+    focused: bool,
+    selected: Option<usize>,
+    limit_note: Option<Arc<str>>,
+}
+
+impl Changes {
+    fn index(&self) -> &[Change] {
+        if let Some((_, changes)) = &self.compact {
+            if self.focused {
+                return changes;
+            }
+        }
+        &self.full
+    }
 }
 
 impl ComparisonState {
     pub fn ready(&self) -> bool {
-        matches!(self.phase, ComparisonPhase::Ready { .. })
+        matches!(self.phase, ComparisonPhase::Ready(_))
+    }
+
+    fn ready_mut(&mut self, request_id: u64) -> Option<&mut Changes> {
+        match &mut self.phase {
+            ComparisonPhase::Ready(changes) if self.request_id == request_id => Some(changes),
+            _ => None,
+        }
     }
 
     pub fn context_toggle(&self) -> Option<&'static str> {
-        match self.phase {
-            ComparisonPhase::Ready {
-                compact: Some(_),
-                focused,
-            } => Some(if focused {
-                "Show all lines"
-            } else {
-                "Focus changes"
-            }),
+        match &self.phase {
+            ComparisonPhase::Ready(changes) if changes.compact.is_some() => {
+                Some(if changes.focused {
+                    "Show all lines"
+                } else {
+                    "Focus changes"
+                })
+            }
             _ => None,
         }
     }
 
     pub fn focused_text(&self) -> Option<&str> {
         match &self.phase {
-            ComparisonPhase::Ready {
-                compact: Some(text),
-                focused: true,
-            } => Some(text),
+            ComparisonPhase::Ready(changes) if changes.focused => {
+                changes.compact.as_ref().map(|(text, _)| text.as_ref())
+            }
             _ => None,
         }
     }
 
     pub fn toggle_context(&mut self, request_id: u64) -> bool {
-        if self.request_id != request_id {
-            return false;
-        }
-        if let ComparisonPhase::Ready {
-            compact: Some(_),
-            focused,
-        } = &mut self.phase
-        {
-            *focused = !*focused;
+        if let Some(changes) = self.ready_mut(request_id).filter(|c| c.compact.is_some()) {
+            changes.focused = !changes.focused;
             return true;
         }
         false
+    }
+
+    pub fn changes(&self) -> &[Change] {
+        match &self.phase {
+            ComparisonPhase::Ready(changes) => changes.index(),
+            _ => &[],
+        }
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        match &self.phase {
+            ComparisonPhase::Ready(changes) => changes.selected,
+            _ => None,
+        }
+    }
+
+    pub fn step(&mut self, request_id: u64, previous: bool) -> bool {
+        let Some(changes) = self.ready_mut(request_id) else {
+            return false;
+        };
+        let count = changes.full.len();
+        if count == 0 {
+            return false;
+        }
+        changes.selected = Some(match (changes.selected, previous) {
+            (None | Some(0), true) => count - 1,
+            (Some(i), true) => i - 1,
+            (None, false) => 0,
+            (Some(i), false) => (i + 1) % count,
+        });
+        true
+    }
+
+    pub fn shortcut(
+        &self,
+        key: &iced::keyboard::Key,
+        modifiers: iced::keyboard::Modifiers,
+        repeat: bool,
+    ) -> Option<Message> {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        if repeat || !self.ready() {
+            return None;
+        }
+        let id = self.request_id;
+        match key {
+            Key::Named(Named::F7)
+                if !self.changes().is_empty()
+                    && (modifiers.is_empty() || modifiers == Modifiers::SHIFT) =>
+            {
+                Some(Message::BlockComparisonStep(id, modifiers.shift()))
+            }
+            Key::Character(c)
+                if modifiers == Modifiers::CTRL
+                    && c.eq_ignore_ascii_case("g")
+                    && self.context_toggle().is_some() =>
+            {
+                Some(Message::BlockComparisonToggle(id))
+            }
+            Key::Character(c) if modifiers == Modifiers::CTRL && c.eq_ignore_ascii_case("c") => {
+                Some(Message::BlockComparisonCopyChange(id, self.selected()?))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn position_label(&self) -> String {
+        let count = self.changes().len();
+        let Some(i) = self.selected() else {
+            return if count == 1 {
+                "1 change".into()
+            } else {
+                format!("{count} changes")
+            };
+        };
+        let change = &self.changes()[i];
+        let mut label = format!("{} / {count}", i + 1);
+        if change.deletions > 0 {
+            label.push_str(&format!(
+                "  ·  Before L{} −{}",
+                change.before, change.deletions
+            ));
+        }
+        if change.additions > 0 {
+            label.push_str(&format!(
+                "  ·  After L{} +{}",
+                change.after, change.additions
+            ));
+        }
+        label
     }
 }
 
 #[derive(Clone, Debug)]
 struct ComparisonReport {
     full: String,
-    compact: Option<Arc<str>>,
+    changes: Changes,
+}
+
+/// The engine sees only the escaped diff. Shift its validated ranges once
+/// on the worker, past the metadata and summary shown in both views.
+fn report_offsets(mut changes: Vec<Change>, prefix: usize) -> Arc<[Change]> {
+    for change in &mut changes {
+        for range in [&mut change.removed, &mut change.added] {
+            range.start += prefix;
+            range.end += prefix;
+        }
+    }
+    changes.into()
 }
 
 #[derive(Clone, Debug)]
@@ -161,16 +283,27 @@ fn comparison_report(snapshot: &SessionExportSnapshot) -> Result<ComparisonRepor
             super::block_mode::lifecycle_detail(block.start_mark_seen, block.completion_provenance),
         ));
     }
-    body.push_str(&comparison.summary());
+    let summary = comparison.summary();
+    body.push_str(&summary);
     body.push_str("\n\n");
-    // Only the engine's escaped diff is eligible for folding. Keep source
-    // metadata, warnings and the original report independent of presentation.
-    let compact = crate::comparison_context::compact_diff(&comparison.text)
-        .map(|diff| Arc::from(format!("{body}{diff}")));
+    let mut changes = Changes::default();
+    if let Some(layout) = comparison_context::analyze(&comparison.text) {
+        changes.full = report_offsets(layout.full, body.len());
+        changes.compact = layout.compact.map(|(diff, index)| {
+            (
+                Arc::from(format!("{body}{diff}")),
+                report_offsets(index, body.len()),
+            )
+        });
+        changes.focused = changes.compact.is_some();
+        if !comparison.is_complete() {
+            changes.limit_note = Some(summary.into());
+        }
+    }
     body.push_str(&comparison.text);
     Ok(ComparisonReport {
         full: body,
-        compact,
+        changes,
     })
 }
 
@@ -396,16 +529,29 @@ impl BlockReview {
         match result.body {
             Ok(report) => {
                 self.body = report.full;
-                state.phase = ComparisonPhase::Ready {
-                    focused: report.compact.is_some(),
-                    compact: report.compact,
-                };
+                state.phase = ComparisonPhase::Ready(report.changes);
             }
             Err(error) => {
                 self.body = error;
                 state.phase = ComparisonPhase::Failed;
             }
         }
+    }
+
+    pub(crate) fn copy_change_text(&self, request_id: u64, selected: usize) -> Option<String> {
+        let state = self.comparison.as_ref()?;
+        let ComparisonPhase::Ready(changes) = &state.phase else {
+            return None;
+        };
+        if state.request_id != request_id || changes.selected != Some(selected) {
+            return None;
+        }
+        let change = changes.full.get(selected)?;
+        let text = self.body.get(change.removed.start..change.added.end)?;
+        Some(match &changes.limit_note {
+            Some(summary) => format!("[Comparison limits · {summary}]\n{text}"),
+            None => text.to_owned(),
+        })
     }
 
     fn comparison_copy(&self, request_id: u64) -> Option<String> {
@@ -436,6 +582,100 @@ mod tests {
             b"\x1b]133;C;cmdline_url=check\x07new\r\n\x1b]133;D;exit_code=0;cwd_url=%2Fwork\x07",
         );
         terminal
+    }
+
+    fn review_for_output(before: &str, after: &str, partial: bool) -> BlockReview {
+        let terminal = terminal_pair();
+        let mut snapshot = block_export::snapshot_selected(&terminal, 42, &[0, 1]).unwrap();
+        snapshot.blocks[0].command = Some("echo 中文\n@@ -1,1 +1,1 @@\n-fake\n+fake".into());
+        snapshot.blocks[0].output = before.into();
+        snapshot.blocks[0].output_truncated = partial;
+        snapshot.blocks[1].output = after.into();
+        let mut review = BlockReview::comparing(42, &[0, 1], 9, ComparisonSource::Selected);
+        review.accept_comparison(ComparisonResult {
+            session_id: 42,
+            ids: vec![0, 1],
+            request_id: 9,
+            body: comparison_report(&snapshot),
+        });
+        review
+    }
+
+    #[test]
+    fn navigation_wraps_and_copies_only_the_selected_change_in_either_view() {
+        let gap = "跨行🙂\n".repeat(20);
+        let mut review = review_for_output(
+            &format!("旧\n{gap}before\n{gap}last\n"),
+            &format!("新\n{gap}after\n{gap}end\n"),
+            false,
+        );
+        let report = review.comparison_copy(9).unwrap();
+        let state = review.comparison.as_mut().unwrap();
+        assert_eq!(state.changes().len(), 3);
+        assert!(state.selected().is_none());
+        assert!(!state.step(8, false));
+        assert!(review.copy_change_text(9, 0).is_none());
+        for (previous, index, expected) in [
+            (true, 2, "-last\n+end\n"),
+            (false, 0, "-旧\n+新\n"),
+            (false, 1, "-before\n+after\n"),
+            (true, 0, "-旧\n+新\n"),
+            (true, 2, "-last\n+end\n"),
+        ] {
+            let state = review.comparison.as_mut().unwrap();
+            assert!(state.step(9, previous));
+            assert_eq!(state.selected(), Some(index));
+            for _ in 0..2 {
+                let state = review.comparison.as_ref().unwrap();
+                let active = &state.changes()[index];
+                let shown = state.focused_text().unwrap_or(&review.body);
+                assert_eq!(&shown[active.removed.start..active.added.end], expected);
+                assert_eq!(review.copy_change_text(9, index).as_deref(), Some(expected));
+                assert!(review.copy_change_text(8, index).is_none());
+                assert!(review.copy_change_text(9, (index + 1) % 3).is_none());
+                assert_eq!(review.comparison_copy(9).as_deref(), Some(report.as_str()));
+                assert!(review.comparison.as_mut().unwrap().toggle_context(9));
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_ownership_requires_a_ready_review_and_exact_modifiers() {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        let f7 = Key::Named(Named::F7);
+        let copy = Key::Character("c".into());
+        let mut review = review_for_output("intro\n", "intro\n插入\n", true);
+        let state = review.comparison.as_mut().unwrap();
+        assert!(state.shortcut(&copy, Modifiers::CTRL, false).is_none());
+        assert!(state.shortcut(&f7, Modifiers::ALT, false).is_none());
+        assert!(state.shortcut(&f7, Modifiers::NONE, true).is_none());
+        for (mods, prev) in [(Modifiers::NONE, false), (Modifiers::SHIFT, true)] {
+            assert!(
+                matches!(state.shortcut(&f7, mods, false), Some(Message::BlockComparisonStep(9, direction)) if direction == prev)
+            );
+        }
+        assert!(state.step(9, false));
+        assert_eq!(state.position_label(), "1 / 1  ·  After L2 +1");
+        assert!(matches!(
+            state.shortcut(&copy, Modifiers::CTRL, false),
+            Some(Message::BlockComparisonCopyChange(9, 0))
+        ));
+        assert!(state
+            .shortcut(&copy, Modifiers::CTRL | Modifiers::SHIFT, false)
+            .is_none());
+        let copied = review.copy_change_text(9, 0).unwrap();
+        assert!(copied.contains("partial captured output"));
+        assert!(copied.ends_with("\n+插入\n"));
+        assert!(!copied.contains("intro"));
+        for mut review in [
+            review_for_output("a", "a", false),
+            BlockReview::comparing(42, &[0, 1], 9, ComparisonSource::Selected),
+        ] {
+            let state = review.comparison.as_mut().unwrap();
+            assert!(state.shortcut(&f7, Modifiers::NONE, false).is_none());
+            assert!(!state.step(9, true));
+            assert!(review.copy_change_text(9, 0).is_none());
+        }
     }
 
     #[test]
@@ -509,7 +749,7 @@ mod tests {
         review.accept_comparison(ComparisonResult {
             body: Ok(ComparisonReport {
                 full: "late".into(),
-                compact: None,
+                changes: Changes::default(),
             }),
             ..result
         });

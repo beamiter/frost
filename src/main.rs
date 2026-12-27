@@ -39,6 +39,7 @@ mod color;
 mod command_correction;
 mod command_palette;
 mod comparison_context;
+mod comparison_view;
 mod completed_history;
 mod config;
 mod config_retry;
@@ -277,7 +278,7 @@ where
     }
 }
 
-/// Keep block review inside the window. Compact layouts scroll the entire sheet.
+/// Keep block review inside the window, including at large font sizes.
 fn block_review_panel_size(window: Size) -> Size {
     Size::new(
         (window.width - 32.0).clamp(1.0, 880.0),
@@ -285,8 +286,28 @@ fn block_review_panel_size(window: Size) -> Size {
     )
 }
 
-fn block_review_scrolls_heading(panel: Size) -> bool {
-    panel.width < 520.0 || panel.height < 390.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewLayout {
+    Standard,
+    PinnedNavigation,
+    ScrollAll,
+}
+
+fn review_layout(panel: Size, font_size: f32, has_changes: bool) -> ReviewLayout {
+    let scale = (font_size / 14.0).max(1.0);
+    let (width, height) = (panel.width / scale, panel.height / scale);
+    let (min_width, min_height) = if has_changes {
+        (560.0, 500.0)
+    } else {
+        (520.0, 390.0)
+    };
+    if width >= min_width && height >= min_height {
+        ReviewLayout::Standard
+    } else if has_changes && width >= 280.0 && height >= 240.0 {
+        ReviewLayout::PinnedNavigation
+    } else {
+        ReviewLayout::ScrollAll
+    }
 }
 
 /// Must stay equal to the installed entry's basename
@@ -4298,6 +4319,7 @@ fn chrome_shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Optio
 }
 
 const HELP_SCROLL_ID: &str = "keyboard-shortcuts-list";
+const BLOCK_REVIEW_PANEL_ID: &str = "block-review-panel";
 const BLOCK_REVIEW_SCROLL_ID: &str = "block-review-report";
 
 struct ScrollOverlayPage {
@@ -5761,6 +5783,8 @@ enum Message {
     BlockReviewAction(Arc<()>, BlockReviewAction),
     BlockComparisonFinished(block_compare::ComparisonResult),
     BlockComparisonCopy(u64),
+    BlockComparisonStep(u64, bool),
+    BlockComparisonCopyChange(u64, usize),
     BlockComparisonToggle(u64),
     BlockReadingNavigate(bool),
     ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
@@ -20426,6 +20450,8 @@ impl Frost {
             | Message::BlockReviewOpen
             | Message::BlockReviewAction(..)
             | Message::BlockComparisonCopy(..)
+            | Message::BlockComparisonStep(..)
+            | Message::BlockComparisonCopyChange(..)
             | Message::BlockComparisonToggle(..)
             | Message::BlockReadingNavigate(..)
             | Message::BlockGoLive => self.sessions.get(self.active).map(|s| s.id),
@@ -23597,16 +23623,14 @@ impl Frost {
                     if let Some(review) = &self.block_review {
                         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                             self.block_review = None;
+                        } else if let Some(message) = review
+                            .comparison
+                            .as_ref()
+                            .and_then(|state| state.shortcut(&key, modifiers, repeat))
+                        {
+                            return self.update(message);
                         } else if modifiers.is_empty() {
                             return self.scroll_overlay(BLOCK_REVIEW_SCROLL_ID, &key);
-                        } else if !repeat
-                            && modifiers == keyboard::Modifiers::CTRL
-                            && matches!(&key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("g"))
-                        {
-                            if let Some(state) = &review.comparison {
-                                return self
-                                    .update(Message::BlockComparisonToggle(state.request_id));
-                            }
                         }
                         return Task::none();
                     }
@@ -24571,6 +24595,16 @@ impl Frost {
                     } else {
                         Task::none()
                     };
+                let restore_change = if self
+                    .block_review
+                    .as_ref()
+                    .and_then(|review| review.comparison.as_ref()?.selected())
+                    .is_some()
+                {
+                    self.reveal_comparison_change()
+                } else {
+                    Task::none()
+                };
                 let restore_palette = if self.palette.is_open {
                     self.reveal_palette_selection()
                 } else {
@@ -24597,6 +24631,7 @@ impl Frost {
                     return Task::batch([
                         self.block_search_snap_task(),
                         restore_preview,
+                        restore_change,
                         restore_palette,
                         restore_remote_picker,
                         restore_tab_switcher,
@@ -24604,6 +24639,7 @@ impl Frost {
                 }
                 return Task::batch([
                     restore_preview,
+                    restore_change,
                     restore_palette,
                     restore_remote_picker,
                     restore_tab_switcher,
@@ -26601,17 +26637,41 @@ impl Frost {
             }
             Message::BlockComparisonFinished(result) => self.finish_block_comparison(result),
             Message::BlockComparisonCopy(id) => return self.copy_block_comparison(id),
-            Message::BlockComparisonToggle(id) => {
+            Message::BlockComparisonCopyChange(id, selected) => {
+                if let Some(text) = self
+                    .block_review
+                    .as_ref()
+                    .and_then(|review| review.copy_change_text(id, selected))
+                {
+                    return iced::clipboard::write(text);
+                }
+            }
+            Message::BlockComparisonStep(id, previous) => {
                 if self
                     .block_review
                     .as_mut()
                     .and_then(|review| review.comparison.as_mut())
-                    .is_some_and(|state| state.toggle_context(id))
+                    .is_some_and(|state| state.step(id, previous))
                 {
-                    return iced::widget::operation::snap_to(
-                        BLOCK_REVIEW_SCROLL_ID,
-                        iced::widget::operation::RelativeOffset::START,
-                    );
+                    return self.reveal_comparison_change();
+                }
+            }
+            Message::BlockComparisonToggle(id) => {
+                if let Some(state) = self
+                    .block_review
+                    .as_mut()
+                    .and_then(|review| review.comparison.as_mut())
+                {
+                    if state.toggle_context(id) {
+                        return if state.selected().is_some() {
+                            self.reveal_comparison_change()
+                        } else {
+                            iced::widget::operation::snap_to(
+                                BLOCK_REVIEW_SCROLL_ID,
+                                iced::widget::operation::RelativeOffset::START,
+                            )
+                        };
+                    }
                 }
             }
             Message::BlockReadingNavigate(older) => {
@@ -30559,6 +30619,70 @@ impl Frost {
         self.insert_reviewed_block_commands()
     }
 
+    fn reveal_comparison_change(&self) -> Task<Message> {
+        let line_height = text::LineHeight::default()
+            .to_absolute(iced::Pixels(self.effective_font_size()))
+            .0;
+        block_search_layout::reveal_with_context(
+            BLOCK_REVIEW_PANEL_ID,
+            BLOCK_REVIEW_SCROLL_ID,
+            comparison_view::SELECTED_ID,
+            3.0 * line_height,
+        )
+    }
+
+    fn comparison_controls(
+        &self,
+        state: &block_compare::ComparisonState,
+        short: bool,
+    ) -> Element<'_, Message> {
+        let size = self.effective_font_size();
+        let id = state.request_id;
+        let selected = state.selected();
+        let controls = row![
+            tooltip(
+                button(
+                    text(if short {
+                        "Prev"
+                    } else {
+                        "Previous · Shift+F7"
+                    })
+                    .size(size)
+                )
+                .style(self.ghost_btn_style())
+                .on_press(Message::BlockComparisonStep(id, true)),
+                "Previous change (Shift+F7)",
+                tooltip::Position::Top,
+            ),
+            tooltip(
+                button(text(if short { "Next" } else { "Next · F7" }).size(size))
+                    .style(self.ghost_btn_style())
+                    .on_press(Message::BlockComparisonStep(id, false)),
+                "Next change (F7)",
+                tooltip::Position::Top,
+            ),
+            tooltip(
+                button(
+                    text(if short {
+                        "Copy change"
+                    } else {
+                        "Copy change · Ctrl+C"
+                    })
+                    .size(size)
+                )
+                .style(button::secondary)
+                .on_press_maybe(selected.map(|i| Message::BlockComparisonCopyChange(id, i))),
+                "Copy just the selected change (Ctrl+C)",
+                tooltip::Position::Top,
+            ),
+            text(state.position_label()).size(size).color(self.c_text()),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(6)
+        .wrap();
+        widget_identity_scope::scope_key((id, selected, short), controls)
+    }
+
     fn block_review_view<'a>(&'a self, review: &'a BlockReview) -> Element<'a, Message> {
         let live = self.sessions.get(self.active).is_some_and(|sess| {
             sess.id == review.session_id
@@ -30679,13 +30803,13 @@ impl Frost {
             if !state.ready() {
                 "Read-only comparison of retained output snapshots."
             } else if !previous && !current_sources {
-                "Selection changed. Copy retains the full report. Reopen Review to export."
+                "Selection changed. Reopen Review to export. This report is still available."
             } else if focused.is_some() {
-                "Three lines of context · Ctrl+G shows all lines · Copy includes the full report and limits."
+                "Three lines of context · Ctrl+G shows all lines · Copy comparison includes the full report."
             } else if state.context_toggle().is_some() {
-                "Full report · Ctrl+G focuses changes · Copy includes source details and limits."
+                "Full report · Ctrl+G focuses changes · Copy comparison includes sources and limits."
             } else {
-                "Read-only comparison. Copy includes source details and any limits."
+                "Read-only comparison · Copy comparison includes sources and limits."
             }
         } else if let Some(reason) = review.command_error.as_deref() {
             reason
@@ -30707,8 +30831,10 @@ impl Frost {
         let pill_text = self.c_text();
         let title = row![
             text("◫").size(self.effective_font_size()).color(accent),
-            text(&review.title).size(self.effective_font_size()),
-            Space::new().width(Length::Fill),
+            text(&review.title)
+                .size(self.effective_font_size())
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
             container(
                 text(format!(
                     "{} block{}",
@@ -30735,7 +30861,19 @@ impl Frost {
             .size(self.effective_font_size())
             .color(self.c_text_dim())
             .wrapping(text::Wrapping::Word);
-        let preview_content: Element<'_, Message> = if let Some(annotations) = &review.annotations {
+        let indexed = review
+            .comparison
+            .as_ref()
+            .filter(|state| !state.changes().is_empty());
+        let preview_content: Element<'_, Message> = if let Some(state) = indexed {
+            comparison_view::view(
+                focused.unwrap_or(&review.body),
+                state.changes(),
+                state.selected(),
+                &self.theme,
+                self.effective_font_size(),
+            )
+        } else if let Some(annotations) = &review.annotations {
             iced::widget::rich_text(block_review::styled_spans(
                 &review.body,
                 annotations,
@@ -30773,39 +30911,53 @@ impl Frost {
                 background: Some(border_color.into()),
                 ..Default::default()
             });
-        let scale = (self.effective_font_size() / 14.0).max(1.0);
-        let compact = block_review_scrolls_heading(Size::new(
-            panel_size.width / scale,
-            panel_size.height / scale,
-        ));
+        let size = self.effective_font_size();
+        let layout = review_layout(panel_size, size, indexed.is_some());
+        let short = panel_size.width < 790.0 * (size / 14.0).max(1.0);
+        let navigation = indexed.map(|state| self.comparison_controls(state, short));
         // The worker can insert a toggle before the export buttons during
         // a mouse press. Retire button state together with queued callbacks.
         let actions =
             widget_identity_scope::scope(Arc::clone(&review.action_scope), actions.wrap());
-        // In a short window scrolling the whole sheet keeps both the report
-        // and every action reachable, even if buttons wrap onto several rows.
-        let body: Element<'_, Message> = if compact {
-            scrollable(column![title, status, actions, divider, preview].spacing(10))
+        let reading = |content: Element<'a, Message>| {
+            scrollable(content)
                 .id(BLOCK_REVIEW_SCROLL_ID)
                 .spacing(4)
                 .height(Length::Fill)
-                .into()
-        } else {
-            column![
-                title,
-                status,
-                scrollable(preview)
-                    .id(BLOCK_REVIEW_SCROLL_ID)
-                    .spacing(4)
-                    .height(Length::Fill),
-                divider,
-                actions,
-            ]
-            .spacing(10)
+        };
+        // Keep navigation within reach as the report scrolls. On the
+        // smallest windows every control must share the scrollable area.
+        let body: Element<'_, Message> = match layout {
+            ReviewLayout::Standard => column![title, status]
+                .extend(navigation)
+                .push(reading(preview))
+                .push(divider)
+                .push(actions)
+                .spacing(10)
+                .height(Length::Fill)
+                .into(),
+            ReviewLayout::PinnedNavigation => column![reading(
+                column![title, status, actions, divider, preview]
+                    .spacing(10)
+                    .into()
+            ),]
+            .extend(navigation)
+            .spacing(8)
             .height(Length::Fill)
-            .into()
+            .into(),
+            ReviewLayout::ScrollAll => reading(
+                column![title, status]
+                    .extend(navigation)
+                    .push(actions)
+                    .push(divider)
+                    .push(preview)
+                    .spacing(10)
+                    .into(),
+            )
+            .into(),
         };
         let panel = container(body)
+            .id(BLOCK_REVIEW_PANEL_ID)
             .padding(16)
             .width(Length::Fixed(panel_size.width))
             .height(Length::Fixed(panel_size.height))
@@ -47099,15 +47251,25 @@ expect(b'.')
             assert!(panel.width > 0.0 && panel.width <= window.width);
             assert!(panel.height > 0.0 && panel.height <= window.height);
         }
-        assert!(block_review_scrolls_heading(block_review_panel_size(
-            Size::new(280.0, 200.0)
-        )));
-        assert!(block_review_scrolls_heading(block_review_panel_size(
-            Size::new(360.0, 300.0)
-        )));
-        assert!(!block_review_scrolls_heading(block_review_panel_size(
-            Size::new(1000.0, 680.0)
-        )));
+        for window in [Size::new(280.0, 200.0), Size::new(360.0, 300.0)] {
+            assert_eq!(
+                review_layout(block_review_panel_size(window), 14.0, false),
+                ReviewLayout::ScrollAll
+            );
+        }
+        let wide = block_review_panel_size(Size::new(1000.0, 680.0));
+        assert_eq!(review_layout(wide, 14.0, false), ReviewLayout::Standard);
+        assert_eq!(review_layout(wide, 14.0, true), ReviewLayout::Standard);
+        assert_eq!(
+            review_layout(wide, 24.0, true),
+            ReviewLayout::PinnedNavigation
+        );
+        let narrow = block_review_panel_size(Size::new(420.0, 430.0));
+        assert_eq!(
+            review_layout(narrow, 14.0, true),
+            ReviewLayout::PinnedNavigation
+        );
+        assert_eq!(review_layout(narrow, 26.0, true), ReviewLayout::ScrollAll);
     }
 
     #[test]

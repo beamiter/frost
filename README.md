@@ -213,10 +213,15 @@ Frost 在同一窗格的保留记录中查找最近一次匹配。原始命令�
 按住 `Ctrl+Shift` 点击可逐个选择不相邻的块。窄窗口的 **Review selection** 在 **Actions** 菜单内。
 
 报告按终端顺序展示 Before / After，附带块 ID、原命令、工作目录、退出结果、耗时与完成来源。
-`-` 表示较早输出，`+` 表示较晚输出。有较长的相同片段时，默认折叠并标出省略行数，
-每处变化前后保留三行上下文。按 `Ctrl+G` 在 **Show all lines** 和 **Focus changes** 之间切换。
-**Copy comparison** 始终复制未折叠的完整报告，包含来源和限制说明。关闭或重开 Review 后，
-旧计算不能覆盖新报告。
+红色 `-` 表示较早输出中的删除行，绿色 `+` 表示较晚输出中的新增行。相邻的增删行算作一处变化。
+按 `F7` 跳到下一处，`Shift+F7` 跳到上一处，到达边界后循环。首次向前跳到第一处，反向跳到
+最后一处。高亮区显示当前变化，工具栏显示序号和各侧的起始行号，行号从 1 开始。
+
+较长的相同片段默认折叠，标出省略行数，每处变化前后保留三行上下文。按 `Ctrl+G` 切换
+**Show all lines** 和 **Focus changes** 时保留当前变化。选定变化后，按 `Ctrl+C` 或点击
+**Copy change** 只复制本处增删行及相关的行尾提示。报告有限制时，会在片段开头附上比较摘要。
+**Copy comparison** 始终复制未折叠的完整报告，包含来源和限制说明。若显示内容被裁剪，
+只能跳转到报告中实际显示的变化。关闭或重开 Review 后，旧计算不能覆盖新报告。
 
 审阅选区时，**Export selection MD / JSON** 和同名命令面板动作只导出当前选中的记录，
 支持不连续选择。文件保存为 `selection-*.md/json`，完成提示显示实际路径。默认最多
@@ -579,6 +584,8 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 撤销最近一次清空 | 命令面板 **Undo Clear Blocks**（可配置 `block:undo_clear`；不恢复书签或选区） |
 | 审阅所选命令 | `Ctrl+Shift+I`（先打开只读审阅；显式点击 Insert 才回填，不执行） |
 | 滚动审阅或比较报告 | `↑` / `↓` 逐行滚动，`PageUp` / `PageDown` 翻页，`Home` / `End` 跳到开头或末尾，`Esc` 关闭 |
+| 跳到下一处 / 上一处变化 | `F7` / `Shift+F7`（仅在比较报告内） |
+| 复制当前变化 | `Ctrl+C`（仅在比较报告已定位变化后） |
 | 展开或折叠比较报告中的相同行 | `Ctrl+G`（仅在有可折叠内容时可用） |
 | 历史命令选择器 | `Ctrl+Shift+H`（Enter 回填到提示符不执行；`Ctrl+R` 留给 shell 自身） |
 | Workflow 选择器 | `Ctrl+Shift+M`（带参数的模板进入逐参数表单；未声明 `default` 的参数必填，留空时 Insert 拒绝渲染；渲染结果只回填到提示符不执行） |
@@ -1494,7 +1501,8 @@ insertion. A changed or evicted selection fails closed. Without bracketed paste,
 only the first logical line is inserted, and the review says so. Escape closes the
 review without writing to the PTY. Review controls pause in alternate-screen apps.
 Use ↑ / ↓, Page Up / Page Down or Home / End to scroll. In compact layouts the
-heading, status and actions scroll with the preview.
+heading, status and actions scroll with the preview. Comparison navigation stays
+at the bottom whenever there is enough room.
 
 Choose **Compare Output with Previous Run** in the command palette or click
 **Compare previous** when reviewing one block. Frost looks back from the selected command
@@ -1506,9 +1514,17 @@ the pair yourself, select two finished commands and choose **Compare output**.
 Neither action reruns commands or changes the selection. Automatically paired
 reports omit the selection export buttons.
 
+F7 and Shift+F7 cycle through the changes shown in the report. The first press
+selects the first or last change. Each group of adjacent removed (`-`) and added
+(`+`) lines counts as one change. The toolbar shows the current position and the
+first changed line on each affected side, counting from 1.
+
 Long unchanged sections fold by default, leaving three lines of context around
-each change. Ctrl+G toggles the full view. **Copy comparison** always copies the
-unfolded report, including source details and any capture or comparison limits.
+each change. Ctrl+G toggles the full view while keeping the same change selected.
+Use Ctrl+C or **Copy change** to copy just that group and any end-of-line notes.
+If capture, alignment or display limits apply, the excerpt starts with the
+comparison summary. **Copy comparison** always copies the unfolded report,
+including source details and any limits.
 
 Clear Blocks retains the existing single-level undo, subject to scrollback and
 capture budgets. Undo does not restore cleared bookmarks or block selection.
