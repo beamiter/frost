@@ -129,6 +129,7 @@ mod search_replace_panel;
 mod session_persistence;
 mod sidebar;
 mod sidebar_resize;
+mod tab_filter;
 mod terminal;
 mod terminal_attachment;
 mod terminal_entry;
@@ -2215,7 +2216,13 @@ impl TabSwitcherState {
     const MAX_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
 
     fn set_query(&mut self, query: impl Into<String>) -> bool {
-        let query = crate::review_text::bound_input_line(&query.into(), Self::MAX_QUERY_BYTES);
+        // This field only selects a tab. Accept IME word separators as
+        // spaces without allowing other hidden characters into the query.
+        let mut raw = query.into();
+        if raw.len() <= Self::MAX_QUERY_BYTES && raw.contains('　') {
+            raw = raw.replace('　', " ");
+        }
+        let query = crate::review_text::bound_input_line(&raw, Self::MAX_QUERY_BYTES);
         if query == self.query || crate::review_text::contains_spoofing_or_replacement(&query) {
             return false;
         }
@@ -14251,9 +14258,11 @@ impl Frost {
                 });
             }
         };
-        let labels = self.tab_labels();
+        let Ok(filter) = tab_filter::TabFilter::parse(&self.tab_switcher.as_ref()?.query) else {
+            return Some(Task::none());
+        };
+        let filtered = filter.ranked(&self.tabs, self.active_tab, &self.tab_labels());
         let state = self.tab_switcher.as_mut()?;
-        let filtered = tab_switcher_filtered(&labels, &state.query);
         if let Some(step) = step {
             state.step(&self.tabs, &filtered, step);
             return Some(Self::reveal_tab_switcher_selection());
@@ -26245,9 +26254,14 @@ impl Frost {
                     self.tab_switcher.as_ref().is_some_and(|state| {
                         Arc::ptr_eq(&state.identity, &opening)
                             && !state.keys.pending()
-                            && (state.query.is_empty()
-                                || !tab_switcher_filtered(&[self.tab_label(tab)], &state.query)
-                                    .is_empty())
+                            && tab_filter::TabFilter::parse(&state.query).is_ok_and(|filter| {
+                                filter.accepts(
+                                    &self.tabs[tab],
+                                    tab,
+                                    self.active_tab,
+                                    &self.tab_label(tab),
+                                )
+                            })
                     })
                 }) {
                     self.tab_switcher = None;
@@ -28204,7 +28218,13 @@ impl Frost {
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
     fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
         let mut labels = self.tab_labels();
-        let filtered = tab_switcher_filtered(&labels, &state.query);
+        let (filtered, empty_hint) = match tab_filter::TabFilter::parse(&state.query) {
+            Ok(filter) => (
+                filter.ranked(&self.tabs, self.active_tab, &labels),
+                "No tabs match",
+            ),
+            Err(hint) => (Vec::new(), hint),
+        };
         let selected_position = state.selected_position(&self.tabs, &filtered);
         let opening = Arc::clone(&state.identity);
         let accent = self.c_accent();
@@ -28212,7 +28232,7 @@ impl Frost {
         let query: Element<'_, Message> = find_focus::switcher_input(
             TAB_SWITCHER_INPUT_ID.clone(),
             &state.query,
-            text_input("Jump to tab…", &state.query)
+            text_input("Tab title, #3, is:pinned or is:split…", &state.query)
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
@@ -28226,7 +28246,7 @@ impl Frost {
         let mut list = column![].spacing(3);
         if filtered.is_empty() {
             list = list.push(
-                container(self.popup_text("No tabs match").color(self.c_text_dim()))
+                container(self.popup_text(empty_hint).color(self.c_text_dim()))
                     .width(Length::Fill)
                     .padding([20, 8])
                     .center_x(Length::Fill),
@@ -28260,7 +28280,24 @@ impl Frost {
                     },
                     ..Default::default()
                 });
-                let mut info = row![index_chip, self.popup_text(label).width(Length::Fill)]
+                let mut title = column![self.popup_text(label).width(Length::Fill)].spacing(1);
+                if tab.pinned || tab.marked || !tab.tree.is_leaf() {
+                    let mut details = Vec::with_capacity(3);
+                    if tab.pinned {
+                        details.push("Pinned".to_string());
+                    }
+                    if tab.marked {
+                        details.push("Marked".to_string());
+                    }
+                    if !tab.tree.is_leaf() {
+                        details.push(format!("{} panes", tab.tree.leaf_count()));
+                    }
+                    title = title.push(
+                        self.popup_text(details.join(" · "))
+                            .color(self.c_text_dim()),
+                    );
+                }
+                let mut info = row![index_chip, title.width(Length::Fill)]
                     .spacing(10)
                     .align_y(iced::Alignment::Center);
                 if idx == self.active_tab {
@@ -42168,29 +42205,6 @@ fn tab_switcher_target_id(
     tabs.get(*tab_index).map(|tab| tab.id)
 }
 
-fn tab_switcher_filtered(labels: &[String], query: &str) -> Vec<(usize, usize)> {
-    use fuzzy_matcher::skim::SkimMatcherV2;
-    use fuzzy_matcher::FuzzyMatcher;
-    if query.is_empty() {
-        return labels.iter().enumerate().map(|(i, _)| (i, i)).collect();
-    }
-    if query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query) {
-        return Vec::new();
-    }
-    let matcher = SkimMatcherV2::default();
-    let mut scored: Vec<(i64, usize)> = labels
-        .iter()
-        .enumerate()
-        .filter_map(|(i, label)| matcher.fuzzy_match(label, query).map(|sc| (sc, i)))
-        .collect();
-    scored.sort_by_key(|item| std::cmp::Reverse(item.0));
-    scored
-        .into_iter()
-        .enumerate()
-        .map(|(pos, (_, idx))| (pos, idx))
-        .collect()
-}
-
 /// Resident set size of this process in MB (Linux /proc), for the debug panel.
 fn read_rss_mb() -> Option<f64> {
     let content = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -55382,11 +55396,20 @@ expect(b'.')
         assert_eq!(state.query, "tab");
         assert!(!state.query.contains('\u{202e}'));
         assert!(!state.query.contains('\u{fffd}'));
-        assert!(
-            !tab_switcher_filtered(&["build".into(), "tab two".into()], &state.query).is_empty()
+        assert_eq!(
+            tab_filter::TabFilter::parse(&state.query).unwrap().ranked(
+                &[Tab::new(3, 0), Tab::new(4, 1)],
+                0,
+                &["build".into(), "tab two".into()]
+            ),
+            [(0, 1)]
         );
         state.set_query("tab\u{fffd}");
         assert_eq!(state.query, "tab");
+        assert!(state.set_query("状态：分屏　-状态：当前"));
+        assert_eq!(state.query, "状态：分屏 -状态：当前");
+        assert!(!state.set_query("状态：分屏　\u{202e}"));
+        assert_eq!(state.query, "状态：分屏 -状态：当前");
     }
     #[test]
     fn ctrl_non_ascii_keys_never_alias_ascii_control_bytes() {

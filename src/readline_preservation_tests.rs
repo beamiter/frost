@@ -555,6 +555,11 @@ fn check_tab_switcher(app: &mut Frost) {
 
     let saved_title = app.tabs[0].title.replace("Sensitive project".into());
     app.tabs[0].private_title = true;
+    for query in ["#2", "is:private Sensitive", "is:unknown", "-is:private #1"] {
+        let _ = app.update(Message::TabSwitcherInput(opening.clone(), query.into()));
+        let _ = app.update(Message::TabSwitcherJump(opening.clone(), id));
+        assert_eq!(app.tab_switcher.as_ref().unwrap().query, query);
+    }
     let _ = app.update(Message::TabSwitcherInput(
         opening.clone(),
         "Sensitive".into(),
@@ -563,7 +568,10 @@ fn check_tab_switcher(app: &mut Frost) {
     let _ = app.update(enter(false));
     let _ = app.update(release());
     assert_eq!(app.tab_switcher.as_ref().unwrap().query, "Sensitive");
-    let _ = app.update(Message::TabSwitcherInput(opening, "Private".into()));
+    let _ = app.update(Message::TabSwitcherInput(
+        opening,
+        "#1 is:private Private".into(),
+    ));
     let _ = app.update(enter(false));
     assert!(app.tab_switcher.is_none());
     assert_ne!(app.prompt_recall_enter_latch.owned, 0);
