@@ -60,8 +60,8 @@ fuzzy-matcher = "0.3"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
-# Reuse the already locked portal transport; keep its existing async-io runtime.
-zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+# Share the desktop portal transport with iced_winit, including its standalone runtime.
+zbus = { version = "=6.9.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [profile.dev]
 incremental = true

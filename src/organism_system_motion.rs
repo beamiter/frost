@@ -134,12 +134,10 @@ mod native {
         future::{self, BoxFuture, Fuse},
         FutureExt, StreamExt,
     };
-    use std::time::Duration;
+    use std::{num::NonZeroUsize, time::Duration};
     use zbus::{
-        message::Type,
-        names::OwnedUniqueName,
-        zvariant::{Structure, Value},
-        Connection, MatchRule, Message, MessageStream,
+        message::Type, names::OwnedUniqueName, Connection, DBusError, MatchRule, Message,
+        MessageStream, Structure, Variant,
     };
 
     const SERVICE: &str = "org.freedesktop.portal.Desktop";
@@ -150,7 +148,7 @@ mod native {
     const BUS: &str = "org.freedesktop.DBus";
     const BUS_PATH: &str = "/org/freedesktop/DBus";
     const BOUND: Duration = Duration::from_secs(3);
-    const BUS_QUEUE: usize = 32;
+    const BUS_QUEUE: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
     enum Work {
         Owner(Result<Option<OwnedUniqueName>, Source>),
@@ -224,7 +222,7 @@ mod native {
 
     async fn run(output: &mut mpsc::Sender<Event>, emitter: &mut Emitter) -> Result<(), Source> {
         let connection = tokio::time::timeout(BOUND, async {
-            zbus::connection::Builder::session()?
+            zbus::connection::Builder::session()
                 .max_queued(BUS_QUEUE)
                 .build()
                 .await
@@ -352,21 +350,21 @@ mod native {
             MatchRule::builder()
                 .msg_type(Type::Signal)
                 .sender(BUS)
-                .and_then(|rule| rule.path(BUS_PATH))
-                .and_then(|rule| rule.interface(BUS))
-                .and_then(|rule| rule.member("NameOwnerChanged"))
-                .and_then(|rule| rule.add_arg(SERVICE)),
+                .path(BUS_PATH)
+                .interface(BUS)
+                .member("NameOwnerChanged")
+                .add_arg(SERVICE),
             MatchRule::builder()
                 .msg_type(Type::Signal)
                 .sender(SERVICE)
-                .and_then(|rule| rule.path(PATH))
-                .and_then(|rule| rule.interface(SETTINGS))
-                .and_then(|rule| rule.member("SettingChanged"))
-                .and_then(|rule| rule.add_arg(NAMESPACE))
-                .and_then(|rule| rule.add_arg(KEY)),
+                .path(PATH)
+                .interface(SETTINGS)
+                .member("SettingChanged")
+                .add_arg(NAMESPACE)
+                .add_arg(KEY),
         ];
         for rule in rules {
-            let rule = rule.map_err(|_| Source::Unavailable)?.build();
+            let rule = rule.build().map_err(|_| Source::Unavailable)?;
             connection
                 .call_method(
                     Some(BUS),
@@ -419,29 +417,51 @@ mod native {
         )
     }
 
+    // zbus 6 turns standard D-Bus errors into FDO variants without a sender.
+    // Inspect the original ReadOne reply so only the current portal owner can
+    // authorize a fallback. This receiver shares the bounded connection queue
+    // and is dropped with the read, including on a signal, timeout or owner loss.
+    async fn read_one(connection: &Connection, owner: &str) -> Result<Message, Source> {
+        let call = Message::method_call(PATH, "ReadOne")
+            .destination(owner)
+            .interface(SETTINGS)
+            .build(&(NAMESPACE, KEY))
+            .map_err(|error| error_source(&error))?;
+        let mut replies = MessageStream::from(connection);
+        connection
+            .send(&call)
+            .await
+            .map_err(|error| error_source(&error))?;
+        while let Some(reply) = replies.next().await {
+            let reply = reply.map_err(|_| Source::Disconnected)?;
+            if is_reply_to(&reply, &call) {
+                return Ok(reply);
+            }
+        }
+        Err(Source::Disconnected)
+    }
+
+    fn is_reply_to(reply: &Message, call: &Message) -> bool {
+        matches!(reply.message_type(), Type::MethodReturn | Type::Error)
+            && reply.header().reply_serial() == Some(call.primary_header().serial_num())
+    }
+
     async fn read_preference(connection: &Connection, owner: &str) -> Fact {
-        let first = connection
-            .call_method(
-                Some(owner),
-                PATH,
-                Some(SETTINGS),
-                "ReadOne",
-                &(NAMESPACE, KEY),
-            )
-            .await;
-        let (reply, legacy) = match first {
-            Ok(reply) => (Ok(reply), false),
-            Err(error) if unknown_method_from(&error, owner) => (
-                connection
+        match read_one(connection, owner).await {
+            Ok(reply) if unknown_method_from(&reply, owner) => {
+                match connection
                     .call_method(Some(owner), PATH, Some(SETTINGS), "Read", &(NAMESPACE, KEY))
-                    .await,
-                true,
-            ),
-            Err(error) => return Fact::unavailable(error_source(&error)),
-        };
-        match reply {
-            Ok(reply) => decode_reply(&reply, owner, legacy),
-            Err(error) => Fact::unavailable(error_source(&error)),
+                    .await
+                {
+                    Ok(reply) => decode_reply(&reply, owner, true),
+                    Err(error) => Fact::unavailable(error_source(&error)),
+                }
+            }
+            Ok(reply) if reply.message_type() == Type::Error => {
+                Fact::unavailable(error_source(&zbus::Error::from(reply)))
+            }
+            Ok(reply) => decode_reply(&reply, owner, false),
+            Err(source) => Fact::unavailable(source),
         }
     }
 
@@ -452,23 +472,23 @@ mod native {
             return Fact::unavailable(Source::Unavailable);
         }
         let body = reply.body();
-        match body.deserialize::<Value<'_>>() {
+        match body.deserialize::<Variant<'_>>() {
             Ok(value) => decode_value(&value, legacy),
             Err(_) => Fact::unavailable(Source::InvalidType),
         }
     }
 
-    fn decode_value(value: &Value<'_>, legacy: bool) -> Fact {
+    fn decode_value(value: &Variant<'_>, legacy: bool) -> Fact {
         let value = if legacy {
             match value {
-                Value::Value(inner) => inner.as_ref(),
+                Variant::Variant(inner) => inner.as_ref(),
                 _ => return Fact::unavailable(Source::InvalidType),
             }
         } else {
             value
         };
         match value {
-            Value::U32(value) => Fact {
+            Variant::U32(value) => Fact {
                 observed: decode_portal_motion(Some(*value)),
                 source: Source::Portal,
                 watch_stopped: false,
@@ -517,28 +537,33 @@ mod native {
         let body = message.body();
         let fields = body.deserialize::<Structure<'_>>().ok()?;
         let values = fields.fields();
-        if !matches!(values.first(), Some(Value::Str(value)) if value.as_str() == NAMESPACE)
-            || !matches!(values.get(1), Some(Value::Str(value)) if value.as_str() == KEY)
+        if !matches!(values.first(), Some(Variant::Str(value)) if value.as_str() == NAMESPACE)
+            || !matches!(values.get(1), Some(Variant::Str(value)) if value.as_str() == KEY)
         {
             return None;
         }
         Some(match values {
-            [_, _, Value::Value(value)] => decode_value(value, false),
+            [_, _, Variant::Variant(value)] => decode_value(value, false),
             _ => Fact::unavailable(Source::InvalidType),
         })
     }
 
-    fn unknown_method_from(error: &zbus::Error, owner: &str) -> bool {
-        matches!(error, zbus::Error::MethodError(name, _, reply)
-            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-                && reply.header().sender().map(|sender| sender.as_str()) == Some(owner))
+    fn unknown_method_from(reply: &Message, owner: &str) -> bool {
+        let header = reply.header();
+        reply.message_type() == Type::Error
+            && header.error_name().map(|name| name.as_str())
+                == Some("org.freedesktop.DBus.Error.UnknownMethod")
+            && header.sender().map(|sender| sender.as_str()) == Some(owner)
     }
 
     fn error_source(error: &zbus::Error) -> Source {
         match error {
             zbus::Error::MethodError(name, _, _) => error_name_source(name.as_str()),
+            zbus::Error::FDO(error) => error_name_source(error.name().as_str()),
             zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _) => Source::Disconnected,
-            zbus::Error::Variant(_) | zbus::Error::InvalidReply => Source::InvalidType,
+            zbus::Error::IncorrectType
+            | zbus::Error::SignatureMismatch(_, _)
+            | zbus::Error::InvalidReply => Source::InvalidType,
             _ => Source::Unavailable,
         }
     }
@@ -564,11 +589,9 @@ mod native {
         use super::*;
         use jterm_core::organism_motion::SystemMotion;
 
-        fn signal(sender: &str, namespace: &str, key: &str, value: Value<'_>) -> Message {
+        fn signal(sender: &str, namespace: &str, key: &str, value: Variant<'_>) -> Message {
             Message::signal(PATH, SETTINGS, "SettingChanged")
-                .unwrap()
                 .sender(sender)
-                .unwrap()
                 .build(&(namespace, key, value))
                 .unwrap()
         }
@@ -581,17 +604,17 @@ mod native {
                 (2, SystemMotion::NoPreference),
                 (u32::MAX, SystemMotion::NoPreference),
             ] {
-                assert_eq!(decode_value(&Value::U32(value), false).observed, expected);
+                assert_eq!(decode_value(&Variant::U32(value), false).observed, expected);
                 assert_eq!(
-                    decode_value(&Value::Value(Box::new(Value::U32(value))), true).observed,
+                    decode_value(&Variant::Variant(Box::new(Variant::U32(value))), true).observed,
                     expected
                 );
             }
             for value in [
-                Value::Bool(false),
-                Value::I32(0),
-                Value::U64(0),
-                Value::Str("0".into()),
+                Variant::Bool(false),
+                Variant::I32(0),
+                Variant::U64(0),
+                Variant::Str("0".into()),
             ] {
                 assert_eq!(
                     decode_value(&value, false),
@@ -599,11 +622,11 @@ mod native {
                 );
             }
             assert_eq!(
-                decode_value(&Value::U32(0), true).source,
+                decode_value(&Variant::U32(0), true).source,
                 Source::InvalidType
             );
             assert_eq!(
-                decode_value(&Value::Value(Box::new(Value::U32(0))), false).source,
+                decode_value(&Variant::Variant(Box::new(Variant::U32(0))), false).source,
                 Source::InvalidType
             );
         }
@@ -611,20 +634,16 @@ mod native {
         #[test]
         fn read_reply_requires_the_expected_owner_and_variant_depth() {
             let call = Message::method_call(PATH, "ReadOne")
-                .unwrap()
                 .sender(":1.9")
-                .unwrap()
                 .build(&(NAMESPACE, KEY))
                 .unwrap();
             let reply = |value| {
                 Message::method_return(&call.header())
-                    .unwrap()
                     .sender(":1.2")
-                    .unwrap()
                     .build(&value)
                     .unwrap()
             };
-            let direct = reply(Value::U32(0));
+            let direct = reply(Variant::U32(0));
             assert_eq!(
                 decode_reply(&direct, ":1.2", false).observed,
                 SystemMotion::NoPreference
@@ -637,7 +656,7 @@ mod native {
                 decode_reply(&direct, ":1.2", true).source,
                 Source::InvalidType
             );
-            let legacy = reply(Value::Value(Box::new(Value::U32(1))));
+            let legacy = reply(Variant::Variant(Box::new(Variant::U32(1))));
             assert_eq!(
                 decode_reply(&legacy, ":1.2", true).observed,
                 SystemMotion::Reduce
@@ -646,17 +665,15 @@ mod native {
                 decode_reply(&legacy, ":1.2", false).source,
                 Source::InvalidType
             );
-            let nested = reply(Value::Value(Box::new(Value::Value(Box::new(Value::U32(
-                0,
-            ))))));
+            let nested = reply(Variant::Variant(Box::new(Variant::Variant(Box::new(
+                Variant::U32(0),
+            )))));
             assert_eq!(
                 decode_reply(&nested, ":1.2", true).source,
                 Source::InvalidType
             );
             let wrong = Message::method_return(&call.header())
-                .unwrap()
                 .sender(":1.2")
-                .unwrap()
                 .build(&0_u32)
                 .unwrap();
             assert_eq!(
@@ -667,27 +684,30 @@ mod native {
 
         #[test]
         fn signal_sender_namespace_key_and_variant_are_all_checked() {
-            let good = signal(":1.2", NAMESPACE, KEY, Value::U32(1));
+            let good = signal(":1.2", NAMESPACE, KEY, Variant::U32(1));
             assert_eq!(
                 setting_change(&good, ":1.2").unwrap().observed,
                 SystemMotion::Reduce
             );
             assert!(setting_change(&good, ":1.3").is_none());
-            assert!(setting_change(&signal(":1.2", "other", KEY, Value::U32(0)), ":1.2").is_none());
             assert!(
-                setting_change(&signal(":1.2", NAMESPACE, "other", Value::U32(0)), ":1.2")
+                setting_change(&signal(":1.2", "other", KEY, Variant::U32(0)), ":1.2").is_none()
+            );
+            assert!(
+                setting_change(&signal(":1.2", NAMESPACE, "other", Variant::U32(0)), ":1.2")
                     .is_none()
             );
             assert_eq!(
-                setting_change(&signal(":1.2", NAMESPACE, KEY, Value::Bool(false)), ":1.2")
-                    .unwrap()
-                    .source,
+                setting_change(
+                    &signal(":1.2", NAMESPACE, KEY, Variant::Bool(false)),
+                    ":1.2"
+                )
+                .unwrap()
+                .source,
                 Source::InvalidType
             );
             let non_variant = Message::signal(PATH, SETTINGS, "SettingChanged")
-                .unwrap()
                 .sender(":1.2")
-                .unwrap()
                 .build(&(NAMESPACE, KEY, 0_u32))
                 .unwrap();
             assert_eq!(
@@ -700,9 +720,7 @@ mod native {
         fn owner_messages_are_bus_authenticated_and_service_scoped() {
             let owner = |sender, name| {
                 Message::signal(BUS_PATH, BUS, "NameOwnerChanged")
-                    .unwrap()
                     .sender(sender)
-                    .unwrap()
                     .build(&(name, ":1.2", ":1.3"))
                     .unwrap()
             };
@@ -721,26 +739,30 @@ mod native {
         #[test]
         fn only_authenticated_unknown_method_allows_the_legacy_route() {
             let call = Message::method_call(PATH, "ReadOne")
-                .unwrap()
                 .sender(":1.9")
-                .unwrap()
                 .build(&(NAMESPACE, KEY))
                 .unwrap();
             let error = |sender, name| {
-                let reply = Message::error(&call.header(), name)
-                    .unwrap()
+                Message::error(&call.header(), name)
                     .sender(sender)
-                    .unwrap()
                     .build(&"ignored detail")
-                    .unwrap();
-                zbus::Error::from(reply)
+                    .unwrap()
             };
             let unknown = "org.freedesktop.DBus.Error.UnknownMethod";
             let denied = "org.freedesktop.DBus.Error.AccessDenied";
             assert!(unknown_method_from(&error(":1.2", unknown), ":1.2"));
             assert!(!unknown_method_from(&error(":1.3", unknown), ":1.2"));
             assert!(!unknown_method_from(&error(":1.2", denied), ":1.2"));
-            assert_eq!(error_source(&error(":1.2", denied)), Source::Denied);
+            assert_eq!(
+                error_source(&zbus::Error::from(error(":1.2", denied))),
+                Source::Denied
+            );
+            let other_call = Message::method_call(PATH, "ReadOne")
+                .build(&(NAMESPACE, KEY))
+                .unwrap();
+            let fallback = error(":1.2", unknown);
+            assert!(is_reply_to(&fallback, &call));
+            assert!(!is_reply_to(&fallback, &other_call));
             assert_eq!(
                 error_name_source("org.freedesktop.portal.Error.NotFound"),
                 Source::MissingKey

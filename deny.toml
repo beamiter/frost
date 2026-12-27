@@ -30,12 +30,6 @@ version = 2
 ignore = [
   "RUSTSEC-2024-0436", # paste, through image/rav1e and macOS wgpu support
   "RUSTSEC-2026-0192", # ttf-parser, through cosmic-text/fontdb
-  # zvariant, zbus_names and zvariant_derive were folded into zbus 6. zbus 5
-  # stays in the graph through iced_winit -> mundy 0.2.3 (its latest release),
-  # so no safe upgrade exists; revisit when iced/mundy move to zbus 6.
-  "RUSTSEC-2026-0370", # zvariant
-  "RUSTSEC-2026-0371", # zbus_names
-  "RUSTSEC-2026-0372", # zvariant_derive
 ]
 
 [sources]

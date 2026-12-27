@@ -40,6 +40,8 @@ mod renderer_policy;
 pub use renderer_policy::enable_local_software_fallback;
 mod error;
 mod event_budget;
+#[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
+mod linux_theme;
 mod pointer_batch;
 mod proxy;
 mod surface_recovery;
@@ -719,30 +721,15 @@ async fn run_instance<P>(
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
     let mut system_theme = {
-        let to_mode = |color_scheme| match color_scheme {
-            mundy::ColorScheme::NoPreference => theme::Mode::None,
-            mundy::ColorScheme::Light => theme::Mode::Light,
-            mundy::ColorScheme::Dark => theme::Mode::Dark,
-        };
-
+        let (startup, initial) = std::sync::mpsc::channel();
         runtime.run(
-            mundy::Preferences::stream(mundy::Interest::ColorScheme)
-                .map(move |preferences| {
-                    Action::System(system::Action::NotifyTheme(to_mode(
-                        preferences.color_scheme,
-                    )))
-                })
+            linux_theme::watch(startup)
+                .map(|mode| Action::System(system::Action::NotifyTheme(mode)))
                 .boxed(),
         );
 
-        runtime
-            .enter(|| {
-                mundy::Preferences::once_blocking(
-                    mundy::Interest::ColorScheme,
-                    core::time::Duration::from_millis(200),
-                )
-            })
-            .map(|preferences| to_mode(preferences.color_scheme))
+        initial
+            .recv_timeout(std::time::Duration::from_millis(200))
             .unwrap_or_default()
     };
 

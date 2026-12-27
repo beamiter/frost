@@ -253,8 +253,7 @@ where
 
             #[cfg(target_os = "linux")]
             {
-                // mundy always notifies system theme changes, so we
-                // just restore the default theme mode.
+                // Restore the default mode when the desktop has no preference.
                 let new_mode = if new_mode == theme::Mode::None {
                     theme::Base::mode(&self.default_theme)
                 } else {

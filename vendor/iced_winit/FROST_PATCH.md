@@ -101,3 +101,21 @@ ends dispatch at that prefix. The earliest redraw and any layout invalidation
 survive across groups. The native admission limits still apply to the batch.
 
 Run `cargo test --locked -p iced_winit --lib pointer_batch` for the focused tests.
+
+## Linux portal theme detection
+
+The patched `linux-theme-detection` feature uses the same zbus 6 transport
+as Frost's reduced-motion observer. The upstream mundy 0.2 dependency pins
+zbus to the 5.x series. The root Cargo.lock resolves the patched manifest.
+Cargo.toml.orig and the lockfile from the published crate remain upstream
+reference files.
+
+The Linux watcher subscribes to the portal's appearance color scheme before
+reading the initial setting. Startup waits at most 200 ms. The stream also
+delivers a late initial value, skips duplicate updates, and falls back to
+the default theme when the portal has no preference. The disabled-feature
+and non-Linux paths continue to use the window system.
+
+When rebasing this patch, check both variant depths returned by Settings.Read,
+a dark-to-light change, and startup without a portal. Remove the local watcher
+when the upstream implementation supports the maintained transport.

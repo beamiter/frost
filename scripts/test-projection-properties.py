@@ -36,6 +36,7 @@ code = '#![allow(dead_code)]\nuse smallvec::SmallVec;\n'
 shared_start = source.index('pub use jterm_engine::{')
 code += source[shared_start:source.index(';', shared_start) + 1] + '\n'
 code += 'use jterm_engine::HyperlinkId;\n'
+code += 'use jterm_engine::native_rich_text::NativeRichRow;\n'
 code += 'use jterm_engine::selection::wide_atomic_selection_columns;\n'
 code += 'use jterm_engine::grid::{RegionDirection, RegionWrapPolicy, StyleFlags, SearchLine}; use jterm_engine::WrapMargin; use jterm_engine::parser::{Parser, ParserLimits, ParserProfile};\n'
 code += 'use jterm_engine::retained_history::{RetainedHistory, RetainedRow};\n'

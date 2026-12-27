@@ -40,11 +40,7 @@ default = [
     "x11",
     "wayland",
 ]
-linux-theme-detection = [
-    "dep:mundy",
-    "mundy/async-io",
-    "mundy/color-scheme",
-]
+linux-theme-detection = ["dep:zbus"]
 sysinfo = ["dep:sysinfo"]
 unconditional-rendering = []
 wayland = [
@@ -107,8 +103,9 @@ features = [
     "HtmlCanvasElement",
 ]
 
-[target.'cfg(target_os = "linux")'.dependencies.mundy]
-version = "0.2"
+[target.'cfg(target_os = "linux")'.dependencies.zbus]
+version = "=6.9.0"
+features = ["default-rt", "proxy"]
 optional = true
 default-features = false
 
