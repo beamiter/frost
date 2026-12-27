@@ -111,7 +111,7 @@ pub struct SessionExportSnapshot {
     pub selection_only: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct SessionExportRetention {
     retained_blocks: usize,
     command_truncated: usize,
@@ -121,6 +121,14 @@ struct SessionExportRetention {
     lifecycle_degraded: usize,
     lifecycle_recovered: usize,
     lifecycle_incomplete: usize,
+}
+
+impl SessionExportRetention {
+    fn record_capture_limits(&mut self, block: &SessionExportBlock) {
+        self.command_truncated += usize::from(block.command_truncated);
+        self.output_truncated += usize::from(block.output_truncated);
+        self.output_unavailable += usize::from(block.output_unavailable);
+    }
 }
 
 #[derive(Serialize)]
@@ -137,61 +145,87 @@ struct JsonSessionExport<'a> {
 }
 
 impl SessionExportSnapshot {
+    /// Count only the blocks in this report. Link by the document's one-based
+    /// heading numbers, never by terminal IDs or untrusted command text.
+    fn write_markdown_summary(&self, writer: &mut impl Write) -> io::Result<()> {
+        use block_mode::BlockOutcome;
+
+        const MAX_FAILURE_LINKS: usize = 8;
+        let (mut success, mut failed, mut unknown, mut background) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut failures = Vec::new();
+        let mut limits = SessionExportRetention::default();
+        for (index, block) in self.blocks.iter().enumerate() {
+            limits.record_capture_limits(block);
+            match block_mode::classify(block.command.as_deref(), block.exit_code) {
+                BlockOutcome::Success => success += 1,
+                BlockOutcome::Failed(code) => {
+                    failed += 1;
+                    if failures.len() < MAX_FAILURE_LINKS {
+                        failures.push((index + 1, code));
+                    }
+                }
+                BlockOutcome::Unknown => unknown += 1,
+                BlockOutcome::Background => background += 1,
+            }
+        }
+        writeln!(
+            writer,
+            "**Block outcomes** · Success {success} · Failed {failed} · Exit unknown {unknown} · Background {background}\n"
+        )?;
+        if !failures.is_empty() {
+            write!(writer, "**Failed blocks**")?;
+            for (number, code) in &failures {
+                write!(
+                    writer,
+                    " · [Block #{number}](#block-{number}) (exit {code})"
+                )?;
+            }
+            if failed > failures.len() {
+                write!(writer, " · {} more", failed - failures.len())?;
+            }
+            writeln!(writer, "\n")?;
+        }
+        if limits.command_truncated > 0
+            || limits.output_truncated > 0
+            || limits.output_unavailable > 0
+        {
+            writeln!(
+                writer,
+                "**Capture limits** · Command truncated or unavailable {} · Output truncated {} · Output unavailable {}\n",
+                limits.command_truncated, limits.output_truncated, limits.output_unavailable
+            )?;
+        }
+        Ok(())
+    }
+
     fn retention(&self) -> SessionExportRetention {
-        let is_command_block = |block: &&SessionExportBlock| {
-            block.command_truncated
-                || block
+        use block_mode::BlockLifecycleHealth;
+        let mut retention = SessionExportRetention {
+            retained_blocks: self.blocks.len(),
+            ..Default::default()
+        };
+        for block in &self.blocks {
+            retention.record_capture_limits(block);
+            retention.completion_unobserved += usize::from(!block.completion_observed);
+            // Preserve the v1 rule: all blocks count toward retention, but
+            // only commands (including lost command text) have lifecycle health.
+            if !block.command_truncated
+                && block
                     .command
                     .as_deref()
-                    .is_some_and(|command| !command.trim().is_empty())
-        };
-        SessionExportRetention {
-            retained_blocks: self.blocks.len(),
-            command_truncated: self
-                .blocks
-                .iter()
-                .filter(|block| block.command_truncated)
-                .count(),
-            output_truncated: self
-                .blocks
-                .iter()
-                .filter(|block| block.output_truncated)
-                .count(),
-            output_unavailable: self
-                .blocks
-                .iter()
-                .filter(|block| block.output_unavailable)
-                .count(),
-            completion_unobserved: self
-                .blocks
-                .iter()
-                .filter(|block| !block.completion_observed)
-                .count(),
-            lifecycle_degraded: self
-                .blocks
-                .iter()
-                .filter(is_command_block)
-                .filter(|block| {
-                    block.lifecycle_health == block_mode::BlockLifecycleHealth::Degraded
-                })
-                .count(),
-            lifecycle_recovered: self
-                .blocks
-                .iter()
-                .filter(is_command_block)
-                .filter(|block| {
-                    block.lifecycle_health == block_mode::BlockLifecycleHealth::Recovered
-                })
-                .count(),
-            lifecycle_incomplete: self
-                .blocks
-                .iter()
-                .filter(is_command_block)
-                .filter(|block| {
-                    block.lifecycle_health == block_mode::BlockLifecycleHealth::Incomplete
-                })
-                .count(),
+                    .is_none_or(|text| text.trim().is_empty())
+            {
+                continue;
+            }
+            match block.lifecycle_health {
+                BlockLifecycleHealth::Healthy => {}
+                BlockLifecycleHealth::Degraded => retention.lifecycle_degraded += 1,
+                BlockLifecycleHealth::Recovered => retention.lifecycle_recovered += 1,
+                BlockLifecycleHealth::Incomplete => retention.lifecycle_incomplete += 1,
+            }
         }
+        retention
     }
 }
 
@@ -530,6 +564,7 @@ fn serialize_session(
                 },
                 snapshot.blocks.len()
             )?;
+            snapshot.write_markdown_summary(&mut writer)?;
             writeln!(writer, "---\n")?;
             for (index, block) in snapshot.blocks.iter().enumerate() {
                 writeln!(writer, "## Block #{}\n", index + 1)?;
@@ -812,6 +847,11 @@ mod tests {
         assert_eq!(json["retention"]["lifecycle_degraded"], 1);
         assert_eq!(json["retention"]["lifecycle_recovered"], 0);
         assert_eq!(json["retention"]["lifecycle_incomplete"], 0);
+        let markdown =
+            String::from_utf8(serialize_session(&snapshot, SessionExportFormat::Markdown).unwrap())
+                .unwrap();
+        assert!(markdown.contains("Success 0 · Failed 1 · Exit unknown 1 · Background 1"));
+        assert!(markdown.contains("[Block #1](#block-1) (exit 7)"));
     }
 
     #[test]
@@ -917,6 +957,9 @@ mod tests {
         ));
         assert!(markdown.find("cargo test").unwrap() < markdown.find("pwd").unwrap());
         assert!(markdown.contains("- Finished: 1970-01-01 00:00:00 +00:00"));
+        assert!(markdown.contains("Success 2 · Failed 0 · Exit unknown 0 · Background 0"));
+        assert!(!markdown.contains("**Failed blocks**"));
+        assert!(!markdown.contains("**Capture limits**"));
 
         let json: serde_json::Value = serde_json::from_slice(
             &serialize_session(&snapshot, SessionExportFormat::Json).unwrap(),
@@ -936,6 +979,70 @@ mod tests {
         assert_eq!(json["blocks"][0]["completion_observed"], true);
         assert_eq!(json["blocks"][0]["completion_provenance"], "shell_reported");
         assert_eq!(json["blocks"][0]["lifecycle_health"], "healthy");
+    }
+
+    #[test]
+    fn selected_failure_index_uses_document_numbers_and_never_repeats_source_text() {
+        let mut background = block(20, "   ", "notice");
+        background.exit_code = Some(42);
+        let mut failed = block(75, "echo [private](https://example.org)", "private output");
+        failed.exit_code = Some(127);
+        let mut report = snapshot(vec![background, failed, block(98, "true", "")]);
+        report.selection_only = true;
+        let markdown =
+            String::from_utf8(serialize_session(&report, SessionExportFormat::Markdown).unwrap())
+                .unwrap();
+        let (summary, body) = markdown.split_once("\n---\n").unwrap();
+        assert!(summary.contains("Success 1 · Failed 1 · Exit unknown 0 · Background 1"));
+        assert!(summary.contains("**Failed blocks** · [Block #2](#block-2) (exit 127)"));
+        assert!(!summary.contains("private") && !summary.contains("example.org"));
+        assert!(!summary.contains("notice") && !summary.contains("/tmp/project"));
+        assert!(body.contains("## Block #2\n\nTerminal block ID: 75"));
+    }
+
+    #[test]
+    fn failure_index_caps_links_without_losing_totals_or_later_blocks() {
+        let report = snapshot(
+            (1..=10)
+                .map(|id| {
+                    let mut failed = block(id, "false", "");
+                    failed.exit_code = Some(1);
+                    failed
+                })
+                .collect(),
+        );
+        let markdown =
+            String::from_utf8(serialize_session(&report, SessionExportFormat::Markdown).unwrap())
+                .unwrap();
+        assert!(markdown.contains("Failed 10"));
+        assert_eq!(markdown.matches("](#block-").count(), 8);
+        assert!(markdown.contains("[Block #8](#block-8) (exit 1) · 2 more"));
+        assert!(markdown.contains("## Block #10\n"));
+    }
+
+    #[test]
+    fn retention_counts_unobserved_background_but_preserves_command_health_scope() {
+        use block_mode::BlockLifecycleHealth;
+        let mut background = block(1, "", "");
+        background.completion_observed = false;
+        background.lifecycle_health = BlockLifecycleHealth::Degraded;
+        let mut recovered = block(2, "restored", "partial");
+        recovered.lifecycle_health = BlockLifecycleHealth::Recovered;
+        recovered.output_truncated = true;
+        let mut lost = block(3, "", "");
+        lost.command = None;
+        lost.command_truncated = true;
+        lost.lifecycle_health = BlockLifecycleHealth::Incomplete;
+        lost.output_unavailable = true;
+        let report = snapshot(vec![background, recovered, lost]);
+        assert_eq!(
+            serde_json::to_value(report.retention()).unwrap(),
+            serde_json::json!({
+                "retained_blocks": 3, "command_truncated": 1, "output_truncated": 1,
+                "output_unavailable": 1, "completion_unobserved": 1, "lifecycle_degraded": 0,
+                "lifecycle_recovered": 1, "lifecycle_incomplete": 1,
+            })
+        );
     }
 
     #[test]
@@ -972,6 +1079,7 @@ mod tests {
         assert!(markdown.contains("- Note: command truncated or unavailable"));
         assert!(markdown.contains("- Note: output unavailable"));
         assert!(markdown.contains("- Completion: inferred at next shell boundary"));
+        assert!(markdown.contains("**Capture limits** · Command truncated or unavailable 1 · Output truncated 1 · Output unavailable 1"));
 
         let json: serde_json::Value = serde_json::from_slice(
             &serialize_session(&snapshot, SessionExportFormat::Json).unwrap(),
