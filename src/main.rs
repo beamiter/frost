@@ -199,11 +199,13 @@ use theme::Theme;
 /// modal for a short result set. The list receives only the remaining height.
 fn history_picker_panel_size(window: Size, visible_results: usize) -> Size {
     // Allow a wrapped command and its directory to fit above the shortcuts
-    // even when filtering reduces the list to a single match.
+    // even when filtering reduces the list to a single match. Keep the same
+    // maximum height for full pages. Empty results have no copy toolbar.
     let list_height = (visible_results as f32 * 51.0).clamp(106.0, 300.0);
+    let controls = if visible_results == 0 { 160.0 } else { 200.0 };
     Size::new(
         (window.width - 24.0).clamp(1.0, 560.0),
-        (window.height - 24.0).clamp(1.0, list_height + 160.0),
+        (window.height - 24.0).clamp(1.0, (list_height + controls).min(460.0)),
     )
 }
 
@@ -232,12 +234,12 @@ fn history_picker_summary(state: &history_picker::HistoryPickerState) -> String 
     summary
 }
 
-// Wrapped filters and the two-line grouped summary must not crowd the
-// selected command out of a short window. Keep the input fixed in both layouts.
+// Wrapped filters, a grouped summary and the copy toolbar need enough room
+// to leave a visible selection. Keep the input fixed in both layouts.
 fn history_picker_shared_scroll(panel: Size, font_size: f32) -> bool {
     let scale = (font_size / 14.0).max(1.0);
     let wrapped = panel.width < 560.0 * scale;
-    panel.width < 340.0 * scale || panel.height < (if wrapped { 340.0 } else { 248.0 }) * scale
+    panel.width < 340.0 * scale || panel.height < (if wrapped { 380.0 } else { 288.0 }) * scale
 }
 
 fn tab_switcher_panel_size(window: Size) -> Size {
@@ -47556,7 +47558,9 @@ expect(b'.')
 
     #[test]
     fn history_keeps_results_reachable_when_filter_chips_wrap() {
-        assert!(!history_picker_shared_scroll(Size::new(560.0, 248.0), 14.0));
+        assert!(!history_picker_shared_scroll(Size::new(560.0, 306.0), 14.0));
+        assert!(history_picker_shared_scroll(Size::new(560.0, 248.0), 14.0));
+        assert!(history_picker_shared_scroll(Size::new(450.0, 350.0), 14.0));
         assert!(history_picker_shared_scroll(Size::new(450.0, 248.0), 14.0));
         assert!(history_picker_shared_scroll(Size::new(220.0, 400.0), 16.0));
         assert!(history_picker_shared_scroll(Size::new(550.0, 248.0), 14.0));
@@ -47580,10 +47584,14 @@ expect(b'.')
             history_picker_panel_size(Size::new(280.0, 200.0), 15),
             Size::new(256.0, 176.0)
         );
-        for count in 0..=2 {
+        assert_eq!(
+            history_picker_panel_size(Size::new(1100.0, 680.0), 0),
+            Size::new(560.0, 266.0)
+        );
+        for count in 1..=2 {
             assert_eq!(
                 history_picker_panel_size(Size::new(1100.0, 680.0), count),
-                Size::new(560.0, 266.0)
+                Size::new(560.0, 306.0)
             );
         }
         assert_eq!(

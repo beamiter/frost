@@ -52,9 +52,21 @@ const MAX_HISTORY_RECORD_BYTES: usize = 1024 * 1024;
 /// subsequence scorer still searches the complete command and cwd; only ranking
 /// changes. UTF-8 byte lengths conservatively bound the character work.
 const MAX_HISTORY_FUZZY_WORK: usize = 64 * 1024;
+// 2,000 individually affordable rows can still require 131 million cells.
+// Limit the sum for a single edit as well as each individual match.
+const MAX_HISTORY_QUERY_WORK: usize = 2 * 1024 * 1024;
 
-fn use_linear_history_match(haystack: &str, query: &str) -> bool {
-    haystack.len().saturating_mul(query.len()) > MAX_HISTORY_FUZZY_WORK
+/// Oversized rows always use the linear matcher and cost no DP cells.
+fn fuzzy_dp_work(record: &CommandHistoryRecord, query: &str) -> Option<usize> {
+    let len = record.command.len() + record.cwd.as_ref().map_or(0, |cwd| 1 + cwd.len());
+    let cells = len.saturating_mul(query.len());
+    (cells <= MAX_HISTORY_FUZZY_WORK).then_some(cells)
+}
+
+enum FuzzyPass {
+    Direct,
+    Prefilter,
+    Refine,
 }
 
 /// Only construct widgets and click payloads for the current page.
@@ -704,11 +716,41 @@ impl HistoryPickerState {
             return;
         }
 
-        // Reuse one join buffer per edit. Preserve the literal space between
+        // Decide using the whole matching set, never the order of a previously
+        // ranked page. A selective paste and typing it one key at a time must
+        // get identical scores even if they start with different candidates.
+        if self.fuzzy_scores_fit() {
+            self.filter_fuzzy(FuzzyPass::Direct);
+        } else {
+            self.filter_fuzzy(FuzzyPass::Prefilter);
+            if self.fuzzy_scores_fit() {
+                self.filter_fuzzy(FuzzyPass::Refine);
+            }
+        }
+    }
+
+    fn fuzzy_scores_fit(&self) -> bool {
+        self.candidates
+            .iter()
+            .filter_map(|hit| fuzzy_dp_work(&self.entries[hit.index], &self.query))
+            .try_fold(MAX_HISTORY_QUERY_WORK, usize::checked_sub)
+            .is_some()
+    }
+
+    fn filter_fuzzy(&mut self, pass: FuzzyPass) {
+        // Reuse one join buffer per pass. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
         let mut joined = String::new();
         self.candidates.retain_mut(|hit| {
             let record = &self.entries[hit.index];
+            let matcher = match pass {
+                FuzzyPass::Prefilter => &self.linear_matcher,
+                _ if fuzzy_dp_work(record, &self.query).is_some() => &self.matcher,
+                FuzzyPass::Direct => &self.linear_matcher,
+                // The prefilter already computed the final score of long
+                // records. Avoid joining and scanning those paths twice.
+                FuzzyPass::Refine => return true,
+            };
             let haystack = if let Some(cwd) = &record.cwd {
                 joined.clear();
                 joined.reserve(record.command.len() + 1 + cwd.len());
@@ -718,11 +760,6 @@ impl HistoryPickerState {
                 joined.as_str()
             } else {
                 record.command.as_str()
-            };
-            let matcher = if use_linear_history_match(haystack, &self.query) {
-                &self.linear_matcher
-            } else {
-                &self.matcher
             };
             let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
                 return false;
@@ -1595,11 +1632,14 @@ mod tests {
 
     #[test]
     fn fuzzy_work_budget_preserves_ordinary_scoring() {
-        assert!(!use_linear_history_match(
-            &"a".repeat(256),
-            &"a".repeat(256)
-        ));
-        assert!(use_linear_history_match(&"a".repeat(257), &"a".repeat(256)));
+        let query = "a".repeat(256);
+        let at_limit = record(&"a".repeat(250), Some("/work"), 0);
+        assert_eq!(
+            fuzzy_dp_work(&at_limit, &query),
+            Some(MAX_HISTORY_FUZZY_WORK)
+        );
+        let over = record(&"a".repeat(251), Some("/work"), 0);
+        assert_eq!(fuzzy_dp_work(&over, &query), None);
         let mut state = HistoryPickerState::new(vec![
             record("cargo test", Some("/work/frost"), 0),
             record("cat config", None, 0),
@@ -1627,6 +1667,84 @@ mod tests {
                 .map(|(_, index)| index)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn fuzzy_budget_counts_only_matching_rows_and_restores_scores_for_selective_queries() {
+        // 1,024 bytes per row times a 64-byte query is the exact per-row limit.
+        let n = MAX_HISTORY_QUERY_WORK / MAX_HISTORY_FUZZY_WORK;
+        let query = "a".repeat(64);
+        let command = format!("{}{}", "b".repeat(960), query);
+        let mut rows = vec![record(&command, None, 0); n];
+        rows.push(record(&command, None, 1));
+        let mut state = HistoryPickerState::new(rows);
+        let linear = state.linear_matcher.fuzzy_match(&command, &query).unwrap();
+        let exact = state.matcher.fuzzy_match(&command, &query).unwrap();
+        assert_ne!(exact, linear);
+        state.set_query(&query);
+        assert_eq!(state.match_count(), n + 1);
+        assert!(!state.fuzzy_scores_fit());
+        assert!(state.candidates.iter().all(|row| row.score == linear));
+
+        state.apply_action(HistoryAction::SetStatus(HistoryStatus::Success));
+        assert_eq!(state.match_count(), n);
+        assert!(state.fuzzy_scores_fit());
+        assert!(state.candidates.iter().all(|row| row.score == exact));
+
+        // Only one of the matching rows needs its score refined. A long
+        // directory puts the other one beyond the per-record limit.
+        let miss = "b".repeat(1024);
+        let mut rows = vec![record(&miss, None, 0); n];
+        rows.push(record(&command, None, 0));
+        let cwd = format!("/{}{}", "b".repeat(1024), query);
+        rows.push(record("cd", Some(&cwd), 0));
+        let mut state = HistoryPickerState::new(rows);
+        state.set_query(&query);
+        let long = state
+            .linear_matcher
+            .fuzzy_match(&format!("cd {cwd}"), &query)
+            .unwrap();
+        let mut scores: Vec<_> = state
+            .candidates
+            .iter()
+            .map(|h| (h.index, h.score))
+            .collect();
+        scores.sort_unstable();
+        assert_eq!(scores, [(n, exact), (n + 1, long)]);
+    }
+
+    #[test]
+    fn long_fuzzy_query_keeps_the_same_group_order_across_edits_and_pages() {
+        let token = "x".repeat(96);
+        let padding = "z".repeat(256);
+        let ranked = |incremental: bool| {
+            let mut entries = vec![record(&format!("run{token}"), Some("/other"), 0)];
+            for i in 0..72 {
+                // Vary the prefix score so the first edit reorders the snapshot.
+                let gap = "-".repeat(i % 7);
+                let command = format!("job-{i} r{gap}un{token} {padding}");
+                entries.push(record(&command, Some("/work"), 0));
+                entries.push(record(&command, Some("/work"), 0));
+            }
+            let mut state = HistoryPickerState::new(entries);
+            state.apply_action(HistoryAction::ToggleUnique);
+            if incremental {
+                state.set_query("run");
+                state.select_last();
+                state.push_query_text(&token);
+                state.push_query_text(" /work");
+            } else {
+                state.set_query(format!("run{token} /work"));
+            }
+            assert_eq!((state.match_count(), state.matching_runs()), (72, 144));
+            let mut order = Vec::new();
+            for _ in (0..state.match_count()).step_by(MAX_RESULTS) {
+                order.extend(state.page_indices());
+                state.apply_action(HistoryAction::NextPage);
+            }
+            order
+        };
+        assert_eq!(ranked(false), ranked(true));
     }
 
     #[test]
