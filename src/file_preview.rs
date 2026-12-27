@@ -5,6 +5,7 @@ use crate::preview_syntax::{
     precompute_line_states, tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline,
     OutlineItem,
 };
+use crate::search::FindMove;
 use crate::{native_shell::InspectorTab, remote_fs, sidebar, Frost, Message, ToastKind};
 use iced::advanced::widget::{self, operation, Id, Operation};
 use iced::widget::{
@@ -667,6 +668,71 @@ fn decode_preview(
     })
 }
 
+// Ctrl+Up/Down ship as terminal scroll shortcuts. While Find owns the
+// keyboard these are contextual. Any different configured action wins.
+fn preview_motion_available(
+    bindings: &crate::keybindings::KeyBindings,
+    movement: FindMove,
+) -> bool {
+    use crate::keybindings::Command::{TerminalScrollDown, TerminalScrollUp};
+    match movement {
+        FindMove::PreviousRow => matches!(
+            bindings.get_command("ctrl+up"),
+            None | Some(TerminalScrollUp)
+        ),
+        FindMove::NextRow => matches!(
+            bindings.get_command("ctrl+down"),
+            None | Some(TerminalScrollDown)
+        ),
+        FindMove::First => bindings.get_command("ctrl+home").is_none(),
+        FindMove::Last => bindings.get_command("ctrl+end").is_none(),
+        FindMove::Previous | FindMove::Next => false, // F3 stays with the preview window.
+    }
+}
+
+fn preview_find_motion(
+    bindings: &crate::keybindings::KeyBindings,
+    event: &keyboard::Event,
+) -> Option<Action> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        location,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if *modifiers != keyboard::Modifiers::CTRL {
+        return None;
+    }
+    let key = crate::find_focus::shortcut_key(key, modified_key, *location);
+    let movement = crate::find_focus::find_move(key, *modifiers)?;
+    if preview_motion_available(bindings, movement) {
+        Some(Action::FindNavigate(movement))
+    } else {
+        // The editor would otherwise swallow custom pane/tab Home and End.
+        crate::search_workspace_navigation_command(bindings, key, *modifiers)
+            .map(Action::WorkspaceNavigation)
+    }
+}
+
+fn preview_find_hint(bindings: &crate::keybindings::KeyBindings) -> String {
+    let mut help = String::from("Find in source · F3 / Shift+F3");
+    for (motion, hint) in [
+        (FindMove::PreviousRow, "\nCtrl+Up · Previous matching line"),
+        (FindMove::NextRow, "\nCtrl+Down · Next matching line"),
+        (FindMove::First, "\nCtrl+Home · First match"),
+        (FindMove::Last, "\nCtrl+End · Last match"),
+    ] {
+        if preview_motion_available(bindings, motion) {
+            help.push_str(hint);
+        }
+    }
+    help
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
     Confirm,
@@ -691,9 +757,8 @@ pub(crate) enum Action {
     SetWholeWord(bool),
     SetRegex(bool),
     SetFindSelection(Option<LineSelection>),
-    FindStep {
-        previous: bool,
-    },
+    FindNavigate(FindMove),
+    WorkspaceNavigation(crate::keybindings::Command),
     Scrolled {
         x: f32,
         y: f32,
@@ -999,16 +1064,19 @@ impl Page {
         source_column(line, column)
     }
 
-    fn step_find(&mut self, previous: bool) -> bool {
-        let anchor = self.selection.map(|selection| {
-            let row = selection.first();
-            let byte = self
-                .selected_text()
-                .and_then(|line| self.column_range(row, line))
-                .map(|range| range.start);
-            (row, byte)
-        });
-        let Some(hit) = self.matches.step(anchor, previous) else {
+    fn navigate_find(&mut self, movement: FindMove) -> bool {
+        let anchor = self
+            .selection
+            .filter(|_| matches!(movement, FindMove::Next | FindMove::Previous))
+            .map(|selection| {
+                let row = selection.first();
+                let byte = self
+                    .selected_text()
+                    .and_then(|line| self.column_range(row, line))
+                    .map(|range| range.start);
+                (row, byte)
+            });
+        let Some(hit) = self.matches.navigate(movement, anchor) else {
             return false;
         };
         self.select_line(hit.line);
@@ -1475,9 +1543,7 @@ impl Frost {
             if matches!(key, keyboard::Key::Named(keyboard::key::Named::F3)) && find_open {
                 return Some(self.update_file_preview(
                     token,
-                    Action::FindStep {
-                        previous: modifiers.shift(),
-                    },
+                    Action::FindNavigate(FindMove::step(modifiers.shift())),
                 ));
             }
             if has_image {
@@ -1737,7 +1803,10 @@ impl Frost {
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
         if matches!(
             action,
-            Action::CopyMatchingLines(_) | Action::CopyLocation(_)
+            Action::CopyMatchingLines(_)
+                | Action::CopyLocation(_)
+                | Action::FindNavigate(_)
+                | Action::WorkspaceNavigation(_)
         ) && (!self.focused
             || self.overlay_owns_escape()
             || !self.reference_inspector_visible()
@@ -1897,8 +1966,11 @@ impl Frost {
                 page.set_find_selection(target);
                 return crate::find_focus::refocus(find_input_id(page.view_token));
             }
-            Action::FindStep { previous } if page.find_open => {
-                if page.step_find(previous) {
+            Action::WorkspaceNavigation(command) if page.find_open => {
+                return self.dispatch_command(command).unwrap_or_else(Task::none);
+            }
+            Action::FindNavigate(movement) if page.find_open => {
+                if page.navigate_find(movement) {
                     return self.reveal_file_preview_line();
                 }
             }
@@ -2149,7 +2221,8 @@ impl Frost {
             path_hint,
             text(display_path(&path)).size(11.5),
             iced::widget::tooltip::Position::Bottom,
-        )]
+        )
+        .style(preview_surface_style)]
         .spacing(4);
         if reading && matches!(page.phase, Phase::Ready(_)) {
             details = details.push(preview_banner(
@@ -2276,7 +2349,8 @@ impl Frost {
                                         .on_press_maybe(ready.then(copy_location)),
                                     text(hint).size(chrome_size - 0.5),
                                     iced::widget::tooltip::Position::Bottom,
-                                ),
+                                )
+                                .style(preview_surface_style),
                             ));
                         }
                         // Do not transfer a held press to new content or a
@@ -2319,7 +2393,7 @@ impl Frost {
                                 text("Go to line (Ctrl+G)\n42, L42 or #L42\n12:5 for the fifth character on line 12\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line\nShift+click to extend a selection")
                                     .size(chrome_size - 0.5),
                                 iced::widget::tooltip::Position::Bottom,
-                            ),
+                            ).style(preview_surface_style),
                             control(
                                 if page.find_open { "Hide find" } else { "Find" },
                                 page.find_open
@@ -2360,7 +2434,7 @@ impl Frost {
                                 .size(chrome_size - 0.5)
                                 .width(Length::Fill)
                                 .on_input(move |value| event(Action::EditFind(value)))
-                                .on_submit(event(Action::FindStep { previous: false })),
+                                .on_submit(event(Action::FindNavigate(FindMove::Next))),
                                 Some(Box::new(move |key| match key {
                                     keyboard::Event::KeyPressed {
                                         key: keyboard::Key::Character(ch),
@@ -2391,7 +2465,9 @@ impl Frost {
                                     {
                                         Some(copy_matches())
                                     }
-                                    _ => location_shortcut(key),
+                                    _ => preview_find_motion(&self.keybindings, key)
+                                        .map(event)
+                                        .or_else(|| location_shortcut(key)),
                                 })),
                                 !self.overlay_owns_escape(),
                             );
@@ -2399,12 +2475,13 @@ impl Frost {
                                 row![
                                     query,
                                     control("Prev", false).on_press_maybe(
-                                        available
-                                            .then(|| event(Action::FindStep { previous: true }))
+                                        available.then(|| event(Action::FindNavigate(
+                                            FindMove::Previous
+                                        )))
                                     ),
                                     control("Next", false).on_press_maybe(
                                         available
-                                            .then(|| event(Action::FindStep { previous: false }))
+                                            .then(|| event(Action::FindNavigate(FindMove::Next)))
                                     ),
                                 ]
                                 .spacing(4)
@@ -2435,7 +2512,7 @@ impl Frost {
                                         })
                                         .size(chrome_size - 0.5),
                                         iced::widget::tooltip::Position::Bottom,
-                                    ),
+                                    ).style(preview_surface_style),
                                     crate::widget_identity_scope::scope_key(
                                         (page.token, reading, page.selection, page.find_selection),
                                         iced::widget::tooltip(
@@ -2454,7 +2531,7 @@ impl Frost {
                                                 "Search only selected lines\nUncheck to search the entire file"
                                             }).size(chrome_size - 0.5),
                                             iced::widget::tooltip::Position::Bottom,
-                                        ),
+                                        ).style(preview_surface_style),
                                     ),
                                 ]
                                 .spacing(12)
@@ -2468,9 +2545,15 @@ impl Frost {
                                     chrome_size - 1.5,
                                 ));
                             } else if !page.find_query.is_empty() {
-                                let mut results = row![text(page.matches.status())
-                                    .size(chrome_size - 1.5)
-                                    .color(muted_fg),]
+                                let mut results = row![iced::widget::tooltip(
+                                    text(page.matches.status())
+                                        .size(chrome_size - 1.5)
+                                        .color(muted_fg),
+                                    text(preview_find_hint(&self.keybindings))
+                                        .size(chrome_size - 1.5),
+                                    iced::widget::tooltip::Position::Top,
+                                )
+                                .style(preview_surface_style)]
                                 .spacing(8)
                                 .align_y(iced::Alignment::Center);
                                 if available {
@@ -2497,7 +2580,8 @@ impl Frost {
                                             copy,
                                             text(hint).size(chrome_size - 1.5),
                                             iced::widget::tooltip::Position::Bottom,
-                                        ),
+                                        )
+                                        .style(preview_surface_style),
                                     ));
                                 }
                                 search = search.push(results.wrap());
@@ -3756,7 +3840,7 @@ mod tests {
         assert_eq!(page.line_input, "2-3");
         page.find_query = "four".into();
         page.update_matches();
-        let hit = page.matches.step(None, false).unwrap();
+        let hit = page.matches.navigate(FindMove::Next, None).unwrap();
         page.select_line(hit.line);
         page.click_line(1, true);
         assert_eq!(page.line_input, "1-4");
@@ -3931,7 +4015,7 @@ mod tests {
         page.find_open = true;
         page.find_query = "雪🗂".into();
         page.update_matches();
-        assert!(page.matches.step(None, false).is_some());
+        assert!(page.matches.navigate(FindMove::Next, None).is_some());
         for input in ["2:3", "L2:3", " #L02:03 ", "#l2:3"] {
             page.line_input = line_jump_input(input);
             page.jump_to_input().unwrap();
@@ -3974,16 +4058,16 @@ mod tests {
         ] {
             page.line_input = input.into();
             page.jump_to_input().unwrap();
-            assert!(page.step_find(previous));
+            assert!(page.navigate_find(FindMove::step(previous)));
             let hit = page.matches.active().unwrap();
             assert_eq!((hit.line, hit.start), (1, expected_byte), "{input}");
             assert_eq!(page.column, None);
         }
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         assert_eq!(page.matches.active().unwrap().line, 2);
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         assert_eq!(page.matches.active().unwrap().start, 7);
-        assert!(page.step_find(true));
+        assert!(page.navigate_find(FindMove::Previous));
         assert_eq!(page.matches.active().unwrap().line, 2);
     }
 
@@ -3995,12 +4079,12 @@ mod tests {
         assert!(page.matches.is_empty(), "literal by default");
         page.use_regex = true;
         page.update_matches();
-        assert_eq!(page.matches.status(), "3 matches");
+        assert_eq!(page.matches.status(), "3 matches · 2 lines");
         page.line_input = "1:4".into();
         page.jump_to_input().unwrap();
-        assert!(page.step_find(true));
+        assert!(page.navigate_find(FindMove::Previous));
         assert_eq!(page.matches.active().unwrap().start, 7);
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         assert_eq!(page.reveal_text().unwrap().1, "R02");
         assert_eq!(page.selected_text(), Some("雪🌱R01 middle R02"));
         page.finish_read(decode_preview(
@@ -4011,11 +4095,11 @@ mod tests {
         ));
         assert!(page.use_regex);
         assert_eq!(page.matches.status(), "2 matches");
-        assert!(page.step_find(true));
+        assert!(page.navigate_find(FindMove::Previous));
         assert_eq!(page.selected_text(), Some("R5"));
         page.edit_find("[");
         assert!(page.matches.error().is_some());
-        assert!(!page.step_find(false));
+        assert!(!page.navigate_find(FindMove::Next));
         assert_eq!(page.selected_text(), Some("R5"));
     }
 
@@ -4062,13 +4146,13 @@ mod tests {
         assert_eq!(page.line_input, "2:4");
         page.set_find_open(true);
         page.edit_find("雪");
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         let old = page.location_identity.clone();
         assert_eq!(
             page.location_text(&old).as_deref(),
             Some("/tmp/sample.txt:1:5")
         );
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         assert!(page.location_text(&old).is_none());
         assert_eq!(
             page.location_text(&page.location_identity).as_deref(),
@@ -4134,10 +4218,10 @@ mod tests {
         page.set_find_open(true);
         page.use_regex = true;
         page.edit_find(r"R\d+");
-        assert!(page.step_find(false));
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
+        assert!(page.navigate_find(FindMove::Next));
         let active = page.matches.active();
-        assert_eq!(page.matches.status(), "Match 2 of 4");
+        assert_eq!(page.matches.status(), "2/4 · 3 lines");
         assert_eq!(page.copyable_line_count(), Ok(3));
         assert_eq!(
             page.matching_text(&page.match_identity).as_deref(),
@@ -4154,6 +4238,51 @@ mod tests {
     }
 
     #[test]
+    fn preview_line_navigation_retains_frozen_rows_and_absolute_locations() {
+        let mut page = text_page("R0\n雪 R1 R2\r\ngap\nR3 R4\nR5");
+        page.set_find_open(true);
+        page.line_input = "2-4".into();
+        page.jump_to_input().unwrap();
+        let scope = page.selection;
+        page.set_find_selection(scope);
+        page.use_regex = true;
+        page.edit_find(r"R\d+");
+        let batch = page.match_identity.clone();
+        for (movement, suffix) in [
+            (FindMove::NextRow, "2:3"),
+            (FindMove::Next, "2:6"),
+            (FindMove::NextRow, "4:1"),
+            (FindMove::Last, "4:4"),
+            (FindMove::PreviousRow, "2:3"),
+            (FindMove::PreviousRow, "4:1"),
+            (FindMove::First, "2:3"),
+        ] {
+            let old = page.location_identity.clone();
+            assert!(page.navigate_find(movement));
+            assert!(page.location_text(&old).is_none());
+            assert_eq!(
+                page.location_text(&page.location_identity),
+                Some(format!("/tmp/sample.txt:{suffix}"))
+            );
+            assert_eq!(page.find_selection, scope);
+            assert_eq!(
+                page.matching_text(&batch).as_deref(),
+                Some("雪 R1 R2\r\nR3 R4")
+            );
+        }
+        page.finish_read(decode_preview(
+            b"R0\ngap\nR9\nR6 R7\nR5".to_vec(),
+            "/tmp/sample.txt".into(),
+            None,
+            false,
+        ));
+        assert!(page.matching_text(&batch).is_none());
+        assert!(page.navigate_find(FindMove::NextRow));
+        assert_eq!(page.matches.active().unwrap().line, 3);
+        assert_eq!(page.matches.status(), "1/3 · 2 lines");
+    }
+
+    #[test]
     fn find_selection_freezes_reversed_rows_for_navigation_and_copy() {
         let mut page = text_page("R0\n雪 R1 R2\r\nignore\nR3\r\nR4");
         page.set_find_open(true);
@@ -4164,7 +4293,7 @@ mod tests {
         let range = page.selection;
         page.set_find_selection(range);
         assert!(page.matching_text(&all).is_none());
-        assert_eq!(page.matches.status(), "3 matches");
+        assert_eq!(page.matches.status(), "3 matches · 2 lines");
         assert_eq!(page.copyable_line_count(), Ok(2));
         let scoped = page.match_identity.clone();
         for (previous, suffix) in [
@@ -4174,7 +4303,7 @@ mod tests {
             (false, "2:3"),
             (true, "4:1"),
         ] {
-            assert!(page.step_find(previous));
+            assert!(page.navigate_find(FindMove::step(previous)));
             assert_eq!(
                 page.location_text(&page.location_identity),
                 Some(format!("/tmp/sample.txt:{suffix}"))
@@ -4190,10 +4319,10 @@ mod tests {
         page.use_regex = true;
         page.edit_find(r"R\d+");
         assert!(page.matching_text(&scoped).is_none());
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
         assert_eq!(page.matches.active().unwrap().line, 2);
         page.set_find_selection(None);
-        assert_eq!(page.matches.status(), "5 matches");
+        assert_eq!(page.matches.status(), "5 matches · 4 lines");
         assert!(page.find_selection.is_none());
     }
 
@@ -4208,7 +4337,7 @@ mod tests {
             page.edit_find("x");
             assert!(page.copyable_line_count().is_err());
             page.set_find_selection(chosen);
-            assert_eq!(page.matches.status(), "2 matches");
+            assert_eq!(page.matches.status(), "2 matches · 1 line");
             assert_eq!(page.matches.hits(Some(2)).len(), 2);
             assert_eq!(
                 page.matching_text(&page.match_identity).as_deref(),
@@ -4233,8 +4362,8 @@ mod tests {
         page.jump_to_input().unwrap();
         page.set_find_selection(page.selection);
         page.edit_find("hit");
-        assert!(page.step_find(false));
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
+        assert!(page.navigate_find(FindMove::Next));
         let old = page.match_identity.clone();
         let reload = |page: &mut Page, data: &str| {
             page.finish_read(decode_preview(
@@ -4253,7 +4382,7 @@ mod tests {
         );
         reload(&mut page, "hit\nhit");
         assert!(page.matches.error().is_some());
-        assert!(!page.step_find(true));
+        assert!(!page.navigate_find(FindMove::Previous));
         assert!(page.matching_text(&page.match_identity).is_none());
         page.click_line(1, false);
         page.edit_find("h");
@@ -4342,16 +4471,16 @@ mod tests {
         page.use_regex = false;
         page.update_matches();
         assert!(page.matches.error().is_some());
-        assert!(!page.step_find(true));
+        assert!(!page.navigate_find(FindMove::Previous));
         for bad in ["雪\n雪", "雪\u{fffd}雪", "雪\u{202e}雪"] {
             page.edit_find(bad);
             assert_eq!(page.find_query, "雪\u{fffd}雪");
             assert!(page.matches.error().is_some());
-            assert!(!page.step_find(false));
+            assert!(!page.navigate_find(FindMove::Next));
         }
         page.edit_find("雪");
         assert!(page.matches.error().is_none());
-        assert!(page.step_find(false));
+        assert!(page.navigate_find(FindMove::Next));
     }
 
     #[test]
@@ -4368,7 +4497,7 @@ mod tests {
             page.matches.clear_active();
             page.select_line(1);
             page.column = Some(SelectedColumn::Reported(column));
-            assert!(page.step_find(previous));
+            assert!(page.navigate_find(FindMove::step(previous)));
             assert_eq!(page.matches.active().unwrap().start, expected_byte);
         }
     }
@@ -4379,7 +4508,7 @@ mod tests {
         page.find_open = true;
         page.find_query = "other".into();
         page.update_matches();
-        let hit = page.matches.step(None, false).unwrap();
+        let hit = page.matches.navigate(FindMove::Next, None).unwrap();
         page.select_line(hit.line);
         let clipped = format!("1:{:031}2", 0);
         let overflow = format!("1:{}0", usize::MAX);
@@ -4582,6 +4711,70 @@ mod tests {
                 modifiers: Modifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn preview_find_chords_defer_to_bindings_and_preserve_numpad_digits() {
+        use crate::keybindings::{Command, KeyBindings};
+        use keyboard::{
+            key::{Code, Named, Physical},
+            Event, Key, Location, Modifiers,
+        };
+        let event = |named, modifiers| Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: Physical::Code(Code::Home),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+        let mut bindings = KeyBindings::default_bindings();
+        for (key, movement) in [
+            (Named::Home, FindMove::First),
+            (Named::End, FindMove::Last),
+            (Named::ArrowUp, FindMove::PreviousRow),
+            (Named::ArrowDown, FindMove::NextRow),
+        ] {
+            assert!(
+                matches!(preview_find_motion(&bindings, &event(key, Modifiers::CTRL)),
+                Some(Action::FindNavigate(found)) if found == movement)
+            );
+            for mods in [
+                Modifiers::NONE,
+                Modifiers::CTRL | Modifiers::ALT,
+                Modifiers::CTRL | Modifiers::SHIFT,
+            ] {
+                assert!(preview_find_motion(&bindings, &event(key, mods)).is_none());
+            }
+        }
+        let mut digit = event(Named::Home, Modifiers::CTRL);
+        if let Event::KeyPressed {
+            location,
+            modified_key,
+            ..
+        } = &mut digit
+        {
+            *location = Location::Numpad;
+            *modified_key = Key::Character("7".into());
+        }
+        assert!(preview_find_motion(&bindings, &digit).is_none());
+        bindings
+            .bindings
+            .insert("ctrl+home".into(), "pane:focus_left".into());
+        bindings
+            .bindings
+            .insert("ctrl+down".into(), "terminal:prompt_next".into());
+        assert!(matches!(
+            preview_find_motion(&bindings, &event(Named::Home, Modifiers::CTRL)),
+            Some(Action::WorkspaceNavigation(Command::PaneFocusLeft))
+        ));
+        assert!(
+            preview_find_motion(&bindings, &event(Named::ArrowDown, Modifiers::CTRL)).is_none()
+        );
+        let help = preview_find_hint(&bindings);
+        assert!(help.contains("Ctrl+End") && help.contains("Ctrl+Up"));
+        assert!(!help.contains("Ctrl+Home") && !help.contains("Ctrl+Down"));
     }
 
     #[test]

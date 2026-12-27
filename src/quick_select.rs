@@ -1,6 +1,7 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 use std::{
+    borrow::Cow,
     collections::HashSet,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -93,6 +94,10 @@ enum FilterError {
     Directory,
     Glob,
     GlobLimit,
+    Regex,
+    RegexSize,
+    RegexCount,
+    RegexScan,
     Host,
     Port,
     Line,
@@ -646,34 +651,123 @@ fn path_filter(field: &str) -> Option<FilterError> {
     }
 }
 
+/// Peek at one complete term without changing case. Both the IME separator
+/// pass and regex extraction must skip quoted filenames and literal phrases.
+fn first_term(input: &str) -> Result<(&str, &str, bool), FilterError> {
+    let (token, after) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let (value, kind) = token
+        .strip_prefix('-')
+        .unwrap_or(token)
+        .split_once([':', '：'])
+        .and_then(|(field, list)| {
+            let kind = if field.eq_ignore_ascii_case("re") || field == "正则" {
+                FilterError::Regex
+            } else {
+                path_filter(field)?
+            };
+            Some((list, kind))
+        })
+        .unwrap_or((token, FilterError::Phrase));
+    let (term, tail) = if value.starts_with(['"', '“', '「', '『']) {
+        quoted_term(&input[token.len() - value.len()..]).ok_or(kind)?
+    } else {
+        (value, after.trim_start())
+    };
+    Ok((term, tail, kind == FilterError::Regex))
+}
+
 /// Only normalize separators between terms. An ideographic space inside a
-/// quoted filename or phrase must reach the input validator unchanged.
+/// quoted filename, regex or phrase must reach the input validator unchanged.
 pub(crate) fn normalize_filter_spaces(query: &mut String) {
     if !query.contains('　') {
         return;
     }
     let mut rest = query.trim_start();
     while !rest.is_empty() {
-        let (token, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let value = token
-            .strip_prefix('-')
-            .unwrap_or(token)
-            .split_once([':', '：'])
-            .filter(|(field, _)| path_filter(field).is_some())
-            .map_or(rest, |(_, list)| &rest[token.len() - list.len()..]);
-        if value.starts_with(['"', '“', '「', '『']) {
-            let Some((phrase, next)) = quoted_term(value) else {
-                return;
-            };
-            if phrase.contains('　') {
-                return;
-            }
-            rest = next;
-        } else {
-            rest = after.trim_start();
+        let Ok((term, next, _)) = first_term(rest) else {
+            return;
+        };
+        if term.contains('　') {
+            return;
         }
+        rest = next;
     }
     *query = query.replace('　', " ");
+}
+
+const REGEX_SIZE: usize = 512 * 1024;
+const REGEX_COUNT: usize = 4;
+const REGEX_SCAN: usize = 1024 * 1024;
+
+struct ValueRegex {
+    pattern: regex::Regex,
+    exclude: bool,
+}
+
+impl ValueRegex {
+    /// Extract expressions before ordinary matching folds the case of the
+    /// entire query. Folding would change both literal text and escapes like
+    /// \D. Do not allocate a second string for ordinary filters.
+    fn extract<'a>(query: &'a str, out: &mut Vec<Self>) -> Result<Cow<'a, str>, FilterError> {
+        if !query.contains([':', '：']) || !query.contains(['r', 'R', '正']) {
+            return Ok(Cow::Borrowed(query));
+        }
+        let mut plain = String::new();
+        let mut pending = query;
+        let mut rest = query.trim_start();
+        while !rest.is_empty() {
+            let (pattern, next, is_regex) = first_term(rest)?;
+            if is_regex {
+                if out.len() >= REGEX_COUNT {
+                    return Err(FilterError::RegexCount);
+                }
+                if pattern.is_empty() || pattern.contains(['"', '“', '”', '「', '」', '『', '』'])
+                {
+                    return Err(FilterError::Regex);
+                }
+                let regex = regex::RegexBuilder::new(pattern)
+                    .size_limit(REGEX_SIZE)
+                    .dfa_size_limit(REGEX_SIZE)
+                    .build()
+                    .map_err(|error| match error {
+                        regex::Error::CompiledTooBig(_) => FilterError::RegexSize,
+                        _ => FilterError::Regex,
+                    })?;
+                out.push(Self {
+                    pattern: regex,
+                    exclude: rest.starts_with('-'),
+                });
+                plain.push_str(&pending[..pending.len() - rest.len()]);
+                pending = next;
+            }
+            rest = next;
+        }
+        if out.is_empty() {
+            Ok(Cow::Borrowed(query))
+        } else {
+            plain.push_str(pending);
+            Ok(Cow::Owned(plain))
+        }
+    }
+
+    /// Only nonempty matches count. Charge the remaining haystack on each
+    /// retry, including empty matches, across all filters and candidates.
+    fn accepts(&self, value: &str, budget: &mut Option<usize>) -> bool {
+        let mut matches = self.pattern.find_iter(value);
+        let mut remaining = value.len();
+        while remaining > 0 {
+            *budget = budget.and_then(|bytes| bytes.checked_sub(remaining));
+            if budget.is_none() {
+                return false;
+            }
+            let Some(found) = matches.next() else { break };
+            if !found.is_empty() {
+                return !self.exclude;
+            }
+            remaining = value.len() - found.end();
+        }
+        self.exclude
+    }
 }
 
 pub(crate) struct QuickSelect {
@@ -900,6 +994,15 @@ impl QuickSelect {
             self.visible.extend(0..self.items.len());
             return;
         }
+        let mut regexes = Vec::new();
+        let plain = match ValueRegex::extract(query, &mut regexes) {
+            Ok(plain) => plain,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let query = plain.as_ref();
         let lowercase;
         let query = if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
             query
@@ -1118,6 +1221,20 @@ impl QuickSelect {
             // never reach the clipboard or unblock a hidden marked batch.
             self.visible.clear();
             self.error = Some(FilterError::GlobLimit);
+        } else if !regexes.is_empty() {
+            // Apply cheaper constraints first. Never publish a partial list,
+            // even for a negative regex or when there are hidden marks.
+            let mut budget = Some(REGEX_SCAN);
+            self.visible.retain(|&id| {
+                budget.is_some()
+                    && regexes
+                        .iter()
+                        .all(|re| re.accepts(&self.items[id].value, &mut budget))
+            });
+            if budget.is_none() {
+                self.visible.clear();
+                self.error = Some(FilterError::RegexScan);
+            }
         }
     }
 
@@ -1249,6 +1366,10 @@ impl QuickSelect {
             FilterError::Directory => Some("Invalid directory"),
             FilterError::Glob => Some("Invalid glob"),
             FilterError::GlobLimit => Some("Glob too complex"),
+            FilterError::Regex => Some("Invalid regex"),
+            FilterError::RegexSize => Some("Regex too large"),
+            FilterError::RegexCount => Some("Too many regexes"),
+            FilterError::RegexScan => Some("Regex scan limit"),
             FilterError::Host => Some("Invalid host"),
             FilterError::Port => Some("Invalid port"),
             FilterError::Type => Some("Invalid type"),
@@ -1270,6 +1391,10 @@ impl QuickSelect {
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
             }
+            FilterError::Regex => Some(r#"Try re:^src/ or re:"(?i)release notes". Quote "re:foo" for literal text."#),
+            FilterError::RegexSize => Some("Simplify the regex to fit the 512 KiB compiler limit."),
+            FilterError::RegexCount => Some("Use at most four re: or -re: filters."),
+            FilterError::RegexScan => Some("Narrow with type: or ext: or avoid empty regex matches."),
             FilterError::GlobLimit => Some("Simplify the glob pattern or use fewer wildcards to resume copying."),
             FilterError::Glob => {
                 Some("Try glob:**/src/*.rs · Use ** as a whole path segment")
@@ -3080,6 +3205,132 @@ mod tests {
             assert_eq!(picker.filter_error(), None, "{query}");
             assert_eq!(picker.copy_all(), None, "{query}");
         }
+    }
+
+    #[test]
+    fn regular_expressions_are_case_sensitive_values_not_folded_search_keys() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"src/Main.RS:7:2 src/main.rs:8:3 src/test.rs:9:4 https://docs.rs/src/Main.RS:7:2 "./My Files/İtem Title.rs:4" "#);
+        for (query, expected) in [
+            (r"re:^src/Main\.RS", "src/Main.RS:7:2"),
+            (r"re:^src/(\D+)\.rs:\d+:3$", "src/main.rs:8:3"),
+            (
+                r"类型：路径 RE：(?i)/main\.rs -正则：:8:3$",
+                "src/Main.RS:7:2",
+            ),
+            (r"glob:src/*.rs RE:main line:8", "src/main.rs:8:3"),
+            (
+                r"re:main ext:RS re:^src/ -re::7: -re::2$",
+                "src/main.rs:8:3",
+            ),
+            (
+                r#"正则：“İtem Title” dir:"MY Files" ext:rs"#,
+                "./My Files/İtem Title.rs:4",
+            ),
+            (
+                r#"目录：「My Files」 re:"İtem T\w+" line:4"#,
+                "./My Files/İtem Title.rs:4",
+            ),
+            (
+                r#"正则：『^https://docs\.rs』 “Main.RS”"#,
+                "https://docs.rs/src/Main.RS:7:2",
+            ),
+            (r"re:^|test", "src/test.rs:9:4"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        for query in [
+            r"re:^Path",
+            r"re:^path",
+            r"re:MAIN",
+            r"re:^",
+            r"re:$",
+            r"re:\b",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all(), None, "{query}");
+        }
+        picker.filter("-re:^");
+        assert_eq!(picker.len(), 5);
+    }
+
+    #[test]
+    fn quoted_terms_do_not_activate_regex_syntax_or_normalize_embedded_spaces() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./A re:Bad[ Test.rs" ./re:foo.rs ./other.rs"#);
+        for query in [r#""re:foo""#, "「re:foo」", r#"re:^\. “re:foo”"#] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some("./re:foo.rs"), "{query}");
+        }
+        picker.filter(r#"name:"A re:Bad[ Test.rs" re:Bad"#);
+        assert_eq!(picker.copy_all().as_deref(), Some("./A re:Bad[ Test.rs"));
+        let mut raw = String::from("类型：路径　-正则：「re:Bad Test」　re:foo");
+        normalize_filter_spaces(&mut raw);
+        assert_eq!(raw, "类型：路径 -正则：「re:Bad Test」 re:foo");
+        for input in [
+            "类型：路径　re:\"A　B\"",
+            "正则：“a　b”　type:path",
+            "-RE:「bad　input」",
+        ] {
+            let mut query = input.to_owned();
+            normalize_filter_spaces(&mut query);
+            assert_eq!(query, input);
+        }
+    }
+
+    #[test]
+    fn invalid_or_excessive_regexes_suspend_single_copy_and_hidden_batches() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./marked.rs ./other.rs");
+        assert!(picker.toggle_at(0));
+        for (query, error) in [
+            ("re:", "Invalid regex"),
+            ("-正则：", "Invalid regex"),
+            ("type:path -re:[", "Invalid regex"),
+            ("type:url type:path re:(", "Invalid regex"),
+            ("re:「other」tail", "Invalid regex"),
+            ("-re:\"oops", "Invalid regex"),
+            ("正则：『』", "Invalid regex"),
+            ("-re:a re:b re:c re:d re:e", "Too many regexes"),
+            (r"re:\w{900}", "Regex too large"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), Some(error), "{query}");
+            assert!(picker.filter_hint().is_some());
+            assert_eq!(picker.len(), 0);
+            assert!(!picker.can_toggle_review());
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_args(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("re:other");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./other.rs"));
+        assert_eq!(picker.copy_all().as_deref(), Some("./marked.rs"));
+    }
+
+    #[test]
+    fn regex_budget_is_shared_and_rejects_partial_exclusions_after_empty_matches() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./marked.rs");
+        assert!(picker.toggle_visible());
+        for i in 0..3 {
+            picker.scan(&format!("src/{}{}.md", "a".repeat(960), i));
+        }
+        picker.filter("-re:z*");
+        assert_eq!(picker.filter_error(), Some("Regex scan limit"));
+        assert_eq!(picker.len(), 0);
+        assert!(!picker.has_matches());
+        assert!(!picker.can_toggle_review());
+        // Cheap predicates apply before regexes, independent of term order.
+        picker.filter("-re:z* ext:rs");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_json().as_deref(), Some(r#"["./marked.rs"]"#));
     }
 
     #[test]

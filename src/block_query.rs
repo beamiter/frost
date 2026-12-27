@@ -13,40 +13,89 @@ enum Directory<'a> {
 }
 
 impl Directory<'_> {
-    fn matches(self, cwd: Option<&str>) -> bool {
+    fn matches(self, cwd: Option<&str>, valid_tree: &mut Option<bool>) -> bool {
         match self {
-            Self::Missing => cwd.is_none(),
+            Self::Missing => cwd.is_none_or(|path| path.trim().is_empty()),
             Self::Exact(path) => cwd == Some(path),
             Self::Tree(root) => cwd.is_some_and(|path| {
-                // The root was validated once. Only inspect the remaining
-                // components of rows that share the complete directory prefix.
+                // A valid root and a component boundary make validation of
+                // the remaining tail equivalent to validating the whole path.
+                // Cache it across overlapping roots on the same record.
                 if path == root {
                     return true;
                 }
                 let Some(rest) = path.strip_prefix(root) else {
                     return false;
                 };
-                if root == "/" {
-                    valid_tree_tail(rest)
+                let tail = if root == "/" {
+                    rest
+                } else if let Some(tail) = rest.strip_prefix('/') {
+                    tail
                 } else {
-                    rest.strip_prefix('/').is_some_and(valid_tree_tail)
-                }
+                    return false;
+                };
+                *valid_tree.get_or_insert_with(|| valid_tree_tail(tail))
             }),
         }
+    }
+}
+
+/// One positive predicate per field, plus any number of exclusions. The
+/// ordinary positive-only path does not allocate. Unknown values are excluded
+/// only when a predicate actually matches them, e.g. -@exit:unknown.
+#[derive(Debug)]
+struct Conditions<T> {
+    required: Option<T>,
+    excluded: Vec<T>,
+}
+
+impl<T> Default for Conditions<T> {
+    fn default() -> Self {
+        Self {
+            required: None,
+            excluded: Vec::new(),
+        }
+    }
+}
+
+impl<T> Conditions<T> {
+    fn active(&self) -> bool {
+        self.required.is_some() || !self.excluded.is_empty()
+    }
+
+    fn add(&mut self, value: T, exclude: bool) -> Result<(), &'static str> {
+        if exclude {
+            self.excluded.push(value);
+        } else if self.required.is_some() {
+            return Err("Use each positive filter once, e.g. @exit:1 @cwd:/work.");
+        } else {
+            self.required = Some(value);
+        }
+        Ok(())
+    }
+
+    fn accepts(&self, mut matches: impl FnMut(&T) -> bool) -> bool {
+        self.required.as_ref().is_none_or(&mut matches) && !self.excluded.iter().any(matches)
+    }
+}
+
+impl Conditions<NumberFilter> {
+    fn matches(&self, value: Option<i128>) -> bool {
+        self.accepts(|filter| filter.matches(value))
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Query<'a> {
     pub text: &'a str,
-    id: Option<NumberFilter>,
-    exit: Option<NumberFilter>,
-    time: Option<NumberFilter>,
-    age: Option<NumberFilter>,
-    command: Option<&'a str>,
+    id: Conditions<NumberFilter>,
+    exit: Conditions<NumberFilter>,
+    time: Conditions<NumberFilter>,
+    age: Conditions<NumberFilter>,
+    command: Conditions<&'a str>,
     /// Applied by the history picker after per-run predicates.
-    pub(crate) count: Option<NumberFilter>,
-    cwd: Option<Directory<'a>>,
+    count: Conditions<NumberFilter>,
+    cwd: Conditions<Directory<'a>>,
 }
 
 /// Freeze elapsed-time filters for one picker lifetime, even across a refresh.
@@ -77,21 +126,29 @@ pub(crate) fn age_label(age: u64) -> String {
 
 impl Query<'_> {
     pub fn filters_age(&self) -> bool {
-        self.age.is_some()
+        self.age.active()
     }
 
     pub fn filters_time(&self) -> bool {
-        self.time.is_some()
+        self.time.active()
+    }
+
+    pub fn filters_count(&self) -> bool {
+        self.count.active()
+    }
+
+    pub fn matches_count(&self, runs: usize) -> bool {
+        self.count.matches(Some(runs as i128))
     }
 
     pub fn has_filters(&self) -> bool {
-        self.id.is_some()
-            || self.exit.is_some()
-            || self.time.is_some()
-            || self.age.is_some()
-            || self.command.is_some()
-            || self.count.is_some()
-            || self.cwd.is_some()
+        self.id.active()
+            || self.exit.active()
+            || self.time.active()
+            || self.age.active()
+            || self.command.active()
+            || self.count.active()
+            || self.cwd.active()
     }
 
     pub fn matches(
@@ -101,11 +158,8 @@ impl Query<'_> {
         duration_ms: Option<u64>,
         cwd: Option<&str>,
     ) -> bool {
-        self.id.as_ref().is_none_or(|f| f.matches(Some(id.into())))
-            && self
-                .time
-                .as_ref()
-                .is_none_or(|f| f.matches(duration_ms.map(i128::from)))
+        self.id.matches(Some(id.into()))
+            && self.time.matches(duration_ms.map(i128::from))
             && self.matches_context(exit, cwd)
     }
 
@@ -114,26 +168,27 @@ impl Query<'_> {
     }
 
     pub fn matches_age(&self, age_ms: Option<u64>) -> bool {
-        self.age
-            .as_ref()
-            .is_none_or(|f| f.matches(age_ms.map(i128::from)))
+        self.age.matches(age_ms.map(i128::from))
     }
 
     /// Literal leading words, independent of how the suffix is searched.
     /// Do not interpret shell syntax, aliases, assignments or executable paths.
     pub fn matches_command(&self, command: Option<&str>) -> bool {
-        self.command.is_none_or(|prefix| {
-            command
-                .and_then(|line| line.trim_start().strip_prefix(prefix))
+        if !self.command.active() {
+            return true;
+        }
+        let start = command.map(str::trim_start);
+        self.command.accepts(|&prefix| {
+            start
+                .and_then(|line| line.strip_prefix(prefix))
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
         })
     }
 
     fn matches_context(&self, exit: Option<i32>, cwd: Option<&str>) -> bool {
-        self.exit
-            .as_ref()
-            .is_none_or(|f| f.matches(exit.map(i128::from)))
-            && self.cwd.is_none_or(|dir| dir.matches(cwd))
+        let mut valid_tree = None;
+        self.exit.matches(exit.map(i128::from))
+            && self.cwd.accepts(|dir| dir.matches(cwd, &mut valid_tree))
     }
 }
 
@@ -227,14 +282,6 @@ fn directory(input: &str, tree: bool) -> Result<(Directory<'_>, &str), &'static 
     Ok((Directory::Tree(root), rest))
 }
 
-fn set_once<T>(field: &mut Option<T>, value: T) -> Result<(), &'static str> {
-    if field.is_some() {
-        return Err("Use each filter once, e.g. @exit:1 @cwd:/work.");
-    }
-    *field = Some(value);
-    Ok(())
-}
-
 pub(crate) fn parse(input: &str) -> Result<Query<'_>, &'static str> {
     parse_prefixes(input, true)
 }
@@ -277,34 +324,44 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
         text: input,
         ..Query::default()
     };
-    while let Some(prefix) = query.text.trim_start().strip_prefix('@') {
-        if prefix.starts_with('@') {
-            query.text = prefix;
+    loop {
+        let token = query.text.trim_start();
+        let (prefix, exclude) = if let Some(prefix) = token.strip_prefix("-@") {
+            (prefix, true)
+        } else if let Some(prefix) = token.strip_prefix('@') {
+            // Escape the entire remaining suffix: @@cmd:x -> @cmd:x,
+            // @-@cmd:x -> -@cmd:x. Keep regex and literal bytes unchanged.
+            if prefix.starts_with('@') || prefix.starts_with("-@") {
+                query.text = prefix;
+                break;
+            }
+            (prefix, false)
+        } else {
             break;
-        }
+        };
         let Some((field, input)) = prefix.split_once([':', '：']) else {
             break;
         };
         let tree = matches!(field, "tree" | "目录树");
         let rest = if tree || matches!(field, "cwd" | "目录") {
-            if query.cwd.is_some() {
-                return Err("Use only one directory filter, @cwd or @tree.");
+            if !exclude && query.cwd.required.is_some() {
+                return Err("Use only one positive directory filter, @cwd or @tree.");
             }
             let (dir, rest) = directory(input, tree)?;
-            query.cwd = Some(dir);
+            query.cwd.add(dir, exclude)?;
             rest
         } else if matches!(field, "cmd" | "命令") {
             let (prefix, rest) = command(input)?;
-            set_once(&mut query.command, prefix)?;
+            query.command.add(prefix, exclude)?;
             rest
         } else {
             let (value, rest) = word(input);
             match field {
-                "id" | "编号" if blocks => set_once(&mut query.id, parse_id(value)?)?,
-                "exit" | "退出码" => set_once(&mut query.exit, parse_exit(value)?)?,
-                "time" | "耗时" if blocks => set_once(&mut query.time, parse_time(value)?)?,
-                "count" | "次数" if !blocks => set_once(&mut query.count, parse_count(value)?)?,
-                "age" | "距今" => set_once(&mut query.age, parse_age(value)?)?,
+                "id" | "编号" if blocks => query.id.add(parse_id(value)?, exclude)?,
+                "exit" | "退出码" => query.exit.add(parse_exit(value)?, exclude)?,
+                "time" | "耗时" if blocks => query.time.add(parse_time(value)?, exclude)?,
+                "count" | "次数" if !blocks => query.count.add(parse_count(value)?, exclude)?,
+                "age" | "距今" => query.age.add(parse_age(value)?, exclude)?,
                 _ => break,
             }
             rest
@@ -317,6 +374,110 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusions_share_aliases_word_boundaries_and_tree_semantics() {
+        for parse in [parse, parse_history] {
+            let query = parse(concat!(
+                r#"-@命令：“cargo fmt”　@cmd:cargo -@cmd:"cargo test" "#,
+                r#"@tree:/work -@目录树：/work/vendor -@cwd:/work ^err\s+[0-9]+$  "#
+            ))
+            .unwrap();
+            assert_eq!(query.text, r"^err\s+[0-9]+$  ");
+            assert!(query.matches_command(Some("  cargo test-next")));
+            assert!(!query.matches_command(Some("cargo test --lib")));
+            assert!(!query.matches_command(Some("cargo fmt")));
+            assert!(!query.matches_command(Some("echo cargo")));
+            assert!(!query.matches_command(None));
+            for (cwd, wanted) in [
+                ("/work", false),
+                ("/work/vendor", false),
+                ("/work/vendor/pkg", false),
+                ("/work/vendorized", true),
+                ("/work/src", true),
+                ("/worker", false),
+                ("/work/vendorized/../other", false),
+            ] {
+                assert_eq!(query.matches_context(Some(1), Some(cwd)), wanted, "{cwd}");
+            }
+            let missing = parse(r#"-@cwd:unknown -@cwd:"unknown" -@cmd:git"#).unwrap();
+            assert!(missing.has_filters() && missing.matches_command(None));
+            let unknown = parse("@cwd:unknown").unwrap();
+            for cwd in [None, Some(""), Some("    ")] {
+                assert!(unknown.matches_context(None, cwd));
+                assert!(!missing.matches_context(None, cwd));
+            }
+            assert!(!unknown.matches_context(None, Some("/work/ ")));
+            assert!(!missing.matches_context(None, Some("unknown")));
+            assert!(missing.matches_context(None, Some("/work")));
+        }
+    }
+
+    #[test]
+    fn unknown_metadata_survives_only_non_matching_exclusions() {
+        let q =
+            parse("-@exit:0 -@退出码：-2..-1 -@编号：2 -@id:4..5 -@耗时：<1s -@age:>1d").unwrap();
+        assert!(q.filters_age() && q.filters_time());
+        assert!(q.matches(1, None, None, None));
+        assert!(q.matches(1, Some(101), Some(1000), None));
+        assert!(!q.matches(1, Some(0), None, None));
+        assert!(!q.matches(1, Some(-2), None, None));
+        assert!(!q.matches(2, None, None, None));
+        assert!(!q.matches(5, None, None, None));
+        assert!(!q.matches(1, None, Some(999), None));
+        assert!(q.matches_age(None) && q.matches_age(Some(86_400_000)));
+        assert!(!q.matches_age(Some(86_400_001)));
+        let known = parse("-@exit:unknown -@time:unknown -@距今：unknown").unwrap();
+        assert!(!known.matches(1, None, Some(0), None));
+        assert!(!known.matches(1, Some(0), None, None));
+        assert!(!known.matches_age(None));
+        assert!(known.matches(1, Some(0), Some(0), None));
+    }
+
+    #[test]
+    fn leading_exclusion_escape_preserves_suffix_and_unsupported_fields() {
+        for parse in [parse, parse_history] {
+            for raw in [
+                "-@other:x -@exit:0",
+                "text -@exit:1",
+                "-@cmd",
+                "--@cmd:x",
+                "a-@cmd:git",
+            ] {
+                let query = parse(raw).unwrap();
+                assert_eq!(query.text, raw);
+                assert!(!query.has_filters());
+            }
+            assert_eq!(
+                parse("@-@cmd:git -@exit:0  ").unwrap().text,
+                "-@cmd:git -@exit:0  "
+            );
+            assert_eq!(parse("-@exit:0 @@cmd:git").unwrap().text, "@cmd:git");
+            assert_eq!(parse("-@exit:0 @-@exit:").unwrap().text, "-@exit:");
+            for raw in [
+                "-@exit:",
+                "-@命令：“bad",
+                "-@tree:unknown",
+                "-@目录：",
+                "-@age:1d..1s",
+                "-@cmd:git @cmd:ls @cmd:git",
+                "-@cwd:/src @tree:/work @cwd:/work",
+            ] {
+                assert!(parse(raw).is_err(), "{raw}");
+            }
+        }
+        assert_eq!(
+            parse_history("-@id:3 -@time:2s").unwrap().text,
+            "-@id:3 -@time:2s"
+        );
+        assert_eq!(parse("-@count:2").unwrap().text, "-@count:2");
+        assert!(parse_history("-@count:bad").is_err());
+        for normalize in [normalize_history_spaces, normalize_block_spaces] {
+            let mut raw = "-@目录：unknown　-@命令：“git log”　@-@exit:0　text".to_owned();
+            normalize(&mut raw);
+            assert_eq!(raw, "-@目录：unknown -@命令：“git log” @-@exit:0　text");
+        }
+    }
 
     #[test]
     fn mixed_prefixes_intersect_and_leave_the_regex_untouched() {
@@ -516,9 +677,9 @@ mod tests {
     fn count_is_history_only_and_requires_one_unsigned_predicate() {
         let query = parse_history("@次数：>=3　@exit:1 @@count:4").unwrap();
         assert_eq!(query.text, "@count:4");
-        let count = query.count.unwrap();
-        assert!(count.matches(Some(3)));
-        assert!(!count.matches(Some(2)));
+        assert!(query.filters_count());
+        assert!(query.matches_count(3));
+        assert!(!query.matches_count(2));
         assert!(parse_history("@count:0").unwrap().has_filters());
         assert!(!parse_history("@@count:2").unwrap().has_filters());
         for literal in ["@count:2 @exit:1", "@次数：3..1"] {

@@ -468,6 +468,56 @@ fn command_and_age_use_complete_zone_metadata_before_counting() {
 }
 
 #[test]
+fn excluded_metadata_applies_to_real_zones_before_chip_counts() {
+    let mut terminal = TerminalState::new(80, 24);
+    for (command, cwd, exit) in [
+        ("cargo test", "src", 101),
+        ("cargo test", "vendor%2Fpkg", 101),
+        ("cargo fmt", "src", 1),
+        ("git status", "src", 0),
+        ("cargo fmt", "src", 101),
+    ] {
+        let encoded = command.replace(' ', "%20");
+        terminal.process_input(
+            format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\
+             \x1b]133;C;cmdline_url={encoded};cwd_url=%2Fwork%2F{cwd}\x07error\r\n\
+             \x1b]133;D;exit_code={exit};cwd_url=%2Fwork%2F{cwd}\x07"
+            )
+            .as_bytes(),
+        );
+    }
+    let last = terminal.command_zones.back_mut().unwrap();
+    last.command_truncated = true;
+    last.exit_code = None;
+    let mut state = BlockSearchState::default();
+    assert!(state.apply_query_input(
+        "@tree:/work　-@目录树：/work/vendor　-@命令：“cargo fmt” -@exit:0 error".into()
+    ));
+    let query = parsed_block_query(&state.query).unwrap();
+    assert_eq!(query.text, "error");
+    assert_eq!(
+        query
+            .zones(&terminal, None)
+            .map(|zone| zone.id)
+            .collect::<Vec<_>>(),
+        [0, 4]
+    );
+    let counts = BlockSearchFilter::counts(
+        query.zones(&terminal, None),
+        &block_mode::BlockBookmarks::default(),
+        None,
+        1000,
+    );
+    assert_eq!(counts[BlockSearchFilter::All as usize], 2);
+    assert_eq!(counts[BlockSearchFilter::Failed as usize], 1);
+    assert!(parsed_block_query("-@exit:unknown")
+        .unwrap()
+        .zones(&terminal, None)
+        .all(|zone| zone.id != 4));
+}
+
+#[test]
 fn directory_tree_filters_the_same_real_zones_as_history_before_counting() {
     let mut terminal = TerminalState::new(80, 16);
     for (cwd, exit) in [

@@ -2653,9 +2653,9 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:\"cargo test\" @age:<24h @exit:>0 panic. @cmd matches literal leading words. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values and @@ for a literal @.";
-const HISTORY_FILTER_HELP: &str = "Try @cmd:git @tree:/work @exit:1 @age:<24h push. @cmd:\"cargo test\" matches literal leading words. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Use @@ for a literal @. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
-const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args for templates with parameters, has:required for required input, or -has:args for no parameters. Prefix a literal field with \."#;
+const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:\"cargo test\" @age:<24h @exit:>0 -@tree:/work/vendor panic. @cmd matches literal leading words. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values. Repeat -@ to exclude matches. -@exit:0 keeps unknown exits. Use @@ or @-@ for literal @ or -@.";
+const HISTORY_FILTER_HELP: &str = "Try @tree:/work -@tree:/work/vendor -@cmd:git -@exit:0 build. @cmd:\"cargo test\" matches literal leading words. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Repeat -@ to exclude matches. Use @@ or @-@ for literal @ or -@. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
+const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args, has:required or -has:args. Match exact parameter names with arg:target, required:container or optional:tail. Use - to exclude. Prefix a literal field with \."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
@@ -29339,8 +29339,7 @@ impl Frost {
     }
 
     /// The picker's searchable workflow list. Rows show the name, the first
-    /// tags, and the description; the command template stays visible in the
-    /// argument form that follows.
+    /// tags, description and parameter names. The argument form shows the command.
     fn workflow_picker_view(
         &self,
         state: &workflow_picker::WorkflowPickerState,
@@ -29358,7 +29357,9 @@ impl Frost {
             if state.filter_help {
                 480.0
             } else {
-                84.0 + visible as f32 * font_size.max(18.0) * 4.0
+                // Reserve another text line for each parameter summary.
+                let summaries = filtered.iter().filter(|row| !row.args.is_empty()).count();
+                88.0 + font_size.max(18.0) * (visible as f32 * 4.0 + summaries as f32 * 1.3)
             },
         );
         let compact = workflow_compact_chrome(panel_size, font_size);
@@ -29366,7 +29367,7 @@ impl Frost {
         let query = find_focus::picker_input(
             WORKFLOW_PICKER_INPUT_ID.clone(),
             state.query(),
-            text_input("Find workflows or tag:git has:args…", state.query())
+            text_input("Find workflows or try tag:git arg:target…", state.query())
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
@@ -29499,6 +29500,13 @@ impl Frost {
                         ))
                         .wrapping(text::Wrapping::WordOrGlyph)
                         .color(self.c_text_dim()),
+                    );
+                }
+                if !workflow.args.is_empty() {
+                    rows = rows.push(
+                        self.popup_text(crate::workflow_picker::argument_summary(workflow))
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .color(self.c_text_dim()),
                     );
                 }
                 let body = container(rows).width(Length::Fill).padding([5, 9]).style(
@@ -35629,7 +35637,7 @@ impl Frost {
         let snapshot = self.palette.quick_epoch();
         let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
-            "Filter, e.g. glob:**/src/*.rs line:8…"
+            "Filter, e.g. ext:rs re:^src/ line:8…"
         } else if compact {
             "Commands or key:ctrl"
         } else {

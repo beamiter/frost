@@ -1,3 +1,4 @@
+use crate::search::FindMove;
 use std::fmt;
 
 const MATCH_LIMIT: usize = 4096;
@@ -299,10 +300,43 @@ impl SourceMatches {
         self.hits.is_empty()
     }
 
+    /// Row moves always land on the first occurrence of a line. Before
+    /// navigation begins they start at the first/last indexed line. The
+    /// occurrence anchor is reserved for ordinary Find steps (F3).
+    pub fn navigate(
+        &mut self,
+        movement: FindMove,
+        anchor: Option<(usize, Option<usize>)>,
+    ) -> Option<Occurrence> {
+        use FindMove::*;
+        let count = self.hits.len();
+        let last = count.checked_sub(1)?;
+        let index = match movement {
+            Previous | Next => return self.step(anchor, movement == Previous),
+            First => 0,
+            Last => last,
+            PreviousRow | NextRow if self.current.is_some() && self.line_count == 1 => {
+                return self.active();
+            }
+            NextRow => self.active().map_or(0, |current| {
+                self.hits.partition_point(|hit| hit.line <= current.line) % count
+            }),
+            PreviousRow => {
+                let end = self.active().map_or(count, |current| {
+                    self.hits.partition_point(|hit| hit.line < current.line)
+                });
+                let target = self.hits[end.checked_sub(1).unwrap_or(last)].line;
+                self.hits.partition_point(|hit| hit.line < target)
+            }
+        };
+        self.current = Some(index);
+        self.active()
+    }
+
     /// The first step starts at a one-based line and optional zero-based
     /// UTF-8 byte offset. A hit containing that character counts in either
     /// direction. Once active, navigation always advances from the hit.
-    pub fn step(
+    fn step(
         &mut self,
         anchor: Option<(usize, Option<usize>)>,
         previous: bool,
@@ -337,12 +371,21 @@ impl SourceMatches {
     pub fn status(&self) -> String {
         let count = self.hits.len();
         let suffix = if self.truncated { "+" } else { "" };
-        let status = match (self.current, count) {
+        let mut status = match (self.current, count) {
+            (Some(index), _) if self.line_count < count => format!("{}/{count}{suffix}", index + 1),
             (_, 0) => "No matches".into(),
             (Some(index), _) => format!("Match {} of {count}{suffix}", index + 1),
             (None, 1) => "1 match".into(),
             (None, _) => format!("{count}{suffix} matches"),
         };
+        if self.line_count < count {
+            let lines = if self.line_count == 1 {
+                "line"
+            } else {
+                "lines"
+            };
+            status.push_str(&format!(" · {} {lines}", self.line_count));
+        }
         if self.scan_limited {
             format!("Partial scan · {status}")
         } else {
@@ -482,12 +525,58 @@ mod tests {
         assert_eq!(matches.step(None, true), Some(third));
         matches.update(source, "[word]", false);
         assert_eq!(matches.active(), Some(third));
-        assert_eq!(matches.status(), "Match 3 of 3");
+        assert_eq!(matches.status(), "3/3 · 2 lines");
         matches.clear_active();
         assert_eq!(matches.step(Some((1, None)), true), Some(second));
         matches.update(source, "σ", false);
         assert_eq!(matches.hits(None).len(), 2);
         assert_eq!(matches.active(), None);
+    }
+
+    #[test]
+    fn row_navigation_starts_at_edges_and_wraps_to_line_starts() {
+        use FindMove::*;
+        let mut matches = SourceMatches::default();
+        matches.index_from("x x\n\n雪x\n x x", 7, "x", true, false, true);
+        assert_eq!(matches.status(), "5 matches · 3 lines");
+        for (movement, line, byte) in [
+            (PreviousRow, 10, 1),
+            (PreviousRow, 9, 3),
+            (PreviousRow, 7, 0),
+            (Next, 7, 2),
+            (PreviousRow, 10, 1),
+            (Last, 10, 3),
+            (NextRow, 7, 0),
+            (NextRow, 9, 3),
+            (First, 7, 0),
+        ] {
+            let hit = matches.navigate(movement, None).unwrap();
+            assert_eq!((hit.line, hit.start), (line, byte), "{movement:?}");
+        }
+        matches.clear_active();
+        assert_eq!(matches.navigate(NextRow, None).unwrap().line, 7);
+        assert_eq!(matches.status(), "1/5 · 3 lines");
+    }
+
+    #[test]
+    fn row_motion_keeps_the_only_matching_lines_active_hit_and_respects_limits() {
+        use FindMove::*;
+        let mut matches = SourceMatches::default();
+        matches.update("start\nxx\nend", "x", true);
+        let expected = matches.navigate(Last, None).unwrap();
+        assert_eq!((expected.line, expected.start), (2, 1));
+        for motion in [NextRow, PreviousRow] {
+            assert_eq!(matches.navigate(motion, None), Some(expected));
+        }
+        assert_eq!(matches.status(), "2/2 · 1 line");
+        matches.update(&"x\n".repeat(MATCH_LIMIT + 3), "x", true);
+        assert_eq!(matches.navigate(Last, None).unwrap().line, MATCH_LIMIT);
+        assert_eq!(matches.navigate(NextRow, None).unwrap().line, 1);
+        assert!(matches.copyable_line_count().is_err());
+        matches.index("xy", "[", true, false, true);
+        for motion in [First, Last, NextRow, PreviousRow] {
+            assert_eq!(matches.navigate(motion, None), None);
+        }
     }
 
     #[test]
@@ -596,7 +685,7 @@ mod tests {
         let mut matches = SourceMatches::default();
         matches.update(&"a".repeat(MATCH_LIMIT + 1), "a", true);
         assert_eq!(matches.hits(None).len(), MATCH_LIMIT);
-        assert_eq!(matches.status(), format!("{MATCH_LIMIT}+ matches"));
+        assert_eq!(matches.status(), format!("{MATCH_LIMIT}+ matches · 1 line"));
         assert_eq!(matches.step(None, true).unwrap().end, MATCH_LIMIT);
         matches.update("a", "", true);
         assert!(matches.is_empty());
@@ -684,7 +773,7 @@ mod tests {
     fn regex_bounds_both_match_count_and_repeated_long_suffix_scans() {
         let mut m = SourceMatches::default();
         m.index(&"a".repeat(MATCH_LIMIT + 1), ".", true, false, true);
-        assert_eq!(m.status(), format!("{MATCH_LIMIT}+ matches"));
+        assert_eq!(m.status(), format!("{MATCH_LIMIT}+ matches · 1 line"));
         let row = "a".repeat(64 * 1024);
         m.index(&row, ".", true, false, true);
         assert!(m.status().starts_with("Partial scan"));

@@ -343,11 +343,9 @@ fn sanitized_record(mut record: CommandHistoryRecord) -> Option<Arc<CommandHisto
     if command.len() != record.command.len() {
         record.command = command.to_owned();
     }
-    if record
-        .cwd
-        .as_deref()
-        .is_some_and(|cwd| sanitized_cwd(cwd).is_none())
-    {
+    // Use the same missing directory for matching, grouping and export.
+    // Keep nonblank paths byte-for-byte, including trailing spaces.
+    if record_directory(&record).and_then(sanitized_cwd).is_none() {
         record.cwd = None;
     }
     Some(Arc::new(record))
@@ -825,7 +823,7 @@ impl HistoryPickerState {
                 }
                 // Identical command/cwd pairs always match the same text. Count
                 // eligible executions once, before scoring and pagination.
-                if grouped || query.count.is_some() {
+                if grouped || query.filters_count() {
                     match groups.entry((record.command.as_str(), record.cwd.as_deref())) {
                         Entry::Occupied(slot) => {
                             let first = *slot.get();
@@ -847,14 +845,13 @@ impl HistoryPickerState {
                     matched: 0..0,
                 });
             }
-            if let Some(count) = &query.count {
+            if query.filters_count() {
                 // Preserve each run in newest-first order in the ungrouped view.
                 // Copy totals by index to avoid hashing long commands twice.
                 for (index, first) in duplicates {
                     self.candidates[index].runs = self.candidates[first].runs;
                 }
-                self.candidates
-                    .retain(|hit| count.matches(Some(hit.runs as i128)));
+                self.candidates.retain(|hit| query.matches_count(hit.runs));
             }
         }
         let has_text = !query.text.is_empty();
@@ -1185,8 +1182,10 @@ impl HistoryPickerState {
             // QueryClipboard can mark a control inside a field name. Check
             // both forms for metadata. Never run the unmarked projection.
             let filtered = |input: &str| {
-                input.trim_start().starts_with('@')
-                    && !matches!(crate::block_query::parse_history(input), Ok(q) if !q.has_filters())
+                let token = input.trim_start();
+                (token.starts_with('@') || token.starts_with("-@"))
+                    && (input.len() > MAX_HISTORY_QUERY_BYTES
+                        || !matches!(crate::block_query::parse_history(input), Ok(q) if !q.has_filters()))
             };
             if editor
                 || self.regex()
@@ -1517,6 +1516,81 @@ mod tests {
         assert_eq!(
             accept_clicked_record(&mut picker, &fresh),
             Some((4, "fresh".into()))
+        );
+    }
+
+    #[test]
+    fn excluded_runs_precede_count_filters_grouping_and_page_copy() {
+        let mut picker = session_picker(
+            4,
+            vec![
+                record("build", Some("/work"), 1),
+                record("build", Some("/work"), 0),
+                record("build", Some("/work"), 2),
+                record("test", Some("/work"), 1),
+                record("test", Some("/work"), 0),
+                record("build", Some("/work/vendor"), 1),
+                record("build", Some("/work/vendor"), 1),
+                record("git log", Some("/work"), 1),
+                record("git log", Some("/work"), 1),
+            ],
+        );
+        picker.set_editor_query(
+            "@目录树：/work　-@目录树：/work/vendor　-@退出码：0　-@cmd:git　-@次数：1".into(),
+        );
+        assert_eq!(picker.match_count(), 2);
+        assert_eq!(picker.page_indices().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(picker.selected_recall(), Some((4, "build".into())));
+        let old = picker.copy_request(CopyPart::PageJson).unwrap();
+        picker.apply_action(HistoryAction::ToggleFrequent);
+        assert!(picker.copy_selected(&old).is_none());
+        let groups = copied_page(&mut picker);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["runs"], 2);
+        assert_eq!(groups[0]["cwd"], "/work");
+        picker.set_query("@count:>=2 -@count:2 -@count:3");
+        assert_eq!(picker.match_count(), 0);
+        assert!(picker.copy_request(CopyPart::PageJson).is_none());
+    }
+
+    #[test]
+    fn extending_exclusions_can_restore_results_and_rejected_edits_disable_actions() {
+        let mut picker = session_picker(
+            8,
+            vec![
+                record("cargo test", Some("/work"), 1),
+                record("cargo test-next", Some("/work"), 10),
+                record("echo -@cmd:git", None, 0),
+            ],
+        );
+        picker.set_query("-@exit:1");
+        assert_eq!(
+            picker.selected_command().as_deref(),
+            Some("cargo test-next")
+        );
+        picker.set_query("-@exit:10");
+        assert_eq!(picker.selected_command().as_deref(), Some("cargo test"));
+        picker.apply_action(HistoryAction::ToggleLiteral);
+        picker.set_query("@-@cmd:git");
+        assert_eq!(picker.selected_recall(), Some((8, "echo -@cmd:git".into())));
+        let old = picker.copy_request(CopyPart::PageJson).unwrap();
+        for bad in [
+            "-@cmd:\"cargo test",
+            "-@exit:",
+            "-@exit:1\n0",
+            "-@c\u{fffd}md:git",
+            "-@tree:/\nwork",
+        ] {
+            picker.set_query(bad);
+            assert!(picker.query_error().is_some(), "{bad:?}");
+            assert!(picker.selected_recall().is_none());
+            assert!(picker.copy_selected(&old).is_none());
+            assert!(picker.copy_request(CopyPart::PageJson).is_none());
+        }
+        picker.set_query("-@cmd:\"cargo test\" -@cwd:unknown");
+        assert_eq!(
+            picker.selected_command().as_deref(),
+            Some("cargo test-next")
         );
     }
 
@@ -3288,6 +3362,44 @@ mod tests {
             state.entries.first().map(|r| r.command.as_str()),
             Some(format!("cmd-{}", PICKER_MAX_ENTRIES + 9).as_str())
         );
+    }
+
+    #[test]
+    fn disk_snapshot_groups_missing_and_blank_directories_as_unknown() {
+        let root = std::env::temp_dir().join(format!("frost-history-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = root.join("history.jsonl");
+        write_private(
+            &path,
+            r#"{"command":"ls","exit_code":1}
+{"command":"ls","cwd":null,"exit_code":2}
+{"command":"ls","cwd":"","exit_code":3}
+{"command":"ls","cwd":"   ","exit_code":4}
+{"command":"ls","cwd":"/work","exit_code":5}
+{"command":"ls","cwd":"/work ","exit_code":6}
+"#,
+        );
+        let mut state = HistoryPickerState::load(&path);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(state.entries[2..].iter().all(|row| row.cwd.is_none()));
+        state.set_query("@cwd:unknown -@count:1");
+        assert_eq!(state.match_count(), 4);
+        state.apply_action(HistoryAction::ToggleUnique);
+        let rows = copied_page(&mut state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["runs"], 4);
+        assert_eq!(rows[0]["exit_code"], 4);
+        assert_eq!(rows[0]["cwd"], serde_json::Value::Null);
+        state.set_query("-@cwd:unknown");
+        let rows = copied_page(&mut state);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["cwd"], "/work ");
+        assert_eq!(rows[1]["cwd"], "/work");
     }
 
     #[test]

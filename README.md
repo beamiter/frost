@@ -227,7 +227,7 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
 | `@exit` | `@退出码：-1` | 整数退出码，可为负数 |
 | `@time` | `@耗时：500ms..1.5s` | 每个值都须带 `ms`、`s`、`m` 或 `h`。秒最多支持三位小数 |
 | `@cwd` | `@目录："/my dir"` | 精确匹配记录的工作目录。含空格的路径用双引号括起 |
-| `@tree` | `@目录树：“/my dir”` | 匹配指定目录及所有子目录。与 `@cwd` 二选一 |
+| `@tree` | `@目录树：“/my dir”` | 匹配指定目录及所有子目录。正向筛选与 `@cwd` 二选一 |
 
 要查最近一天失败的测试，输入 `@cmd:"cargo test" @age:<24h @exit:>0 panic`，再把 **Scope** 切到
 **Out**，即可只在这些命令的输出里查找 `panic`。`@cmd` 忽略行首空白，区分大小写，保留词间原有空格。
@@ -245,8 +245,11 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
 
 数值支持精确匹配、`>`、`>=`、`<`、`<=` 和包含两端的 `..` 范围。退出码、耗时和目录可用
 `unknown` 筛选未上报的值。Shell 未上报启动目录时，记录的可能是命令结束时的目录。
-每个字段只用一次。条件无效时面板提示错误，旧结果不可激活。搜索文字以 `@` 开头时，
-用 `@@` 表示一个 `@`。例如，输入 `@@exit:1` 可搜索字面文本 `@exit:1`。
+每个正向条件只能用一次。要排除匹配的块，在字段前加 `-`，同一字段可排除多次。
+
+- `@tree:/work -@tree:/work/vendor -@cmd:git -@cmd:"cargo fmt" error` 在项目中搜索 `error`，跳过依赖目录和两类命令。
+- `-@exit:0` 仍会保留退出码未知的块。再加 `-@exit:unknown` 可只看明确失败的块。命令缺失或被截断时，`-@cmd:git` 也会保留该块。
+- `@@exit:1` 搜索字面文本 `@exit:1`，`@-@cmd:git` 搜索字面文本 `-@cmd:git`。无效条件会暂停选择和复制。
 
 - **All / Failed / Success / Slow / Bookmarked / Unread / Background** 与查询中的筛选条件同时生效。
   各按钮按类别统计满足查询中元数据条件的所有保留块。文字搜索和 **Scope** 不影响计数。
@@ -369,6 +372,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   点击 **Copy location** 复制已选中的源文件位置。例如 `/work/src/lib.rs:12:5` 表示第 12 行第 5 个字符，跨行选择会复制为 `/work/src/lib.rs#L8-L12`。未指定列时只带行号，定位到查找结果时可带命中起始列。
   在行号框或预览查找框内按 `Ctrl+Alt+Y` 也可复制位置，已自定义该快捷键时请用按钮。未提交的行号草稿不会改变复制目标。
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
+  在预览的查找框内按 `Ctrl+↓` 或 `Ctrl+↑`，跳到下一个或上一个命中行的第一处匹配，越过末尾或开头时循环。尚未选中结果时，分别从首个或末个命中行开始。
+  `Ctrl+Home` / `Ctrl+End` 直达第一处或最后一处匹配。同一行多次命中时，`2/5 · 3 lines` 表示当前是第 2 处，5 处匹配分布在 3 行。将鼠标移到计数上可查看可用快捷键。
   勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
   用行号框选中一行或一段（如 `8-12`），再打开 **Find** 并勾选 **In selection**。查找框内也可按未被自定义的 `Alt+S`。
   搜索、前后跳转和复制命中行将限定在原行号范围。修改查询或另行跳转不会改变范围，位置仍使用文件原始行号。
@@ -673,7 +678,8 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 仅复制所选命令块的输出 | `Alt+复制快捷键`（默认 `Ctrl+Alt+Shift+C`；显式绑定优先；可见终端文本选区优先） |
 | 查找屏幕与近期回滚 | `Ctrl+Shift+F`（查找框内 `Ctrl+W` 切换整词匹配） |
 | 查找框内的下一个 / 上一个匹配 | `F3` / `Shift+F3`，也可用 `Enter` / `Shift+Enter`。自定义的标签或窗格导航快捷键优先 |
-| 跳到上一个 / 下一个命中行 | 终端查找框内按 `Ctrl+↑` / `Ctrl+↓` |
+| 跳到上一个 / 下一个命中行 | 终端或文件预览的查找框内按 `Ctrl+↑` / `Ctrl+↓` |
+| 跳到文件预览中的第一处 / 最后一处匹配 | 预览的查找框内按 `Ctrl+Home` / `Ctrl+End`，自定义快捷键优先 |
 | 跳到首个 / 末个匹配 | 终端查找框内按 `Ctrl+Home` / `Ctrl+End` |
 | 仅在选中行内查找 | 在文件预览查找框按 `Alt+S` 或勾选 **In selection** |
 | 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
@@ -770,6 +776,12 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 类型可写成路径、网址（链接）、地址、哈希或标识符（UUID）。用逗号或顿号分隔，不加空格。
 在类型条件前加 `-` 可排除一组类型，例如 `-类型：地址、哈希`。多个条件须同时满足。
 类型拼错或留空时会显示 `Invalid type`，此时单项和批量复制均不可用。
+
+用 `re:` 或 `正则：` 对候选项原文做 Rust 正则匹配，区分大小写，跳过零长度匹配。用 `-re:` 排除匹配的项。
+
+- `ext:rs re:^src/ -re:parser` 只看以 `src/` 开头且不含 `parser` 的 Rust 路径。
+- `类型：路径 正则：“(?i)release notes”` 查找包含这个短语的路径，忽略大小写。将整个条件写成 `"re:foo"` 可搜索字面文本。
+- 最多组合 4 个正则条件，须同时满足。每个表达式的编译和 DFA 缓存上限各为 512 KiB，所有表达式共享 1 MiB 扫描预算。输入无效或超限时暂停全部复制，包括隐藏的勾选项。可先用 `type:` 或 `ext:` 缩小范围。
 
 用 `host:example.org` 精确筛选网址的主机名。用 `host:*.example.org -host:old.example.org` 只保留子域并排除旧站点，根域不会命中。
 可同时筛选 IP 和端口，例如 `主机：192.0.2.8:8080、localhost:3000` 或 `host:[::1]:443`。省略端口时不限端口，写了端口时只匹配明确显示该端口的结果。
@@ -987,6 +999,8 @@ Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败�
 按 `F1` 或点击 **Filters** 查看示例。查询开头支持与[命令块浏览器](#命令块浏览器)相同的
 `@cmd`、`@age`、`@tree`、`@cwd` 和 `@exit` 条件，可叠加面板上的筛选按钮。先筛选执行记录，再折叠和统计次数。
 
+- `@tree:/work -@tree:/work/vendor -@cmd:git build` 搜索工作区中与 `build` 匹配的记录，跳过依赖目录和 Git 命令。
+- `-@退出码：0` 只保留已知失败记录。用 `@-@cmd:git` 可搜索字面文本 `-@cmd:git`。
 - `@命令：git @次数：>=2 status` 在同一目录至少执行两次的 `git` 命令中搜索 `status`。
 - `@cmd:"cargo test" @age:<1d` 保留过去一天以 `cargo test` 开头的命令，包括带其他参数的记录。
 - `@tree:/work @exit:1 build` 在 `/work` 及其子目录中，查找退出码为 1 且匹配 `build` 的记录。
@@ -1008,6 +1022,8 @@ Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败�
 用 `@count:>=3` 查找同一目录下执行过至少 3 次的相同命令。次数按已加载记录计算，先应用目录、时间和退出状态等条件。
 例如 `@age:<24h @exit:1 @次数：2..4 build` 查找过去 24 小时内退出码为 1 的记录中，重复 2 至 4 次且匹配 `build` 的命令。
 普通列表保留每次执行及其退出码，`×3` 表示其中有 3 次符合条件。开启 **Unique** 或 **Frequent** 可按命令和目录合并。
+`-@exit:0 -@count:1` 先排除成功的记录，再排除只失败过一次的命令组。
+目录缺失、空字符串和纯空白记作同一组未知目录，导出的目录为 `null`。非空路径保留原有空格。
 要匹配以 `@count:` 开头的命令正文，可输入 `@@count:`。
 
 点击 **Literal** 或按 `Ctrl+F`，在命令正文中逐字查找筛选条件之后的文字，区分大小写。例如 `Target*` 会保留星号的字面含义。
@@ -1082,8 +1098,13 @@ workflow 是一个 TOML 或 YAML 文件：名字、可选描述与标签、一�
 
 - `tag:git -tag:remote log` 只在含 `git` 且不含 `remote` 标签的模板中搜索 `log`。
 - `tag:"build tools" has:required` 或 `标签：“build tools” 有：必填参数` 查找带指定标签且需要填写参数的模板。
+- `tag:git arg:target` 查找声明了 `target` 参数的 Git 模板。参数名按完整拼写匹配，区分大小写。含空格时用引号括起。
+- `required:container optional:tail` 匹配内置的 Docker 日志模板。也可写成 `必填：container 可选：tail`。声明了默认值的参数算作可选，空字符串也算默认值。
+- `参数：target -必填：target` 只看 `target` 可选的模板。单独使用 `-必填：target` 时，未声明该参数的模板也会保留。
 - `has:args -has:required` 查找所有参数都有默认值的带参模板。`-has:args` 只显示无参数模板。
 - `\tag:git` 将 `tag:git` 作为搜索文字。条件不完整或冲突时，面板会提示原因并暂停选择。
+
+列表显示前四个参数的名称和必填状态。筛选会检查所有声明的参数名，命令正文和默认值不参与搜索。
 
 面板先显示上次加载的模板，并在后台刷新。首次加载时可先输入查询。刷新会保留查询和输入焦点，
 并按文件路径找回仍然匹配的选中模板。关闭重开不会重复启动读取，刷新失败时保留原列表并显示提示。
@@ -1676,6 +1697,10 @@ reference with a reported column also brings that character into view and
 highlights it. Columns count Unicode characters starting at one. Enter
 `12:5`, `L12:5` or `#L12:5` to jump to a specific character. With **Find**
 open, `F3` and `Shift+F3` start at that character and wrap at the file ends.
+In the Find field, press `Ctrl+Down` or `Ctrl+Up` to visit the first match on
+the next or previous matching line. `Ctrl+Home` and `Ctrl+End` select the first
+or last indexed occurrence. These keys respect **In selection** and custom
+bindings. Hover over the match count to see available shortcuts.
 The toolbar offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. To copy
 several lines, enter a range such as `8-12` or `#L8-L12` in **Go to line**,
 or click the first line and Shift+click the other end. Further Shift+clicks

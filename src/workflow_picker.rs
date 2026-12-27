@@ -47,6 +47,24 @@ pub(crate) fn bound_workflow_feedback(text: impl Into<String>) -> String {
     jterm_core::review_input::safe_inline_display(&text.into(), MAX_WORKFLOW_FEEDBACK_BYTES)
 }
 
+/// Only show declared names. Defaults and commands belong to the review flow.
+pub(crate) fn argument_summary(workflow: &Workflow) -> String {
+    let mut names = Vec::new();
+    for arg in workflow.args.iter().take(4) {
+        let kind = if arg.default.is_none() {
+            "required"
+        } else {
+            "optional"
+        };
+        let name = jterm_core::review_input::safe_inline_display(&arg.name, 40);
+        names.push(format!("{name} ({kind})"));
+    }
+    if workflow.args.len() > names.len() {
+        names.push(format!("+{} more", workflow.args.len() - names.len()));
+    }
+    bound_workflow_feedback(names.join(" · "))
+}
+
 pub(crate) fn bound_workflow_arg_label(name: &str, description: &str, required: bool) -> String {
     let mut label = bound_workflow_feedback(name);
     if !description.is_empty() {
@@ -974,6 +992,15 @@ mod tests {
             // "pre" also spans the p in "deploy" and "Re" in its tag.
             ("tag:『Code Review』 pre", vec!["preview", "deploy"]),
             ("-tag:git", vec!["git"]),
+            ("tag:git arg:target", vec!["deploy", "preview"]),
+            ("参数：target　-必填：target", vec!["preview"]),
+            ("可选：target", vec!["preview"]),
+            ("-arg:target", vec!["commit", "git"]),
+            ("required:target -optional:target", vec!["deploy"]),
+            ("-required:target", vec!["preview", "commit", "git"]),
+            ("ARG:target -optional:target dep", vec!["deploy"]),
+            ("arg:TARGET", vec![]),
+            ("arg:tar", vec![]),
             ("tag:gi", vec![]),
         ] {
             state.set_query(input);
@@ -996,6 +1023,40 @@ mod tests {
     }
 
     #[test]
+    fn named_parameters_preserve_quoted_spaces_and_keep_values_private() {
+        let mut wf = workflow("deploy", "", &[]);
+        for (name, default) in [("target dir", None), ("build profile", Some("private"))] {
+            wf.args.push(WorkflowArg {
+                name: name.into(),
+                description: "private".into(),
+                default: default.map(str::to_owned),
+            });
+        }
+        let summary = argument_summary(&wf);
+        assert!(summary.contains("build profile (optional)"));
+        assert!(summary.contains("(required)"));
+        assert!(!summary.contains("private"));
+        let mut state = WorkflowPickerState::new(0, vec![wf]);
+        state.set_query("必填：『target dir』　可选：“build profile” has:required");
+        assert_eq!(state.match_count(), 1);
+        assert!(state.query().contains("target dir"));
+        let choice = state.choice_for(state.filtered()[0]).unwrap();
+        for input in [
+            "arg:private",
+            "private",
+            "参数：「target  dir」",
+            "-可选：「build profile」",
+        ] {
+            state.set_query(input);
+            assert_eq!(state.query_error(), None);
+            assert_eq!(state.match_count(), 0);
+        }
+        assert!(state.resolve_choice(choice).is_none());
+        state.set_query(r#"optional:"build profile" -required:other"#);
+        assert_eq!(state.match_count(), 1);
+    }
+
+    #[test]
     fn plain_and_escaped_workflow_text_reaches_the_core_unchanged() {
         let mut state = WorkflowPickerState::new(
             0,
@@ -1005,6 +1066,8 @@ mod tests {
             ],
         );
         for (input, suffix) in [
+            (r"\-arg:branch", "-arg:branch"),
+            (r"\必填：名字", "必填：名字"),
             ("  tagger:git  ", "  tagger:git  "),
             ("deploy tag:git", "deploy tag:git"),
             (r"\logs", r"\logs"),
@@ -1107,6 +1170,14 @@ mod tests {
             "tag:git -tag:GIT",
             "has:args -has:args",
             "-has:args has:required",
+            "-arg:",
+            "参数：『名字",
+            "optional:「」",
+            "arg:port -arg:port",
+            "optional:port required:port",
+            "-has:required required:port",
+            "arg:port -optional:port -required:port",
+            "arg:port -has:args",
         ] {
             state.set_query(invalid);
             assert_eq!(state.query(), invalid);
@@ -1122,6 +1193,7 @@ mod tests {
         for rejected in [
             "-tag:\u{fffd}git",
             "tag:\"my　project\"",
+            "arg:「target　dir」",
             "tag:git foo　bar",
             "tag:g\nit",
         ] {
