@@ -25,7 +25,7 @@ struct Input<'a, Message, Theme, Renderer> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PickerKeys {
-    CtrlEdges,
+    Workflows,
     Results,
     Sessions { editing: bool },
 }
@@ -56,7 +56,7 @@ impl PickerKeys {
         // Home/End keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
-            Self::CtrlEdges | Self::Results => edge && *modifiers == Modifiers::CTRL,
+            Self::Workflows | Self::Results => edge && *modifiers == Modifiers::CTRL,
             // The bulk organizer keeps the query on screen but suspends
             // list navigation, so let the editor move its own caret.
             Self::Sessions { editing } => {
@@ -358,6 +358,21 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         let owns_input =
             sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
         let state = tree.state.downcast_mut::<InputState>();
+        // The workflow list has a single editor. A press on the pager or
+        // scrollbar must not blur it, even if a key changes pages before
+        // release and cancels the button action that would restore focus.
+        // Leave the event uncaptured so the intended control still gets it.
+        if owns_input
+            && matches!(self.picker, Some(PickerKeys::Workflows))
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    | Event::Touch(iced::touch::Event::FingerPressed { .. })
+            )
+            && !cursor.is_over(layout.bounds())
+        {
+            return;
+        }
         if matches!(
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
@@ -1070,7 +1085,7 @@ mod keyboard_cursor_tests {
 
     #[test]
     fn picker_edges_preserve_unicode_selection_only_for_exact_ctrl() {
-        let mode = Some(PickerKeys::CtrlEdges);
+        let mode = Some(PickerKeys::Workflows);
         for (named, code, edge) in [(Named::Home, Code::Home, 0), (Named::End, Code::End, 4)] {
             check_cursor(mode, Key::Named(named), code, Modifiers::CTRL, None);
             for mods in [Modifiers::NONE, Modifiers::CTRL | Modifiers::ALT] {
@@ -1184,6 +1199,20 @@ mod keyboard_cursor_tests {
                 );
                 shell.is_event_captured()
             };
+            if matches!(mode, Some(PickerKeys::Workflows)) {
+                for press in [
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Touch(iced::touch::Event::FingerPressed {
+                        id: iced::touch::Finger(1),
+                        position: iced::Point::new(260.0, 50.0),
+                    }),
+                ] {
+                    assert!(!update(&mut tree, &press), "pager must receive the press");
+                    let state = tree.children[0].state.downcast_ref::<InputState>();
+                    assert!(state.is_focused());
+                    assert_eq!(state.cursor().state(&value), before);
+                }
+            }
             let captured = update(&mut tree, &event);
             if mode.is_some() {
                 assert_eq!(captured, editor_edge.is_some());

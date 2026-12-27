@@ -228,7 +228,14 @@ fn run_child(root: &Path) {
                 "review keys stayed out of readline"
             );
 
-            check_workflow_navigation(&mut app);
+            let cursor = app.sessions[0].terminal.get_cursor_pos();
+            check_workflow_navigation(&mut app, root);
+            assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
+            assert_eq!(
+                snapshot(&mut app, 0, root),
+                before,
+                "workflow paging preserved the readline draft and cursor"
+            );
             check_block_navigation(&mut app);
             check_block_query_recovery(&mut app);
             assert_eq!(
@@ -601,34 +608,105 @@ fn check_history_copy(app: &mut Frost) {
     assert_eq!(feedback(app), None);
 }
 
-fn check_workflow_navigation(app: &mut Frost) {
+fn check_workflow_navigation(app: &mut Frost, root: &Path) {
     use keyboard::{
         key::{Code, Named},
         Modifiers,
     };
     use workflow_picker::{WorkflowOverlay, WorkflowPickerState};
-    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/workflows");
-    let state = WorkflowPickerState::load_from(app.sessions[app.active].id, &[bundled]);
-    let count = state.filtered().len();
-    assert!(count > 1);
-    app.workflow_overlay = Some(WorkflowOverlay::Picker(Box::new(state)));
-    assert!(app.overlay_owns_editor_keys());
-    for (named, code, expected) in [
-        (Named::End, Code::End, count - 1),
-        (Named::Home, Code::Home, 0),
-    ] {
-        let _ = app.update(named_press(named, code, Modifiers::CTRL, false));
-        let Some(WorkflowOverlay::Picker(picker)) = &app.workflow_overlay else {
+
+    fn picker(app: &Frost) -> &WorkflowPickerState {
+        let Some(WorkflowOverlay::Picker(state)) = &app.workflow_overlay else {
             panic!("navigation dismissed the workflow picker");
         };
-        assert_eq!(picker.selected(), expected);
+        state
     }
+
+    let fixtures = root.join("workflows");
+    std::fs::create_dir(&fixtures).unwrap();
+    for i in 0..32 {
+        std::fs::write(
+            fixtures.join(format!("{i:02}.yaml")),
+            format!("name: PagerDemo{i:02}\ncommand: echo {i}\n"),
+        )
+        .unwrap();
+    }
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/workflows");
+    let state = WorkflowPickerState::load_from(app.sessions[app.active].id, &[fixtures, bundled]);
+    assert!(state.match_count() > 32);
+    let snapshot = state.snapshot_identity();
+    let input_identity = state.widget_identity();
+    app.workflow_overlay = Some(WorkflowOverlay::Picker(Box::new(state)));
+    assert!(app.overlay_owns_editor_keys());
+    let query = "PagerDemo";
+    let _ = app.update(Message::WorkflowPickerInput(snapshot, query.into()));
+    assert_eq!(picker(app).match_count(), 32);
+    let input = find_focus::picker_input(
+        WORKFLOW_PICKER_INPUT_ID.clone(),
+        query,
+        text_input("", query).on_input(move |q| Message::WorkflowPickerInput(snapshot, q)),
+        find_focus::PickerKeys::Workflows,
+    );
+    let keys = [
+        (Named::PageDown, Code::PageDown, Modifiers::NONE, 15),
+        (Named::ArrowUp, Code::ArrowUp, Modifiers::NONE, 14),
+        (Named::ArrowDown, Code::ArrowDown, Modifiers::NONE, 15),
+        (Named::PageDown, Code::PageDown, Modifiers::NONE, 30),
+        (Named::PageUp, Code::PageUp, Modifiers::NONE, 15),
+        (Named::End, Code::End, Modifiers::CTRL, 31),
+        (Named::ArrowDown, Code::ArrowDown, Modifiers::NONE, 0),
+        (Named::ArrowUp, Code::ArrowUp, Modifiers::NONE, 31),
+        (Named::Home, Code::Home, Modifiers::CTRL, 0),
+    ];
+    let events = keys.map(
+        |(named, code, mods, _)| match named_press(named, code, mods, false) {
+            Message::Key(event, _) => event,
+            _ => unreachable!(),
+        },
+    );
+    let (direct, ordered) = focused_input_batch(input, events);
+    assert!(direct.is_empty());
+    assert_eq!(ordered.len(), keys.len());
+    for (message, (_, _, _, expected)) in ordered.into_iter().zip(keys) {
+        let _ = app.update(message);
+        let state = picker(app);
+        assert_eq!(state.query(), query);
+        assert_eq!(state.selected(), expected);
+        assert_eq!(
+            state.filtered()[state.page_selection()].name,
+            format!("PagerDemo{expected:02}")
+        );
+        assert!(Arc::ptr_eq(&input_identity, &state.widget_identity()));
+    }
+
+    // Returning to page one must not revive its previous Next button.
+    let next = Message::WorkflowPickerPage(picker(app).page_identity(), true);
+    let _ = app.update(next.clone());
+    assert_eq!(picker(app).page_range(), 15..30);
+    let previous = Message::WorkflowPickerPage(picker(app).page_identity(), false);
+    let _ = app.update(previous);
+    assert_eq!(picker(app).page_range(), 0..15);
+    let _ = app.update(next);
+    assert_eq!(picker(app).page_range(), 0..15);
+
+    // A query change invalidates a queued click even on the same page.
+    let stale = Message::WorkflowPickerPage(picker(app).page_identity(), true);
+    let _ = app.update(Message::WorkflowPickerInput(snapshot, "Pager".into()));
+    let _ = app.update(stale);
+    assert_eq!(picker(app).selected(), 0);
+    let _ = app.update(named_press(Named::End, Code::End, Modifiers::CTRL, false));
+    assert_eq!(picker(app).selected(), picker(app).match_count() - 1);
+    let _ = app.update(Message::WorkflowPickerInput(snapshot, query.into()));
+    assert_eq!(picker(app).selected(), 0);
+    assert_eq!(picker(app).query(), query);
+    assert!(Arc::ptr_eq(&input_identity, &picker(app).widget_identity()));
     let _ = app.update(named_press(
         Named::Escape,
         Code::Escape,
         Modifiers::NONE,
         false,
     ));
+    assert!(!app.overlay_owns_editor_keys());
 }
 
 fn publish_block_hits(app: &mut Frost) -> &BlockSearchState {

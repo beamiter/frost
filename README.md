@@ -608,7 +608,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 仅复制所选命令块的输出 | `Alt+复制快捷键`（默认 `Ctrl+Alt+Shift+C`；显式绑定优先；可见终端文本选区优先） |
 | 查找屏幕与近期回滚 | `Ctrl+Shift+F`（查找框内 `Ctrl+W` 切换整词匹配） |
 | 查找框内的下一个 / 上一个匹配 | `F3` / `Shift+F3`，也可用 `Enter` / `Shift+Enter`。自定义的标签或窗格导航快捷键优先 |
-| 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令；Enter 只回填） |
+| 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序，Enter 只回填） |
 | 复制命令历史中的当前记录 | `Ctrl+Y` 复制完整命令，`Ctrl+Shift+Y` 复制执行时的完整目录路径 |
 | 查找替换（选中文本） | `Ctrl+Alt+R`（替换结果进剪贴板或回填提示符，从不改写 scrollback） |
 | 上/下一个命令提示符 | `Ctrl+Shift+↑` / `Ctrl+Shift+↓`（需 shell 发送 OSC 133 集成序列） |
@@ -628,8 +628,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 跳到下一处 / 上一处变化 | `F7` / `Shift+F7`（仅在比较报告内） |
 | 复制当前变化 | `Ctrl+C`（仅在比较报告已定位变化后） |
 | 展开或折叠比较报告中的相同行 | `Ctrl+G`（仅在有可折叠内容时可用） |
-| 历史命令选择器 | `Ctrl+Shift+H`（Enter 回填到提示符不执行；`Ctrl+R` 留给 shell 自身） |
-| Workflow 选择器 | `Ctrl+Shift+M`（带参数的模板进入逐参数表单；未声明 `default` 的参数必填，留空时 Insert 拒绝渲染；渲染结果只回填到提示符不执行） |
+| [Workflow 选择器](#workflow-模板) | `Ctrl+Shift+M` 打开，`PgUp/PgDn` 翻页，`Ctrl+Home/End` 跳到首条或末条。Enter 打开参数表单或回填命令，不自动执行 |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
 | 命令面板 | `Ctrl+Shift+P` |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` |
@@ -908,9 +907,13 @@ workflow 是一个 TOML 或 YAML 文件：名字、可选描述与标签、一�
 `scripts/workflows/`。安装脚本把内置示例放进前面的 XDG data 层；源码树只是开发期兜底，
 不再是已安装二进制获得示例的条件。同名 workflow 由靠前的目录胜出，因此你自己的文件可以覆盖内置示例。
 
-工作流面板即时显示上次加载的模板，并在后台刷新目录与文件。首次加载时可先输入查询。
-按 `↑/↓` 选择模板，`Ctrl+Home/End` 跳到首条或末条，`Enter` 确认选择。
-刷新保留查询和输入焦点，关闭重开不会重复启动读取；若后台刷新失败，保留上次成功的列表并显示提示。
+按 `Ctrl+Shift+M` 打开工作流面板。每个目录最多读取 512 个工作流文件，整个库最多加载 1,024 个模板。
+输入文字可在所有已加载模板的名称、描述和标签中模糊搜索。每页最多 15 条，分页时显示当前范围和匹配总数。
+按 `PgUp/PgDn` 或点击 **Prev** / **Next** 翻页，修改查询后回到第一页。
+`↑/↓` 可跨页循环选择，`Ctrl+Home/End` 跳到全部匹配的首条或末条，`Enter` 确认选择。
+
+面板先显示上次加载的模板，并在后台刷新。首次加载时可先输入查询。刷新会保留查询和输入焦点，
+并按文件路径找回仍然匹配的选中模板。关闭重开不会重复启动读取，刷新失败时保留原列表并显示提示。
 
 ### workflow 参数的必填约定
 

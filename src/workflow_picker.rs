@@ -23,13 +23,13 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement, lin
 #[cfg(test)]
 use crate::workflows;
 use crate::workflows::{ArgsForm, Workflow};
-use jterm_core::workflows::{PickerPolicy, RefreshSnapshot, WorkflowPicker};
+use jterm_core::workflows::{PickerPolicy, RefreshSnapshot, WorkflowPicker, MAX_WORKFLOWS};
 use std::sync::Arc;
 
-/// 一次渲染/导航的最大结果数。键盘选择与绘制共用 `filtered()`，因此上限
-/// 同时约束两者——更多的 workflow 通过输入查询来召回（与历史选择器一致）。
+/// One page of widgets. The shared picker's cached ranking covers the entire
+/// bounded library, so navigation never needs a second search or a new query.
 pub(crate) const MAX_RESULTS: usize = 15;
-const PICKER_POLICY: PickerPolicy = PickerPolicy::new(MAX_RESULTS, false);
+const PICKER_POLICY: PickerPolicy = PickerPolicy::new(MAX_WORKFLOWS, false);
 
 fn bound_arg_value(value: impl Into<String>) -> String {
     bound_input_line(
@@ -71,7 +71,9 @@ pub(crate) struct WorkflowChoice {
 pub(crate) struct WorkflowPickerState {
     target_session_id: usize,
     widget_identity: Arc<()>,
+    page_identity: Arc<()>,
     picker: WorkflowPicker,
+    match_count: usize,
     snapshot: u64,
     refresh_revision: u64,
     library_revision: u64,
@@ -85,6 +87,8 @@ impl WorkflowPickerState {
         Self {
             target_session_id,
             widget_identity: Arc::new(()),
+            page_identity: Arc::new(()),
+            match_count: entries.len().min(PICKER_POLICY.max_results()),
             picker: WorkflowPicker::new(entries, PICKER_POLICY),
             snapshot: NEXT_PICKER_SNAPSHOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             refresh_revision: 0,
@@ -133,16 +137,7 @@ impl WorkflowPickerState {
         let query = self.query().to_owned();
         self.picker = WorkflowPicker::new(snapshot.value.as_ref().clone(), PICKER_POLICY);
         self.picker.set_query(query);
-        if let Some(path) = selected_path {
-            let selected = self
-                .picker
-                .filtered()
-                .iter()
-                .position(|workflow| workflow.source_path.as_ref() == Some(&path));
-            if let Some(selected) = selected {
-                self.picker.select(selected);
-            }
-        }
+        self.refresh_page(selected_path.as_deref());
         self.library_revision = snapshot.revision;
         self.library_value = Some(snapshot.value);
         true
@@ -197,6 +192,45 @@ impl WorkflowPickerState {
         self.picker.selected()
     }
 
+    pub(crate) fn match_count(&self) -> usize {
+        self.match_count
+    }
+
+    pub(crate) fn page_range(&self) -> std::ops::Range<usize> {
+        let start = self.selected() / MAX_RESULTS * MAX_RESULTS;
+        start..(start + MAX_RESULTS).min(self.match_count())
+    }
+
+    pub(crate) fn page_selection(&self) -> usize {
+        self.selected() % MAX_RESULTS
+    }
+
+    /// A held click cannot follow a reused row or toolbar slot to another
+    /// page. The query editor keeps its separate opening identity.
+    pub(crate) fn page_identity(&self) -> Arc<()> {
+        self.page_identity.clone()
+    }
+
+    pub(crate) fn accepts_page(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.page_identity, identity)
+    }
+
+    /// The core exposes its full ranked view as a Vec of references. Read
+    /// it only on query/library changes, never while rendering or navigating.
+    fn refresh_page(&mut self, selected_path: Option<&std::path::Path>) {
+        self.page_identity = Arc::new(());
+        let ranked = self.picker.filtered();
+        self.match_count = ranked.len();
+        if let Some(path) = selected_path {
+            if let Some(rank) = ranked
+                .iter()
+                .position(|entry| entry.source_path.as_deref() == Some(path))
+            {
+                self.picker.select(rank);
+            }
+        }
+    }
+
     /// Iced `text_input` and accessibility/programmatic input both cross the
     /// core's one-line and byte-budget boundary here.
     pub(crate) fn set_query(&mut self, query: impl Into<String>) {
@@ -204,80 +238,89 @@ impl WorkflowPickerState {
         if contains_spoofing_or_replacement(&query) {
             return;
         }
+        if query == self.query() {
+            return self.select_first();
+        }
         self.picker.set_query(query);
+        self.refresh_page(None);
     }
 
     pub(crate) fn push_query_text(&mut self, text: &str) -> bool {
         let text = bound_input_line(text, jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
-        if contains_spoofing_or_replacement(&text) {
+        if contains_spoofing_or_replacement(&text) || text.is_empty() {
             return false;
         }
-        self.picker.push_query_text(&text)
+        // The core resets the highlight even when the byte limit prevents
+        // appending a scalar. Keep the page intact on a rejected keystroke.
+        let previous = self.selected();
+        if !self.picker.push_query_text(&text) {
+            self.picker.select(previous);
+            return false;
+        }
+        self.refresh_page(None);
+        true
     }
 
     pub(crate) fn backspace(&mut self) -> bool {
-        self.picker.backspace()
+        if !self.picker.backspace() {
+            return false;
+        }
+        self.refresh_page(None);
+        true
     }
 
-    /// 当前过滤结果（最多 [`MAX_RESULTS`] 条）。空查询保持加载顺序；否则按
+    /// 当前页过滤结果（最多 [`MAX_RESULTS`] 条）。空查询保持加载顺序；否则按
     /// 模糊匹配分数降序，同分保持加载顺序（稳定排序）。名称、描述与标签一起
     /// 参与匹配，对应 anvil 面板对 tags 的检索。
     pub(crate) fn filtered(&self) -> Vec<&Workflow> {
         if contains_spoofing_or_replacement(self.query()) {
             return Vec::new();
         }
-        self.picker.filtered()
+        self.page_range()
+            .filter_map(|index| self.picker.workflow_at_filtered(index))
+            .collect()
     }
 
-    /// 高亮项下移（在过滤结果中循环）。
+    fn navigate(&mut self, change: impl FnOnce(&mut WorkflowPicker)) {
+        if self.match_count == 0 || contains_spoofing_or_replacement(self.query()) {
+            return;
+        }
+        let page = self.page_range();
+        change(&mut self.picker);
+        if !page.contains(&self.selected()) {
+            self.page_identity = Arc::new(());
+        }
+    }
+
     pub(crate) fn select_next(&mut self) {
-        if contains_spoofing_or_replacement(self.query()) {
-            return;
-        }
-        self.picker.select_next();
+        self.navigate(WorkflowPicker::select_next);
     }
 
-    /// 高亮项上移（在过滤结果中循环）。
     pub(crate) fn select_prev(&mut self) {
-        if contains_spoofing_or_replacement(self.query()) {
-            return;
-        }
-        self.picker.select_prev();
+        self.navigate(WorkflowPicker::select_prev);
     }
 
-    pub(crate) fn select_page(&mut self, delta: isize) {
-        if contains_spoofing_or_replacement(self.query()) {
-            return;
-        }
-        let len = self.picker.filtered().len();
-        if len == 0 {
-            return;
-        }
-        let target = if delta >= 0 {
-            self.picker
-                .selected()
-                .saturating_add(delta as usize)
-                .min(len - 1)
+    fn select(&mut self, rank: usize) {
+        self.navigate(|picker| {
+            picker.select(rank);
+        });
+    }
+
+    pub(crate) fn select_page(&mut self, forward: bool) {
+        let target = if forward {
+            (self.selected() + MAX_RESULTS).min(self.match_count.saturating_sub(1))
         } else {
-            self.picker.selected().saturating_sub(delta.unsigned_abs())
+            self.selected().saturating_sub(MAX_RESULTS)
         };
-        self.picker.select(target);
+        self.select(target);
     }
 
     pub(crate) fn select_first(&mut self) {
-        if !contains_spoofing_or_replacement(self.query()) && !self.picker.filtered().is_empty() {
-            self.picker.select(0);
-        }
+        self.select(0);
     }
 
     pub(crate) fn select_last(&mut self) {
-        if contains_spoofing_or_replacement(self.query()) {
-            return;
-        }
-        let len = self.picker.filtered().len();
-        if len > 0 {
-            self.picker.select(len - 1);
-        }
+        self.select(self.match_count.saturating_sub(1));
     }
 
     /// 当前高亮的 workflow（按过滤结果中的位置）。
@@ -288,14 +331,9 @@ impl WorkflowPickerState {
         self.picker.selected_workflow()
     }
 
-    /// Resolve the entry already borrowed by this rendered row. This copies
-    /// only two integers, never its potentially large template or arguments.
+    /// Resolve a borrowed row in constant time without cloning its template.
     pub(crate) fn choice_for(&self, workflow: &Workflow) -> Option<WorkflowChoice> {
-        let entry = self
-            .picker
-            .entries()
-            .iter()
-            .position(|entry| std::ptr::eq(entry, workflow))?;
+        let entry = self.picker.entries().element_offset(workflow)?;
         Some(WorkflowChoice {
             snapshot: self.snapshot,
             library_revision: self.library_revision,
@@ -884,11 +922,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_keeps_load_order_and_caps_results() {
+    fn empty_query_keeps_load_order_and_only_caps_the_visible_page() {
         let entries = (0..MAX_RESULTS + 5)
             .map(|i| workflow(&format!("wf-{i:02}"), "", &[]))
             .collect();
-        let state = WorkflowPickerState::new(0, entries);
+        let mut state = WorkflowPickerState::new(0, entries);
+        assert_eq!(state.match_count(), MAX_RESULTS + 5);
         let filtered = state.filtered();
         assert_eq!(filtered.len(), MAX_RESULTS);
         assert_eq!(filtered[0].name, "wf-00");
@@ -896,6 +935,139 @@ mod tests {
             state.selected_workflow().map(|wf| wf.name.as_str()),
             Some("wf-00")
         );
+        let page = state.page_identity();
+        state.select_next();
+        assert!(state.accepts_page(&page));
+        state.select_page(true);
+        assert!(!state.accepts_page(&page));
+        assert_eq!(state.page_range(), MAX_RESULTS..MAX_RESULTS + 5);
+        assert_eq!(state.filtered().len(), 5);
+        assert_eq!(state.page_selection(), 1);
+        let choice = state.choice_for(state.filtered()[1]).unwrap();
+        assert_eq!(state.resolve_choice(choice), state.selected_workflow());
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-16");
+        state.select_page(false);
+        assert_eq!(state.selected(), 1);
+        assert!(!state.accepts_page(&page));
+        assert_eq!(state.resolve_choice(choice).unwrap().name, "wf-16");
+    }
+
+    #[test]
+    fn navigation_keeps_global_selection_on_the_drawn_page() {
+        for count in [
+            0,
+            1,
+            MAX_RESULTS,
+            MAX_RESULTS + 1,
+            2 * MAX_RESULTS,
+            MAX_WORKFLOWS,
+        ] {
+            let entries = (0..count)
+                .map(|i| workflow(&format!("wf-{i}"), "", &[]))
+                .collect();
+            let mut state = WorkflowPickerState::new(0, entries);
+            let check = |state: &WorkflowPickerState, rank: usize| {
+                assert_eq!(state.selected(), rank);
+                assert_eq!(state.match_count(), count);
+                let rows = state.filtered();
+                assert!(rows.len() <= MAX_RESULTS);
+                assert_eq!(rows.len(), state.page_range().len());
+                assert_eq!(
+                    rows.get(state.page_selection()).copied(),
+                    state.selected_workflow()
+                );
+                if count > 0 {
+                    assert_eq!(
+                        state.selected_workflow().unwrap().name,
+                        format!("wf-{rank}")
+                    );
+                }
+            };
+            state.select_page(false);
+            check(&state, 0);
+            state.select_prev();
+            check(&state, count.saturating_sub(1));
+            state.select_next();
+            check(&state, 0);
+            for rank in 0..count {
+                check(&state, rank);
+                state.select_next();
+            }
+            state.select_last();
+            state.select_page(true);
+            check(&state, count.saturating_sub(1));
+            state.select_first();
+            check(&state, 0);
+        }
+    }
+
+    #[test]
+    fn fuzzy_pages_cover_the_core_ranking_and_query_changes_retire_buttons() {
+        let mut entries: Vec<_> = (0..3 * MAX_RESULTS)
+            .map(|i| workflow(&format!("job-{i:02}"), "build", &["deploy"]))
+            .collect();
+        entries.push(workflow("deploy", "", &[]));
+        let mut hidden = workflow("other", "", &[]);
+        hidden.command = "deploy".into();
+        entries.push(hidden);
+        let mut reference =
+            WorkflowPicker::new(entries.clone(), PickerPolicy::new(MAX_WORKFLOWS, false));
+        reference.set_query("deploy");
+        let expected = reference.filtered();
+        assert_eq!(expected.len(), 3 * MAX_RESULTS + 1);
+        let mut state = WorkflowPickerState::new(0, entries);
+        state.select_last();
+        let old = state.page_identity();
+        state.set_query("deploy");
+        assert!(!state.accepts_page(&old));
+        assert_eq!(state.selected(), 0);
+        assert_eq!(state.match_count(), expected.len());
+        for page in expected.chunks(MAX_RESULTS) {
+            assert_eq!(state.filtered(), page);
+            state.select_page(true);
+        }
+        let page = state.page_identity();
+        assert!(!state.push_query_text("\u{202e}"));
+        assert!(state.accepts_page(&page));
+        assert!(state.push_query_text("!"));
+        assert!(!state.accepts_page(&page));
+        assert_eq!(state.page_range(), 0..0);
+        assert!(state.selected_workflow().is_none());
+        let empty = state.page_identity();
+        assert!(state.backspace());
+        assert!(!state.accepts_page(&empty));
+        assert_eq!(state.filtered(), &expected[..MAX_RESULTS]);
+        assert_eq!(state.match_count(), expected.len());
+    }
+
+    #[test]
+    fn refresh_follows_a_workflow_across_pages_and_invalidates_its_old_page() {
+        let mut entries: Vec<_> = (0..MAX_RESULTS * 2)
+            .map(|i| workflow(&format!("job-{i}"), "", &[]))
+            .collect();
+        let mut target = workflow("job-last", "", &[]);
+        target.source_path = Some("/workflows/last.yaml".into());
+        entries.push(target.clone());
+        let cached = Arc::new(entries.clone());
+        let mut state =
+            WorkflowPickerState::from_snapshot(41, library_snapshot(cached.clone(), 1, true, None));
+        state.set_query("job");
+        state.select_last();
+        assert_eq!(state.selected_workflow(), Some(&target));
+        let page = state.page_identity();
+        let choice = state.choice_for(state.filtered()[0]).unwrap();
+        assert!(!state.apply_snapshot(library_snapshot(cached, 2, false, None)));
+        assert!(state.accepts_page(&page));
+        entries.rotate_right(3);
+        entries[2].command = "echo updated".into();
+        assert!(state.apply_snapshot(library_snapshot(Arc::new(entries), 3, false, None)));
+        assert!(!state.accepts_page(&page));
+        assert!(state.resolve_choice(choice).is_none());
+        assert_eq!(state.query(), "job");
+        assert_eq!(state.target_session_id(), 41);
+        assert_eq!(state.selected(), 2);
+        assert_eq!(state.selected_workflow().unwrap().command, "echo updated");
+        assert!(!WorkflowPickerState::new(41, vec![]).accepts_page(&state.page_identity()));
     }
 
     #[test]

@@ -5859,6 +5859,8 @@ enum Message {
     HistoryPickerAccept(Arc<jterm_core::command_history::CommandHistoryRecord>),
     /// Filter text changed in the workflow picker.
     WorkflowPickerInput(u64, String),
+    /// Move forward or back from the page that rendered this button.
+    WorkflowPickerPage(Arc<()>, bool),
     /// Poll only while an open workflow picker is waiting for its library.
     WorkflowRefreshTick,
     /// Dismiss only the picker opening that produced this backdrop callback.
@@ -16695,12 +16697,8 @@ impl Frost {
                         state.select_prev();
                         return Some(workflow_focus::reveal_picker());
                     }
-                    Key::Named(Named::PageDown) => {
-                        state.select_page(6);
-                        return Some(workflow_focus::reveal_picker());
-                    }
-                    Key::Named(Named::PageUp) => {
-                        state.select_page(-6);
+                    Key::Named(Named::PageDown | Named::PageUp) => {
+                        state.select_page(matches!(key, Key::Named(Named::PageDown)));
                         return Some(workflow_focus::reveal_picker());
                     }
                     Key::Named(Named::Home) if mods == keyboard::Modifiers::CTRL => {
@@ -24805,6 +24803,13 @@ impl Frost {
                 } else {
                     Task::none()
                 };
+                let restore_workflow = match &self.workflow_overlay {
+                    Some(workflow_picker::WorkflowOverlay::Picker(_)) => {
+                        workflow_focus::reveal_picker()
+                    }
+                    Some(workflow_picker::WorkflowOverlay::Args(_)) => workflow_focus::reveal(),
+                    None => Task::none(),
+                };
                 let restore_blocks = if self.block_search.as_ref().is_some_and(|state| {
                     state.show_context || search_was_compact || self.block_search_compact()
                 }) {
@@ -24815,6 +24820,7 @@ impl Frost {
                 };
                 return Task::batch([
                     restore_history,
+                    restore_workflow,
                     restore_blocks,
                     restore_preview,
                     restore_change,
@@ -27069,6 +27075,21 @@ impl Frost {
                 }
                 return workflow_focus::reveal_picker();
             }
+            Message::WorkflowPickerPage(identity, forward) => {
+                let Some(workflow_picker::WorkflowOverlay::Picker(state)) =
+                    self.workflow_overlay.as_mut()
+                else {
+                    return Task::none();
+                };
+                if !state.accepts_page(&identity) {
+                    return Task::none();
+                }
+                state.select_page(forward);
+                return Task::batch([
+                    find_focus::refocus(WORKFLOW_PICKER_INPUT_ID.clone()),
+                    workflow_focus::reveal_picker(),
+                ]);
+            }
             Message::WorkflowPickerClose(snapshot) => {
                 if self
                     .workflow_overlay
@@ -28973,13 +28994,16 @@ impl Frost {
         state: &workflow_picker::WorkflowPickerState,
     ) -> Element<'_, Message> {
         let filtered = state.filtered();
+        let total = state.match_count();
         let snapshot = state.snapshot_identity();
         let accent = self.c_accent();
         let border_color = self.c_border();
         let font_size = self.effective_font_size();
+        // A partial last page keeps the same size and button positions.
+        let visible = total.clamp(1, workflow_picker::MAX_RESULTS);
         let panel_size = workflow_panel_size(
             self.win_size,
-            84.0 + filtered.len().max(1) as f32 * font_size.max(18.0) * 4.0,
+            84.0 + visible as f32 * font_size.max(18.0) * 4.0,
         );
         let compact = workflow_compact_chrome(panel_size, font_size);
 
@@ -28991,7 +29015,7 @@ impl Frost {
                 .font(self.mono)
                 .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
                 .size(font_size),
-            find_focus::PickerKeys::CtrlEdges,
+            find_focus::PickerKeys::Workflows,
         );
         let query_line = row![self.popup_text("⚙").color(accent), query]
             .spacing(8)
@@ -29031,7 +29055,7 @@ impl Frost {
                 );
             }
             for (pos, workflow) in filtered.iter().enumerate() {
-                let selected = pos == state.selected();
+                let selected = pos == state.page_selection();
                 let mut info = row![self
                     .popup_text(crate::workflow_picker::bound_workflow_feedback(
                         &workflow.name
@@ -29125,30 +29149,58 @@ impl Frost {
             }
         }
 
-        let count_text = if filtered.len() == 1 {
-            "1 workflow".to_owned()
-        } else {
-            format!("{} workflows", filtered.len())
+        let paged = total > workflow_picker::MAX_RESULTS;
+        let page = state.page_range();
+        let summary = match (paged, compact) {
+            (true, true) => format!("{}–{} / {total}", page.start + 1, page.end),
+            (true, false) => format!("{}–{} of {total} workflows", page.start + 1, page.end),
+            _ if total == 1 => "1 workflow".to_owned(),
+            _ => format!("{total} workflows"),
         };
-        let hint = if compact {
-            "Esc close"
-        } else {
-            "↑↓ navigate · Enter select · Esc close"
-        };
-        let footer_size = (font_size * 0.68).max(10.0);
-        let footer = row![
-            self.popup_text(hint)
-                .size(footer_size)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .color(self.c_text_dim()),
-            Space::new().width(Length::Fill),
-            self.popup_text(count_text)
-                .size(footer_size)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .color(self.c_text_dim()),
-        ]
+        let mut footer = row![self
+            .popup_text(summary)
+            .width(Length::Fill)
+            .size((font_size * 0.85).max(11.0))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(self.c_text_dim())]
         .spacing(8)
         .align_y(iced::Alignment::Center);
+        if !compact || !paged {
+            let hint = if compact {
+                "Esc close"
+            } else if paged {
+                "PgUp/PgDn page · Enter select"
+            } else {
+                "↑↓ navigate · Enter select · Esc close"
+            };
+            footer = footer.push(
+                self.popup_text(hint)
+                    .size((font_size * 0.72).max(10.0))
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .color(self.c_text_dim()),
+            );
+        }
+        if paged {
+            let control = |label: &'static str, forward, enabled: bool| {
+                button(self.popup_text(label))
+                    .padding([3, 7])
+                    .style(button::secondary)
+                    .on_press_maybe(
+                        enabled
+                            .then(|| Message::WorkflowPickerPage(state.page_identity(), forward)),
+                    )
+            };
+            // Reset an unfinished button press on any page or query change.
+            // The query field keeps its opening identity and caret.
+            footer = footer.push(widget_identity_scope::scope(
+                state.page_identity(),
+                row![
+                    control("Prev", false, page.start > 0),
+                    control("Next", true, page.end < total),
+                ]
+                .spacing(4),
+            ));
+        }
 
         let body = column![
             query_line,
