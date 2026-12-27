@@ -34280,7 +34280,7 @@ impl Frost {
         let picker = self.palette.quick_select.as_ref();
         let snapshot = self.palette.quick_epoch();
         let placeholder = if picker.is_some() {
-            "Filter, e.g. ext:rs line:7-20…"
+            "Filter, e.g. ext:rs line:7-20 col:3…"
         } else {
             "Type to filter…"
         };
