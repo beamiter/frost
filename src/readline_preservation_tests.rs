@@ -228,6 +228,8 @@ fn run_child(root: &Path) {
                 "review keys stayed out of readline"
             );
 
+            check_workflow_navigation(&mut app);
+            check_block_navigation(&mut app);
             check_block_query_recovery(&mut app);
             assert_eq!(
                 snapshot(&mut app, 0, root),
@@ -447,6 +449,7 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         )
         .collect();
     app.history_picker = Some(history_picker::HistoryPickerState::new(records));
+    assert!(app.overlay_owns_editor_keys());
     let _ = app.update(Message::HistoryPickerInput("build".into()));
     let ctrl = Modifiers::CTRL;
     for (modifiers, repeat, frequent) in [
@@ -483,10 +486,50 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
             })
         );
     }
+    for (named, code, expected) in [
+        (keyboard::key::Named::End, Code::End, "build often"),
+        (keyboard::key::Named::Home, Code::Home, "build recent"),
+    ] {
+        let _ = app.update(named_press(named, code, ctrl, false));
+        let picker = app.history_picker.as_ref().unwrap();
+        assert_eq!(picker.selected_command().as_deref(), Some(expected));
+        assert_eq!(picker.query(), "build");
+    }
     let _ = app.update(Message::HistoryPickerClose);
+    assert!(!app.overlay_owns_editor_keys());
 }
 
-fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
+fn check_workflow_navigation(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Named},
+        Modifiers,
+    };
+    use workflow_picker::{WorkflowOverlay, WorkflowPickerState};
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/workflows");
+    let state = WorkflowPickerState::load_from(app.sessions[app.active].id, &[bundled]);
+    let count = state.filtered().len();
+    assert!(count > 1);
+    app.workflow_overlay = Some(WorkflowOverlay::Picker(Box::new(state)));
+    assert!(app.overlay_owns_editor_keys());
+    for (named, code, expected) in [
+        (Named::End, Code::End, count - 1),
+        (Named::Home, Code::Home, 0),
+    ] {
+        let _ = app.update(named_press(named, code, Modifiers::CTRL, false));
+        let Some(WorkflowOverlay::Picker(picker)) = &app.workflow_overlay else {
+            panic!("navigation dismissed the workflow picker");
+        };
+        assert_eq!(picker.selected(), expected);
+    }
+    let _ = app.update(named_press(
+        Named::Escape,
+        Code::Escape,
+        Modifiers::NONE,
+        false,
+    ));
+}
+
+fn publish_block_hits(app: &mut Frost) -> &BlockSearchState {
     let open = app.block_search.as_ref().expect("Block search opened");
     let identity = BlockSearchBuildIdentity {
         session_id: open.session_id,
@@ -531,6 +574,11 @@ fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
     ));
     let ready = app.block_search.as_ref().unwrap();
     assert!(!ready.busy());
+    ready
+}
+
+fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
+    let ready = publish_block_hits(app);
     assert_eq!(ready.hits.len(), 1, "one result for the needle block");
     ready.hits[0].clone()
 }
@@ -538,6 +586,65 @@ fn finish_block_search(app: &mut Frost) -> block_mode::BlockSearchHit {
 fn context_toggle() -> Message {
     use keyboard::key::{Code, Named};
     named_press(Named::F2, Code::F2, keyboard::Modifiers::NONE, false)
+}
+
+fn check_block_navigation(app: &mut Frost) {
+    use keyboard::{
+        key::{Code, Named},
+        Modifiers,
+    };
+    let _ = app.update(Message::BlockBrowse);
+    let _ = app.update(Message::BlockSearchInput("check".into()));
+    let ready = publish_block_hits(app);
+    // Each of the three Bash runs matches its command and one output line.
+    assert_eq!(ready.hits.len(), 6);
+    let intent = ready.intent();
+    assert!(app.overlay_owns_editor_keys());
+    let _ = app.update(context_toggle());
+    for (named, code, expected) in [
+        (Named::ArrowDown, Code::ArrowDown, 2),
+        (Named::End, Code::End, 5),
+        (Named::ArrowUp, Code::ArrowUp, 2),
+        (Named::Home, Code::Home, 0),
+    ] {
+        let _ = app.update(named_press(Named::F3, Code::F3, Modifiers::NONE, false));
+        assert_eq!(
+            app.block_search.as_ref().unwrap().copy_feedback,
+            Some(block_result::Feedback::Context)
+        );
+        let _ = app.update(named_press(named, code, Modifiers::CTRL, false));
+        let open = app.block_search.as_ref().unwrap();
+        assert_eq!(open.selected, expected, "{named:?}");
+        assert_eq!(open.intent(), intent);
+        assert!(open.show_context);
+        assert_eq!(open.copy_feedback, None);
+    }
+
+    // A direct End message would overtake the preceding ignored Down and
+    // wrap to the first block instead of finishing on the last result.
+    let input = find_focus::picker_input(
+        BLOCK_SEARCH_INPUT_ID.clone(),
+        &intent.query,
+        text_input("", &intent.query).on_input(Message::BlockSearchInput),
+        find_focus::PickerKeys::CtrlEdges,
+    );
+    let events =
+        [(Named::ArrowDown, Code::ArrowDown), (Named::End, Code::End)].map(|(named, code)| {
+            match named_press(named, code, Modifiers::CTRL, false) {
+                Message::Key(event, _) => event,
+                _ => unreachable!(),
+            }
+        });
+    let (direct, subscription) = focused_input_batch(input, events);
+    assert!(direct.is_empty());
+    assert_eq!(subscription.len(), 2);
+    for (message, expected) in subscription.into_iter().zip([2, 5]) {
+        let _ = app.update(message);
+        let open = app.block_search.as_ref().unwrap();
+        assert_eq!(open.selected, expected);
+        assert_eq!(open.intent(), intent);
+    }
+    let _ = app.update(Message::BlockBrowse);
 }
 
 fn check_block_context_shortcuts(app: &mut Frost) {
@@ -1094,14 +1201,48 @@ fn snapshot(app: &mut Frost, index: usize, root: &Path) -> (usize, String) {
 
 // Match Iced's single-frame order: the old widget sees every event first.
 // Its messages are reduced before the WindowKey subscription sees Ignored keys.
-fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
-    use crate::test_renderer::{software_renderer, HeadlessRenderer, InputState};
+fn focused_input_batch(
+    mut input: iced::Element<'_, Message, iced::Theme, crate::test_renderer::HeadlessRenderer>,
+    events: impl IntoIterator<Item = keyboard::Event>,
+) -> (Vec<Message>, Vec<Message>) {
+    use crate::test_renderer::{software_renderer, InputState};
     use iced::advanced::{layout, mouse, widget::Tree, Layout, Shell};
+    let window = iced::window::Id::unique();
+    let renderer = software_renderer();
+    let mut tree = Tree::new(input.as_widget());
+    let viewport = iced::Rectangle::with_size(iced::Size::new(320.0, 48.0));
+    let node = input.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+    );
+    tree.children[0].state.downcast_mut::<InputState>().focus();
+    let mut direct = Vec::new();
+    let mut subscription = Vec::new();
+    for event in events {
+        let mut shell = Shell::new(&mut direct);
+        input.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(event.clone()),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        if !shell.is_event_captured() {
+            subscription.push(Message::WindowKey(window, event, None));
+        }
+    }
+    (direct, subscription)
+}
+
+fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
     use keyboard::{
         key::{Code, Named, Physical},
         Key, Location, Modifiers,
     };
-    let window = iced::window::Id::unique();
     let press = |key: Key, code, text, modifiers| keyboard::Event::KeyPressed {
         key: key.clone(),
         modified_key: key,
@@ -1127,28 +1268,16 @@ fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
     for (query, accepted) in [("zxqx", false), ("orig", true)] {
         let state = TabSwitcherState::default();
         let opening = Arc::clone(&state.identity);
-        let mut input: iced::Element<'_, Message, iced::Theme, HeadlessRenderer> =
-            find_focus::switcher_input(
-                TAB_SWITCHER_INPUT_ID.clone(),
-                "",
-                text_input("", "")
-                    .on_input(move |value| Message::TabSwitcherInput(opening.clone(), value)),
-                state.keys.clone(),
-            );
-        app.tab_switcher = Some(state);
-        let renderer = software_renderer();
-        let mut tree = Tree::new(input.as_widget());
-        let viewport = iced::Rectangle::with_size(iced::Size::new(320.0, 48.0));
-        let node = input.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        let input = find_focus::switcher_input(
+            TAB_SWITCHER_INPUT_ID.clone(),
+            "",
+            text_input("", "")
+                .on_input(move |value| Message::TabSwitcherInput(opening.clone(), value)),
+            state.keys.clone(),
         );
-        tree.children[0].state.downcast_mut::<InputState>().focus();
-        let mut direct = Vec::new();
-        let mut subscription = Vec::new();
+        app.tab_switcher = Some(state);
         let suffix = "mark confirmed";
-        for event in query
+        let events = query
             .chars()
             .map(letter)
             .chain([
@@ -1161,23 +1290,8 @@ fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {
                     modifiers: Modifiers::NONE,
                 },
             ])
-            .chain(suffix.chars().map(letter))
-        {
-            let mut shell = Shell::new(&mut direct);
-            input.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Keyboard(event.clone()),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            if !shell.is_event_captured() {
-                subscription.push(Message::WindowKey(window, event, None));
-            }
-        }
+            .chain(suffix.chars().map(letter));
+        let (mut direct, subscription) = focused_input_batch(input, events);
         assert_eq!(direct.len(), query.len());
         // A queued click or dismissal must not send the still-unhandled
         // Return to a terminal, even if the old row is a valid target.

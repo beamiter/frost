@@ -2616,7 +2616,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Start with @exit:1 @time:>=2s @cwd:/work @id:0..9, then optional search text. Use ms, s, m or h. Quote paths with spaces. Use unknown for missing values and @@ for a literal @.";
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
-     ↑↓ select · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
+     ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
 
 fn block_search_bookmarks_have_indexed_text(
     cache: &[block_mode::CachedBlockSearchZone],
@@ -3094,6 +3094,38 @@ impl BlockSearchState {
         }
         let current = self.selected.min(len - 1);
         self.selected = if current == 0 { len - 1 } else { current - 1 };
+    }
+
+    /// Results from each block are contiguous, even for a capped search.
+    /// Move within those results without regrouping or restarting the matcher.
+    fn select_adjacent_block(&mut self, forward: bool) {
+        let hits = &self.hits;
+        let Some(last) = hits.len().checked_sub(1) else {
+            self.select_first();
+            return;
+        };
+        self.selected = self.selected.min(last);
+        let current = hits[self.selected].zone_id;
+        let target = if forward {
+            hits[self.selected..]
+                .iter()
+                .position(|hit| hit.zone_id != current)
+                .map_or(0, |offset| self.selected + offset)
+        } else {
+            // Find the previous group's last row, then its first.
+            let end = hits[..self.selected]
+                .iter()
+                .rposition(|hit| hit.zone_id != current)
+                .unwrap_or(last);
+            hits[..end]
+                .iter()
+                .rposition(|hit| hit.zone_id != hits[end].zone_id)
+                .map_or(0, |index| index + 1)
+        };
+        if hits[target].zone_id != current {
+            self.copy_feedback = None;
+            self.selected = target;
+        }
     }
 
     fn select_first(&mut self) {
@@ -5465,7 +5497,6 @@ enum Message {
     AgentSessionsSort(jterm_core::agent_sessions::SessionSort),
     AgentSessionsClear,
     AgentSessionsStep(isize),
-    PickerCapturedNavigation(keyboard::Event),
     AgentSessionsProvider(Option<jterm_core::agent_sessions::SessionProvider>),
     AgentSessionsStatus(Option<jterm_core::agent_sessions::SessionStatus>),
     AgentSessionsSelect(agent_sessions::SessionKey),
@@ -10000,6 +10031,16 @@ impl Frost {
             && self.sidebar_menu.is_none()
             && self.sidebar_dialog.is_none()
             && self.sidebar_delete_confirm.is_none()
+    }
+
+    /// Keep editor focus, window key routing and queued Vim events in
+    /// agreement while a picker or the Tools menu covers the active pane.
+    fn overlay_owns_editor_keys(&self) -> bool {
+        self.reference_tools_selection.is_some()
+            || self.agent_sessions.open
+            || self.history_picker.is_some()
+            || self.workflow_overlay.is_some()
+            || self.block_search.is_some()
     }
 
     fn terminal_input_unblocked_by_ui(&self, ignore_eva_focus: bool) -> bool {
@@ -16007,6 +16048,12 @@ impl Frost {
                     }
                 }
             }
+            Key::Named(direction @ (Named::ArrowDown | Named::ArrowUp))
+                if mods == keyboard::Modifiers::CTRL =>
+            {
+                state.select_adjacent_block(*direction == Named::ArrowDown);
+                return Some(self.block_search_snap_task());
+            }
             Key::Named(Named::ArrowDown) => {
                 state.select_next();
                 return Some(self.block_search_snap_task());
@@ -20447,10 +20494,9 @@ impl Frost {
         self.sync_terminal_ime_owner();
         self.sync_terminal_focus_owner();
         let active = self.sessions.get(self.active).map(|s| s.id);
+        let editor_focused = self.focused && !self.overlay_owns_editor_keys();
         for (id, editor) in &mut self.vim9_tabs {
-            editor.focus_embedded(
-                self.focused && active == Some(*id) && self.reference_tools_selection.is_none(),
-            );
+            editor.focus_embedded(editor_focused && active == Some(*id));
         }
         self.sync_desktop_sessions();
         let eva_needs_redraw = self.sync_eva();
@@ -20614,7 +20660,7 @@ impl Frost {
             .get(self.active)
             .is_some_and(|s| self.vim9_tabs.contains_key(&s.id));
         if editor_active
-            && self.reference_tools_selection.is_none()
+            && !self.overlay_owns_editor_keys()
             && matches!(
                 &message,
                 Message::WindowKey(..)
@@ -21013,8 +21059,8 @@ impl Frost {
             }
             Message::EmbeddedVim(id, message) => {
                 // A queued editor event may outlive its focus subscription.
-                // The visible Tools menu owns it; it must not move/modify Vim.
-                if self.reference_tools_selection.is_some()
+                // A key owned by the overlay must not also modify Vim.
+                if self.overlay_owns_editor_keys()
                     && matches!(
                         message.as_ref(),
                         vim9_ide::Message::Keyboard(..)
@@ -22668,28 +22714,6 @@ impl Frost {
             }
             Message::AgentSessionsTick(scheduled_at) => {
                 return self.poll_agent_sessions(scheduled_at);
-            }
-            Message::PickerCapturedNavigation(event) => {
-                if self.agent_sessions.open && !self.agent_sessions.editing() {
-                    return self.update(Message::Key(event, None));
-                }
-                // Iced captures Home/End to move the input caret. Only forward
-                // Ctrl+Home/End to history, never to the underlying terminal.
-                if let keyboard::Event::KeyPressed {
-                    key:
-                        key @ keyboard::Key::Named(
-                            keyboard::key::Named::Home | keyboard::key::Named::End,
-                        ),
-                    modifiers,
-                    ..
-                } = &event
-                {
-                    if *modifiers == keyboard::Modifiers::CTRL {
-                        return self
-                            .handle_history_picker_key(key, *modifiers, None, false)
-                            .unwrap_or_else(Task::none);
-                    }
-                }
             }
             Message::AgentSessionsScope(enabled) => {
                 self.agent_sessions.project_selection = None;
@@ -28934,13 +28958,16 @@ impl Frost {
         );
         let compact = workflow_compact_chrome(panel_size, font_size);
 
-        let query: Element<'_, Message> = text_input("Find workflows…", state.query())
-            .style(self.popup_input_style())
-            .font(self.mono)
-            .id(WORKFLOW_PICKER_INPUT_ID.clone())
-            .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
-            .size(font_size)
-            .into();
+        let query = find_focus::picker_input(
+            WORKFLOW_PICKER_INPUT_ID.clone(),
+            state.query(),
+            text_input("Find workflows…", state.query())
+                .style(self.popup_input_style())
+                .font(self.mono)
+                .on_input(move |query| Message::WorkflowPickerInput(snapshot, query))
+                .size(font_size),
+            find_focus::PickerKeys::CtrlEdges,
+        );
         let query_line = row![self.popup_text("⚙").color(accent), query]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -29335,13 +29362,16 @@ impl Frost {
         } else {
             "Recall a command…"
         };
-        let query: Element<'_, Message> = text_input(placeholder, state.query())
-            .style(self.popup_input_style())
-            .font(self.mono)
-            .id(HISTORY_PICKER_INPUT_ID.clone())
-            .on_input(Message::HistoryPickerInput)
-            .size(self.effective_font_size())
-            .into();
+        let query = find_focus::picker_input(
+            HISTORY_PICKER_INPUT_ID.clone(),
+            state.query(),
+            text_input(placeholder, state.query())
+                .style(self.popup_input_style())
+                .font(self.mono)
+                .on_input(Message::HistoryPickerInput)
+                .size(self.effective_font_size()),
+            find_focus::PickerKeys::CtrlEdges,
+        );
         use history_picker::{HistoryAction, HistoryStatus};
         let literal = tooltip(
             button(self.popup_text("Literal"))
@@ -29686,11 +29716,15 @@ impl Frost {
             let accent = self.c_accent();
             row![
                 text("⌕").size(self.effective_font_size()).color(accent),
-                text_input("Search blocks · try @exit:1 @time:>=2s error", &state.query)
-                    .style(self.popup_input_style())
-                    .id(BLOCK_SEARCH_INPUT_ID.clone())
-                    .on_input(Message::BlockSearchInput)
-                    .size(self.effective_font_size())
+                find_focus::picker_input(
+                    BLOCK_SEARCH_INPUT_ID.clone(),
+                    &state.query,
+                    text_input("Search blocks · try @exit:1 @time:>=2s error", &state.query)
+                        .style(self.popup_input_style())
+                        .on_input(Message::BlockSearchInput)
+                        .size(self.effective_font_size()),
+                    find_focus::PickerKeys::CtrlEdges,
+                )
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center)
@@ -41615,20 +41649,6 @@ impl Frost {
                         } = &event
                         {
                             Some(Message::CapturedEnterPress(id, event))
-                        } else if matches!(
-                            &event,
-                            keyboard::Event::KeyPressed {
-                                key: keyboard::Key::Named(
-                                    keyboard::key::Named::Home | keyboard::key::Named::End
-                                ),
-                                ..
-                            }
-                        ) || matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Character(value), modifiers, .. } if modifiers.control() && value.eq_ignore_ascii_case("l"))
-                        {
-                            // A session picker owns list-edge navigation even when its
-                            // search field also handles the caret key. Other surfaces
-                            // retain the widget's captured behavior without redispatch.
-                            Some(Message::PickerCapturedNavigation(event))
                         } else if captured_key_is_enter_release(&event)
                             || matches!(
                                 &event,
@@ -55192,6 +55212,42 @@ expect(b'.')
         empty.select_last();
         empty.select_page(true);
         assert_eq!(empty.selected, 0);
+    }
+
+    #[test]
+    fn block_navigation_wraps_and_preserves_selection_within_a_single_block() {
+        let mut state = BlockSearchState {
+            hits: [9, 9, 7, 7, 7, 2]
+                .into_iter()
+                .map(block_search_hit)
+                .collect(),
+            selected: 1,
+            capped: true,
+            ..Default::default()
+        };
+        for (forward, expected) in [(true, 2), (true, 5), (true, 0), (false, 5), (false, 2)] {
+            state.select_adjacent_block(forward);
+            assert_eq!(state.selected, expected);
+        }
+        state.selected = 4;
+        state.select_adjacent_block(false);
+        assert_eq!(state.selected, 0);
+        state.selected = usize::MAX;
+        state.select_adjacent_block(false);
+        assert_eq!(state.selected, 2);
+
+        state.hits.truncate(2);
+        state.selected = 1;
+        state.copy_feedback = Some(block_result::Feedback::Line);
+        for forward in [true, false] {
+            state.select_adjacent_block(forward);
+            assert_eq!(state.selected, 1);
+            assert_eq!(state.copy_feedback, Some(block_result::Feedback::Line));
+        }
+        state.hits.clear();
+        state.select_adjacent_block(true);
+        assert_eq!(state.selected, 0);
+        assert!(state.copy_feedback.is_none());
     }
 
     #[test]

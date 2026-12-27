@@ -19,7 +19,43 @@ struct Input<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
+    picker: Option<PickerKeys>,
     switcher: Option<SwitcherKeys>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PickerKeys {
+    CtrlEdges,
+    Sessions { editing: bool },
+}
+
+impl PickerKeys {
+    fn routes(self, event: &keyboard::Event) -> bool {
+        use keyboard::{key::Named, Key, Modifiers};
+        let keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        // Match the editor's logical key. With NumLock the same physical
+        // Home/End keys can be digits, which still belong to the query.
+        let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
+        match self {
+            Self::CtrlEdges => edge && *modifiers == Modifiers::CTRL,
+            // The bulk organizer keeps the query on screen but suspends
+            // list navigation, so let the editor move its own caret.
+            Self::Sessions { editing } => {
+                !editing
+                    && (edge
+                        || (modifiers.control()
+                            && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("l"))))
+            }
+        }
+    }
 }
 
 /// An Iced event batch reaches the current editor before any of its
@@ -155,6 +191,30 @@ pub(crate) fn input<
         content: content.id(id).into(),
         shortcut,
         interaction_enabled,
+        picker: None,
+        switcher: None,
+    })
+}
+
+/// Keep list navigation on the same ordered keyboard stream as arrows and Enter.
+pub(crate) fn picker_input<
+    'a,
+    Message: Clone + 'a,
+    Theme: text_input::Catalog + 'a,
+    Renderer: text::Renderer + 'a,
+>(
+    id: Id,
+    value: &str,
+    content: text_input::TextInput<'a, Message, Theme, Renderer>,
+    mode: PickerKeys,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(Input {
+        id: id.clone(),
+        value: Value::new(value),
+        content: content.id(id).into(),
+        shortcut: None,
+        interaction_enabled: true,
+        picker: Some(mode),
         switcher: None,
     })
 }
@@ -176,6 +236,7 @@ pub(crate) fn switcher_input<
         content: content.id(id).into(),
         shortcut: None,
         interaction_enabled: true,
+        picker: None,
         switcher: Some(keys),
     })
 }
@@ -301,7 +362,10 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 // owns the native key latch and rejects unfocused Find actions.
                 // The switcher must still consume its queued Return. A late
                 // IME commit should never fall through to the terminal.
-                if self.switcher.is_some() || matches!(event, Event::InputMethod(_)) {
+                if self.switcher.is_some()
+                    || self.picker.is_some()
+                    || matches!(event, Event::InputMethod(_))
+                {
                     shell.capture_event();
                 }
                 return;
@@ -369,6 +433,14 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             }
             Event::Window(iced::window::Event::Focused) => state.window_focused = true,
             Event::Keyboard(event) if owns_input && state.window_focused => {
+                if self.picker.is_some_and(|mode| mode.routes(event)) {
+                    // Publishing here would overtake earlier WindowKey events
+                    // in the same batch. Only the IME should capture this press.
+                    if state.composition.owns_key() {
+                        shell.capture_event();
+                    }
+                    return;
+                }
                 if state.shortcut_hold.consumes_repeat(event) {
                     shell.capture_event();
                     return;
@@ -941,23 +1013,103 @@ mod tests {
 mod keyboard_cursor_tests {
     use super::*;
     use crate::test_renderer::{software_renderer, HeadlessRenderer, InputState};
+    use keyboard::{
+        key::{Code, Named},
+        Key, Modifiers,
+    };
 
     #[test]
     fn keyboard_reveal_refocus_preserves_unicode_caret_and_directed_selection() {
+        check_cursor(
+            None,
+            Key::Named(Named::Enter),
+            Code::Enter,
+            Modifiers::CTRL,
+            None,
+        );
+    }
+
+    #[test]
+    fn picker_edges_preserve_unicode_selection_only_for_exact_ctrl() {
+        let mode = Some(PickerKeys::CtrlEdges);
+        for (named, code, edge) in [(Named::Home, Code::Home, 0), (Named::End, Code::End, 4)] {
+            check_cursor(mode, Key::Named(named), code, Modifiers::CTRL, None);
+            for mods in [Modifiers::NONE, Modifiers::CTRL | Modifiers::ALT] {
+                check_cursor(mode, Key::Named(named), code, mods, Some(edge));
+            }
+        }
+    }
+
+    #[test]
+    fn session_picker_leaves_edges_and_ctrl_l_to_window_keys() {
+        let mode = Some(PickerKeys::Sessions { editing: false });
+        for (named, code) in [(Named::Home, Code::Home), (Named::End, Code::End)] {
+            for mods in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::CTRL] {
+                check_cursor(mode, Key::Named(named), code, mods, None);
+            }
+        }
+        check_cursor(
+            mode,
+            Key::Character("l".into()),
+            Code::KeyL,
+            Modifiers::CTRL,
+            None,
+        );
+    }
+
+    #[test]
+    fn bulk_query_keeps_home_and_end_and_numpad_digits_stay_text() {
+        for (named, code, digit, edge) in [
+            (Named::Home, Code::Numpad7, "7", 0),
+            (Named::End, Code::Numpad1, "1", 4),
+        ] {
+            check_cursor(
+                Some(PickerKeys::Sessions { editing: true }),
+                Key::Named(named),
+                code,
+                Modifiers::NONE,
+                Some(edge),
+            );
+            let event = keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Character(digit.into()),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Numpad,
+                modifiers: Modifiers::NONE,
+                text: Some(digit.into()),
+                repeat: false,
+            };
+            assert!(!PickerKeys::Sessions { editing: false }.routes(&event));
+        }
+    }
+
+    fn check_cursor(
+        mode: Option<PickerKeys>,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        editor_edge: Option<usize>,
+    ) {
         let renderer = software_renderer();
         for (start, end) in [(2, 2), (1, 3), (3, 1)] {
             let query = "aé👩‍💻z";
             let value = Value::new(query);
             let id = Id::new("find-key-cursor");
-            let mut element: Element<'_, bool, iced::Theme, HeadlessRenderer> = input(
-                id.clone(),
-                query,
-                iced::widget::text_input("", query)
-                    .width(200)
-                    .on_input(|_| false),
-                Some(Box::new(|event| reveal_chord(event).then_some(true))),
-                true,
-            );
+            let content = iced::widget::text_input("", query)
+                .width(200)
+                .on_input(|_| false);
+            let mut element: Element<'_, bool, iced::Theme, HeadlessRenderer> =
+                if let Some(mode) = mode {
+                    picker_input(id.clone(), query, content, mode)
+                } else {
+                    input(
+                        id.clone(),
+                        query,
+                        content,
+                        Some(Box::new(|event| reveal_chord(event).then_some(true))),
+                        true,
+                    )
+                };
             let mut tree = Tree::new(element.as_widget());
             let viewport = Rectangle::with_size(Size::new(300.0, 60.0));
             let node = element.as_widget_mut().layout(
@@ -969,29 +1121,50 @@ mod keyboard_cursor_tests {
             state.focus();
             state.select_range(start, end);
             let before = state.cursor().state(&value);
-            let key = keyboard::Key::Named(keyboard::key::Named::Enter);
             let event = Event::Keyboard(keyboard::Event::KeyPressed {
                 key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                modified_key: key.clone(),
+                physical_key: keyboard::key::Physical::Code(code),
                 location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::CTRL,
+                modifiers,
                 text: None,
                 repeat: false,
             });
             let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert!(shell.is_event_captured());
+            let mut update = |tree: &mut Tree, event: &Event| {
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    tree,
+                    event,
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                    &viewport,
+                );
+                shell.is_event_captured()
+            };
+            let captured = update(&mut tree, &event);
+            if mode.is_some() {
+                assert_eq!(captured, editor_edge.is_some());
+                let state = tree.children[0].state.downcast_ref::<InputState>();
+                let expected = editor_edge.map_or(before, text_input::cursor::State::Index);
+                assert_eq!(state.cursor().state(&value), expected);
+                if !captured {
+                    use iced::advanced::input_method::Event as Ime;
+                    update(
+                        &mut tree,
+                        &Event::InputMethod(Ime::Preedit("候".into(), None)),
+                    );
+                    assert!(update(&mut tree, &event));
+                    let state = tree.children[0].state.downcast_ref::<InputState>();
+                    assert_eq!(state.cursor().state(&value), before);
+                }
+                assert!(messages.is_empty());
+                continue;
+            }
+            assert!(captured);
             assert_eq!(messages, [true]);
             element.as_widget_mut().operate(
                 &mut tree,

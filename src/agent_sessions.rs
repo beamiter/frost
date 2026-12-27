@@ -2892,14 +2892,20 @@ impl super::Frost {
         let codex = state.codex_count;
         let claude = state.catalog.sessions.len() - codex;
         let observed = state.observed_count;
-        let query = text_input(
-            "Search names, tags, projects…  provider:codex tag:review -is:live",
+        let query = crate::find_focus::picker_input(
+            super::AGENT_SESSIONS_INPUT_ID.clone(),
             &state.query,
-        )
-        .id(super::AGENT_SESSIONS_INPUT_ID.clone())
-        .on_input(M::AgentSessionsQuery)
-        .size(size)
-        .padding(9);
+            text_input(
+                "Search names, tags, projects…  provider:codex tag:review -is:live",
+                &state.query,
+            )
+            .on_input(M::AgentSessionsQuery)
+            .size(size)
+            .padding(9),
+            crate::find_focus::PickerKeys::Sessions {
+                editing: state.editing(),
+            },
+        );
         let providers = [
             ("All agents", None),
             ("Codex", Some(SessionProvider::Codex)),
