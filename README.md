@@ -256,6 +256,7 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 在普通文件的文本预览中按 `Ctrl+G` 选中行号框，输入 `42`、`L42` 或 `#L42` 后按 Enter 跳到第 42 行。`$` 跳到最后一行。
   已选中一行时，用 `.+10` 向后跳 10 行，`.-10` 向前跳 10 行。`+10` 仍表示第 10 行。超出范围会保留原选择。
   输入 `8-12`、`#L8-L12` 或 `#L8-12` 可选中第 8 至 12 行。**Copy lines** 保留中间的原始换行符，省去最后一行的行尾符。
+  也可以单击一行，再按住 Shift 单击另一行。继续按住 Shift 单击可从原来的起点向上或向下调整范围，复制时按文件顺序排列。
   相对跳转以首行为准。刷新时保留所选范围，若文件变短导致范围越界，复制按钮会禁用。
 - OSC 8 显式超链接会随网格、scrollback 与 resize/reflow 保留；`Ctrl+单击` 打开时与文本
   检测链接共用同一套安全策略，只允许无凭据、无视觉欺骗的绝对 HTTP(S) URL。URI、id 和
@@ -1419,7 +1420,11 @@ originating local terminal's working directory.
 **Go to line** reveals and highlights a one-based source line. A terminal
 reference with a reported column also brings that character into view and
 highlights it. Columns count Unicode characters starting at one. The toolbar
-offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. **Find**
+offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. To copy
+several lines, enter a range such as `8-12` or `#L8-L12` in **Go to line**,
+or click the first line and Shift+click the other end. Further Shift+clicks
+adjust the range from the same anchor. **Copy lines** keeps the original line
+separators in source order and omits the last line's terminator. **Find**
 marks literal occurrences, including multiple matches on one line. **Prev**
 and **Next** wrap through matches and reveal the active occurrence
 horizontally. **Match case** is on by default. The preview indexes the first
