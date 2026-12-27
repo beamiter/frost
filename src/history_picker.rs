@@ -132,19 +132,50 @@ pub fn display_command(command: &str) -> String {
     crate::review_text::visible_bounded_chars(command, 4 * 1024, MAX_DISPLAY_CHARS)
 }
 
+pub(crate) struct CommandPreview {
+    pub(crate) text: String,
+    /// UTF-8 byte range in the preview, excluding any generated ellipses.
+    pub(crate) matched: Option<std::ops::Range<usize>>,
+}
+
+/// Project the cached match onto one continuous, bounded source excerpt.
+/// A real trailing ellipsis is content. Only clipping adds a synthetic one.
+/// Never search the joined preview, where the seam can create a false match.
+fn visible_literal(
+    source: &str,
+    shown: &str,
+    start: usize,
+    query: &str,
+) -> Option<std::ops::Range<usize>> {
+    let visible = if source == shown {
+        shown
+    } else {
+        shown.strip_suffix('…')?
+    };
+    let end = (start + query.len()).min(visible.len());
+    let part = visible.get(start..end)?;
+    (!part.is_empty() && source.starts_with(visible) && query.starts_with(part))
+        .then_some(start..end)
+}
+
 /// Keep the executable visible even for a literal match near the end of
 /// a very long command. Limit both scans to a fixed number of characters.
-fn literal_preview(command: &str, start: usize, query: &str) -> String {
+fn literal_preview(command: &str, start: usize, query: &str) -> CommandPreview {
     const HEAD: usize = 28;
     const TAIL: usize = MAX_DISPLAY_CHARS - HEAD - 1;
+    let prefix = || {
+        let text = display_command(command);
+        let matched = visible_literal(command, &text, start, query);
+        CommandPreview { text, matched }
+    };
     let prefix_end = command.char_indices().nth(MAX_DISPLAY_CHARS - 1);
     if prefix_end
         .is_none_or(|(end, ch)| end + ch.len_utf8() == command.len() || start + query.len() <= end)
     {
-        return display_command(command);
+        return prefix();
     }
     let Some((head_end, _)) = command.char_indices().nth(HEAD) else {
-        return display_command(command);
+        return prefix();
     };
     // Give the match priority over leading context, reserving a character
     // for the trailing ellipsis if more text follows.
@@ -158,16 +189,24 @@ fn literal_preview(command: &str, start: usize, query: &str) -> String {
         .last()
         .map_or(start, |(index, _)| index);
     if tail_start <= head_end {
-        return display_command(command);
+        return prefix();
     }
     let mut text = crate::review_text::visible_bounded_chars(&command[..head_end], 256, HEAD);
     text.push('…');
+    let offset = text.len();
     text.push_str(&crate::review_text::visible_bounded_chars(
         &command[tail_start..],
         4096,
         TAIL,
     ));
-    text
+    let matched = visible_literal(
+        &command[tail_start..],
+        &text[offset..],
+        start - tail_start,
+        query,
+    )
+    .map(|range| offset + range.start..offset + range.end);
+    CommandPreview { text, matched }
 }
 
 /// Compact cwd chrome for picker rows. The index may store 16 KiB paths; the
@@ -219,6 +258,40 @@ pub enum HistoryAction {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyPart {
+    Command,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyFeedback {
+    Command,
+    Directory,
+    NoDirectory,
+}
+
+/// A toolbar click belongs to this selection, even when a later query or
+/// a navigation round trip ends on the same immutable history record.
+#[derive(Clone)]
+pub(crate) struct CopyRequest {
+    part: CopyPart,
+    selection: Arc<()>,
+    record: Arc<CommandHistoryRecord>,
+}
+
+impl std::fmt::Debug for CopyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyRequest")
+            .field("part", &self.part)
+            .finish_non_exhaustive()
+    }
+}
+
+fn record_directory(record: &CommandHistoryRecord) -> Option<&str> {
+    record.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())
+}
+
 /// 历史选择器状态。`entries` 最新在前，在打开浮层
 /// 时加载一次；期间新完成的命令会在下一次打开时出现。
 pub struct HistoryPickerState {
@@ -228,6 +301,9 @@ pub struct HistoryPickerState {
     query: String,
     /// Rank across all pages. Only the view translates this to a local row.
     selected: usize,
+    copy_selection: Arc<()>,
+    copy_feedback: Option<CopyFeedback>,
+    pub(crate) copy_key_claimed: bool,
     entries: Vec<Arc<CommandHistoryRecord>>,
     matcher: SkimMatcherV2,
     linear_matcher: SkimMatcherV2,
@@ -301,6 +377,9 @@ impl HistoryPickerState {
             target_session_id: None,
             query: String::new(),
             selected: 0,
+            copy_selection: Arc::new(()),
+            copy_feedback: None,
+            copy_key_claimed: false,
             entries: entries.into_iter().map(Arc::new).collect(),
             matcher: SkimMatcherV2::default(),
             // A nonempty match always exceeds one matrix element, selecting
@@ -429,15 +508,18 @@ impl HistoryPickerState {
 
     /// Queued clicks retain the original row across page and query changes.
     /// Only acceptance copies the raw command.
-    pub fn page_rows(
+    pub(crate) fn page_rows(
         &self,
-    ) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, String, usize)> {
+    ) -> impl ExactSizeIterator<Item = (&Arc<CommandHistoryRecord>, CommandPreview, usize)> {
         self.candidates[self.page_range()].iter().map(|hit| {
             let record = &self.entries[hit.index];
             let preview = if self.literal && !self.query.is_empty() {
                 literal_preview(&record.command, hit.literal_start, &self.query)
             } else {
-                display_command(&record.command)
+                CommandPreview {
+                    text: display_command(&record.command),
+                    matched: None,
+                }
             };
             (record, preview, hit.runs)
         })
@@ -547,6 +629,7 @@ impl HistoryPickerState {
         {
             self.rebuild_count += 1;
         }
+        self.invalidate_copy();
         self.selected = 0;
         self.tail_unranked = false;
         let grouped = self.unique();
@@ -650,7 +733,11 @@ impl HistoryPickerState {
     }
 
     fn select(&mut self, index: usize) {
-        self.selected = index.min(self.match_count().saturating_sub(1));
+        let selected = index.min(self.match_count().saturating_sub(1));
+        if self.selected != selected {
+            self.invalidate_copy();
+            self.selected = selected;
+        }
         // The first page was already partitioned above. Sort the remaining
         // indices once, on demand, without re-scoring or reading more history.
         if self.selected >= MAX_RESULTS && self.tail_unranked {
@@ -679,11 +766,62 @@ impl HistoryPickerState {
         self.select(self.match_count().saturating_sub(1));
     }
 
+    fn selected_index(&self) -> Option<usize> {
+        if self.is_loading() {
+            return None;
+        }
+        self.candidates.get(self.selected).map(|hit| hit.index)
+    }
+
+    fn invalidate_copy(&mut self) {
+        self.copy_selection = Arc::new(());
+        self.copy_feedback = None;
+    }
+
+    pub(crate) fn copy_feedback(&self) -> Option<CopyFeedback> {
+        self.copy_feedback
+    }
+
+    pub(crate) fn copy_identity(&self) -> Arc<()> {
+        Arc::clone(&self.copy_selection)
+    }
+
+    pub(crate) fn selected_has_directory(&self) -> bool {
+        self.selected_index()
+            .is_some_and(|index| record_directory(&self.entries[index]).is_some())
+    }
+
+    pub(crate) fn copy_request(&self, part: CopyPart) -> Option<CopyRequest> {
+        let record = &self.entries[self.selected_index()?];
+        Some(CopyRequest {
+            part,
+            selection: self.copy_identity(),
+            record: Arc::clone(record),
+        })
+    }
+
+    pub(crate) fn copy_selected(&mut self, request: &CopyRequest) -> Option<&str> {
+        let record = &self.entries[self.selected_index()?];
+        if !Arc::ptr_eq(&self.copy_selection, &request.selection)
+            || !Arc::ptr_eq(record, &request.record)
+        {
+            return None;
+        }
+        // Snapshot records are sanitized on admission. Never copy the bounded
+        // preview, the home-abbreviated display path or the invoking pane's cwd.
+        let (text, feedback) = match request.part {
+            CopyPart::Command => (Some(record.command.as_str()), CopyFeedback::Command),
+            CopyPart::Directory => match record_directory(record) {
+                Some(cwd) => (Some(cwd), CopyFeedback::Directory),
+                None => (None, CopyFeedback::NoDirectory),
+            },
+        };
+        self.copy_feedback = Some(feedback);
+        text
+    }
+
     pub fn selected_command(&self) -> Option<String> {
-        self.candidates
-            .get(self.selected)
-            .and_then(|hit| sanitized_command(&self.entries[hit.index].command))
-            .map(str::to_string)
+        sanitized_command(&self.entries[self.selected_index()?].command).map(str::to_string)
     }
 
     pub(crate) fn selected_recall(&self) -> Option<(usize, String)> {
@@ -753,6 +891,113 @@ mod tests {
         let mut picker = HistoryPickerState::new(entries);
         picker.target_session_id = Some(target);
         picker
+    }
+
+    #[test]
+    fn copy_borrows_complete_command_and_original_directory_without_recalling() {
+        let command = format!("printf {} 目标", "x".repeat(1024));
+        let cwd = format!("/home/user/{}/my project ", "目录".repeat(80));
+        let mut state = session_picker(41, vec![record(&command, Some(&cwd), 0)]);
+        state.set_current_directory(Some("/elsewhere".into()));
+        state.apply_action(HistoryAction::ToggleLiteral);
+        state.set_query("目标");
+        let (row, preview, _) = state.page_rows().next().unwrap();
+        assert_ne!(preview.text, command);
+        assert_eq!(&preview.text[preview.matched.unwrap()], "目标");
+        assert_ne!(display_cwd(&cwd), cwd);
+        let request = state.copy_request(CopyPart::Command).unwrap();
+        assert!(Arc::ptr_eq(row, &request.record));
+        let text = state.copy_selected(&request.clone()).unwrap();
+        assert_eq!(text, command);
+        assert_eq!(text.as_ptr(), request.record.command.as_ptr());
+        assert_eq!(state.copy_feedback(), Some(CopyFeedback::Command));
+        assert!(state.selected_has_directory());
+        let directory = state.copy_request(CopyPart::Directory).unwrap();
+        assert_eq!(state.copy_selected(&directory), Some(cwd.as_str()));
+        assert_eq!(state.copy_feedback(), Some(CopyFeedback::Directory));
+        assert_eq!(state.selected_recall(), Some((41, command)));
+        assert_eq!(state.query(), "目标");
+    }
+
+    #[test]
+    fn missing_or_rejected_history_directory_never_falls_back_to_current_pane() {
+        for cwd in [None, Some(""), Some("   "), Some("/unsafe\npath")] {
+            let mut state = HistoryPickerState::new(vec![record("ls", cwd, 0)]);
+            state.set_current_directory(Some("/current".into()));
+            assert!(!state.selected_has_directory());
+            let request = state.copy_request(CopyPart::Directory).unwrap();
+            assert_eq!(state.copy_selected(&request), None);
+            assert_eq!(state.copy_feedback(), Some(CopyFeedback::NoDirectory));
+            let command = state.copy_request(CopyPart::Command).unwrap();
+            assert_eq!(state.copy_selected(&command), Some("ls"));
+            assert_eq!(state.copy_feedback(), Some(CopyFeedback::Command));
+            state.set_query("absent");
+            assert!(!state.selected_has_directory());
+            assert!(state.copy_request(CopyPart::Command).is_none());
+            assert_eq!(state.copy_selected(&request), None);
+            assert_eq!(state.copy_feedback(), None);
+        }
+    }
+
+    #[test]
+    fn copy_follows_ranked_groups_across_pages_and_rejects_returned_selection() {
+        let mut entries = Vec::new();
+        for i in 0..=MAX_RESULTS {
+            let cwd = format!("/project/{i}");
+            entries.push(record("build", Some(&cwd), 1));
+            entries.push(record("build", Some(&cwd), 0));
+        }
+        let mut state = HistoryPickerState::new(entries);
+        state.apply_action(HistoryAction::ToggleFrequent);
+        assert_eq!(state.match_count(), MAX_RESULTS + 1);
+        let first = state.copy_request(CopyPart::Command).unwrap();
+        assert_eq!(state.copy_selected(&first), Some("build"));
+        assert!(Arc::ptr_eq(&first.selection, &state.copy_identity()));
+        state.apply_action(HistoryAction::NextPage);
+        assert!(!Arc::ptr_eq(&first.selection, &state.copy_identity()));
+        assert_eq!(state.copy_feedback(), None);
+        let directory = state.copy_request(CopyPart::Directory).unwrap();
+        let expected = format!("/project/{MAX_RESULTS}");
+        assert_eq!(state.copy_selected(&directory), Some(expected.as_str()));
+        assert_eq!(state.copy_selected(&first), None);
+        assert_eq!(state.copy_feedback(), Some(CopyFeedback::Directory));
+        state.select_prev();
+        state.select_next();
+        assert_eq!(state.copy_selected(&directory), None);
+        assert_eq!(state.copy_feedback(), None);
+        state.apply_action(HistoryAction::PreviousPage);
+        assert_eq!(state.copy_selected(&first), None);
+    }
+
+    #[test]
+    fn copy_rejects_stale_query_filters_and_reopened_shared_snapshot() {
+        let snapshot = HistorySnapshot {
+            entries: vec![Arc::new(record("build", Some("/work"), 0))],
+            older_not_loaded: false,
+        };
+        let (mut state, load) = HistoryPickerState::begin_load(41, None);
+        assert!(state.finish_load(&load, &snapshot));
+        let before_query = state.copy_request(CopyPart::Command).unwrap();
+        assert_eq!(state.copy_selected(&before_query), Some("build"));
+        state.set_query("build");
+        assert_eq!(state.copy_feedback(), None);
+        assert_eq!(state.copy_selected(&before_query), None);
+        let before_filter = state.copy_request(CopyPart::Directory).unwrap();
+        assert_eq!(state.copy_selected(&before_filter), Some("/work"));
+        state.apply_action(HistoryAction::ToggleUnique);
+        assert_eq!(state.copy_feedback(), None);
+        assert_eq!(state.copy_selected(&before_filter), None);
+        let old = state.copy_request(CopyPart::Command).unwrap();
+        drop(state);
+        let (mut reopened, load) = HistoryPickerState::begin_load(41, None);
+        assert!(reopened.copy_request(CopyPart::Command).is_none());
+        assert_eq!(reopened.copy_selected(&old), None);
+        assert!(reopened.finish_load(&load, &snapshot));
+        let current = reopened.copy_request(CopyPart::Directory).unwrap();
+        assert!(Arc::ptr_eq(&old.record, &current.record));
+        assert_eq!(reopened.copy_selected(&current), Some("/work"));
+        assert_eq!(reopened.copy_selected(&old), None);
+        assert_eq!(reopened.copy_feedback(), Some(CopyFeedback::Directory));
     }
 
     #[test]
@@ -1027,15 +1272,20 @@ mod tests {
         picker.set_query("目");
         picker.set_query("目标[");
         let (row, preview, _) = picker.page_rows().next().unwrap();
-        assert!(preview.starts_with("printf '目标"));
-        assert!(preview.contains("…"));
-        assert!(preview.ends_with("目标[42] 结束'"));
-        assert!(preview.chars().count() <= MAX_DISPLAY_CHARS);
+        assert!(preview.text.starts_with("printf '目标"));
+        assert!(preview.text.contains("…"));
+        assert!(preview.text.ends_with("目标[42] 结束'"));
+        assert!(preview.text.chars().count() <= MAX_DISPLAY_CHARS);
+        assert_eq!(&preview.text[preview.matched.unwrap()], "目标[");
         assert_eq!(row.command, command);
         picker.backspace();
+        let preview = picker.page_rows().next().unwrap().1;
+        assert_eq!(preview.text, display_command(&command));
         assert_eq!(
-            picker.page_rows().next().unwrap().1,
-            display_command(&command)
+            preview.matched,
+            command
+                .find("目标")
+                .map(|start| start..start + "目标".len())
         );
         picker.set_query("目标[42]");
         assert_eq!(picker.selected_recall(), Some((7, command.clone())));
@@ -1051,11 +1301,71 @@ mod tests {
         for len in [78, 80, 90, 91, 500] {
             let query = "界".repeat(len);
             let command = format!("echo {}{query} --next", "x".repeat(180));
-            let text = literal_preview(&command, command.find(&query).unwrap(), &query);
-            assert!(text.starts_with("echo "));
-            assert!(text.contains(&"界".repeat(len.min(90))));
-            assert!(text.chars().count() <= MAX_DISPLAY_CHARS);
+            let preview = literal_preview(&command, command.find(&query).unwrap(), &query);
+            assert!(preview.text.starts_with("echo "));
+            assert_eq!(
+                &preview.text[preview.matched.unwrap()],
+                "界".repeat(len.min(90))
+            );
+            assert!(preview.text.chars().count() <= MAX_DISPLAY_CHARS);
         }
+    }
+
+    #[test]
+    fn literal_highlight_skips_a_false_match_at_the_join_and_keeps_the_real_ellipsis() {
+        // The 28th scalar, inserted ellipsis and first context scalar also
+        // spell the query. Only the later occurrence exists in the command.
+        let command = format!(
+            "{}甲{}乙{}甲…乙",
+            "🙂".repeat(27),
+            "界".repeat(500),
+            "x".repeat(11)
+        );
+        let mut state = HistoryPickerState::new(vec![record(&command, None, 0)]);
+        state.apply_action(HistoryAction::ToggleLiteral);
+        state.set_query("甲…乙");
+        let preview = state.page_rows().next().unwrap().1;
+        let matched = preview.matched.unwrap();
+        assert_eq!(&preview.text[matched.clone()], state.query());
+        assert!(preview.text.find(state.query()).unwrap() < matched.start);
+        assert_eq!(matched.end, preview.text.len());
+        let request = state.copy_request(CopyPart::Command).unwrap();
+        assert_eq!(state.copy_selected(&request), Some(command.as_str()));
+    }
+
+    #[test]
+    fn literal_highlight_distinguishes_real_and_generated_trailing_ellipses() {
+        let prefix = "界".repeat(300);
+        let query = format!("{}…", "🙂".repeat(90));
+        for suffix in ["", "more"] {
+            let command = format!("{prefix}{query}{suffix}");
+            let preview = literal_preview(&command, prefix.len(), &query);
+            assert!(preview.text.ends_with('…'));
+            let expected = if suffix.is_empty() {
+                query.as_str()
+            } else {
+                query.strip_suffix('…').unwrap()
+            };
+            assert_eq!(&preview.text[preview.matched.unwrap()], expected);
+        }
+        let command = format!("{}…", "界".repeat(119));
+        let preview = literal_preview(&command, command.len() - '…'.len_utf8(), "…");
+        assert_eq!(&preview.text[preview.matched.unwrap()], "…");
+    }
+
+    #[test]
+    fn fuzzy_and_empty_literal_queries_leave_the_preview_unmarked() {
+        let command = "echo abc";
+        let mut state = HistoryPickerState::new(vec![record(command, Some("/project"), 0)]);
+        state.set_query("abc");
+        let preview = state.page_rows().next().unwrap().1;
+        assert_eq!(preview.text, command);
+        assert!(preview.matched.is_none());
+        state.set_query("");
+        state.apply_action(HistoryAction::ToggleLiteral);
+        let preview = state.page_rows().next().unwrap().1;
+        assert_eq!(preview.text, command);
+        assert!(preview.matched.is_none());
     }
 
     #[test]
@@ -1629,7 +1939,7 @@ mod tests {
             state
                 .page_rows()
                 .take(3)
-                .map(|(_, text, _)| text)
+                .map(|(_, preview, _)| preview.text)
                 .collect::<Vec<_>>()
         };
         assert_eq!(top_three(&picker), ["echo git", "git", "echo abcgit"]);

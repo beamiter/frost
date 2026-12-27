@@ -66,6 +66,7 @@ mod glass_layout;
 mod glass_profile;
 mod glass_shell_tokens;
 mod history_picker;
+mod history_result;
 mod hosted_repair_ui;
 mod image_drop;
 mod immersive_command;
@@ -5846,6 +5847,7 @@ enum Message {
     TabSwitcherJump(Arc<()>, usize),
     /// Filter text changed in the history picker.
     HistoryPickerInput(String),
+    HistoryPickerCopy(history_picker::CopyRequest),
     HistoryPickerLoaded(std::sync::Weak<()>, Arc<history_picker::HistorySnapshot>),
     /// Filter or page through the loaded history snapshot.
     HistoryPickerAction(history_picker::HistoryAction),
@@ -16319,6 +16321,12 @@ impl Frost {
             self.history_picker = None;
             return Some(Task::none());
         }
+        if !self.focused {
+            return Some(Task::none());
+        }
+        if let Some(task) = self.history_copy_key(key, mods, repeat) {
+            return Some(task);
+        }
         let state = self.history_picker.as_mut()?;
         if mods == keyboard::Modifiers::CTRL {
             if let Key::Character(character) = key {
@@ -23608,8 +23616,15 @@ impl Frost {
                     key, physical_key, ..
                 } = &event
                 {
+                    if find_focus::is_copy_key(key) {
+                        if let Some(state) = self.history_picker.as_mut() {
+                            state.copy_key_claimed = false;
+                            self.keyboard_reports.discard(*physical_key);
+                            return Task::none();
+                        }
+                    }
                     if self.block_search.as_mut().is_some_and(|state| {
-                        if block_result::is_copy_key(key) {
+                        if find_focus::is_copy_key(key) {
                             state.copy_key_claimed = false;
                             return true;
                         }
@@ -24781,20 +24796,24 @@ impl Frost {
                 } else {
                     Task::none()
                 };
-                if self.block_search.as_ref().is_some_and(|state| {
+                // Crossing the compact layout threshold replaces the
+                // scrollable. Remeasure the selected result in the new one.
+                let restore_history = if self.history_picker.is_some() {
+                    self.history_picker_snap_task()
+                } else {
+                    Task::none()
+                };
+                let restore_blocks = if self.block_search.as_ref().is_some_and(|state| {
                     state.show_context || search_was_compact || self.block_search_compact()
                 }) {
                     self.refresh_kitty_handles();
-                    return Task::batch([
-                        self.block_search_snap_task(),
-                        restore_preview,
-                        restore_change,
-                        restore_palette,
-                        restore_remote_picker,
-                        restore_tab_switcher,
-                    ]);
-                }
+                    self.block_search_snap_task()
+                } else {
+                    Task::none()
+                };
                 return Task::batch([
+                    restore_history,
+                    restore_blocks,
                     restore_preview,
                     restore_change,
                     restore_palette,
@@ -24820,6 +24839,9 @@ impl Frost {
                         &mut self.click_tracker,
                     ) {
                         self.finish_cancelled_terminal_mouse_gesture(gesture);
+                    }
+                    if let Some(state) = self.history_picker.as_mut() {
+                        state.copy_key_claimed = false;
                     }
                     if let Some(state) = self.block_search.as_mut() {
                         state.bookmark_key_held = false;
@@ -27005,6 +27027,7 @@ impl Frost {
                 }
                 return self.history_picker_snap_task();
             }
+            Message::HistoryPickerCopy(request) => return self.copy_history_result(&request),
             Message::HistoryPickerAction(action) => {
                 let Some(state) = self.history_picker.as_mut() else {
                     return Task::none();
@@ -29370,7 +29393,7 @@ impl Frost {
                 .font(self.mono)
                 .on_input(Message::HistoryPickerInput)
                 .size(self.effective_font_size()),
-            find_focus::PickerKeys::CtrlEdges,
+            find_focus::PickerKeys::Results,
         );
         use history_picker::{HistoryAction, HistoryStatus};
         let literal = tooltip(
@@ -29503,6 +29526,9 @@ impl Frost {
                 ));
         }
 
+        let summary = column![summary]
+            .spacing(5)
+            .extend((!page.is_empty()).then(|| self.history_copy_controls(state, scroll_panel)));
         let mut list = column![].spacing(3);
         if page.is_empty() {
             let hint = if state.is_loading() {
@@ -29548,13 +29574,9 @@ impl Frost {
                     },
                     ..Default::default()
                 });
-                let mut info = row![self
-                    .popup_text(preview)
-                    .font(iced::Font::MONOSPACE)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill),]
-                .spacing(10)
-                .align_y(iced::Alignment::Center);
+                let mut info = row![self.history_command_line(preview)]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
                 if runs > 1 {
                     info =
                         info.push(tooltip(
@@ -29589,7 +29611,17 @@ impl Frost {
                     .on_press(Message::HistoryPickerAccept(Arc::clone(record)));
                 // A page or filter change must cancel an unfinished click
                 // before another command occupies the same widget slot.
-                let row = container(widget_identity_scope::scope(Arc::clone(record), row_btn));
+                let row = widget_identity_scope::scope(Arc::clone(record), row_btn);
+                // On a short panel the toolbar may have scrolled out of view.
+                // Keep feedback at the start of the measured selected row.
+                let row = container(if selected && scroll_panel {
+                    column![]
+                        .extend(self.history_copy_feedback(state))
+                        .push(row)
+                        .into()
+                } else {
+                    row
+                });
                 list = list.push(if selected {
                     row.id(HISTORY_PICKER_SELECTED_ID)
                 } else {
@@ -29723,7 +29755,7 @@ impl Frost {
                         .style(self.popup_input_style())
                         .on_input(Message::BlockSearchInput)
                         .size(self.effective_font_size()),
-                    find_focus::PickerKeys::CtrlEdges,
+                    find_focus::PickerKeys::Results,
                 )
             ]
             .spacing(8)
@@ -41660,7 +41692,7 @@ impl Frost {
                             || matches!(
                                 &event,
                                 keyboard::Event::KeyReleased { key, .. }
-                                    if block_search_is_bookmark_key(key) || block_result::is_copy_key(key)
+                                    if block_search_is_bookmark_key(key) || find_focus::is_copy_key(key)
                             )
                         {
                             // A focused widget may capture a release owned by history

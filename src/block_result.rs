@@ -67,10 +67,6 @@ impl Feedback {
     }
 }
 
-pub(super) fn is_copy_key(key: &Key) -> bool {
-    matches!(key, Key::Character(s) if s.eq_ignore_ascii_case("y"))
-}
-
 impl BlockSearchState {
     fn owner(&self) -> BlockSearchBuildIdentity {
         BlockSearchBuildIdentity {
@@ -226,19 +222,20 @@ impl Frost {
         mods: Modifiers,
         repeat: bool,
     ) -> Option<Task<Message>> {
-        if !is_copy_key(key) {
+        if !crate::find_focus::is_copy_key(key) {
             return None;
         }
         let state = self.block_search.as_mut()?;
         if state.copy_key_claimed {
             return Some(Task::none());
         }
-        let part = if mods == Modifiers::CTRL {
-            CopyPart::Entry
-        } else if mods == (Modifiers::CTRL | Modifiers::SHIFT) {
+        if !crate::find_focus::is_picker_copy_chord(key, mods) {
+            return None;
+        }
+        let part = if mods.shift() {
             CopyPart::Match
         } else {
-            return None;
+            CopyPart::Entry
         };
         if repeat {
             return Some(Task::none());
@@ -404,12 +401,6 @@ fn highlighted(
     if matched.is_empty() {
         return None;
     }
-    let (ink, paper) =
-        if Color::WHITE.relative_contrast(panel) > Color::BLACK.relative_contrast(panel) {
-            (Color::BLACK, Color::from_rgb8(255, 213, 115))
-        } else {
-            (Color::WHITE, Color::from_rgb8(117, 65, 0))
-        };
     // Keep all preceding context when it fits. For a long match reserve at
     // least one third of the row for the context that disambiguates it.
     let matched = display_block_search_text(matched);
@@ -420,7 +411,7 @@ fn highlighted(
     let available = cells.saturating_sub(match_cells).max(cells / 3);
     Some([
         text::Span::new(prefix(&hit.line_text[..range.start], available)),
-        text::Span::new(matched).color(ink).background(paper),
+        crate::theme::search_match_span(matched, panel),
         text::Span::new(display_block_search_text(&hit.line_text[range.end..])),
     ])
 }

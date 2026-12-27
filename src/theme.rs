@@ -152,6 +152,20 @@ pub(crate) fn popup_input_style(
     }
 }
 
+/// Make command history and command block matches equally legible on both
+/// dark and light panels, including when the matched row is selected.
+pub(crate) fn search_match_span(value: String, panel: Color) -> iced::widget::text::Span<'static> {
+    let (ink, paper) =
+        if Color::WHITE.relative_contrast(panel) > Color::BLACK.relative_contrast(panel) {
+            (Color::BLACK, Color::from_rgb8(255, 213, 115))
+        } else {
+            (Color::WHITE, Color::from_rgb8(117, 65, 0))
+        };
+    iced::widget::text::Span::new(value)
+        .color(ink)
+        .background(paper)
+}
+
 /// Context menus stay readable independently of terminal transparency.
 /// Use the UI palette so custom and light themes update open popups too.
 pub(crate) fn popup_style(theme: &Theme) -> iced::widget::container::Style {

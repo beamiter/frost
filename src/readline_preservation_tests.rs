@@ -389,6 +389,42 @@ fn named_press(
     )
 }
 
+fn press_y(modifiers: keyboard::Modifiers, repeat: bool) -> Message {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location,
+    };
+    Message::Key(
+        keyboard::Event::KeyPressed {
+            key: Key::Character("y".into()),
+            modified_key: Key::Character("y".into()),
+            physical_key: Physical::Code(Code::KeyY),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        },
+        None,
+    )
+}
+
+fn release_y() -> Message {
+    use keyboard::{
+        key::{Code, Physical},
+        Key, Location, Modifiers,
+    };
+    Message::Key(
+        keyboard::Event::KeyReleased {
+            key: Key::Character("y".into()),
+            modified_key: Key::Character("y".into()),
+            physical_key: Physical::Code(Code::KeyY),
+            location: Location::Standard,
+            modifiers: Modifiers::NONE,
+        },
+        None,
+    )
+}
+
 fn check_comparison_keys(app: &mut Frost) {
     use keyboard::{
         key::{Code, Named},
@@ -442,7 +478,7 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         .map(
             |command| jterm_core::command_history::CommandHistoryRecord {
                 command: command.into(),
-                cwd: Some("/project".into()),
+                cwd: (command == "build often").then(|| "/project".into()),
                 exit_code: 0,
                 end_time_ms: None,
             },
@@ -495,8 +531,74 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
         assert_eq!(picker.selected_command().as_deref(), Some(expected));
         assert_eq!(picker.query(), "build");
     }
+    check_history_copy(app);
     let _ = app.update(Message::HistoryPickerClose);
     assert!(!app.overlay_owns_editor_keys());
+}
+
+fn check_history_copy(app: &mut Frost) {
+    use history_picker::{CopyFeedback, CopyPart};
+    use keyboard::{
+        key::{Code, Named},
+        Modifiers,
+    };
+
+    let feedback = |app: &Frost| {
+        let picker = app
+            .history_picker
+            .as_ref()
+            .expect("copy keeps history open");
+        assert_eq!(picker.query(), "build");
+        picker.copy_feedback()
+    };
+    let down = || named_press(Named::ArrowDown, Code::ArrowDown, Modifiers::NONE, false);
+    let command = Modifiers::CTRL;
+    let directory = command | Modifiers::SHIFT;
+
+    // The newest record lacks a directory. Both older runs have one.
+    let _ = app.update(press_y(directory, false));
+    assert_eq!(feedback(app), Some(CopyFeedback::NoDirectory));
+    let _ = app.update(release_y());
+    let _ = app.update(down());
+    assert_eq!(feedback(app), None);
+
+    let _ = app.update(press_y(command, false));
+    assert_eq!(feedback(app), Some(CopyFeedback::Command));
+    assert!(app.history_picker.as_ref().unwrap().copy_key_claimed);
+    let _ = app.update(press_y(directory, true));
+    assert_eq!(feedback(app), Some(CopyFeedback::Command));
+    let _ = app.update(release_y());
+    let _ = app.update(press_y(directory, true));
+    assert!(!app.history_picker.as_ref().unwrap().copy_key_claimed);
+    assert_eq!(feedback(app), Some(CopyFeedback::Command));
+    let _ = app.update(press_y(directory, false));
+    assert_eq!(feedback(app), Some(CopyFeedback::Directory));
+
+    let picker = app.history_picker.as_ref().unwrap();
+    let click = picker.copy_request(CopyPart::Command).unwrap();
+    let _ = app.update(Message::Focus(false));
+    let blurred = feedback(app);
+    let _ = app.update(Message::HistoryPickerCopy(click));
+    let _ = app.update(press_y(command, false));
+    assert_eq!(feedback(app), blurred);
+    assert!(!app.history_picker.as_ref().unwrap().copy_key_claimed);
+    let _ = app.update(release_y());
+    let _ = app.update(Message::Focus(true));
+
+    let picker = app.history_picker.as_ref().unwrap();
+    let click = picker.copy_request(CopyPart::Command).unwrap();
+    let path = picker.copy_request(CopyPart::Directory).unwrap();
+    let _ = app.update(Message::HistoryPickerCopy(click.clone()));
+    assert_eq!(feedback(app), Some(CopyFeedback::Command));
+    let _ = app.update(Message::HistoryPickerCopy(path));
+    assert_eq!(feedback(app), Some(CopyFeedback::Directory));
+
+    // A different execution of the same command and cwd must reject the
+    // old button message even though both rows display identical text.
+    let _ = app.update(down());
+    assert_eq!(feedback(app), None);
+    let _ = app.update(Message::HistoryPickerCopy(click));
+    assert_eq!(feedback(app), None);
 }
 
 fn check_workflow_navigation(app: &mut Frost) {
@@ -626,7 +728,7 @@ fn check_block_navigation(app: &mut Frost) {
         BLOCK_SEARCH_INPUT_ID.clone(),
         &intent.query,
         text_input("", &intent.query).on_input(Message::BlockSearchInput),
-        find_focus::PickerKeys::CtrlEdges,
+        find_focus::PickerKeys::Results,
     );
     let events =
         [(Named::ArrowDown, Code::ArrowDown), (Named::End, Code::End)].map(|(named, code)| {
@@ -690,35 +792,8 @@ fn check_block_context_shortcuts(app: &mut Frost) {
 fn check_block_query_recovery(app: &mut Frost) {
     use block_result::Feedback;
     use keyboard::{
-        key::{Code, Named, Physical},
-        Key, Location, Modifiers,
-    };
-
-    let press_y = |modifiers, repeat| {
-        Message::Key(
-            keyboard::Event::KeyPressed {
-                key: Key::Character("y".into()),
-                modified_key: Key::Character("y".into()),
-                physical_key: Physical::Code(Code::KeyY),
-                location: Location::Standard,
-                modifiers,
-                text: None,
-                repeat,
-            },
-            None,
-        )
-    };
-    let release_y = || {
-        Message::Key(
-            keyboard::Event::KeyReleased {
-                key: Key::Character("y".into()),
-                modified_key: Key::Character("y".into()),
-                physical_key: Physical::Code(Code::KeyY),
-                location: Location::Standard,
-                modifiers: Modifiers::NONE,
-            },
-            None,
-        )
+        key::{Code, Named},
+        Key, Modifiers,
     };
     let command = Modifiers::CTRL;
     let matched = command | Modifiers::SHIFT;
@@ -1202,7 +1277,15 @@ fn snapshot(app: &mut Frost, index: usize, root: &Path) -> (usize, String) {
 // Match Iced's single-frame order: the old widget sees every event first.
 // Its messages are reduced before the WindowKey subscription sees Ignored keys.
 fn focused_input_batch(
+    input: iced::Element<'_, Message, iced::Theme, crate::test_renderer::HeadlessRenderer>,
+    events: impl IntoIterator<Item = keyboard::Event>,
+) -> (Vec<Message>, Vec<Message>) {
+    input_batch_focusing_at(input, 0, events)
+}
+
+fn input_batch_focusing_at(
     mut input: iced::Element<'_, Message, iced::Theme, crate::test_renderer::HeadlessRenderer>,
+    focus_before: usize,
     events: impl IntoIterator<Item = keyboard::Event>,
 ) -> (Vec<Message>, Vec<Message>) {
     use crate::test_renderer::{software_renderer, InputState};
@@ -1216,10 +1299,12 @@ fn focused_input_batch(
         &renderer,
         &layout::Limits::new(iced::Size::ZERO, viewport.size()),
     );
-    tree.children[0].state.downcast_mut::<InputState>().focus();
     let mut direct = Vec::new();
     let mut subscription = Vec::new();
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
+        if index == focus_before {
+            tree.children[0].state.downcast_mut::<InputState>().focus();
+        }
         let mut shell = Shell::new(&mut direct);
         input.as_widget_mut().update(
             &mut tree,
@@ -1236,6 +1321,78 @@ fn focused_input_batch(
         }
     }
     (direct, subscription)
+}
+
+#[test]
+fn history_copy_follows_queued_navigation_and_holds_only_the_copy_key() {
+    use keyboard::{
+        key::{Code, Named},
+        Event, Modifiers,
+    };
+    let key = |message| match message {
+        Message::Key(event, _) => event,
+        _ => unreachable!(),
+    };
+    let typed_y = |repeat| {
+        let mut event = key(press_y(Modifiers::NONE, repeat));
+        if let Event::KeyPressed { text, .. } = &mut event {
+            *text = Some("y".into());
+        }
+        event
+    };
+    let input = || {
+        find_focus::picker_input(
+            HISTORY_PICKER_INPUT_ID.clone(),
+            "",
+            text_input("", "").on_input(Message::HistoryPickerInput),
+            find_focus::PickerKeys::Results,
+        )
+    };
+    for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+        let next = key(named_press(
+            Named::ArrowDown,
+            Code::ArrowDown,
+            Modifiers::NONE,
+            false,
+        ));
+        let copy = key(press_y(mods, false));
+        let (direct, ordered) = focused_input_batch(
+            input(),
+            [
+                next.clone(),
+                copy.clone(),
+                key(press_y(mods, true)),
+                typed_y(true),
+            ],
+        );
+        assert!(
+            direct.is_empty(),
+            "no editor message can overtake navigation"
+        );
+        assert!(matches!(&ordered[..], [
+            Message::WindowKey(_, first, _), Message::WindowKey(_, second, _)
+        ] if *first == next && *second == copy));
+
+        // A window shortcut can refocus an inactive editor before the
+        // first bare Y repeat. Only the fresh press after Y-up may type.
+        let (direct, ordered) = input_batch_focusing_at(
+            input(),
+            1,
+            [
+                copy.clone(),
+                typed_y(true),
+                key(release_y()),
+                typed_y(false),
+            ],
+        );
+        assert!(matches!(&ordered[..], [
+            Message::WindowKey(_, first, _), Message::WindowKey(_, Event::KeyReleased { .. }, _)
+        ] if *first == copy));
+        assert!(matches!(&direct[..], [Message::HistoryPickerInput(q)] if q == "y"));
+
+        let (direct, _) = focused_input_batch(input(), [copy, key(release_y()), typed_y(false)]);
+        assert!(matches!(&direct[..], [Message::HistoryPickerInput(q)] if q == "y"));
+    }
 }
 
 fn check_tab_switcher_batch(app: &mut Frost, root: &Path) {

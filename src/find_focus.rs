@@ -26,7 +26,18 @@ struct Input<'a, Message, Theme, Renderer> {
 #[derive(Clone, Copy)]
 pub(crate) enum PickerKeys {
     CtrlEdges,
+    Results,
     Sessions { editing: bool },
+}
+
+pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
+    matches!(key, keyboard::Key::Character(s) if s.eq_ignore_ascii_case("y"))
+}
+
+pub(crate) fn is_picker_copy_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    use keyboard::Modifiers;
+    is_copy_key(key)
+        && (modifiers == Modifiers::CTRL || modifiers == (Modifiers::CTRL | Modifiers::SHIFT))
 }
 
 impl PickerKeys {
@@ -45,7 +56,7 @@ impl PickerKeys {
         // Home/End keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
-            Self::CtrlEdges => edge && *modifiers == Modifiers::CTRL,
+            Self::CtrlEdges | Self::Results => edge && *modifiers == Modifiers::CTRL,
             // The bulk organizer keeps the query on screen but suspends
             // list navigation, so let the editor move its own caret.
             Self::Sessions { editing } => {
@@ -410,6 +421,34 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 _ => {}
             }
         }
+        // Even if the editor is unfocused when Ctrl+Y reaches the window,
+        // the copy action can refocus it before the next Y repeat. Remember
+        // the physical key without taking it away from the active surface.
+        if matches!(self.picker, Some(PickerKeys::Results)) && state.window_focused {
+            if let Event::Keyboard(event) = event {
+                if state.shortcut_hold.consumes_repeat(event) && owns_input {
+                    shell.capture_event();
+                    return;
+                }
+                if let keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                {
+                    if is_picker_copy_chord(key, *modifiers) {
+                        state.shortcut_hold.claim(*physical_key);
+                        if owns_input && (*repeat || state.composition.owns_key()) {
+                            shell.capture_event();
+                        }
+                        // Leave fresh presses on the ordered stream with arrows.
+                        return;
+                    }
+                }
+            }
+        }
         match event {
             Event::InputMethod(iced::advanced::input_method::Event::Preedit(text, _))
                 if owns_input && state.window_focused =>
@@ -441,7 +480,7 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     }
                     return;
                 }
-                if state.shortcut_hold.consumes_repeat(event) {
+                if self.shortcut.is_some() && state.shortcut_hold.consumes_repeat(event) {
                     shell.capture_event();
                     return;
                 }

@@ -1,0 +1,166 @@
+//! Display and copy the selected history result without recalling it into a prompt.
+
+use crate::{
+    find_focus,
+    history_picker::{CommandPreview, CopyFeedback, CopyPart, CopyRequest, HistoryPickerState},
+    widget_identity_scope, Frost, Message, HISTORY_PICKER_INPUT_ID,
+};
+use iced::{
+    keyboard::{Key, Modifiers},
+    widget::{button, rich_text, row, text, tooltip},
+    Element, Font, Length, Task,
+};
+
+impl Frost {
+    pub(super) fn history_command_line(
+        &self,
+        preview: CommandPreview,
+    ) -> Element<'static, Message> {
+        let CommandPreview { text, matched } = preview;
+        if let Some(range) = matched {
+            if let Some(hit) = text.get(range.clone()).filter(|s| !s.is_empty()) {
+                return rich_text([
+                    text::Span::new(text[..range.start].to_owned()),
+                    crate::theme::search_match_span(hit.to_owned(), self.c_panel()),
+                    text::Span::new(text[range.end..].to_owned()),
+                ])
+                .font(Font::MONOSPACE)
+                .size(self.effective_font_size())
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into();
+            }
+        }
+        self.popup_text(text)
+            .font(Font::MONOSPACE)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into()
+    }
+
+    pub(super) fn history_copy_key(
+        &mut self,
+        key: &Key,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> Option<Task<Message>> {
+        if !find_focus::is_copy_key(key) {
+            return None;
+        }
+        let state = self.history_picker.as_mut()?;
+        if state.copy_key_claimed && repeat {
+            return Some(Task::none());
+        }
+        if !find_focus::is_picker_copy_chord(key, mods) {
+            return None;
+        }
+        if repeat {
+            return Some(Task::none());
+        }
+        state.copy_key_claimed = true;
+        let part = if mods.shift() {
+            CopyPart::Directory
+        } else {
+            CopyPart::Command
+        };
+        Some(match state.copy_request(part) {
+            Some(request) => self.copy_history_result(&request),
+            None => Task::none(),
+        })
+    }
+
+    pub(super) fn copy_history_result(&mut self, request: &CopyRequest) -> Task<Message> {
+        if !self.focused {
+            return Task::none();
+        }
+        let Some(state) = self.history_picker.as_mut() else {
+            return Task::none();
+        };
+        let previous = state.copy_feedback();
+        let Some(value) = state.copy_selected(request) else {
+            // Missing directory feedback should follow the selected row.
+            // Expired clicks must not even move focus or scroll the new list.
+            return if state.copy_feedback() != previous {
+                self.history_picker_snap_task()
+            } else {
+                Task::none()
+            };
+        };
+        Task::batch([
+            iced::clipboard::write(value.to_owned()),
+            find_focus::refocus(HISTORY_PICKER_INPUT_ID.clone()),
+            self.history_picker_snap_task(),
+        ])
+    }
+
+    pub(super) fn history_copy_feedback(
+        &self,
+        state: &HistoryPickerState,
+    ) -> Option<Element<'_, Message>> {
+        let feedback = state.copy_feedback()?;
+        let label = match feedback {
+            CopyFeedback::Command => "Copied command",
+            CopyFeedback::Directory => "Copied directory",
+            CopyFeedback::NoDirectory => "No recorded directory",
+        };
+        Some(
+            self.popup_text(label)
+                .style(if feedback == CopyFeedback::NoDirectory {
+                    text::warning
+                } else {
+                    text::success
+                })
+                .into(),
+        )
+    }
+
+    pub(super) fn history_copy_controls(
+        &self,
+        state: &HistoryPickerState,
+        scroll_panel: bool,
+    ) -> Element<'_, Message> {
+        let action = |label: &'static str, help: &'static str, part, enabled: bool| {
+            tooltip(
+                button(self.popup_text(label))
+                    .padding([3, 7])
+                    .style(button::secondary)
+                    .on_press_maybe(
+                        state
+                            .copy_request(part)
+                            .filter(|_| enabled)
+                            .map(Message::HistoryPickerCopy),
+                    ),
+                help,
+                tooltip::Position::Top,
+            )
+            .style(self.popup_style())
+        };
+        let has_directory = state.selected_has_directory();
+        let mut controls = row![
+            action(
+                "Copy command",
+                "Copy the full selected command (Ctrl+Y)",
+                CopyPart::Command,
+                true
+            ),
+            action(
+                "Copy directory",
+                if has_directory {
+                    "Copy the recorded working directory (Ctrl+Shift+Y)"
+                } else {
+                    "No working directory was recorded for this command"
+                },
+                CopyPart::Directory,
+                has_directory
+            ),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        if !scroll_panel {
+            controls = controls.extend(self.history_copy_feedback(state));
+        }
+        // Press and release must refer to the same selection, even when
+        // the new command occupies exactly the same pixels after filtering.
+        widget_identity_scope::scope(state.copy_identity(), controls.wrap())
+    }
+}
