@@ -40,6 +40,10 @@ def local_asset(uri, entry=None):
     return path, FORMATS[path.suffix.lower()]
 
 
+class AssetChanged(ValueError):
+    """A regular file changed size while being served."""
+
+
 def read_asset(root, relative):
     # Walk from the selected directory by descriptor. Never follow a page's
     # symlink out of the preview tree or block on a named pipe.
@@ -60,7 +64,7 @@ def read_asset(root, relative):
             raise ValueError("invalid resource")
         data = stream.read(info.st_size + 1)
         if len(data) != info.st_size:
-            raise ValueError("resource changed during read")
+            raise AssetChanged("resource changed during read")
         return data
 
 
@@ -97,6 +101,12 @@ scrollTo({left: saved.x, top, behavior: "instant"});
 """
 
 
+def document_uri(uri):
+    # An in-page jump changes the address without starting a new load.
+    # Preserve the query string and encoded '#' characters in filenames.
+    return uri.partition("#")[0] if uri else uri
+
+
 class LiveReload:
     """Monitor only assets the local reader successfully served for this page."""
 
@@ -109,15 +119,34 @@ class LiveReload:
         self.gio = gio
         self.glib = glib
         self.enabled = False
+        self.page = None
+        self.previous = set()
         self.files = set()
         self.overflow = False
         self.monitors = {}
         self.pending = None
 
-    def reset(self):
+    def reset(self, page=None):
         self.stop()
-        self.files.clear()
+        page = document_uri(page)
+        # Only the same document may recover a previously served path.
+        # The old set grants no access and contributes no active monitors.
+        self.previous = self.files if page and page == self.page else set()
+        self.page = page
+        self.files = set()
         self.overflow = False
+
+    def read(self, relative):
+        try:
+            data = read_asset(self.root, relative)
+        except (FileNotFoundError, AssetChanged):
+            # An editor can move the original away before installing the
+            # replacement. Wait for its next save event instead of polling.
+            if relative in self.previous:
+                self.served(relative)
+            raise
+        self.served(relative)
+        return data
 
     def stop(self):
         if self.pending is not None:
@@ -428,7 +457,7 @@ def preview(path):
         nonlocal revision
         revision += 1
         token, page = revision, view.get_uri()
-        if (view.is_loading() or not hasattr(view, "evaluate_javascript")
+        if (saved or view.is_loading() or not hasattr(view, "evaluate_javascript")
                 or not hasattr(view, "call_async_javascript_function")):
             view.reload_bypass_cache()
             return
@@ -449,16 +478,21 @@ def preview(path):
 
     live = LiveReload(root, reload_on_save, header.set_subtitle, Gio, GLib)
 
+    waiting_for_page = False
+
     def serve(request):
+        nonlocal waiting_for_page
+        relative = None
         try:
             relative, mime = local_asset(request.get_uri(), path.name)
-            data = read_asset(root, relative)
-            live.served(relative)
+            data = live.read(relative)
             status = 200
         except (ValueError, KeyError, OSError):
             status, mime, data = 404, "text/plain", b"Local resource unavailable"
-            if request.get_uri() == uri:
-                header.set_subtitle("Cannot read page — try the system browser")
+            if document_uri(request.get_uri()) == document_uri(view.get_uri()):
+                waiting_for_page = relative in live.monitors
+                header.set_subtitle("Waiting for page to be saved…" if waiting_for_page
+                                    else "Cannot read page — try the system browser")
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
         response = WebKit2.URISchemeResponse.new(stream, len(data))
         response.set_status(status, None)
@@ -534,13 +568,14 @@ def preview(path):
         forward.set_sensitive(view.can_go_forward())
 
     def loading(_view, event):
-        nonlocal revision, saved
+        nonlocal revision, saved, waiting_for_page
         if event == WebKit2.LoadEvent.STARTED:
             revision += 1
             find.reset()
             if saved and saved[0] != view.get_uri():
                 saved = None
-            live.reset()
+            waiting_for_page = False
+            live.reset(view.get_uri())
             header.set_subtitle("Local web preview")
         elif event == WebKit2.LoadEvent.COMMITTED:
             try:
@@ -549,8 +584,10 @@ def preview(path):
             except (ValueError, KeyError):
                 header.set_title(path.name)
         elif event == WebKit2.LoadEvent.FINISHED:
+            live.previous.clear()
             find.search(count_only=True)
-            if not saved:
+            # Do not replace a saved reading anchor with the 404 page origin.
+            if not saved or waiting_for_page:
                 return
             page, position = saved
             saved = None

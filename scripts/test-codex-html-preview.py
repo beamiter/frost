@@ -154,6 +154,56 @@ class HtmlPreview(unittest.TestCase):
         self.assertFalse(live.files)
         self.assertFalse(live.monitors)
 
+    def test_live_recovery_only_tracks_known_paths_requested_by_the_same_page(self):
+        gio, glib = Mock(), Mock()
+        live = viewer.LiveReload(self.root, Mock(), Mock(), gio, glib)
+        live.enable(True)
+        live.reset("doc")
+        asset = Path("chart.css")
+        other = Path("old.js")
+        for relative in (asset, other):
+            (self.root / relative).write_bytes(b"original")
+            self.assertEqual(live.read(relative), b"original")
+        (self.root / asset).unlink()
+        live.reset("doc")
+        for relative in (asset, Path("never-served.css")):
+            with self.assertRaises(FileNotFoundError):
+                live.read(relative)
+        self.assertEqual(set(live.monitors), {asset})
+        glib.timeout_add.assert_not_called()
+        live.enable(False)
+        self.assertFalse(live.monitors)
+        live.enable(True)
+        self.assertEqual(set(live.monitors), {asset})
+        live.reset("different")
+        with self.assertRaises(FileNotFoundError):
+            live.read(asset)
+        self.assertFalse(live.monitors)
+
+        # A previously served file replaced by a symlink still fails closed.
+        (self.root / asset).write_bytes(b"recovered")
+        self.assertEqual(live.read(asset), b"recovered")
+        live.reset("different")
+        (self.root / asset).unlink()
+        (self.root / asset).symlink_to(self.page)
+        with self.assertRaises(OSError):
+            live.read(asset)
+        self.assertFalse(live.monitors)
+
+    def test_live_recovery_ignores_only_the_fragment(self):
+        live = viewer.LiveReload(self.root, Mock(), Mock(), Mock(), Mock())
+        uri = viewer.ORIGIN + "a%23b.html?mode=full"
+        self.assertEqual(viewer.document_uri(uri + "#one"), uri)
+        self.assertEqual(viewer.document_uri(uri), uri)
+        live.reset(uri + "#one")
+        asset = Path("chart.css")
+        live.served(asset)
+        live.reset(uri + "#two")
+        self.assertEqual(live.previous, {asset})
+        live.served(asset)
+        live.reset(uri.replace("full", "compact") + "#two")
+        self.assertFalse(live.previous)
+
     def test_zoom_steps_are_reversible_and_bounded(self):
         step = viewer.PageZoom.step
         self.assertEqual(step(30, -1), 30)
@@ -288,6 +338,70 @@ class HtmlPreview(unittest.TestCase):
         GLib.timeout_add(100, check_page)
         self.assertTrue(viewer.preview(self.page))
         self.assertEqual(titles, ["rgb(1, 2, 3)/900", "rgb(11, 22, 33)/900", "rgb(7, 8, 9)/900"])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_live_recovers_reading_position_when_page_is_restored_after_reload(self):
+        from gi.repository import GLib
+
+        css = self.root / "style.css"
+        css.write_text("body { color: navy }")
+        self.page.write_text(
+            '<!doctype html><link rel="stylesheet" href="style.css">'
+            '<body style="margin:0;height:4000px"><a href="#section"></a>'
+            '<div style="height:900px"></div><section id="section">Reading</section>'
+            '<script>onload = () => {document.querySelector("a").click();'
+            'setTimeout(() => document.title = "before/" + scrollY, 300);};</script>'
+        )
+        deadline = time.monotonic() + 15
+        steps, errors = [], []
+        waiting = None
+
+        def check_page():
+            nonlocal waiting
+            window, view = next(previews())
+            now = time.monotonic()
+            if now >= deadline:
+                window.destroy()
+                return False
+            if view.is_loading():
+                return True
+            try:
+                subtitle = window.get_titlebar().get_subtitle()
+                if not steps and view.get_title() == "before/900":
+                    self.assertTrue(view.get_uri().endswith("#section"))
+                    # Saving a dependency while the main file is missing
+                    # triggers a real reload during the editor's save gap.
+                    self.page.rename(self.root / "backup")
+                    css.write_text("body { color: green }")
+                    steps.append("moved")
+                elif steps == ["moved"] and subtitle.startswith("Waiting for page"):
+                    waiting = now
+                    steps.append("waiting")
+                elif waiting and steps[-1] == "waiting" and now - waiting > 0.6:
+                    temp = self.root / "replacement.tmp"
+                    temp.write_text(
+                        '<!doctype html><body style="height:4000px">'
+                        '<script>history.scrollRestoration = "manual";'
+                        'setTimeout(() => document.title = "after/" + scrollY, 450);</script>'
+                    )
+                    temp.replace(self.page)
+                    steps.append("restored")
+                elif steps and steps[-1] == "restored" and view.get_title() == "after/900":
+                    self.assertEqual(subtitle, "Local web preview")
+                    steps.append("resumed")
+                    window.destroy()
+                    return False
+            except Exception as error:
+                errors.append(error)
+                window.destroy()
+                return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        if errors:
+            raise errors[0]
+        self.assertEqual(steps, ["moved", "waiting", "restored", "resumed"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_reading_anchor_survives_insertions_above_it_and_live_can_pause(self):
