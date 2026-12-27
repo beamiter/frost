@@ -114,7 +114,7 @@ mod paste_order;
 mod persistence;
 mod pixel_mouse;
 mod preview_navigation;
-mod preview_syntax;
+use jterm_core::preview_syntax;
 mod previous_run;
 mod pty;
 #[cfg(test)]
