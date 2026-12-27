@@ -43,7 +43,7 @@ impl FindWidget {
         enabled: bool,
     ) -> Element<'static, Message, iced::Theme, HeadlessRenderer> {
         let bindings = keybindings::KeyBindings::new();
-        find_focus::input(
+        find_focus::input_with_keys(
             iced::advanced::widget::Id::new("find-key-test"),
             "needle",
             text_input("", "needle")
@@ -53,6 +53,7 @@ impl FindWidget {
                 focused_find_shortcut(&bindings, event, target.as_ref())
             })),
             enabled,
+            Some(find_focus::PickerKeys::TerminalFind),
         )
     }
 
@@ -197,6 +198,69 @@ fn recent_tab_shortcut_keeps_repeats_out_of_find_after_modifiers_lift() {
 }
 
 #[test]
+fn terminal_find_copy_is_ordered_with_enter_and_respects_composition_and_custom_navigation() {
+    use iced::advanced::input_method::Event as Ime;
+    use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
+    let press = |modifiers: Modifiers, repeat| {
+        let key = Key::Character("y".into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyY),
+            location: Location::Standard,
+            modifiers,
+            text: modifiers.is_empty().then(|| "y".into()),
+            repeat,
+        })
+    };
+    for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+        let mut widget = FindWidget::new(None, true);
+        // No direct widget callback may overtake an ignored Enter.
+        let (messages, captured) = widget.event(press(mods, false));
+        assert!(!captured && messages.is_empty());
+        for held in [mods, Modifiers::NONE] {
+            let (messages, captured) = widget.event(press(held, true));
+            assert!(messages.is_empty() && captured);
+        }
+        let (messages, captured) = widget.event(press(Modifiers::NONE, false));
+        assert!(
+            captured && matches!(messages.as_slice(),[Message::SearchInput(q)] if q.contains('y'))
+        );
+        widget.event(Event::InputMethod(Ime::Opened));
+        widget.event(Event::InputMethod(Ime::Preedit("候".into(), None)));
+        let (messages, captured) = widget.event(press(mods, false));
+        assert!(captured && messages.is_empty());
+    }
+
+    let mut bindings = keybindings::KeyBindings::default_bindings();
+    bindings
+        .bindings
+        .insert("ctrl+y".into(), "session:next".into());
+    let input = find_focus::input_with_keys(
+        iced::advanced::widget::Id::new("rebound-find"),
+        "needle",
+        text_input("", "needle").on_input(Message::SearchInput),
+        Some(Box::new(move |event| {
+            focused_find_shortcut(&bindings, event, None)
+        })),
+        true,
+        Some(find_focus::PickerKeys::TerminalFind),
+    );
+    let mut widget = FindWidget::with_element(input, None);
+    widget.focus("rebound-find");
+    let (messages, captured) = widget.event(press(Modifiers::CTRL, false));
+    assert!(
+        captured
+            && matches!(
+                messages.as_slice(),
+                [Message::SearchWorkspaceNavigation(
+                    keybindings::Command::SessionNext
+                )]
+            )
+    );
+}
+
+#[test]
 fn ctrl_w_toggles_whole_words_only_in_focused_find() {
     use iced::advanced::input_method::Event as Ime;
     use keyboard::{key::Code, key::Physical, Key, Location, Modifiers};
@@ -285,12 +349,9 @@ fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
         assert!(unfocused.event(f3(mods, false)).0.is_empty());
         let mut widget = FindWidget::new(None, true);
         let (messages, captured) = widget.event(f3(mods, false));
-        assert!(captured);
-        if mods.shift() {
-            assert!(matches!(&messages[..], [Message::SearchPrevMatch]));
-        } else {
-            assert!(matches!(&messages[..], [Message::SearchNextMatch]));
-        }
+        // Let WindowKey order navigation with earlier Return and Ctrl+Y
+        // presses. A widget callback here would overtake the copy.
+        assert!(!captured && messages.is_empty());
         let (messages, captured) = widget.event(f3(mods, true));
         assert!(captured && messages.is_empty());
         for extra in [
@@ -307,7 +368,8 @@ fn f3_uses_focused_search_navigation_and_respects_ime_and_modifiers() {
             assert!(captured && messages.is_empty());
         }
         widget.event(Event::InputMethod(Ime::Closed));
-        assert_eq!(widget.event(f3(mods, false)).0.len(), 1);
+        let (messages, captured) = widget.event(f3(mods, false));
+        assert!(!captured && messages.is_empty());
         widget.rebuild(false);
         assert!(widget.event(f3(mods, false)).0.is_empty());
     }
@@ -649,7 +711,9 @@ fn production_reveal_routing_preserves_ime_native_ownership_and_navigation() {
     assert!(handler.contains("|| !self.focused"));
     assert!(handler.contains("|| !self.terminal_mouse_active()"));
     let (_, input) = source.split_once("    fn search_bar(").unwrap();
-    let (_, input) = input.split_once("let input = find_focus::input(").unwrap();
+    let (_, input) = input
+        .split_once("let input = find_focus::input_with_keys(")
+        .unwrap();
     let (input, _) = input.split_once("let mut bar").unwrap();
     assert!(input.contains("self.terminal_mouse_active()"));
     let navigation = source

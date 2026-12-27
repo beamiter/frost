@@ -27,6 +27,8 @@ struct Input<'a, Message, Theme, Renderer> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PickerKeys {
+    TerminalFind,
+    PreviewFind,
     QuickSelect,
     Workflows,
     History,
@@ -52,6 +54,19 @@ impl Clipboard for QueryClipboard<'_> {
     fn write(&mut self, kind: clipboard::Kind, contents: String) {
         self.0.write(kind, contents);
     }
+}
+
+// Match the editor's paste binding so a released modifier never turns a
+// held paste into a stream of text, even after the editor is dismissed.
+pub(crate) fn is_editor_paste(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    modifiers.command()
+        && !modifiers.alt()
+        && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
+}
+
+pub(crate) fn is_find_step(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
+        && (modifiers.is_empty() || modifiers == keyboard::Modifiers::SHIFT)
 }
 
 pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
@@ -80,6 +95,7 @@ impl PickerKeys {
         // Home/End/Insert keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
+            Self::TerminalFind | Self::PreviewFind => false,
             Self::Workflows | Self::History | Self::Blocks => edge && *modifiers == Modifiers::CTRL,
             Self::QuickSelect => {
                 // Preserve the base letter for Ctrl+M/U, but distinguish a
@@ -231,13 +247,52 @@ pub(crate) fn input<
     shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
 ) -> Element<'a, Message, Theme, Renderer> {
+    input_with_keys(id, value, content, shortcut, interaction_enabled, None)
+}
+
+/// File previews keep their own shortcuts while validating the original paste.
+pub(crate) fn query_input<
+    'a,
+    Message: Clone + 'a,
+    Theme: text_input::Catalog + 'a,
+    Renderer: text::Renderer + 'a,
+>(
+    id: Id,
+    value: &str,
+    content: text_input::TextInput<'a, Message, Theme, Renderer>,
+    shortcut: Option<Shortcut<'a, Message>>,
+    interaction_enabled: bool,
+) -> Element<'a, Message, Theme, Renderer> {
+    input_with_keys(
+        id,
+        value,
+        content,
+        shortcut,
+        interaction_enabled,
+        Some(PickerKeys::PreviewFind),
+    )
+}
+
+pub(crate) fn input_with_keys<
+    'a,
+    Message: Clone + 'a,
+    Theme: text_input::Catalog + 'a,
+    Renderer: text::Renderer + 'a,
+>(
+    id: Id,
+    value: &str,
+    content: text_input::TextInput<'a, Message, Theme, Renderer>,
+    shortcut: Option<Shortcut<'a, Message>>,
+    interaction_enabled: bool,
+    picker: Option<PickerKeys>,
+) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Input {
         id: id.clone(),
         value: Value::new(value),
         content: content.id(id).into(),
         shortcut,
         interaction_enabled,
-        picker: None,
+        picker,
         switcher: None,
     })
 }
@@ -254,15 +309,7 @@ pub(crate) fn picker_input<
     content: text_input::TextInput<'a, Message, Theme, Renderer>,
     mode: PickerKeys,
 ) -> Element<'a, Message, Theme, Renderer> {
-    Element::new(Input {
-        id: id.clone(),
-        value: Value::new(value),
-        content: content.id(id).into(),
-        shortcut: None,
-        interaction_enabled: true,
-        picker: Some(mode),
-        switcher: None,
-    })
+    input_with_keys(id, value, content, None, true, Some(mode))
 }
 
 pub(crate) fn switcher_input<
@@ -427,7 +474,9 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 // The switcher must still consume its queued Return. A late
                 // IME commit should never fall through to the terminal.
                 if self.switcher.is_some()
-                    || self.picker.is_some()
+                    || self.picker.is_some_and(|mode| {
+                        !matches!(mode, PickerKeys::TerminalFind | PickerKeys::PreviewFind)
+                    })
                     || matches!(event, Event::InputMethod(_))
                 {
                     shell.capture_event();
@@ -491,7 +540,28 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     ..
                 } = event
                 {
+                    if matches!(mode, PickerKeys::TerminalFind)
+                        && owns_input
+                        && is_editor_paste(key, *modifiers)
+                    {
+                        // Leave the original press with the child text editor:
+                        // it knows the caret, selection and clipboard contents.
+                        state.shortcut_hold.claim(*physical_key);
+                        if *repeat || state.composition.owns_key() {
+                            shell.capture_event();
+                            return;
+                        }
+                    }
                     let hold = match mode {
+                        // Keep copying in order with Enter and history navigation.
+                        // Explicit pane bindings stay with the shortcut handler.
+                        PickerKeys::TerminalFind => {
+                            (is_picker_copy_chord(key, *modifiers) || is_find_step(key, *modifiers))
+                                && self
+                                    .shortcut
+                                    .as_ref()
+                                    .is_none_or(|route| route(event).is_none())
+                        }
                         PickerKeys::Blocks => is_picker_copy_chord(key, *modifiers),
                         PickerKeys::History => {
                             is_picker_copy_chord(key, *modifiers)
@@ -546,7 +616,10 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     }
                     return;
                 }
-                if self.shortcut.is_some() && state.shortcut_hold.consumes_repeat(event) {
+                if self.picker.is_none()
+                    && self.shortcut.is_some()
+                    && state.shortcut_hold.consumes_repeat(event)
+                {
                     shell.capture_event();
                     return;
                 }
@@ -574,7 +647,9 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         let clipboard: &mut dyn Clipboard = if matches!(
             self.picker,
             Some(
-                PickerKeys::History
+                PickerKeys::TerminalFind
+                    | PickerKeys::PreviewFind
+                    | PickerKeys::History
                     | PickerKeys::Blocks
                     | PickerKeys::QuickSelect
                     | PickerKeys::Workflows
@@ -747,6 +822,20 @@ mod tests {
                 "@cwd:\"/my\tproject\"",
                 "@cwd:\"/my\u{fffd}project\"",
             ),
+            (
+                Some(PickerKeys::TerminalFind),
+                "",
+                0,
+                "one\ntwo",
+                "one\u{fffd}two",
+            ),
+            (
+                Some(PickerKeys::PreviewFind),
+                "",
+                0,
+                "one\ntwo",
+                "one\u{fffd}two",
+            ),
             (results, "", 0, "@目录树：“/my dir”", "@目录树：“/my dir”"),
             (
                 Some(PickerKeys::Workflows),
@@ -813,6 +902,7 @@ mod tests {
         let renderer = software_renderer();
         let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
         for (mode, letter, code) in [
+            (PickerKeys::TerminalFind, "v", Code::KeyV),
             (PickerKeys::QuickSelect, "m", Code::KeyM),
             (PickerKeys::QuickSelect, "u", Code::KeyU),
             (PickerKeys::History, "t", Code::KeyT),
@@ -860,15 +950,21 @@ mod tests {
                 repeat,
             };
             captured(keyboard::Event::ModifiersChanged(Modifiers::CTRL));
-            assert!(
-                !captured(press(Modifiers::CTRL, false)),
-                "WindowKey owns the toggle"
+            let paste = matches!(mode, PickerKeys::TerminalFind);
+            assert_eq!(
+                captured(press(Modifiers::CTRL, false)),
+                paste,
+                "The editor owns paste and WindowKey owns toggles"
             );
             assert!(captured(press(Modifiers::CTRL, true)));
             captured(keyboard::Event::ModifiersChanged(Modifiers::NONE));
             assert!(captured(press(Modifiers::NONE, true)));
             // A fresh press must work even if the key release was missed.
             assert!(captured(press(Modifiers::NONE, false)));
+            if paste {
+                // The null clipboard supplies a single empty paste.
+                assert_eq!(messages.remove(0), Message::Input(String::new()));
+            }
             assert_eq!(messages, [Message::Input(letter.into())]);
         }
     }
@@ -1275,7 +1371,8 @@ mod tests {
             .split_once("    fn search_replace_panel")
             .unwrap()
             .0;
-        assert!(bar.contains("find_focus::input("));
+        assert!(bar.contains("find_focus::input_with_keys("));
+        assert!(bar.contains("Some(find_focus::PickerKeys::TerminalFind)"));
     }
 }
 

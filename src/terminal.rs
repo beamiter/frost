@@ -12016,6 +12016,58 @@ impl TerminalState {
         Some(displayed)
     }
 
+    /// Find does not own or borrow a mouse selection. Only complete glyphs
+    /// committed in this Find row can certify its joiners and selectors.
+    pub(crate) fn find_columns_are_certified(
+        &self,
+        line: &FindLine<'_>,
+        columns: std::ops::Range<usize>,
+        text: &str,
+    ) -> bool {
+        if columns.is_empty() || text.is_empty() {
+            return false;
+        }
+        #[cfg(feature = "native-grapheme-stable")]
+        if let (Some(state), FindLine::Rich(row)) = (&self.native_rich, line) {
+            use NativeGraphemeLayout::*;
+            let mut expected = columns.start;
+            let mut remaining = text;
+            for glyph in row
+                .graphemes()
+                .skip_while(|g| g.column < columns.start)
+                .take_while(|g| g.column < columns.end)
+            {
+                let Some(rest) = remaining.strip_prefix(glyph.text()) else {
+                    return false;
+                };
+                if glyph.column != expected {
+                    return false;
+                }
+                expected += glyph.cells.len();
+                remaining = rest;
+                let cluster = glyph.text();
+                if crate::review_text::line_is_unsafe(cluster) {
+                    let certified = certified_emoji_joiners(cluster) > 0
+                        || (matches!(state.layout, InRowGrowth | ReversibleWidth | ReversibleWrap)
+                            && certified_emoji_presentation(cluster))
+                        || (matches!(
+                            state.layout,
+                            InRowRetraction | ReversibleWidth | ReversibleWrap
+                        ) && certified_text_presentation(cluster))
+                        || (state.layout == ReversibleWrap
+                            && certified_wrap_keycap_selector(cluster) > 0);
+                    if !certified {
+                        return false;
+                    }
+                }
+            }
+            return expected == columns.end && remaining.is_empty();
+        }
+        #[cfg(not(feature = "native-grapheme-stable"))]
+        let _ = line;
+        false
+    }
+
     /// Only controls carried by the exact visible selected annotations are
     /// eligible. The ordinary clipboard and command guards use their own rules.
     pub(crate) fn selection_clipboard_is_unsafe(&self, text: &str) -> bool {

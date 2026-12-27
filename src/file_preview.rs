@@ -1,5 +1,5 @@
 //! Read-only, bounded previews bound to their original local or remote source.
-use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches};
+use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches, QUERY_LIMIT};
 use crate::preview_syntax::{
     extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
     precompute_line_states, tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline,
@@ -686,6 +686,7 @@ pub(crate) enum Action {
     EditFind(String),
     SetMatchCase(bool),
     SetWholeWord(bool),
+    SetRegex(bool),
     FindStep {
         previous: bool,
     },
@@ -723,6 +724,7 @@ struct Page {
     find_query: String,
     match_case: bool,
     whole_word: bool,
+    use_regex: bool,
     matches: SourceMatches,
     line_states: Vec<LineLexState>,
     markdown_blocks: Vec<MdBlock>,
@@ -764,6 +766,7 @@ impl Page {
             find_query: String::new(),
             match_case: true,
             whole_word: false,
+            use_regex: false,
             matches: SourceMatches::default(),
             line_states: Vec::new(),
             markdown_blocks: Vec::new(),
@@ -792,6 +795,27 @@ impl Page {
         self.selection?.text(text, lines)
     }
 
+    fn edit_find(&mut self, query: &str) {
+        // Keep one extra character to distinguish a rejected paste from
+        // a valid expression of exactly QUERY_LIMIT characters. Never run a
+        // clipped expression, including after a mode change or file reload.
+        self.find_query.clear();
+        for (index, ch) in query.chars().enumerate() {
+            if index == QUERY_LIMIT {
+                self.find_query.push('…');
+                break;
+            }
+            self.find_query.push(
+                if ch.is_control() || jterm_core::review_input::is_visual_spoofing_character(ch) {
+                    '\u{fffd}'
+                } else {
+                    ch
+                },
+            );
+        }
+        self.update_matches();
+    }
+
     fn update_matches(&mut self) {
         self.matches.clear_active();
         if let Phase::Ready(Preview {
@@ -799,11 +823,12 @@ impl Page {
             ..
         }) = &self.phase
         {
-            self.matches.update_with_options(
+            self.matches.index(
                 text,
                 &self.find_query,
                 self.match_case,
                 self.whole_word,
+                self.use_regex,
             );
         }
     }
@@ -962,11 +987,12 @@ impl Page {
         match &preview.content {
             Content::Text(text) => {
                 let lang = Language::detect(&preview.path);
-                self.matches.update_with_options(
+                self.matches.index(
                     text,
                     &self.find_query,
                     self.match_case,
                     self.whole_word,
+                    self.use_regex,
                 );
                 self.line_states = if text.len() <= 300_000 {
                     let lines =
@@ -1665,17 +1691,21 @@ impl Frost {
                     return iced::widget::operation::focus(find_input_id(page.view_token));
                 }
             }
-            Action::EditFind(query) => {
-                page.find_query = query.chars().take(256).collect();
-                page.update_matches();
-            }
-            Action::SetMatchCase(case) => {
+            Action::EditFind(query) if page.find_open => page.edit_find(&query),
+            Action::SetMatchCase(case) if page.find_open => {
                 page.match_case = case;
                 page.update_matches();
+                return crate::find_focus::refocus(find_input_id(page.view_token));
             }
-            Action::SetWholeWord(word) => {
+            Action::SetWholeWord(word) if page.find_open => {
                 page.whole_word = word;
                 page.update_matches();
+                return crate::find_focus::refocus(find_input_id(page.view_token));
+            }
+            Action::SetRegex(enabled) if page.find_open => {
+                page.use_regex = enabled;
+                page.update_matches();
+                return crate::find_focus::refocus(find_input_id(page.view_token));
             }
             Action::FindStep { previous } if page.find_open => {
                 if page.step_find(previous) {
@@ -2070,12 +2100,37 @@ impl Frost {
                         let mut search = column![navigation].spacing(4);
                         if page.find_open {
                             let available = !page.matches.is_empty();
-                            let query = text_input("Find in file…", &page.find_query)
-                                .id(find_input_id(page.view_token))
+                            let regex_key = self.keybindings.get_command("alt+r").is_none();
+                            let query = crate::find_focus::query_input(
+                                find_input_id(page.view_token),
+                                &page.find_query,
+                                text_input(
+                                    if page.use_regex {
+                                        "Regex…"
+                                    } else {
+                                        "Find in file…"
+                                    },
+                                    &page.find_query,
+                                )
                                 .size(chrome_size - 0.5)
-                                .width(Length::Fixed(104.0))
+                                .width(Length::Fill)
                                 .on_input(move |value| event(Action::EditFind(value)))
-                                .on_submit(event(Action::FindStep { previous: false }));
+                                .on_submit(event(Action::FindStep { previous: false })),
+                                Some(Box::new(move |key| match key {
+                                    keyboard::Event::KeyPressed {
+                                        key: keyboard::Key::Character(ch),
+                                        modifiers,
+                                        ..
+                                    } if regex_key
+                                        && *modifiers == keyboard::Modifiers::ALT
+                                        && ch.eq_ignore_ascii_case("r") =>
+                                    {
+                                        Some(event(Action::SetRegex(!page.use_regex)))
+                                    }
+                                    _ => None,
+                                })),
+                                !self.overlay_owns_escape(),
+                            );
                             search = search.push(
                                 row![
                                     query,
@@ -2087,19 +2142,48 @@ impl Frost {
                                         available
                                             .then(|| event(Action::FindStep { previous: false }))
                                     ),
+                                ]
+                                .spacing(4)
+                                .align_y(iced::Alignment::Center),
+                            );
+                            search = search.push(
+                                row![
                                     checkbox(page.match_case)
-                                        .label("Aa")
+                                        .label("Case")
+                                        .spacing(5)
                                         .text_size(chrome_size - 1.0)
                                         .on_toggle(move |value| event(Action::SetMatchCase(value))),
                                     checkbox(page.whole_word)
-                                        .label("W")
+                                        .label("Whole word")
+                                        .spacing(5)
                                         .text_size(chrome_size - 1.0)
                                         .on_toggle(move |value| event(Action::SetWholeWord(value))),
+                                    iced::widget::tooltip(
+                                        checkbox(page.use_regex)
+                                            .label("Regex")
+                                            .spacing(5)
+                                            .text_size(chrome_size - 1.0)
+                                            .on_toggle(move |value| event(Action::SetRegex(value))),
+                                        text(if regex_key {
+                                            "Line-by-line regex (Alt+R in Find)"
+                                        } else {
+                                            "Line-by-line regex"
+                                        })
+                                        .size(chrome_size - 0.5),
+                                        iced::widget::tooltip::Position::Bottom,
+                                    ),
                                 ]
-                                .spacing(4)
+                                .spacing(12)
                                 .wrap(),
                             );
-                            if !page.find_query.is_empty() {
+                            if let Some(error) = page.matches.error() {
+                                search = search.push(preview_banner(
+                                    error,
+                                    true,
+                                    light,
+                                    chrome_size - 1.5,
+                                ));
+                            } else if !page.find_query.is_empty() {
                                 search = search.push(
                                     text(page.matches.status())
                                         .size(chrome_size - 1.5)
@@ -3589,6 +3673,63 @@ mod tests {
         assert_eq!(page.matches.active().unwrap().start, 7);
         assert!(page.step_find(true));
         assert_eq!(page.matches.active().unwrap().line, 2);
+    }
+
+    #[test]
+    fn preview_regex_navigates_from_source_columns_and_rescans_on_reload() {
+        let mut page = text_page("雪🌱R01 middle R02\r\nR03");
+        page.find_open = true;
+        page.edit_find(r"R\d+");
+        assert!(page.matches.is_empty(), "literal by default");
+        page.use_regex = true;
+        page.update_matches();
+        assert_eq!(page.matches.status(), "3 matches");
+        page.line_input = "1:4".into();
+        page.jump_to_input().unwrap();
+        assert!(page.step_find(true));
+        assert_eq!(page.matches.active().unwrap().start, 7);
+        assert!(page.step_find(false));
+        assert_eq!(page.reveal_text().unwrap().1, "R02");
+        assert_eq!(page.selected_text(), Some("雪🌱R01 middle R02"));
+        page.finish_read(decode_preview(
+            b"R5\nR6".to_vec(),
+            "/tmp/sample.txt".into(),
+            None,
+            false,
+        ));
+        assert!(page.use_regex);
+        assert_eq!(page.matches.status(), "2 matches");
+        assert!(page.step_find(true));
+        assert_eq!(page.selected_text(), Some("R5"));
+        page.edit_find("[");
+        assert!(page.matches.error().is_some());
+        assert!(!page.step_find(false));
+        assert_eq!(page.selected_text(), Some("R5"));
+    }
+
+    #[test]
+    fn preview_find_never_searches_a_truncated_or_sanitized_expression() {
+        let exact = "雪".repeat(QUERY_LIMIT);
+        let mut page = text_page(&exact);
+        page.use_regex = true;
+        page.edit_find(&exact);
+        assert_eq!(page.matches.status(), "1 match");
+        page.edit_find(&format!("{exact}x"));
+        assert!(page.find_query.ends_with('…'));
+        assert!(page.matches.is_empty());
+        page.use_regex = false;
+        page.update_matches();
+        assert!(page.matches.error().is_some());
+        assert!(!page.step_find(true));
+        for bad in ["雪\n雪", "雪\u{fffd}雪", "雪\u{202e}雪"] {
+            page.edit_find(bad);
+            assert_eq!(page.find_query, "雪\u{fffd}雪");
+            assert!(page.matches.error().is_some());
+            assert!(!page.step_find(false));
+        }
+        page.edit_find("雪");
+        assert!(page.matches.error().is_none());
+        assert!(page.step_find(false));
     }
 
     #[test]

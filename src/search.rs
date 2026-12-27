@@ -1,11 +1,16 @@
 /// 搜索功能模块
-use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
+use crate::review_text::{contains_spoofing_or_replacement, line_is_unsafe};
 use crate::terminal::{Color, FindLine, RawRowId, SearchLine, TerminalCell, TerminalState};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+#[path = "search/copy.rs"]
+mod copy;
+pub(crate) use copy::FindCopy;
 
 pub(crate) const MAX_SEARCH_MATCHES: usize = 20_000;
 pub(crate) const MAX_RETAINED_FIND_ROWS: usize = 8192;
@@ -96,6 +101,10 @@ pub struct SearchState {
     pub(crate) coverage: Option<crate::terminal::RetainedFindWindow>,
     results_criteria: Option<(String, FindMode)>,
     navigation_pending: bool,
+    query_rejected: bool,
+    opening_paste: Option<Arc<()>>,
+    copy_identity: Arc<()>,
+    copy_source: Option<copy::CopySource>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,7 +143,7 @@ impl SearchState {
     /// Coordinates from before a PTY batch or pane switch can point at
     /// unrelated text while the debounced refresh is pending.
     pub(crate) fn can_present(&self, session_id: usize, dirty: bool) -> bool {
-        self.is_open && !dirty && self.results_for(session_id)
+        self.is_open && !dirty && !self.query_suspended() && self.results_for(session_id)
     }
 
     /// Reuse the ordinary bounded search for both the timer and explicit navigation.
@@ -144,6 +153,9 @@ impl SearchState {
         session_id: usize,
         preserve_match: bool,
     ) -> bool {
+        if self.query_rejected {
+            return false;
+        }
         let criteria_changed = !self.results_for(session_id);
         let selected = self.current_match_anchor.filter(|(_, found)| {
             !criteria_changed && preserve_match && self.current_match() == Some(*found)
@@ -199,6 +211,7 @@ impl SearchState {
             // Its fallback index is only a preview of the surviving results.
             self.navigation_pending = true;
         }
+        self.copy_source = Some(copy::CopySource::capture(terminal));
         self.remember_current_match(terminal);
         retained.is_some()
     }
@@ -211,6 +224,9 @@ impl SearchState {
         session_id: usize,
         previous: bool,
     ) {
+        if self.query_suspended() {
+            return;
+        }
         if *dirty || !self.results_for(session_id) {
             let retained = self.refresh_matches(terminal, session_id, true);
             *dirty = false;
@@ -237,6 +253,7 @@ impl SearchState {
     }
 
     fn remember_current_match(&mut self, terminal: &TerminalState) {
+        self.copy_identity = Arc::new(());
         self.current_match_anchor = self.current_match().and_then(|found| {
             terminal
                 .raw_row_id_at_absolute(found.line)
@@ -259,6 +276,7 @@ impl SearchState {
     }
 
     pub(crate) fn invalidate_results(&mut self) {
+        self.retire_copy();
         self.matches.clear();
         self.coverage = None;
         self.results_session_id = None;
@@ -269,6 +287,20 @@ impl SearchState {
     }
 
     pub(crate) fn feedback(&self, dirty: bool, reveal_available: bool) -> FindFeedback<'_> {
+        if self.opening_paste_pending() {
+            return FindFeedback {
+                status: "Pasting…".into(),
+                error: None,
+                can_navigate: false,
+            };
+        }
+        if self.query_rejected {
+            return FindFeedback {
+                status: "Edit query to resume".to_owned(),
+                error: self.error_message.as_deref(),
+                can_navigate: false,
+            };
+        }
         if dirty
             && self.coverage.is_some()
             && !self.query.is_empty()
@@ -355,6 +387,10 @@ impl SearchState {
             coverage: None,
             results_criteria: None,
             navigation_pending: false,
+            query_rejected: false,
+            opening_paste: None,
+            copy_identity: Arc::new(()),
+            copy_source: None,
         }
     }
 
@@ -369,24 +405,84 @@ impl SearchState {
     /// 关闭搜索面板
     pub fn close(&mut self) {
         self.is_open = false;
-        self.save_to_history();
+        self.opening_paste = None;
+        self.retire_copy();
+        if self.query_rejected {
+            self.query_rejected = false;
+            self.error_message = None;
+        } else {
+            self.save_to_history();
+        }
         self.history_nav_index = None;
         self.history_draft = None;
     }
 
-    /// Replace the find query; the current-match highlight resets. Control
-    /// characters are dropped and the byte budget is enforced on a char
-    /// boundary so iced `text_input` and the raw-key path share one contract.
-    /// Return false for rejected edits so the caller can preserve the
-    /// diagnostic instead of immediately searching the old query again.
-    pub fn set_query(&mut self, query: impl Into<String>) -> bool {
-        let query = bound_input_line(&query.into(), MAX_SEARCH_QUERY_BYTES);
-        if contains_spoofing_or_replacement(&query) {
-            self.error_message = Some(crate::review_text::bound_query_error(
-                "Query contains control or visual-spoofing characters and was not saved",
-            ));
+    pub(crate) fn query_rejected(&self) -> bool {
+        self.query_rejected
+    }
+
+    fn query_suspended(&self) -> bool {
+        self.query_rejected || self.opening_paste_pending()
+    }
+
+    // A paste can arrive before the newly opened text input has focus.
+    // Keep PTY refreshes live but suspend actions on the previous query
+    // until the latest clipboard read returns or the user edits the draft.
+    pub(crate) fn begin_opening_paste(&mut self) -> Arc<()> {
+        let token = Arc::new(());
+        if self.is_open {
+            self.opening_paste = Some(token.clone());
+            self.copy_identity = Arc::new(());
+        }
+        token
+    }
+
+    pub(crate) fn opening_paste_pending(&self) -> bool {
+        self.opening_paste.is_some()
+    }
+
+    pub(crate) fn cancel_opening_paste(&mut self) {
+        self.opening_paste = None;
+    }
+
+    pub(crate) fn finish_opening_paste(&mut self, token: &Arc<()>, value: Option<String>) -> bool {
+        if !self.is_open
+            || !self
+                .opening_paste
+                .as_ref()
+                .is_some_and(|pending| Arc::ptr_eq(pending, token))
+        {
             return false;
         }
+        self.cancel_opening_paste();
+        if let Some(text) = value.filter(|text| !text.is_empty()) {
+            self.set_query(text);
+        }
+        true
+    }
+
+    // Preserve the editor and its last highlight, but never turn an unsafe
+    // paste into a joined or shortened query with a different copy target.
+    fn reject_query(&mut self, reason: &'static str) -> bool {
+        self.cancel_opening_paste();
+        self.retire_copy();
+        self.query_rejected = true;
+        self.error_message = Some(reason.to_owned());
+        false
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>) -> bool {
+        self.cancel_opening_paste();
+        let query = query.into();
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return self.reject_query("Query too long and was not saved");
+        }
+        if line_is_unsafe(&query) {
+            return self.reject_query(
+                "Query contains control or visual-spoofing characters and was not saved",
+            );
+        }
+        self.query_rejected = false;
         if self.query == query {
             self.error_message = None;
             return true;
@@ -401,19 +497,26 @@ impl SearchState {
 
     /// Append typed text. Returns whether the stored query changed.
     pub fn push_query_text(&mut self, text: &str) -> bool {
-        let previous = self.query.clone();
-        let mut query = previous.clone();
+        if text.is_empty() {
+            return false;
+        }
+        if text.len() > MAX_SEARCH_QUERY_BYTES.saturating_sub(self.query.len()) {
+            return self.reject_query("Query too long and was not saved");
+        }
+        let mut query = self.query.clone();
         query.push_str(text);
-        self.set_query(query);
-        self.query != previous
+        self.set_query(query)
     }
 
     /// Delete the last character of the query. Returns whether anything was
     /// deleted.
     pub fn backspace(&mut self) -> bool {
-        if self.query.pop().is_none() {
+        self.cancel_opening_paste();
+        if self.query.pop().is_none() && !self.query_rejected {
             return false;
         }
+        self.query_rejected = false;
+        self.error_message = None;
         self.history_nav_index = None;
         self.history_draft = None;
         self.current_match_index = 0;
@@ -431,14 +534,14 @@ impl SearchState {
 
     /// 移动到下一个匹配项
     pub fn next_match(&mut self) {
-        if !self.matches.is_empty() {
+        if !self.query_suspended() && !self.matches.is_empty() {
             self.current_match_index = (self.current_match_index + 1) % self.matches.len();
         }
     }
 
     /// 移动到上一个匹配项
     pub fn prev_match(&mut self) {
-        if !self.matches.is_empty() {
+        if !self.query_suspended() && !self.matches.is_empty() {
             self.current_match_index = if self.current_match_index == 0 {
                 self.matches.len() - 1
             } else {
@@ -465,6 +568,10 @@ impl SearchState {
     }
 
     fn mode_changed(&mut self) {
+        self.cancel_opening_paste();
+        if self.query_rejected {
+            return;
+        }
         self.history_nav_index = None;
         self.history_draft = None;
         self.current_match_index = 0;
@@ -511,6 +618,7 @@ impl SearchState {
 
     /// 从历史中加载前一条
     pub fn history_prev(&mut self) {
+        self.cancel_opening_paste();
         if self.history.is_empty() {
             return;
         }
@@ -525,11 +633,13 @@ impl SearchState {
 
     /// 从历史中加载后一条
     pub fn history_next(&mut self) {
+        self.cancel_opening_paste();
         if let Some(idx) = self.history_nav_index {
             if idx > 0 {
                 self.restore_history_entry(idx - 1);
             } else {
                 self.history_nav_index = None;
+                self.query_rejected = false;
                 if let Some((query, mode)) = self.history_draft.take() {
                     self.query = query;
                     self.use_regex = mode.use_regex;
@@ -548,16 +658,15 @@ impl SearchState {
         let Some(entry) = self.history.get(idx) else {
             return;
         };
-        let query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
+        if entry.query.len() > MAX_SEARCH_QUERY_BYTES || line_is_unsafe(&entry.query) {
+            self.reject_query("Query too long or unsafe and was not restored");
+            return;
+        }
+        let query = entry.query.clone();
         let use_regex = entry.is_regex;
         let case_sensitive = entry.case_sensitive;
         let whole_word = entry.whole_word;
-        if contains_spoofing_or_replacement(&query) {
-            self.error_message = Some(crate::review_text::bound_query_error(
-                "Query contains control or visual-spoofing characters and was not restored",
-            ));
-            return;
-        }
+        self.query_rejected = false;
         if self.history_nav_index.is_none() {
             self.history_draft = Some((self.query.clone(), self.mode()));
         }
@@ -2485,40 +2594,34 @@ mod tests {
     }
 
     #[test]
-    fn query_drops_controls_and_truncates_on_a_char_boundary() {
+    fn query_refuses_joined_or_truncated_copy_targets() {
         let mut state = SearchState::new();
+        state.set_query("keep");
         state.current_match_index = 3;
-        assert!(state.push_query_text("er\nr\u{1b}or"));
-        assert_eq!(state.query, "error");
-        assert_eq!(state.current_match_index, 0);
-        assert!(!state.push_query_text("\n"));
-        assert_eq!(state.query, "error");
-
-        state.set_query(format!("{}x", "界".repeat(MAX_SEARCH_QUERY_BYTES)));
-        assert!(state.query.len() <= MAX_SEARCH_QUERY_BYTES);
-        assert!(state.query.is_char_boundary(state.query.len()));
-        assert!(!state.query.contains('x'));
-
-        state.set_query(format!("{}y", "x".repeat(MAX_SEARCH_QUERY_BYTES)));
-        assert_eq!(state.query.len(), MAX_SEARCH_QUERY_BYTES);
-        assert!(!state.query.contains('y'));
-        let filled = state.query.clone();
+        assert!(!state.push_query_text("er\nr\u{1b}or"));
+        assert_eq!(state.query, "keep");
+        assert_eq!(state.current_match_index, 3);
+        assert!(!state.set_query(format!("{}x", "界".repeat(MAX_SEARCH_QUERY_BYTES))));
+        assert_eq!(state.query, "keep");
+        let filled = "x".repeat(MAX_SEARCH_QUERY_BYTES);
+        assert!(state.set_query(&filled));
         assert!(!state.push_query_text("z"));
         assert_eq!(state.query, filled);
         assert!(state.backspace());
+        assert!(!state.query_rejected());
         assert_eq!(state.query.len(), filled.len() - 1);
 
         state.history.push_front(SearchHistoryEntry {
-            query: format!("{}!", "x".repeat(MAX_SEARCH_QUERY_BYTES + 8)),
+            query: format!("{filled}!"),
             is_regex: false,
             case_sensitive: false,
             whole_word: false,
             timestamp: "0".into(),
         });
         state.history_prev();
-        assert_eq!(state.query.len(), MAX_SEARCH_QUERY_BYTES);
-        assert!(!state.query.contains('!'));
-        assert_eq!(state.history_nav_index, Some(0));
+        assert_eq!(state.query.len(), filled.len() - 1);
+        assert!(state.history_nav_index.is_none());
+        assert!(state.query_rejected());
         state.set_query("keep");
         state.set_query("err\u{202e}or");
         assert_eq!(state.query, "keep");

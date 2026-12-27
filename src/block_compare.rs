@@ -20,6 +20,60 @@ pub(crate) enum ComparisonSource {
     Previous,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeSide {
+    Before,
+    After,
+}
+
+/// Source line numbers refer to the retained snapshot, not the escaped
+/// report. Keep the LF (or CRLF) on each terminated line and never infer a
+/// final newline from the diff's own line endings.
+struct SourceLines<'a> {
+    text: &'a str,
+    offsets: Vec<usize>,
+}
+
+impl<'a> SourceLines<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut offset = 0;
+        let mut offsets = vec![0];
+        for line in text.split_inclusive('\n') {
+            offset += line.len();
+            offsets.push(offset);
+        }
+        Self { text, offsets }
+    }
+
+    fn extract(&self, first: usize, count: usize) -> Option<Box<str>> {
+        if count == 0 {
+            return None;
+        }
+        let start = first.checked_sub(1)?;
+        let end = start.checked_add(count)?;
+        let text = self
+            .text
+            .get(*self.offsets.get(start)?..*self.offsets.get(end)?)?;
+        // A CR is structural only as part of CRLF. Reject a whole side
+        // rather than silently removing controls or keeping escaped glyphs.
+        if text
+            .split("\r\n")
+            .any(crate::review_text::message_is_unsafe)
+        {
+            return None;
+        }
+        Some(text.into())
+    }
+}
+
+/// Built on the comparison worker only for complete reports. Each source
+/// byte occurs in at most one change, bounded by the engine's input limits.
+#[derive(Debug)]
+struct OriginalChange {
+    before: Option<Box<str>>,
+    after: Option<Box<str>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ComparisonState {
     pub request_id: u64,
@@ -39,6 +93,7 @@ enum ComparisonPhase {
 #[derive(Clone, Debug, Default)]
 struct Changes {
     full: Arc<[Change]>,
+    originals: Arc<[OriginalChange]>,
     compact: Option<(Arc<str>, Arc<[Change]>)>,
     focused: bool,
     selected: Option<usize>,
@@ -112,6 +167,21 @@ impl ComparisonState {
         }
     }
 
+    fn side_text(&self, side: ChangeSide) -> Option<&str> {
+        let ComparisonPhase::Ready(changes) = &self.phase else {
+            return None;
+        };
+        let original = changes.originals.get(changes.selected?)?;
+        match side {
+            ChangeSide::Before => original.before.as_deref(),
+            ChangeSide::After => original.after.as_deref(),
+        }
+    }
+
+    pub(crate) fn can_copy_side(&self, side: ChangeSide) -> bool {
+        self.side_text(side).is_some()
+    }
+
     pub fn step(&mut self, request_id: u64, previous: bool) -> bool {
         let Some(changes) = self.ready_mut(request_id) else {
             return false;
@@ -156,6 +226,16 @@ impl ComparisonState {
             }
             Key::Character(c) if modifiers == Modifiers::CTRL && c.eq_ignore_ascii_case("c") => {
                 Some(Message::BlockComparisonCopyChange(id, self.selected()?))
+            }
+            Key::Character(c) if modifiers == Modifiers::ALT => {
+                let side = match c.as_str() {
+                    "1" => ChangeSide::Before,
+                    "2" => ChangeSide::After,
+                    _ => return None,
+                };
+                let selected = self.selected()?;
+                self.can_copy_side(side)
+                    .then_some(Message::BlockComparisonCopySide(id, selected, side))
             }
             _ => None,
         }
@@ -296,7 +376,18 @@ fn comparison_report(snapshot: &SessionExportSnapshot) -> Result<ComparisonRepor
             )
         });
         changes.focused = changes.compact.is_some();
-        if !comparison.is_complete() {
+        if comparison.is_complete() {
+            let before = SourceLines::new(&before.output);
+            let after = SourceLines::new(&after.output);
+            changes.originals = changes
+                .full
+                .iter()
+                .map(|edit| OriginalChange {
+                    before: before.extract(edit.before, edit.deletions),
+                    after: after.extract(edit.after, edit.additions),
+                })
+                .collect();
+        } else {
             changes.limit_note = Some(summary.into());
         }
     }
@@ -554,6 +645,19 @@ impl BlockReview {
         })
     }
 
+    pub(crate) fn copy_change_side(
+        &self,
+        request_id: u64,
+        selected: usize,
+        side: ChangeSide,
+    ) -> Option<String> {
+        let state = self.comparison.as_ref()?;
+        if state.request_id != request_id || state.selected() != Some(selected) {
+            return None;
+        }
+        state.side_text(side).map(str::to_owned)
+    }
+
     fn comparison_copy(&self, request_id: u64) -> Option<String> {
         let state = self.comparison.as_ref()?;
         // Copy always uses the full bounded snapshot, even in the focused view.
@@ -636,6 +740,119 @@ mod tests {
                 assert_eq!(review.comparison_copy(9).as_deref(), Some(report.as_str()));
                 assert!(review.comparison.as_mut().unwrap().toggle_context(9));
             }
+        }
+    }
+
+    #[test]
+    fn copy_original_sides_ignores_diff_syntax_and_preserves_source_line_endings() {
+        use ChangeSide::{After, Before};
+        let gap = "相同\n".repeat(20);
+        let old = "-old\t\\r\\n\r\n\n+++ heading\n";
+        let new = "+new\\path\n--- heading\r\n";
+        let mut review = review_for_output(
+            &format!("{gap}{old}{gap}最后一行"),
+            &format!("{gap}{new}{gap}最后一行\n"),
+            false,
+        );
+        let report = review.comparison_copy(9).unwrap();
+        assert!(report.contains("\\ No newline at end of compared text"));
+        assert!(review.copy_change_side(9, 0, Before).is_none());
+        for (index, left, right) in [(0, old, new), (1, "最后一行", "最后一行\n")] {
+            assert!(review.comparison.as_mut().unwrap().step(9, false));
+            for _ in 0..2 {
+                for (side, expected) in [(Before, left), (After, right)] {
+                    assert!(review.comparison.as_ref().unwrap().can_copy_side(side));
+                    assert_eq!(
+                        review.copy_change_side(9, index, side).as_deref(),
+                        Some(expected)
+                    );
+                    assert!(review.copy_change_side(8, index, side).is_none());
+                    assert!(review.copy_change_side(9, 1 - index, side).is_none());
+                }
+                assert!(review.comparison.as_mut().unwrap().toggle_context(9));
+            }
+        }
+        assert_eq!(review.comparison_copy(9).as_deref(), Some(report.as_str()));
+    }
+
+    #[test]
+    fn side_shortcuts_require_an_available_side_and_exact_modifiers() {
+        use iced::keyboard::{Key, Modifiers};
+        use ChangeSide::{After, Before};
+        let mut review = review_for_output("\ncommon\n", "common\nadded", false);
+        for (selected, digit, side, expected, missing_digit, missing_side) in [
+            (0, "1", Before, "\n", "2", After),
+            (1, "2", After, "added", "1", Before),
+        ] {
+            let state = review.comparison.as_mut().unwrap();
+            let key = Key::Character(digit.into());
+            let missing = Key::Character(missing_digit.into());
+            assert!(state.shortcut(&key, Modifiers::ALT, false).is_none());
+            assert!(state.step(9, false));
+            assert!(state.can_copy_side(side));
+            assert!(!state.can_copy_side(missing_side));
+            assert!(matches!(
+                state.shortcut(&key, Modifiers::ALT, false),
+                Some(Message::BlockComparisonCopySide(9, i, s)) if i == selected && s == side
+            ));
+            assert!(state.shortcut(&missing, Modifiers::ALT, false).is_none());
+            assert!(state.shortcut(&key, Modifiers::ALT, true).is_none());
+            for mods in [
+                Modifiers::NONE,
+                Modifiers::CTRL,
+                Modifiers::ALT | Modifiers::SHIFT,
+            ] {
+                assert!(state.shortcut(&key, mods, false).is_none());
+            }
+            assert_eq!(
+                review.copy_change_side(9, selected, side).as_deref(),
+                Some(expected)
+            );
+            assert!(review.copy_change_side(9, selected, missing_side).is_none());
+        }
+    }
+
+    #[test]
+    fn unsafe_original_is_never_recovered_from_its_escaped_diff() {
+        use ChangeSide::{After, Before};
+        for ch in ['\r', '\x1b', '\u{85}', '\u{202e}', '\u{fffd}'] {
+            let mut review = review_for_output(&format!("safe\nbad{ch}data"), "clean\ttext", false);
+            assert!(review.comparison.as_mut().unwrap().step(9, false));
+            assert!(!review.comparison.as_ref().unwrap().can_copy_side(Before));
+            assert!(review.copy_change_side(9, 0, Before).is_none());
+            assert_eq!(
+                review.copy_change_side(9, 0, After).as_deref(),
+                Some("clean\ttext")
+            );
+            assert!(review.copy_change_text(9, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn limited_comparisons_keep_disclosure_instead_of_offering_raw_sides() {
+        use jterm_core::output_compare::MAX_INPUT_BYTES;
+        for (mut review, warning) in [
+            (review_for_output("a", "b", true), "partial captured output"),
+            (
+                review_for_output("a", &"b".repeat(MAX_INPUT_BYTES + 1), false),
+                "partial captured output",
+            ),
+            (
+                review_for_output(&"a\n".repeat(1025), &"b\n".repeat(1025), false),
+                "coarse alignment",
+            ),
+            (
+                review_for_output("a", &"\\".repeat(MAX_INPUT_BYTES), false),
+                "display clipped",
+            ),
+        ] {
+            let state = review.comparison.as_mut().unwrap();
+            assert!(state.step(9, false));
+            for side in [ChangeSide::Before, ChangeSide::After] {
+                assert!(review.copy_change_side(9, 0, side).is_none());
+                assert!(!review.comparison.as_ref().unwrap().can_copy_side(side));
+            }
+            assert!(review.copy_change_text(9, 0).unwrap().contains(warning));
         }
     }
 

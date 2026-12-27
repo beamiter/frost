@@ -277,6 +277,11 @@ Frost 在同一窗格的保留记录中查找最近一次匹配。原始命令�
 **Copy comparison** 始终复制未折叠的完整报告，包含来源和限制说明。若显示内容被裁剪，
 只能跳转到报告中实际显示的变化。关闭或重开 Review 后，旧计算不能覆盖新报告。
 
+需要把改动前后的内容粘到编辑器时，先按 `F7` 选中一处变化，再用 **Copy before**（`Alt+1`）
+复制旧行，或用 **Copy after**（`Alt+2`）复制新行。窄窗口中按钮显示 **Before** 和 **After**。
+复制内容取自输出快照，保留原有的制表符、正负号、LF 或 CRLF，末行没有换行符时也不会补上。
+纯新增没有旧行，纯删除没有新行。内容不安全的一侧会禁用，报告被裁剪、采集不完整或只能粗略对齐时，两侧都禁用。
+
 审阅选区时，**Export selection MD / JSON** 和同名命令面板动作只导出当前选中的记录，
 支持不连续选择。文件保存为 `selection-*.md/json`，完成提示显示实际路径。默认最多
 128 个块，源文本仍遵守 16 MiB 上限。任一块缺失或失效都会取消整次导出，不会退回整会话
@@ -322,6 +327,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
 - 默认字素模式下，`Ctrl+Shift+F` 能在屏幕和回滚中查找带组合音标的文字和带肤色的表情。匹配到其中一部分也会高亮整个字素，正则 `.` 在同一列范围内只停一次。查找保留原始字符序列，预组合的 `é` 和 `e` 加组合重音仍是两种写法。
 - 查找从最新输出向前扫描，最多读取 8,192 行，最多显示 20,000 个匹配。8 MiB 扫描预算对普通纯文本历史按存储的 UTF-8 字节数计费，其他行按每格 4 字节估算，另计原始字素标注的字节数。出现 **Partial** 时，较早的输出未全部搜索。
 - 输出变化时，查找栏会显示 **Updating…** 并暂时隐藏过期高亮。前后跳转会立即刷新结果。若当前匹配在折叠块内，按 `Ctrl+Enter` 或点击 **Reveal match** 可展开该块并定位，达到匹配数量上限后仍可使用。
+- 在终端查找栏按 `Ctrl+Y`（**Copy match**，窄窗口为 **Copy hit**）复制当前匹配的原文。比如忽略大小写查找 `warning`，命中 `Warning` 时复制的是 `Warning`。按 `Ctrl+Shift+Y`（**Copy row**）复制命中所在的物理行，不加换行，也不拼接自动折行的相邻行。两种操作都保留终端选区和提示符草稿。自定义标签或窗格导航快捷键优先。
+- 重新打开查找栏会选中上次的查询，直接粘贴即可替换。查询按 UTF-8 计算，最多 4 KiB。超长、含控制符或不安全显示字符的查询会被拒绝。查询出错、粘贴待处理或结果更新时，无法复制旧结果。复制内容含不安全字符时，剪贴板保持原样。
 - 选中文本后按 `Ctrl+Alt+R` 打开查找替换面板。可按字面或正则匹配，切换大小写、全词和全部替换。全词模式也支持 `--help`、`C++` 这类带标点的词。留空替换字段可删除匹配内容。结果最多 256 KiB，可复制到剪贴板或回填到提示符，回填不会执行命令，原始回滚内容保持不变。
 - UTF-8、中文宽字符、True Color、256 色、鼠标报告、括号粘贴和扩展键盘协议
 - 支持单线、双线、波浪线、点线和虚线下划线（SGR `4:1` 到 `4:5`），宽字符和相邻的不同颜色片段保持对齐
@@ -331,6 +338,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   已选中一行时，用 `.+10` 向后跳 10 行，`.-10` 向前跳 10 行。`+10` 仍表示第 10 行。超出范围会保留原选择。
   输入 `12:5`、`L12:5` 或 `#L12:5` 可定位到第 12 行第 5 个 Unicode 字符。列号从 1 开始，中文字符占一列。空行不接受列号。
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
+  勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
+  查询最多 256 个字符。无效表达式会显示错误，零长度匹配会跳过。最多索引 4,096 处匹配。正则编译上限为 2 MiB，按每次搜索剩余行长累计的扫描预算为 16 MiB。若显示 **Partial scan**，仍可在已找到的结果间跳转。
   输入 `8-12`、`#L8-L12` 或 `#L8-12` 可选中第 8 至 12 行。**Copy lines** 保留中间的原始换行符，省去最后一行的行尾符。
   也可以单击一行，再按住 Shift 单击另一行。继续按住 Shift 单击可从原来的起点向上或向下调整范围，复制时按文件顺序排列。
   相对跳转以首行为准。刷新时保留所选范围，若文件变短导致范围越界，复制按钮会禁用。
@@ -628,6 +637,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 仅复制所选命令块的输出 | `Alt+复制快捷键`（默认 `Ctrl+Alt+Shift+C`；显式绑定优先；可见终端文本选区优先） |
 | 查找屏幕与近期回滚 | `Ctrl+Shift+F`（查找框内 `Ctrl+W` 切换整词匹配） |
 | 查找框内的下一个 / 上一个匹配 | `F3` / `Shift+F3`，也可用 `Enter` / `Shift+Enter`。自定义的标签或窗格导航快捷键优先 |
+| 复制终端查找结果 | `Ctrl+Y` 复制匹配原文，`Ctrl+Shift+Y` 复制命中所在行 |
 | 召回持久化命令历史 | `Ctrl+Shift+H`（浮层内 `F1` 查看筛选示例、`Ctrl+T` 切换最近 24 小时、`Ctrl+D` 切换当前目录、`Ctrl+O` 循环全部/成功/失败、`Ctrl+U` 折叠重复命令、`Ctrl+R` 切换常用排序，Enter 只回填） |
 | 复制命令历史中的当前记录 | `Ctrl+Y` 复制完整命令，`Ctrl+Shift+Y` 复制执行时的完整目录路径 |
 | 查找替换（选中文本） | `Ctrl+Alt+R`（替换结果进剪贴板或回填提示符，从不改写 scrollback） |
@@ -647,6 +657,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 滚动审阅或比较报告 | `↑` / `↓` 逐行滚动，`PageUp` / `PageDown` 翻页，`Home` / `End` 跳到开头或末尾，`Esc` 关闭 |
 | 跳到下一处 / 上一处变化 | `F7` / `Shift+F7`（仅在比较报告内） |
 | 复制当前变化 | `Ctrl+C`（仅在比较报告已定位变化后） |
+| 复制当前变化的旧行 / 新行 | `Alt+1` / `Alt+2`（仅在比较报告已定位变化后，保留原始行尾） |
 | 展开或折叠比较报告中的相同行 | `Ctrl+G`（仅在有可折叠内容时可用） |
 | [Workflow 选择器](#workflow-模板) | `Ctrl+Shift+M` 打开，`F1` 查看标签与参数筛选，`PgUp/PgDn` 翻页，`Ctrl+Home/End` 跳到首条或末条。Enter 打开参数表单或回填命令，不自动执行 |
 | AI Chats | `Ctrl+Shift+Alt+A`（跨重启保存会话；也可从命令面板打开） |
@@ -1575,11 +1586,18 @@ The toolbar offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. 
 several lines, enter a range such as `8-12` or `#L8-L12` in **Go to line**,
 or click the first line and Shift+click the other end. Further Shift+clicks
 adjust the range from the same anchor. **Copy lines** keeps the original line
-separators in source order and omits the last line's terminator. **Find**
-marks literal occurrences, including multiple matches on one line. **Prev**
-and **Next** wrap through matches and reveal the active occurrence
-horizontally. **Match case** is on by default. The preview indexes the first
-4,096 matches and adds a plus sign to the count when more exist. Reload reads
+separators in source order and omits the last line's terminator.
+
+**Find** starts in literal mode with **Case** enabled. Select **Regex** or
+press Alt+R in the focused field if the shortcut is unassigned. Rust regular
+expressions run on each source line and skip empty matches. Both modes support
+**Whole word**. **Prev** and **Next** wrap and reveal the active occurrence
+horizontally. Queries accept up to 256 characters. Invalid expressions show
+an inline error. The preview indexes up to 4,096 matches and adds a plus sign
+when more exist. **Partial scan** indicates that the regex scan budget ran
+out. You can still navigate the matches already indexed. Ctrl+R reloads the file.
+
+Reload reads
 the resolved filename and keeps the last preview available during a read or
 after an error. PNG and JPEG previews show pixel dimensions and offer **Fit
 image** and preset zoom levels from 25% to 400%. At 100%, a source pixel maps
@@ -1643,6 +1661,12 @@ Use Ctrl+C or **Copy change** to copy just that group and any end-of-line notes.
 If capture, alignment or display limits apply, the excerpt starts with the
 comparison summary. **Copy comparison** always copies the unfolded report,
 including source details and any limits.
+
+To copy one side of the selected change, use **Copy before** (Alt+1) or
+**Copy after** (Alt+2). Frost copies the original lines from the snapshot,
+including tabs and line endings, without adding diff markers or a final
+newline. Missing or unsafe sides are disabled. Both actions require a complete
+comparison.
 
 Clear Blocks retains the existing single-level undo, subject to scrollback and
 capture budgets. Undo does not restore cleared bookmarks or block selection.

@@ -1,6 +1,12 @@
 use std::fmt;
 
 const MATCH_LIMIT: usize = 4096;
+pub(crate) const QUERY_LIMIT: usize = 256;
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+// A regex iterator may inspect the whole remaining line on each match,
+// e.g. `.*missing|.` on long generated lines. Charge the worst-case suffix
+// before each search, including zero-width matches that aren't retained.
+const REGEX_SCAN_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Occurrence {
@@ -15,6 +21,8 @@ pub(crate) struct SourceMatches {
     hits: Vec<Occurrence>,
     current: Option<usize>,
     truncated: bool,
+    scan_limited: bool,
+    error: Option<String>,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -32,25 +40,112 @@ fn is_word_char(c: char) -> bool {
 }
 
 impl SourceMatches {
-    #[allow(dead_code)]
-    pub fn update(&mut self, source: &str, query: &str, match_case: bool) {
+    #[cfg(test)]
+    fn update(&mut self, source: &str, query: &str, match_case: bool) {
         self.update_with_options(source, query, match_case, false);
     }
 
-    pub fn update_with_options(
+    #[cfg(test)]
+    fn update_with_options(
         &mut self,
         source: &str,
         query: &str,
         match_case: bool,
         whole_word: bool,
     ) {
+        self.index(source, query, match_case, whole_word, false);
+    }
+
+    pub fn index(
+        &mut self,
+        source: &str,
+        query: &str,
+        match_case: bool,
+        whole_word: bool,
+        use_regex: bool,
+    ) {
         let previous = self.active();
         self.hits.clear();
         self.clear_active();
         self.truncated = false;
-        if query.is_empty() || query.contains('\n') {
+        self.scan_limited = false;
+        self.error = None;
+        if query.is_empty() {
             return;
         }
+        if query.chars().nth(QUERY_LIMIT).is_some() {
+            self.error = Some(format!("Find accepts up to {QUERY_LIMIT} characters."));
+            return;
+        }
+        if query.contains(['\n', '\u{fffd}']) {
+            self.error = Some("Enter a single line without control characters.".into());
+            return;
+        }
+        if use_regex {
+            let pattern = crate::search::compile_search_regex(query, whole_word, |expr| {
+                regex::RegexBuilder::new(expr)
+                    .case_insensitive(!match_case)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(REGEX_SIZE_LIMIT)
+                    .build()
+            });
+            match pattern {
+                Ok(pattern) => self.index_regex(source, &pattern),
+                Err(regex::Error::CompiledTooBig(_)) => {
+                    self.error = Some("Regex exceeds the 2 MiB compiler limit.".into());
+                }
+                Err(error) => {
+                    let detail = crate::review_text::safe_regex_error(error);
+                    let summary = crate::review_text::find_error_summary(&detail);
+                    self.error = Some(if summary == "Invalid regex" {
+                        summary.into()
+                    } else {
+                        format!("Invalid regex · {summary}")
+                    });
+                }
+            }
+        } else {
+            self.index_literal(source, query, match_case, whole_word);
+        }
+        self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
+    }
+
+    fn index_regex(&mut self, source: &str, pattern: &regex::Regex) {
+        let mut budget = REGEX_SCAN_LIMIT;
+        for (row, line) in source.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut candidates = pattern.find_iter(line);
+            let mut remaining = line.len();
+            while remaining != 0 {
+                let Some(next) = budget.checked_sub(remaining) else {
+                    self.scan_limited = true;
+                    return;
+                };
+                budget = next;
+                let Some(hit) = candidates.next() else {
+                    break;
+                };
+                remaining = line.len() - hit.end();
+                // Like terminal Find, don't navigate to invisible positions.
+                if hit.is_empty() {
+                    continue;
+                }
+                if self.hits.len() == MATCH_LIMIT {
+                    self.truncated = true;
+                    return;
+                }
+                self.hits.push(Occurrence {
+                    line: row + 1,
+                    start: hit.start(),
+                    end: hit.end(),
+                });
+            }
+        }
+    }
+
+    fn index_literal(&mut self, source: &str, query: &str, match_case: bool, whole_word: bool) {
         let check_left = whole_word && query.chars().next().is_some_and(is_word_char);
         let check_right = whole_word && query.chars().next_back().is_some_and(is_word_char);
         let can_overlap = (check_left || check_right) && !query.chars().all(is_word_char);
@@ -110,7 +205,10 @@ impl SourceMatches {
                 });
             }
         }
-        self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     pub fn hits(&self, line: Option<usize>) -> &[Occurrence] {
@@ -172,11 +270,16 @@ impl SourceMatches {
     pub fn status(&self) -> String {
         let count = self.hits.len();
         let suffix = if self.truncated { "+" } else { "" };
-        match (self.current, count) {
+        let status = match (self.current, count) {
             (_, 0) => "No matches".into(),
             (Some(index), _) => format!("Match {} of {count}{suffix}", index + 1),
             (None, 1) => "1 match".into(),
             (None, _) => format!("{count}{suffix} matches"),
+        };
+        if self.scan_limited {
+            format!("Partial scan · {status}")
+        } else {
+            status
         }
     }
 }
@@ -431,6 +534,83 @@ mod tests {
         matches.update("a", "", true);
         assert!(matches.is_empty());
         assert_eq!(matches.step(None, false), None);
+    }
+
+    #[test]
+    fn regex_anchors_use_source_lines_and_offsets_keep_unicode_boundaries() {
+        let mut m = SourceMatches::default();
+        let content = "雪-10\r\nΣ-20\r\nσ-30\n\n雪-AB";
+        m.index(content, r"^(雪|σ)-\d+$", true, false, true);
+        assert_eq!(positions(&m), [(1, 0, 6), (3, 0, 5)]);
+        m.index(content, r"^(雪|σ)-\d+$", false, false, true);
+        assert_eq!(positions(&m), [(1, 0, 6), (2, 0, 5), (3, 0, 5)]);
+        assert_eq!(m.step(Some((2, Some(3))), true).unwrap().line, 2);
+        assert_eq!(m.step(None, false).unwrap().line, 3);
+        assert_eq!(m.step(None, false).unwrap().line, 1);
+        m.index(content, r"(?s)10.*20", true, false, true);
+        assert!(m.is_empty());
+        assert!(m.active().is_none());
+        assert!(m.error().is_none());
+    }
+
+    #[test]
+    fn regex_whole_words_retry_alternatives_and_skip_empty_positions() {
+        let mut m = SourceMatches::default();
+        let source = "errors error err\u{301} err\n";
+        for query in ["err|error", "(?x)err|error # no partial words"] {
+            m.index(source, query, true, true, true);
+            assert_eq!(positions(&m), [(1, 7, 12), (1, 19, 22)]);
+        }
+        m.index("雪x\r\n\nx\n", r"^|x|$", true, false, true);
+        assert_eq!(positions(&m), [(1, 3, 4)]);
+        m.index("雪x\n", r"\b|$", true, false, true);
+        assert!(m.is_empty());
+        assert!(m.error().is_none());
+        assert_eq!(m.step(None, true), None);
+    }
+
+    #[test]
+    fn invalid_or_over_budget_regex_never_navigates_old_or_clipped_hits() {
+        let mut m = SourceMatches::default();
+        for bad in [
+            "[",
+            "err)|(?:or",
+            r"\w{100000}",
+            "a\u{fffd}b",
+            &"a".repeat(QUERY_LIMIT + 1),
+        ] {
+            m.index("a [", "a", true, true, true);
+            assert!(m.step(None, true).is_some());
+            m.index("a [", bad, true, true, true);
+            assert!(m.is_empty());
+            assert!(m.active().is_none());
+            assert!(m.error().is_some(), "{bad}");
+            assert!(m.step(None, false).is_none());
+        }
+        m.index("a [", "[", true, false, false);
+        assert!(m.error().is_none());
+        assert_eq!(positions(&m), [(1, 2, 3)]);
+        m.index("a [", "", true, true, true);
+        assert!(m.error().is_none());
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn regex_bounds_both_match_count_and_repeated_long_suffix_scans() {
+        let mut m = SourceMatches::default();
+        m.index(&"a".repeat(MATCH_LIMIT + 1), ".", true, false, true);
+        assert_eq!(m.status(), format!("{MATCH_LIMIT}+ matches"));
+        let row = "a".repeat(64 * 1024);
+        m.index(&row, ".", true, false, true);
+        assert!(m.status().starts_with("Partial scan"));
+        assert!((1..MATCH_LIMIT).contains(&m.hits.len()));
+        assert_eq!(m.step(None, true).unwrap().end, m.hits.len());
+        m.index(&row, "a+$", true, false, true);
+        assert_eq!(positions(&m), [(1, 0, row.len())]);
+        assert_eq!(m.status(), "1 match");
+        m.index(&row, r"\B", true, false, true);
+        assert!(m.is_empty());
+        assert!(m.status().starts_with("Partial scan"));
     }
 
     #[test]

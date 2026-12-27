@@ -58,6 +58,7 @@ mod eva_task_attention;
 mod eva_trace_widget;
 mod eva_workspace_materials;
 mod file_preview;
+mod find_copy;
 mod find_focus;
 mod fold_preview;
 mod font_zoom;
@@ -5309,6 +5310,7 @@ enum Message {
     CapturedEnterPress(iced::window::Id, keyboard::Event),
     WindowKey(iced::window::Id, keyboard::Event, Option<KeyboardMetadata>),
     CapturedKeyRelease(iced::window::Id, keyboard::key::Physical),
+    CapturedPastePress(iced::window::Id, keyboard::key::Physical),
     // AI agent panel (per-command approval agent over jterm_core).
     AgentInput(String),
     AgentSubmit,
@@ -5758,6 +5760,8 @@ enum Message {
     SearchPrevMatch,
     SearchNextMatch,
     SearchDismiss,
+    SearchCopy(find_copy::Request),
+    SearchOpeningPaste(usize, std::sync::Arc<()>, Option<String>),
     SearchRevealMatch(Box<SearchRevealTarget>),
     SearchRevealKey(Box<SearchRevealTarget>, keyboard::Event),
     SearchWorkspaceNavigation(keybindings::Command),
@@ -5914,6 +5918,7 @@ enum Message {
     BlockComparisonCopy(u64),
     BlockComparisonStep(u64, bool),
     BlockComparisonCopyChange(u64, usize),
+    BlockComparisonCopySide(u64, usize, block_compare::ChangeSide),
     BlockComparisonToggle(u64),
     BlockReadingNavigate(bool),
     ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
@@ -8809,6 +8814,7 @@ struct Frost {
     /// or cache titles, PTY indices, or positions in the strip.
     recent_tab_ids: Vec<usize>,
     recent_tab_key: find_focus::ShortcutHold,
+    clipboard_key_hold: find_focus::ShortcutHold,
     /// Monotonic source of `Tab::id`.
     next_tab_id: usize,
     /// Active custom-theme editor overlay, or `None` when closed.
@@ -9214,6 +9220,7 @@ impl Frost {
             active_tab: 0,
             recent_tab_ids: Vec::new(),
             recent_tab_key: find_focus::ShortcutHold::default(),
+            clipboard_key_hold: find_focus::ShortcutHold::default(),
             next_tab_id: 1,
             theme_editor: None,
             sidebar: sidebar::Sidebar::new(),
@@ -13950,15 +13957,7 @@ impl Frost {
                 .sessions
                 .get_mut(self.active)?
                 .request_clipboard_paste(&self.keyboard_reports),
-            C::SearchOpen => {
-                self.search.toggle();
-                self.recompute_search();
-                if self.search.is_open {
-                    iced::widget::operation::focus(SEARCH_INPUT_ID.clone())
-                } else {
-                    Task::none()
-                }
-            }
+            C::SearchOpen => self.toggle_find(),
             C::SearchClose => {
                 if !self.search.is_open {
                     return None;
@@ -17893,7 +17892,10 @@ impl Frost {
     }
 
     fn navigate_search(&mut self, previous: bool) {
-        if !self.active_projection_interaction_allowed() {
+        if self.search.query_rejected()
+            || self.search.opening_paste_pending()
+            || !self.active_projection_interaction_allowed()
+        {
             return;
         }
         if let Some(session) = self.sessions.get(self.active) {
@@ -18587,15 +18589,7 @@ impl Frost {
                 .map_or_else(Task::none, |session| {
                     session.request_clipboard_paste(&self.keyboard_reports)
                 }),
-            PaletteAction::OpenSearch => {
-                self.search.toggle();
-                self.recompute_search();
-                if self.search.is_open {
-                    iced::widget::operation::focus(SEARCH_INPUT_ID.clone())
-                } else {
-                    Task::none()
-                }
-            }
+            PaletteAction::OpenSearch => self.toggle_find(),
             PaletteAction::OpenSearchReplace => {
                 self.search_replace.toggle();
                 if self.search_replace.is_open {
@@ -20777,6 +20771,7 @@ impl Frost {
             | Message::BlockReadingMenuOpened(id)
             | Message::BlockReadingMenuAction(id, ..) => Some(*id),
             Message::ImageDropped(..)
+            | Message::SearchCopy(..)
             | Message::SearchRevealMatch(..)
             | Message::SearchRevealKey(..)
             | Message::SearchReplaceApply(..)
@@ -20788,6 +20783,7 @@ impl Frost {
             | Message::BlockComparisonCopy(..)
             | Message::BlockComparisonStep(..)
             | Message::BlockComparisonCopyChange(..)
+            | Message::BlockComparisonCopySide(..)
             | Message::BlockComparisonToggle(..)
             | Message::BlockReadingNavigate(..)
             | Message::BlockGoLive => self.sessions.get(self.active).map(|s| s.id),
@@ -23432,10 +23428,22 @@ impl Frost {
                     self.prompt_recall_enter_latch.captured_press(location);
                 }
             }
+            Message::CapturedPastePress(id, physical) => {
+                // Keep the repeat guard alive after a mouse dismissal. The
+                // editor has already applied the paste, never replay it.
+                if self.owner_window.is_none_or(|owner| owner == id)
+                    && self.focused
+                    && self.search.is_open
+                    && self.terminal_mouse_active()
+                {
+                    self.clipboard_key_hold.claim(physical);
+                }
+            }
             Message::CapturedKeyRelease(id, physical) => {
                 if self.owner_window.is_none_or(|owner| owner == id) {
                     self.preview_input.release_key(physical);
                     self.recent_tab_key.release(physical);
+                    self.clipboard_key_hold.release(physical);
                     self.keyboard_reports.discard(physical);
                 }
             }
@@ -23480,7 +23488,9 @@ impl Frost {
                 for session in &mut self.sessions {
                     session.codex_wheel.cancel();
                 }
-                if self.recent_tab_key.consumes_repeat(&event) {
+                if self.recent_tab_key.consumes_repeat(&event)
+                    || self.clipboard_key_hold.consumes_repeat(&event)
+                {
                     return Task::none();
                 }
                 self.terminal_ime.observe_keyboard_text(&event);
@@ -23944,6 +23954,16 @@ impl Frost {
                         return Task::none();
                     }
                     if let Some(review) = &self.block_review {
+                        // A held shortcut must not type into the prompt if the
+                        // user releases Alt/Ctrl and dismisses the comparison.
+                        // This applies even when a side is unavailable.
+                        if review.comparison.is_some()
+                            && !repeat
+                            && (modifiers.alt() || modifiers.control())
+                            && matches!(key, keyboard::Key::Character(_))
+                        {
+                            self.clipboard_key_hold.claim(physical_key);
+                        }
                         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                             self.block_review = None;
                         } else if let Some(message) = review
@@ -24143,6 +24163,10 @@ impl Frost {
                         return task;
                     }
                     if let Some(task) = self.handle_search_replace_key(&key, modifiers) {
+                        return task;
+                    }
+                    if let Some(task) = self.find_command_key(&key, physical_key, modifiers, repeat)
+                    {
                         return task;
                     }
                     if self.handle_search_key(&key, modifiers, text.as_deref()) {
@@ -24977,7 +25001,9 @@ impl Frost {
             Message::Focus(f) => {
                 if !f {
                     self.palette.cancel_opening_paste();
+                    self.search.cancel_opening_paste();
                     self.recent_tab_key = find_focus::ShortcutHold::default();
+                    self.clipboard_key_hold = find_focus::ShortcutHold::default();
                     if let Some(eva) = self.eva.as_mut() {
                         eva.cancel_key_focus_lost();
                     }
@@ -25888,6 +25914,10 @@ impl Frost {
                     self.recompute_search();
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
+            }
+            Message::SearchCopy(request) => return self.copy_find_result(request),
+            Message::SearchOpeningPaste(session, token, text) => {
+                return self.finish_find_paste(session, &token, text);
             }
             Message::SearchRevealMatch(target) => return self.reveal_hidden_search_match(&target),
             Message::SearchRevealKey(target, event) => {
@@ -27020,6 +27050,17 @@ impl Frost {
                     .and_then(|review| review.copy_change_text(id, selected))
                 {
                     return iced::clipboard::write(text);
+                }
+            }
+            Message::BlockComparisonCopySide(id, selected, side) => {
+                if self.focused && !self.native_enter_ownership.lock().ime_composing() {
+                    if let Some(value) = self
+                        .block_review
+                        .as_ref()
+                        .and_then(|review| review.copy_change_side(id, selected, side))
+                    {
+                        return iced::clipboard::write(value);
+                    }
                 }
             }
             Message::BlockComparisonStep(id, previous) => {
@@ -31265,6 +31306,25 @@ impl Frost {
         let size = self.effective_font_size();
         let id = state.request_id;
         let selected = state.selected();
+        let copy_side = |side, label: &'static str, hint: &'static str| {
+            let enabled = selected.filter(|_| state.can_copy_side(side));
+            let help = if selected.is_none() {
+                "Select a change with F7 first"
+            } else if enabled.is_none() {
+                "No complete, safe lines on this side"
+            } else {
+                hint
+            };
+            tooltip(
+                button(text(label).size(size))
+                    .padding([5, 7])
+                    .style(button::secondary)
+                    .on_press_maybe(enabled.map(|i| Message::BlockComparisonCopySide(id, i, side))),
+                help,
+                tooltip::Position::Top,
+            )
+            .style(self.popup_style())
+        };
         let controls = row![
             tooltip(
                 button(
@@ -31304,6 +31364,16 @@ impl Frost {
                 tooltip::Position::Top,
             )
             .style(self.popup_style()),
+            copy_side(
+                block_compare::ChangeSide::Before,
+                if short { "Before" } else { "Copy before" },
+                "Copy original lines, including line endings (Alt+1)"
+            ),
+            copy_side(
+                block_compare::ChangeSide::After,
+                if short { "After" } else { "Copy after" },
+                "Copy updated lines, including line endings (Alt+2)"
+            ),
             text(state.position_label()).size(size).color(self.c_text()),
         ]
         .align_y(iced::Alignment::Center)
@@ -35081,20 +35151,32 @@ impl Frost {
         let shortcuts = move |event: &keyboard::Event| {
             focused_find_shortcut(&self.keybindings, event, reveal_key.as_ref())
         };
-        let input = find_focus::input(
+        let input = find_focus::input_with_keys(
             SEARCH_INPUT_ID.clone(),
             &self.search.query,
             text_input("Find in terminal…", &self.search.query)
                 .style(self.popup_input_style())
                 .on_input(Message::SearchInput)
                 .size(self.effective_font_size())
-                .width(Length::Fixed(220.0)),
+                .width(Length::Fixed(
+                    220.0_f32.min((self.win_size.width - 40.0).max(1.0)),
+                )),
             Some(Box::new(shortcuts)),
             self.terminal_mouse_active(),
+            Some(find_focus::PickerKeys::TerminalFind),
         );
-        let mut bar = row![input, regex_btn, case_btn, word_btn, prev_btn, next_btn, close_btn,]
-            .spacing(6)
-            .align_y(iced::Alignment::Center);
+        let mut bar = row![
+            input,
+            regex_btn,
+            case_btn,
+            word_btn,
+            prev_btn,
+            next_btn,
+            self.find_copy_buttons(),
+            close_btn,
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
         if !status.is_empty() {
             let err = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[1]);
             let warn = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
@@ -42071,6 +42153,17 @@ impl Frost {
                     // two presses, with the query input silently dead in between. The
                     // handler re-delivers this only while an overlay owns Escape, so
                     // it can never become a stray byte to the foreground program.
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        repeat: false,
+                        ..
+                    }) if status == iced::event::Status::Captured
+                        && find_focus::is_editor_paste(&key, modifiers) =>
+                    {
+                        Some(Message::CapturedPastePress(id, physical_key))
+                    }
                     iced::Event::Keyboard(event) if status == iced::event::Status::Captured => {
                         if captured_key_is_overlay_escape(&event) {
                             Some(Message::OverlayEscape(event))
@@ -43597,16 +43690,8 @@ fn focused_find_shortcut(
     {
         return Some(Message::SearchToggleWholeWord);
     }
-    if !matches!(key, keyboard::Key::Named(keyboard::key::Named::F3)) {
-        return None;
-    }
-    if modifiers.is_empty() {
-        Some(Message::SearchNextMatch)
-    } else if *modifiers == keyboard::Modifiers::SHIFT {
-        Some(Message::SearchPrevMatch)
-    } else {
-        None
-    }
+    // Unbound F3 and copy go through WindowKey in physical press order.
+    None
 }
 
 fn search_workspace_navigation_command(

@@ -191,6 +191,7 @@ fn run_child(root: &Path) {
             .unwrap();
         let _ = app.update(Message::SearchInput("needle".into()));
         assert!(!app.search.matches.is_empty());
+        check_find_copy(&mut app);
         // A rejected IME edit must leave the diagnostic visible and the
         // previous query intact until the next accepted edit.
         let selected = app.search.current_match();
@@ -443,6 +444,123 @@ fn release_y() -> Message {
     )
 }
 
+fn check_find_copy(app: &mut Frost) {
+    use keyboard::Modifiers;
+    use search::FindCopy;
+    let session_id = app.sessions[app.active].id;
+    let request = |app: &Frost| find_copy::Request {
+        session_id,
+        identity: app.search.copy_identity(),
+        part: FindCopy::Match,
+    };
+    // Ctrl+V can beat creation of the Find widget. The read is asynchronous,
+    // and a late completion must never replace another pane's query.
+    let hit = app.search.current_match();
+    let paste_window = app.owner_window.unwrap_or_else(iced::window::Id::unique);
+    let physical = keyboard::key::Physical::Code(keyboard::key::Code::KeyV);
+    let _ = app.update(Message::CapturedPastePress(paste_window, physical));
+    let held = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("v".into()),
+        modified_key: keyboard::Key::Character("v".into()),
+        physical_key: physical,
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::NONE,
+        text: Some("v".into()),
+        repeat: true,
+    };
+    assert!(app.clipboard_key_hold.consumes_repeat(&held));
+    let _ = app.update(Message::CapturedKeyRelease(paste_window, physical));
+    assert!(!app.clipboard_key_hold.consumes_repeat(&held));
+    assert_eq!(app.search.query, "needle");
+    let pending = app.search.begin_opening_paste();
+    let _ = app.update(Message::SearchNextMatch);
+    assert_eq!(app.search.current_match(), hit);
+    let _ = app.update(Message::SearchOpeningPaste(
+        session_id.wrapping_add(1),
+        pending,
+        Some("wrong session".into()),
+    ));
+    assert!(!app.search.opening_paste_pending());
+    assert_eq!(app.search.query, "needle");
+    let pending = app.search.begin_opening_paste();
+    let _ = app.update(Message::SearchOpeningPaste(
+        session_id,
+        pending,
+        Some("need".into()),
+    ));
+    assert_eq!(app.search.query, "need");
+    assert!(!app.search.matches.is_empty());
+    let _ = app.update(Message::SearchInput("needle".into()));
+    let step = |mods, repeat| {
+        named_press(
+            keyboard::key::Named::F3,
+            keyboard::key::Code::F3,
+            mods,
+            repeat,
+        )
+    };
+    // The first hit is in scrollback. When it isn't visible yet the first
+    // F3 reveals it, then Shift+F3 wraps back to the last occurrence.
+    assert!(app.search.matches.len() > 1);
+    app.search.preview_without_navigation();
+    let before = app.search.copy_identity();
+    let _ = app.update(step(Modifiers::NONE, false));
+    assert_eq!(app.search.current_match(), hit);
+    let after = app.search.copy_identity();
+    assert!(!Arc::ptr_eq(&before, &after));
+    let _ = app.update(step(Modifiers::NONE, true));
+    assert!(Arc::ptr_eq(&after, &app.search.copy_identity()));
+    let _ = app.update(step(Modifiers::SHIFT, false));
+    assert_eq!(
+        app.search.current_match().as_ref(),
+        app.search.matches.last()
+    );
+    let _ = app.update(step(Modifiers::NONE, false));
+    assert_eq!(app.search.current_match(), hit);
+    let copy = request(app);
+    let _ = app.update(Message::SearchCopy(copy.clone()));
+    assert!(app.toasts.last().is_some_and(|t| t.text == "Copied match"));
+    let _ = app.update(press_y(Modifiers::CTRL | Modifiers::SHIFT, false));
+    assert!(app
+        .toasts
+        .last()
+        .is_some_and(|t| t.text == "Copied terminal row"));
+    assert_eq!(app.search.current_match(), hit);
+    let _ = app.update(press_y(Modifiers::CTRL, true));
+    let _ = app.update(release_y());
+    assert!(app
+        .toasts
+        .last()
+        .is_some_and(|t| t.text == "Copied terminal row"));
+
+    // Search input might change and return to the exact same visible row
+    // between pointer down and the delayed action.
+    let _ = app.update(Message::SearchInput("history".into()));
+    let _ = app.update(Message::SearchInput("needle".into()));
+    assert_eq!(app.search.current_match(), hit);
+    let _ = app.update(Message::SearchCopy(copy));
+    let _ = app.update(Message::SearchCopy(find_copy::Request {
+        session_id: session_id.wrapping_add(1),
+        ..request(app)
+    }));
+    assert!(app
+        .toasts
+        .last()
+        .is_some_and(|t| t.text == "Copied terminal row"));
+
+    let _ = app.update(Message::SearchInput("nee\ndle".into()));
+    let _ = app.update(Message::SearchNextMatch);
+    assert_eq!(app.search.current_match(), hit);
+    assert!(app.search.query_rejected());
+    assert!(!app
+        .search
+        .can_copy(&app.sessions[app.active].terminal, session_id, false));
+    let _ = app.update(Message::SearchInput("needle".into()));
+    assert!(app
+        .search
+        .can_copy(&app.sessions[app.active].terminal, session_id, false));
+}
+
 fn check_comparison_keys(app: &mut Frost) {
     use keyboard::{
         key::{Code, Named},
@@ -470,6 +588,29 @@ fn check_comparison_keys(app: &mut Frost) {
         });
         assert_eq!(review.ids, expected);
         assert!(review.commands.is_none());
+        // Even with the snapshot pending, holding Alt+1 or Alt+2 through
+        // dismissal must not insert digits when Alt is released first.
+        let (digit, code) = if target.is_none() {
+            ("1", Code::Digit1)
+        } else {
+            ("2", Code::Digit2)
+        };
+        let side_key = |modifiers, repeat: bool| {
+            let key = keyboard::Key::Character(digit.into());
+            Message::Key(
+                keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Code(code),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: repeat.then(|| digit.into()),
+                    repeat,
+                },
+                None,
+            )
+        };
+        let _ = app.update(side_key(Modifiers::ALT, false));
         for (named, code) in [
             (Named::PageUp, Code::PageUp),
             (Named::PageDown, Code::PageDown),
@@ -482,6 +623,7 @@ fn check_comparison_keys(app: &mut Frost) {
             assert_eq!(app.block_review.is_none(), named == Named::Escape);
             assert_eq!(app.sessions[0].block_selection, selection);
         }
+        let _ = app.update(side_key(Modifiers::NONE, true));
     }
     app.sessions[0].block_selection = original;
 }
