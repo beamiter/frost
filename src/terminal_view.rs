@@ -2216,14 +2216,8 @@ impl<'a, Message> TermWidget<'a, Message> {
         pause: impl Fn() -> Message + 'a,
     ) -> Self {
         if canvas.enabled() && head {
-            self.canvas = crate::transcript_canvas::CanvasGeometry {
-                head,
-                fraction: canvas.fraction(),
-                dock_start: self
-                    .chat_rows
-                    .iter()
-                    .position(|row| row.role == crate::chat_mode::ChatRole::Composer),
-            };
+            self.canvas =
+                crate::transcript_canvas::CanvasGeometry::for_view(canvas, head, self.chat_rows);
             self.canvas_position = Some(canvas.position_rows());
             self.canvas_animating = canvas.animating();
             self.canvas_app_mouse = app_mouse;

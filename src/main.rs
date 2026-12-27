@@ -17911,22 +17911,30 @@ impl Frost {
         }
         // Retain two context rows between pages of the same continuous session.
         let page = sess.terminal.vt.screen.grid.rows().saturating_sub(2).max(1) as isize;
-        if page_key && sess.transcript_canvas.enabled() {
+        if page_key {
             let delta = if matches!(key, Key::Named(Named::PageUp)) {
                 page
             } else {
                 -page
             };
+            let delta = if inline_page
+                && !self.search.is_open
+                && !self.image_presentation_blocked.contains(&sess.id)
+            {
+                sess.codex_page_delta(self.metrics.cell_w, delta)
+            } else {
+                delta
+            };
             // A keyboard page is a destination, not a wheel impulse. Set it
             // immediately so busy synchronized repaints cannot starve the step.
-            if sess.scroll_transcript(delta as f64, inline_page, std::time::Instant::now()) {
+            if !sess.transcript_canvas.enabled() {
+                sess.scroll(delta);
+            } else if sess.scroll_transcript(delta as f64, inline_page, std::time::Instant::now()) {
                 sess.refresh();
             }
             return true;
         }
         match key {
-            Key::Named(Named::PageUp) => sess.scroll(page),
-            Key::Named(Named::PageDown) => sess.scroll(-page),
             Key::Named(Named::Home) => {
                 let len = sess.projection.max_scroll_offset();
                 sess.set_scroll_offset(len);

@@ -259,6 +259,23 @@ pub struct CanvasGeometry {
 }
 
 impl CanvasGeometry {
+    pub fn for_view(
+        canvas: &TranscriptCanvas,
+        head: bool,
+        chat_rows: &[crate::chat_mode::ChatRow],
+    ) -> Self {
+        if !canvas.enabled() || !head {
+            return Self::default();
+        }
+        Self {
+            head,
+            fraction: canvas.fraction(),
+            dock_start: chat_rows
+                .iter()
+                .position(|row| row.role == crate::chat_mode::ChatRole::Composer),
+        }
+    }
+
     pub fn offset(self, row: usize, cell_h: f32) -> f32 {
         if !self.head {
             return 0.0;

@@ -175,7 +175,17 @@ Click **+ 图片**, enter a project-relative or absolute path, then **确认添�
 
 ## Existing terminal sessions
 
-Running an interactive Codex CLI keeps the original process in control. In main-screen mode, the reader appears when Frost recognizes activities or file references in recent output. Very small panes and full-screen applications keep the native terminal visible. Choose **原始终端** to inspect the original output and **Codex 对话** to return.
+Running an interactive Codex CLI keeps the original process in control.
+On the main screen the reader opens for tool activity or a local file
+reference in a recognized user or assistant message. A path in ordinary
+build output leaves the full terminal visible. Very small panes and
+full-screen applications also keep the native terminal visible.
+
+Press **Page Up** to enter the original terminal history. The first step
+keeps context from the rows below the reader. Further presses move by a
+regular page. **Page Down** returns to the live reader and may take a
+shorter step near the bottom. Choose **原始终端** to keep viewing the
+original output even at the live edge. Choose **Codex 对话** to return.
 
 Scroll up inside the reader to hold the current text in place, even as new lines arrive. Scroll to the bottom or click **回到最新** to follow output again. The button changes to **有新内容 ↓** when the latest projection differs. The reader covers up to 240 terminal rows and 96 KiB of output. Use the original terminal for older scrollback.
 

@@ -149,6 +149,26 @@ impl Reader {
             .map_or(&self.model, |(_, model)| model)
     }
 
+    fn pane_ready(&self, t: &TerminalState, width: f32, cursor: usize) -> bool {
+        self.scope.is_some()
+            && !self.shown().items.is_empty()
+            && !self.model.blocked
+            && width >= 240.0
+            && t.vt.screen.grid.rows() > NATIVE_ROWS + 5
+            && (!t.is_cursor_visible() || cursor >= NATIVE_ROWS)
+            && t.inline_cli_scope_floor().is_some()
+    }
+
+    fn first_native_row(t: &TerminalState) -> usize {
+        let last = t.vt.screen.grid.rows().saturating_sub(NATIVE_ROWS);
+        if t.is_cursor_visible() {
+            // A short conversation can leave the prompt well above the footer.
+            last.min(t.get_cursor_pos().0.saturating_sub(1))
+        } else {
+            last
+        }
+    }
+
     fn read(&mut self, offset: Option<f32>) {
         if let Some(y) = offset {
             self.reading
@@ -216,13 +236,7 @@ impl Reader {
             self.scope = Some(epoch);
         }
         let end = t.scrollback_len() + t.vt.screen.grid.rows();
-        let mut split = end.saturating_sub(NATIVE_ROWS);
-        // Short sessions can have a prompt near the top of a tall terminal.
-        // Keep the actual cursor row in the native layer instead of rendering
-        // a second stale, non-interactive copy as assistant prose.
-        if t.is_cursor_visible() {
-            split = split.min(t.scrollback_len() + t.get_cursor_pos().0);
-        }
+        let split = t.scrollback_len() + Self::first_native_row(t);
         // Interactive overlays must win on the very first terminal refresh,
         // even while the user is reading history or projection is throttled.
         let start = floor.max(t.scrollback_len());
@@ -276,13 +290,14 @@ impl Reader {
         } else {
             (source.live.as_str(), capped)
         };
-        let mut model = conversation::project(&body.lines().map(str::to_owned).collect::<Vec<_>>());
-        if truncated || (model.groups == 0 && conversation::links(body).is_empty()) {
-            model = Conversation {
-                blocked: truncated,
+        let model = if truncated {
+            Conversation {
+                blocked: true,
                 ..Conversation::default()
-            };
-        }
+            }
+        } else {
+            conversation::project_reader(&body.lines().map(str::to_owned).collect::<Vec<_>>())
+        };
         self.body = (!truncated).then_some(source);
         let shown = self
             .reading
@@ -2418,6 +2433,36 @@ fn file_button<'a>(path: &str, action: Action) -> Element<'a, Message> {
     .into()
 }
 
+impl Session {
+    fn codex_reader_height(&self, metrics: crate::terminal_view::Metrics) -> Option<f32> {
+        // Split at the same source row used for extraction. Padding, an
+        // overscan row or docked input can move it relative to the pane.
+        let t = &self.terminal;
+        let first = t.raw_row_id_at_absolute(t.scrollback_len() + Reader::first_native_row(t))?;
+        let (row, _) = self.projection.raw_row_view_bounds(first)?;
+        let canvas = crate::transcript_canvas::CanvasGeometry::for_view(
+            &self.transcript_canvas,
+            self.projection.has_canvas_head(),
+            self.projection.chat_rows(),
+        );
+        let top = canvas.y(metrics.padding, row, metrics.cell_h);
+        (top >= 4.0 * metrics.cell_h && (!t.is_cursor_visible() || row < self.cursor.0))
+            .then_some(top)
+    }
+
+    pub(crate) fn codex_page_delta(&self, cell_width: f32, delta: isize) -> isize {
+        let reader = &self.codex_reader;
+        let width = self.terminal.vt.screen.grid.cols() as f32 * cell_width;
+        if reader.raw
+            || !self.allows_plain_file_preview()
+            || !reader.pane_ready(&self.terminal, width, self.cursor.0)
+        {
+            return delta;
+        }
+        conversation::reader_page_delta(self.projection.scroll_offset(), delta, NATIVE_ROWS)
+    }
+}
+
 impl Frost {
     pub(crate) fn codex_action(&mut self, action: Action) -> Task<Message> {
         match action {
@@ -2933,13 +2978,7 @@ impl Frost {
         };
         let shown = r.shown();
         let width = sess.terminal.vt.screen.grid.cols() as f32 * self.metrics.cell_w;
-        if shown.items.is_empty()
-            || r.model.blocked
-            || width < 240.0
-            || sess.terminal.vt.screen.grid.rows() <= NATIVE_ROWS + 5
-            || (sess.terminal.is_cursor_visible() && sess.cursor.0 < 7)
-            || sess.terminal.inline_cli_scope_floor().is_none()
-        {
+        if !r.pane_ready(&sess.terminal, width, sess.cursor.0) {
             return terminal;
         }
         let id = sess.id;
@@ -2954,11 +2993,15 @@ impl Frost {
         let overlay: Element<'_, Message> = if r.raw {
             container(toggle).align_right(Length::Fill).into()
         } else {
+            let Some(card_height) = sess.codex_reader_height(self.metrics) else {
+                return terminal;
+            };
             let mut transcript = column![].spacing(9).padding([6, 12]).width(Length::Fill);
             for item in &shown.items {
                 let mut paths = Vec::new();
                 match item {
                     Item::User(q) => {
+                        paths = conversation::links(q);
                         transcript = transcript.push(bubble(q, self.c_accent(), false));
                     }
                     Item::Assistant(body) => {
@@ -3000,9 +3043,12 @@ impl Frost {
             }
             let head = row![
                 text("Codex").size(16),
-                (width >= 340.0).then(|| text(format!("{} 组活动", shown.groups))
-                    .size(12)
-                    .color(self.c_text_dim())),
+                (width >= 340.0 && shown.groups > 0).then(|| text(format!(
+                    "{} 组活动",
+                    shown.groups
+                ))
+                .size(12)
+                .color(self.c_text_dim())),
                 Space::new().width(Length::Fill),
                 r.reading.as_ref().map(|(_, pinned)| control(
                     if pinned == &r.model {
@@ -3034,32 +3080,10 @@ impl Frost {
             })
             .padding(10)
             .width(Length::Fill)
-            .height(Length::Fill);
-            let card = if sess.terminal.is_cursor_visible() {
-                let rows = sess.cursor.0.min(
-                    sess.terminal
-                        .vt
-                        .screen
-                        .grid
-                        .rows()
-                        .saturating_sub(NATIVE_ROWS),
-                );
-                card.height(Length::Fixed(
-                    // The canvas head can place a fractional row above the clip.
-                    // Leave one full extra line around a live native caret.
-                    (rows.saturating_sub(1) as f32 * self.metrics.cell_h - 3.0).max(1.0),
-                ))
-            } else {
-                card
-            };
-            column![
-                opaque(card),
-                Space::new().height(Length::Fixed(
-                    self.metrics.cell_h * NATIVE_ROWS as f32 + self.metrics.padding
-                ))
-            ]
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fixed(card_height));
+            column![opaque(card), Space::new().height(Length::Fill)]
+                .height(Length::Fill)
+                .into()
         };
         stack![terminal, overlay].into()
     }
@@ -3796,6 +3820,57 @@ mod tests {
         r.read(frame(Some(298.0), -60.0));
         assert!(r.reading.is_none());
         assert_eq!(r.shown(), &r.model);
+    }
+
+    #[test]
+    fn reader_keeps_the_footer_and_a_guard_row_above_an_early_cursor() {
+        let mut t = TerminalState::new(92, 30);
+        t.set_inline_cli_launch(true);
+        t.process_input(b"\x1b[30;1H");
+        assert_eq!(Reader::first_native_row(&t), 30 - NATIVE_ROWS);
+        t.process_input(b"\x1b[11;1H");
+        assert_eq!(Reader::first_native_row(&t), 9);
+        t.process_input(b"\x1b[1;1H");
+        assert_eq!(Reader::first_native_row(&t), 0);
+        t.process_input(b"\x1b[?25l");
+        assert_eq!(Reader::first_native_row(&t), 30 - NATIVE_ROWS);
+    }
+
+    #[test]
+    fn cli_path_logs_keep_all_native_rows_but_real_messages_can_still_be_pinned() {
+        let mut t = TerminalState::new(92, 30);
+        t.set_inline_cli_launch(true);
+        for i in 0..300 {
+            t.process_input(
+                format!("ROW {i} 编译 ./src/路径/测试.rs:42:11 👩🏽‍💻tail e\u{301}\r\n").as_bytes(),
+            );
+        }
+        let mut r = Reader::new(true);
+        let start = Instant::now();
+        let capture = |r: &mut Reader, t: &TerminalState, ms| {
+            r.capture_with_clock(t, || start + Duration::from_millis(ms));
+        };
+        capture(&mut r, &t, 0);
+        let ready = |r: &Reader, t: &TerminalState| r.pane_ready(t, 700.0, 29);
+        assert!(r.model.items.is_empty());
+        assert!(!ready(&r, &t));
+
+        t.process_input("• See src/main.rs\r\n".as_bytes());
+        t.process_input(b"\r\n".repeat(NATIVE_ROWS).as_slice());
+        capture(&mut r, &t, 120);
+        assert!(ready(&r, &t));
+        assert_eq!(r.model.groups, 0);
+        assert!(!r.pane_ready(&t, 239.0, 29));
+        assert!(!r.pane_ready(&t, 700.0, 1));
+        r.read(Some(42.0));
+        for _ in 0..260 {
+            t.process_input(b"log ./src/test.rs:42:11\r\n");
+        }
+        capture(&mut r, &t, 240);
+        assert!(r.model.items.is_empty());
+        assert!(ready(&r, &t));
+        r.read(None);
+        assert!(!ready(&r, &t));
     }
 
     #[test]
