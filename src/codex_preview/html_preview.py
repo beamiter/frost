@@ -243,21 +243,31 @@ class PageFind:
     LIMIT = 1000
 
     def __init__(self, view):
-        from gi.repository import Gdk, Gtk, WebKit2
+        from gi.repository import Gdk, Gtk
 
         self.view = view
         self.controller = view.get_find_controller()
-        self.options = WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND
-        self.reverse_options = self.options | WebKit2.FindOptions.BACKWARDS
         self.query = ""
         self.selecting = False
         self.bar = Gtk.SearchBar()
         self.bar.set_show_close_button(True)
         row = Gtk.Box(spacing=6)
-        self.entry = Gtk.SearchEntry(placeholder_text="Find in page")
+        self.entry = Gtk.SearchEntry(placeholder_text="Find in page", width_chars=14)
         self.entry.get_accessible().set_name("Find in page")
         self.status = Gtk.Label(width_chars=14)
         row.add(self.entry)
+
+        def option(label, help_text):
+            button = Gtk.ToggleButton(label=label)
+            button.set_tooltip_text(help_text)
+            button.get_accessible().set_name(help_text)
+            button.set_focus_on_click(False)
+            button.connect("toggled", self.options_changed)
+            row.add(button)
+            return button
+
+        self.match_case = option("Aa", "Match case (Ctrl+I)")
+        self.word_starts = option("Ab…", "Match at word starts (Ctrl+B)")
         row.add(self.status)
         for icon, label, backwards in (
             ("go-up-symbolic", "Previous match (Shift+Enter)", True),
@@ -282,11 +292,13 @@ class PageFind:
         self.entry.connect("activate", lambda _: self.step(False))
         self.entry.connect("next-match", lambda _: self.step(False))
         self.entry.connect("previous-match", lambda _: self.step(True))
-        # SearchEntry coalesces edits and emits immediately when cleared.
+        # Drop the old highlight and count immediately. SearchEntry coalesces
+        # the actual WebKit requests until typing pauses.
+        self.entry.connect("changed", lambda _: self.reset())
         self.entry.connect("search-changed", lambda _: self.search())
         self.controller.connect("found-text", self.result)
         self.controller.connect("failed-to-find-text", self.result)
-        self.controller.connect("counted-matches", self.result)
+        self.controller.connect("counted-matches", self.result, True)
 
     def show(self, *_):
         self.bar.set_search_mode(True)
@@ -303,10 +315,16 @@ class PageFind:
             self.query = ""
             self.selecting = False
             self.controller.search_finish()
-            self.status.set_text("")
+        pending = self.bar.get_search_mode() and self.entry.get_text()
+        self.status.set_text("Searching…" if pending else "")
 
-    def result(self, _controller, count=0):
-        if not self.query or self.query != self.entry.get_text():
+    def options_changed(self, _button):
+        self.reset()
+        self.search()
+
+    def result(self, _controller, count=0, count_only=False):
+        # A recount from Live can finish after the user has resumed navigating.
+        if not self.query or self.query != self.entry.get_text() or count_only == self.selecting:
             return
         if count > self.LIMIT:
             label = f"{self.LIMIT}+ matches"
@@ -317,6 +335,8 @@ class PageFind:
         self.status.set_text(label)
 
     def search(self, backwards=False, count_only=False):
+        from gi.repository import WebKit2
+
         text = self.entry.get_text()
         if not text or not self.bar.get_search_mode():
             self.reset()
@@ -325,12 +345,18 @@ class PageFind:
             return
         self.query = text
         self.selecting = not count_only
-        self.status.set_text("")
+        options = WebKit2.FindOptions.WRAP_AROUND
+        if not self.match_case.get_active():
+            options |= WebKit2.FindOptions.CASE_INSENSITIVE
+        if self.word_starts.get_active():
+            options |= WebKit2.FindOptions.AT_WORD_STARTS
+        if backwards:
+            options |= WebKit2.FindOptions.BACKWARDS
         if count_only:
             # Don't jump to the first match over Live's restored position.
-            self.controller.count_matches(text, self.options, self.LIMIT)
+            self.controller.count_matches(text, options, self.LIMIT)
         else:
-            self.controller.search(text, self.reverse_options if backwards else self.options, self.LIMIT)
+            self.controller.search(text, options, self.LIMIT)
 
     def step(self, backwards):
         if not self.bar.get_search_mode():
@@ -557,6 +583,10 @@ def preview(path):
                 window.destroy()
             elif k == Gdk.KEY_f:
                 find.show()
+            elif (k in (Gdk.KEY_i, Gdk.KEY_b) and find.bar.get_search_mode()
+                  and event.state & Gtk.accelerator_get_default_mod_mask() == Gdk.ModifierType.CONTROL_MASK):
+                button = find.match_case if k == Gdk.KEY_i else find.word_starts
+                button.set_active(not button.get_active())
             elif k == Gdk.KEY_r and event.state & Gdk.ModifierType.SHIFT_MASK:
                 toggle.set_active(not toggle.get_active())
             elif k == Gdk.KEY_r:

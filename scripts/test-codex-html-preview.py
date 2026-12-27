@@ -400,6 +400,89 @@ class HtmlPreview(unittest.TestCase):
         self.assertEqual(steps, ["opened", "next", "previous", "wrapped", "saved", "retained", "dismissed"])
 
     @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
+    def test_find_options_combine_and_survive_live_reload(self):
+        from gi.repository import GLib
+
+        self.page.write_text("<!doctype html><title>before</title>Alpha alpha alphabet xalpha xaLPHa")
+        deadline = time.monotonic() + 15
+        steps, errors = [], []
+        entry = status = case = starts = None
+
+        def check_page():
+            nonlocal entry, status, case, starts
+            from gi.repository import Gdk, Gtk
+
+            window, view = next(previews())
+            if time.monotonic() >= deadline:
+                window.destroy()
+                return False
+            if view.is_loading():
+                return True
+            try:
+                ctrl = Gdk.ModifierType.CONTROL_MASK
+                stage = steps[-1] if steps else None
+                if not stage and view.get_title() == "before":
+                    window.resize(680, 480)
+                    press(window, Gdk.KEY_f, ctrl)
+                    entry = window.get_focus()
+                    self.assertIsInstance(entry, Gtk.SearchEntry)
+                    row = entry.get_parent().get_children()
+                    case, starts = [c for c in row if isinstance(c, Gtk.ToggleButton)]
+                    status = next(c for c in row if isinstance(c, Gtk.Label))
+                    self.assertFalse(case.get_active() or starts.get_active())
+                    entry.set_text("alpha")
+                    steps.append("opened")
+                elif stage == "opened" and status.get_text() == "5 matches":
+                    self.assertLess(window.get_size().width, 760)
+                    self.assertTrue(case.get_mapped() and starts.get_mapped())
+                    press(window, Gdk.KEY_i, ctrl)
+                    self.assertTrue(case.get_active())
+                    steps.append("case")
+                elif stage == "case" and status.get_text() == "3 matches":
+                    press(window, Gdk.KEY_b, ctrl)
+                    self.assertTrue(starts.get_active())
+                    steps.append("starts")
+                elif stage == "starts" and status.get_text() == "2 matches":
+                    self.page.write_text(
+                        "<!doctype html><title>after</title>Alpha alpha alphabet xalpha xaLPHa alpha xalpha"
+                    )
+                    steps.append("saved")
+                elif stage == "saved" and view.get_title() == "after" and status.get_text() == "3 matches":
+                    self.assertIs(window.get_focus(), entry)
+                    self.assertTrue(case.get_active() and starts.get_active())
+                    case.clicked()
+                    steps.append("clicked")
+                elif stage == "clicked" and status.get_text() == "4 matches":
+                    starts.clicked()
+                    entry.set_text("absent")
+                    self.assertEqual(status.get_text(), "Searching…")
+                    entry.emit("activate")  # Do not wait for the delayed search signal.
+                    steps.append("edited")
+                elif stage == "edited" and status.get_text() == "No matches":
+                    self.assertIs(window.get_focus(), entry)
+                    entry.set_text("")
+                    self.assertEqual(status.get_text(), "")
+                    steps.append("cleared")
+                    press(window, Gdk.KEY_Escape)
+                    press(window, Gdk.KEY_i, ctrl)
+                elif stage == "cleared":
+                    self.assertIs(window.get_focus(), view)
+                    self.assertFalse(case.get_active())
+                    window.destroy()
+                    return False
+            except Exception as exc:
+                errors.append(exc)
+                window.destroy()
+                return False
+            return True
+
+        GLib.timeout_add(100, check_page)
+        self.assertTrue(viewer.preview(self.page))
+        if errors:
+            raise errors[0]
+        self.assertEqual(steps, ["opened", "case", "starts", "saved", "clicked", "edited", "cleared"])
+
+    @unittest.skipUnless(os.environ.get("CODEX_TEST_WEBKIT") == "1", "needs WebKitGTK and a display")
     def test_webkit_renders_local_styles_scripts_and_utf8(self):
         from gi.repository import GLib
 
