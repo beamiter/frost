@@ -27,11 +27,22 @@ pub(crate) struct Item {
     file: Option<FileParts>,
 }
 
+/// Paths are borrowed from the frozen original, never resolved on disk.
+/// Only an explicit range supplies an end line, even for #L2-L2.
+#[derive(serde::Serialize)]
+struct PathLocation<'a> {
+    value: &'a str,
+    path: &'a str,
+    line: Option<u32>,
+    column: Option<u32>,
+    end_line: Option<u32>,
+}
+
 impl Item {
-    // Only the explicit path export drops a complete, valid location. The
+    // Only the path exports drop a complete, valid location. The
     // filename filter also ignores ambiguous numeric suffixes (such as :0),
     // so a shortened filename alone is not evidence of a source position.
-    fn path_without_location(&self) -> &str {
+    fn path_location(&self) -> PathLocation<'_> {
         let key = &self.search[self.kind.len() + 1..];
         let parsed;
         let file = if let Some(file) = &self.file {
@@ -40,13 +51,20 @@ impl Item {
             parsed = file_parts(self.kind, key);
             &parsed
         };
-        if file.lines.is_none() {
-            return &self.value;
-        }
         // The location suffix is ASCII. Count from the end because Unicode
         // case folding in the path (e.g. İ) can change the prefix byte count.
-        let suffix = key.len() - file.name.end;
-        &self.value[..self.value.len() - suffix]
+        let suffix = file.lines.map_or(0, |_| key.len() - file.name.end);
+        let (path, location) = self.value.split_at(self.value.len() - suffix);
+        PathLocation {
+            value: &self.value,
+            path,
+            line: file.lines.map(|lines| lines.first),
+            column: file.column,
+            end_line: file
+                .lines
+                .filter(|_| location.contains('-'))
+                .map(|lines| lines.last),
+        }
     }
 
     pub fn hint(&self, position: usize) -> String {
@@ -1476,13 +1494,24 @@ impl QuickSelect {
         self.batch_paths().next().is_some()
     }
 
+    /// Preserve each distinct diagnostic on a path, in snapshot order.
+    /// Both strings borrow from the same 128 KiB input budget. Even with
+    /// JSON escaping, the batch stays bounded by that budget and MAX_ITEMS.
+    pub fn copy_locations(&self) -> Option<String> {
+        let locations: Vec<_> = self.batch_paths().map(Item::path_location).collect();
+        if locations.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&locations).ok()
+    }
+
     /// Deduplicate after stripping valid source positions. Both exports
     /// preserve the original spelling and first occurrence in snapshot order.
     fn format_paths(&self, separator: char, append: impl Fn(&mut String, &str)) -> Option<String> {
         let mut seen = HashSet::new();
         let mut text = String::new();
         for item in self.batch_paths() {
-            let path = item.path_without_location();
+            let path = item.path_location().path;
             if seen.insert(path) {
                 if !text.is_empty() {
                     text.push(separator);
@@ -2998,6 +3027,93 @@ mod tests {
         let values: Vec<String> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(values.len(), MAX_ITEMS);
         assert_eq!(values.join("\n"), picker.copy_all().unwrap());
+    }
+
+    #[test]
+    fn location_json_uses_original_spelling_and_preserves_every_position() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İtem.RS:8:003 src/İtem.RS:9 src/İtem.RS:9");
+        picker.scan("[guide](./docs/Release Notes.md#L2-L4) ./K.rs#L10-12");
+        picker.scan(r"12>C:\My Project\主程序.cs(42,5): warning");
+        picker.scan(r"\\server\share\主程序.cs(42): warning");
+        picker.scan(r"sandbox:/mnt/data/a.txt#L4 ./single.md#L2-L2");
+        picker.scan(r"https://example.org/file.rs#L4 127.0.0.1:77 deadbeef");
+        let expected = [
+            ("src/İtem.RS:8:003", "src/İtem.RS", 8, Some(3), None),
+            ("src/İtem.RS:9", "src/İtem.RS", 9, None, None),
+            (
+                "./docs/Release Notes.md#L2-L4",
+                "./docs/Release Notes.md",
+                2,
+                None,
+                Some(4),
+            ),
+            ("./K.rs#L10-12", "./K.rs", 10, None, Some(12)),
+            (
+                r"C:\My Project\主程序.cs(42,5)",
+                r"C:\My Project\主程序.cs",
+                42,
+                Some(5),
+                None,
+            ),
+            (
+                r"\\server\share\主程序.cs(42)",
+                r"\\server\share\主程序.cs",
+                42,
+                None,
+                None,
+            ),
+            (
+                "sandbox:/mnt/data/a.txt#L4",
+                "sandbox:/mnt/data/a.txt",
+                4,
+                None,
+                None,
+            ),
+            ("./single.md#L2-L2", "./single.md", 2, None, Some(2)),
+        ]
+        .map(|(value, path, line, column, end_line)| {
+            serde_json::json!({
+                "value":value,"path":path,"line":line,"column":column,"end_line":end_line
+            })
+        });
+        let json = picker.copy_locations().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap(),
+            expected
+        );
+        picker.filter("line:1-50");
+        assert_eq!(picker.copy_locations().as_deref(), Some(json.as_str()));
+        for query in ["type:url", "type:address", "ext:missing", "line:0"] {
+            picker.filter(query);
+            assert_eq!(picker.copy_locations(), None);
+        }
+    }
+
+    #[test]
+    fn location_json_retains_ambiguous_suffixes_and_respects_hidden_marks() {
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            "“./report \"final\" 计划.md” ./src/file.rs:8:0 ./src/file.rs:0 ./src/file.rs:1:2:3",
+        );
+        for item in picker.batch_paths() {
+            let location = item.path_location();
+            assert_eq!(location.value, location.path);
+            assert_eq!(
+                (location.line, location.column, location.end_line),
+                (None, None, None)
+            );
+        }
+        assert_eq!(picker.batch_paths().count(), 4);
+        let expected = picker.copy_locations();
+        assert!(picker.toggle_visible());
+        picker.filter("type:url");
+        assert_eq!(picker.copy_locations(), expected);
+        picker.filter("re:[");
+        assert_eq!(picker.copy_locations(), None);
+        picker.filter("");
+        assert_eq!(picker.copy_locations(), expected);
+        assert_eq!(QuickSelect::unavailable().copy_locations(), None);
     }
 
     #[test]

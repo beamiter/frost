@@ -105,7 +105,8 @@ pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
 }
 
 pub(crate) fn is_picker_copy_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
-    find_copy_chord(key, modifiers).is_some()
+    // Blocks and History have no all-occurrences action.
+    find_copy_chord(key, modifiers).is_some_and(|part| part != crate::search::FindCopy::Matches)
 }
 
 pub(crate) fn find_copy_chord(
@@ -123,6 +124,8 @@ pub(crate) fn find_copy_chord(
         Some(FindCopy::Line)
     } else if modifiers == (Modifiers::CTRL | Modifiers::ALT) {
         Some(FindCopy::Rows)
+    } else if modifiers == (Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT) {
+        Some(FindCopy::Matches)
     } else {
         None
     }

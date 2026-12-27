@@ -2655,7 +2655,7 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
 
 const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:\"cargo test\" @age:<24h @exit:>0 -@tree:/work/vendor panic. @cmd matches literal leading words. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values. Repeat -@ to exclude matches. -@exit:0 keeps unknown exits. Use @@ or @-@ for literal @ or -@.";
 const HISTORY_FILTER_HELP: &str = "Try @tree:/work -@tree:/work/vendor -@cmd:git -@exit:0 build. @cmd:\"cargo test\" matches literal leading words. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Repeat -@ to exclude matches. Use @@ or @-@ for literal @ or -@. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
-const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args, has:required or -has:args. Match exact parameter names with arg:target, required:container or optional:tail. Use - to exclude. Prefix a literal field with \."#;
+const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args, has:required or -has:args. Match exact parameter names with arg:target, required:container or optional:tail. Use - to exclude. Prefix a literal field with \. Use Copy for a command or Review to check parameters first."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
@@ -5938,6 +5938,7 @@ enum Message {
     /// Accept the immutable entry represented by a rendered picker row:
     /// render+insert it when it takes no arguments, otherwise open its form.
     WorkflowPickerAccept(workflow_picker::WorkflowChoice),
+    WorkflowCopy(Arc<()>),
     /// Edit of one argument value in the workflow form (args index, new text).
     WorkflowArgInput(workflow_picker::WorkflowArgsIdentity, usize, String),
     /// Restore an argument to its declared default, or to genuinely unset.
@@ -16626,6 +16627,32 @@ impl Frost {
         iced::widget::operation::focus(WORKFLOW_PICKER_INPUT_ID.clone())
     }
 
+    /// Copy never queues PTY input or closes the overlay. Use the exact
+    /// visible selection (or form revision) captured by the initiating action.
+    fn copy_workflow(&mut self, revision: &Arc<()>) -> Task<Message> {
+        use workflow_picker::{CopyAction, WorkflowOverlay};
+        if !self.focused || self.native_enter_ownership.lock().ime_composing() {
+            return Task::none();
+        }
+        let Some(overlay) = self.workflow_overlay.as_mut() else {
+            return Task::none();
+        };
+        match overlay.copy_command(revision) {
+            Some(CopyAction::Review(target, workflow)) => self.accept_workflow(target, workflow),
+            Some(CopyAction::Write(command)) => iced::clipboard::write(command),
+            Some(CopyAction::Error(error)) => {
+                let feedback = format!("Could not copy command — {error}");
+                if let WorkflowOverlay::Args(form) = overlay {
+                    form.set_feedback(feedback);
+                    return workflow_focus::reveal_error();
+                }
+                self.push_toast(feedback, ToastKind::Warning);
+                Task::none()
+            }
+            None => Task::none(),
+        }
+    }
+
     /// Resolve a click against the picker snapshot that rendered its row.
     /// Keyboard confirmation still uses the latest filtered selection.
     fn accept_workflow_choice(&mut self, choice: workflow_picker::WorkflowChoice) -> Task<Message> {
@@ -16834,6 +16861,18 @@ impl Frost {
                 }
                 return self.dispatch_command(command);
             }
+        }
+        if matches!(key, Key::Named(Named::F2))
+            && mods.is_empty()
+            && self.keybindings.get_command("f2").is_none()
+        {
+            if repeat {
+                return Some(Task::none());
+            }
+            let revision = self.workflow_overlay.as_ref()?.copy_revision();
+            // Closing the overlay by mouse must not send held F2 repeats to the PTY.
+            self.clipboard_key_hold.claim(physical_key);
+            return Some(self.copy_workflow(&revision));
         }
         match self.workflow_overlay.as_mut()? {
             workflow_picker::WorkflowOverlay::Args(_) => match key {
@@ -27395,6 +27434,7 @@ impl Frost {
                 }
             }
             Message::WorkflowPickerAccept(choice) => return self.accept_workflow_choice(choice),
+            Message::WorkflowCopy(revision) => return self.copy_workflow(&revision),
             Message::WorkflowArgInput(identity, index, value) => {
                 if let Some(workflow_picker::WorkflowOverlay::Args(form)) =
                     self.workflow_overlay.as_mut()
@@ -29338,6 +29378,42 @@ impl Frost {
         }
     }
 
+    fn workflow_copy_button(
+        &self,
+        copy: &workflow_picker::CommandCopy,
+        review: bool,
+        enabled: bool,
+        size: f32,
+    ) -> Element<'_, Message> {
+        let (label, hint) = if review {
+            ("Review", "Review parameters before copying")
+        } else {
+            (
+                if copy.copied { "Copied" } else { "Copy" },
+                "Copy full command without inserting",
+            )
+        };
+        let hint = if self.keybindings.get_command("f2").is_none() {
+            format!("{hint} (F2)")
+        } else {
+            hint.to_owned()
+        };
+        let action = button(
+            self.popup_text(label)
+                .size(size)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([4, 7])
+        .width(Length::Fixed((size * 4.9).max(58.0)))
+        .style(self.picker_control_style(copy.copied))
+        .on_press_maybe(enabled.then(|| Message::WorkflowCopy(copy.revision())));
+        widget_identity_scope::scope(
+            copy.revision(),
+            tooltip(action, self.popup_text(hint), tooltip::Position::Bottom)
+                .style(self.popup_style()),
+        )
+    }
+
     /// The picker's searchable workflow list. Rows show the name, the first
     /// tags, description and parameter names. The argument form shows the command.
     fn workflow_picker_view(
@@ -29383,7 +29459,16 @@ impl Frost {
             tooltip::Position::Bottom,
         )
         .style(self.popup_style());
-        let query_line = row![self.popup_text("⚙").color(accent), query, help]
+        let review = state
+            .selected_workflow()
+            .is_some_and(|w| !w.args.is_empty());
+        let copy = self.workflow_copy_button(
+            &state.copy,
+            review,
+            state.selected_workflow().is_some(),
+            font_size,
+        );
+        let query_line = row![self.popup_text("⚙").color(accent), query, copy, help]
             .spacing(8)
             .align_y(iced::Alignment::Center);
 
@@ -29563,6 +29648,8 @@ impl Frost {
                 "Esc close"
             } else if paged {
                 "PgUp/PgDn page · Enter select"
+            } else if self.keybindings.get_command("f2").is_none() && !review {
+                "↑↓ navigate · F2 copy · Enter select · Esc close"
             } else {
                 "↑↓ navigate · Enter select · Esc close"
             };
@@ -29774,17 +29861,28 @@ impl Frost {
         )
         .style(button::secondary)
         .on_press(Message::WorkflowArgClose(form.identity()));
+        let copy = self.workflow_copy_button(
+            &form.copy,
+            false,
+            !form.is_pending() && missing.is_empty() && form.live_command_preview().is_ok(),
+            control_size,
+        );
         let actions = if compact {
-            row![insert.width(Length::Fill), cancel.width(Length::Fill)]
+            row![insert.width(Length::Fill), copy, cancel.width(Length::Fill)]
         } else {
             row![
                 insert,
+                copy,
                 cancel,
                 Space::new().width(Length::Fill),
-                self.popup_text("Tab next · Enter insert · Esc cancel")
-                    .size((font_size * 0.73).max(10.0))
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .color(self.c_text_dim()),
+                self.popup_text(if self.keybindings.get_command("f2").is_none() {
+                    "Tab next · F2 copy · Enter insert"
+                } else {
+                    "Tab next · Enter insert · Esc cancel"
+                })
+                .size((font_size * 0.73).max(10.0))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(self.c_text_dim()),
             ]
         }
         .spacing(8)
@@ -35626,14 +35724,16 @@ impl Frost {
         let epoch = self.palette.epoch();
         let input_epoch = std::sync::Arc::clone(&epoch);
         let dismiss_epoch = std::sync::Arc::clone(&epoch);
-        let panel_width = (self.win_size.width - 32.0).clamp(1.0, 640.0);
+        // Leave space for the result count even with “Copy marked”.
+        let picker = self.palette.quick_select.as_ref();
+        let max_width = if picker.is_some() { 752.0 } else { 640.0 };
+        let panel_width = (self.win_size.width - 32.0).clamp(1.0, max_width);
         let panel_height = (self.win_size.height - 32.0).clamp(1.0, 520.0);
         let font_size = self.effective_font_size();
         let compact =
             panel_width < (26.0 * font_size).max(480.0) || panel_height < 12.0 * font_size;
         let accent = self.c_accent();
         let border_color = self.c_border();
-        let picker = self.palette.quick_select.as_ref();
         let snapshot = self.palette.quick_epoch();
         let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
@@ -35851,17 +35951,19 @@ impl Frost {
         let results = scrollable(list).id(PALETTE_LIST_ID);
         let body = if let (Some(picker), Some(batch)) = (picker, batch) {
             use command_palette::MatchFormat;
-            let small = compact || panel_width < 40.0 * font_size;
+            let small = compact || panel_width < 48.0 * font_size;
             let copy = |label: &'static str, format, help: &'static str| {
                 let enabled = match format {
-                    MatchFormat::Paths | MatchFormat::Args => picker.has_paths(),
+                    MatchFormat::Paths | MatchFormat::Args | MatchFormat::Locations => {
+                        picker.has_paths()
+                    }
                     _ => picker.has_matches(),
                 };
                 let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
                     .on_press_maybe(
                         enabled.then(|| Message::QuickSelectMatches(batch.clone(), format)),
                     )
-                    .padding([4, if small { 5 } else { 8 }])
+                    .padding([4, if small { 4 } else { 6 }])
                     .style(self.ghost_btn_style());
                 tooltip(button, help, tooltip::Position::Bottom).style(self.popup_style())
             };
@@ -35882,7 +35984,7 @@ impl Frost {
                     .size((font_size - 1.0).max(9.0)),
             )
             .on_press(Message::QuickSelectRefresh(snapshot.clone()))
-            .padding([4, if small { 5 } else { 8 }])
+            .padding([4, if small { 4 } else { 6 }])
             .style(self.ghost_btn_style());
             let actions = row![
                 refresh,
@@ -35895,6 +35997,11 @@ impl Frost {
                     if small { "Args" } else { "Copy args" },
                     MatchFormat::Args,
                     "POSIX shells only (Ctrl+Alt+Enter). If a path starts with -, add -- before the paths when supported."
+                ),
+                copy(
+                    "Locations",
+                    MatchFormat::Locations,
+                    "Copy file locations as JSON from marks or all matches (Ctrl+Alt+Shift+Enter)"
                 ),
                 copy(
                     if small { "JSON" } else { "Copy JSON" },
@@ -35919,7 +36026,7 @@ impl Frost {
             ]
             .spacing(if small { 2 } else { 6 })
             .align_y(iced::Alignment::Center);
-            let header: Element<'_, Message> = if panel_width < 27.0 * font_size {
+            let header: Element<'_, Message> = if panel_width < 31.0 * font_size {
                 column![title, actions.wrap()].spacing(2).into()
             } else {
                 row![title, actions].align_y(iced::Alignment::Center).into()

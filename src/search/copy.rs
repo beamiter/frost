@@ -12,6 +12,13 @@ pub(crate) enum FindCopy {
     Match,
     Line,
     Rows,
+    Matches,
+}
+
+impl FindCopy {
+    pub(crate) fn batch(self) -> bool {
+        matches!(self, Self::Rows | Self::Matches)
+    }
 }
 
 // Scrolling the viewport alone never changes a physical hit. PTY batches,
@@ -37,8 +44,8 @@ const STALE: &str = "Find result changed. Choose a current match to copy.";
 const UNSAFE: &str = "Not copied. Text contains control or visual-spoofing characters.";
 
 const PARTIAL: &str = "Only part of the terminal was searched. Copy a single row instead.";
-const CAPPED: &str = "Match limit reached. Narrow the search to copy matching rows.";
-const TOO_LARGE: &str = "Matching rows exceed 1 MiB. Narrow the search to copy them.";
+const CAPPED: &str = "Match limit reached. Narrow the search to copy all results.";
+const TOO_LARGE: &str = "Find results exceed 1 MiB. Narrow the search to copy them.";
 
 impl SearchState {
     pub(crate) fn copy_identity(&self) -> Arc<()> {
@@ -65,7 +72,7 @@ impl SearchState {
             })
     }
 
-    /// A batch promises every matching row. Never export an incomplete list
+    /// A batch promises every matching row or occurrence. Never export an incomplete list
     /// or silently drop rows at either the scan or clipboard limit.
     pub(crate) fn batch_copy_error(&self) -> Option<&'static str> {
         let Some(coverage) = &self.coverage else {
@@ -91,7 +98,7 @@ impl SearchState {
             return Err(STALE);
         }
         let selected = self.current_match().ok_or(STALE)?;
-        let hits = if part == FindCopy::Rows {
+        let hits = if part.batch() {
             if let Some(reason) = self.batch_copy_error() {
                 return Err(reason);
             }
@@ -152,7 +159,7 @@ impl SearchState {
                     &mut verified,
                 );
             }
-            let valid = if part == FindCopy::Rows {
+            let valid = if part.batch() {
                 verified == group
             } else {
                 verified.contains(&found)
@@ -166,20 +173,49 @@ impl SearchState {
             } else {
                 row
             };
-            let columns = (part == FindCopy::Match).then_some(found.col_start..found.col_end);
-            let text = original.copy_fragment(terminal, &line, columns)?;
-            if part == FindCopy::Rows
-                && output.len() + usize::from(!output.is_empty()) + text.len() > MAX_COPY_BYTES
-            {
-                return Err(TOO_LARGE);
+            // Verify and decode the source once per row. Overlapping
+            // literals and repeated matches keep their navigation order.
+            let mut cursor = SourceCursor::new(original.text);
+            let fragments = if part == FindCopy::Matches {
+                group
+            } else {
+                &group[..1]
+            };
+            for hit in fragments {
+                let columns = matches!(part, FindCopy::Match | FindCopy::Matches)
+                    .then_some(hit.col_start..hit.col_end);
+                let text = original.copy_fragment(terminal, &line, columns, &mut cursor)?;
+                if part.batch()
+                    && output.len() + usize::from(!output.is_empty()) + text.len() > MAX_COPY_BYTES
+                {
+                    return Err(TOO_LARGE);
+                }
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(text);
             }
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(text);
             scratch.release_oversized();
         }
         Ok(output)
+    }
+}
+
+// Remember the previous *start*, not end, since literal hits can overlap.
+// A dense Unicode row only walks the gaps and the text being copied.
+struct SourceCursor {
+    ascii: bool,
+    scalar: usize,
+    byte: usize,
+}
+
+impl SourceCursor {
+    fn new(text: &str) -> Self {
+        Self {
+            ascii: text.is_ascii(),
+            scalar: 0,
+            byte: 0,
+        }
     }
 }
 
@@ -189,9 +225,13 @@ impl SearchRow<'_> {
         terminal: &TerminalState,
         line: &FindLine<'_>,
         columns: Option<Range<usize>>,
+        cursor: &mut SourceCursor,
     ) -> Result<&str, &'static str> {
         let (text, columns) = match columns {
-            Some(span) => (self.original_columns(span.clone()).ok_or(STALE)?, span),
+            Some(span) => (
+                self.original_columns(span.clone(), cursor).ok_or(STALE)?,
+                span,
+            ),
             // Only rich rows have annotated spans to certify. Plain text
             // with an unsafe character must fail regardless of its length.
             None => (self.text, 0..self.columns.last().map_or(0, |&(_, end)| end)),
@@ -209,7 +249,7 @@ impl SearchRow<'_> {
 
     /// Map physical edges back to original scalar boundaries. Every scalar
     /// of an annotated glyph shares one span, even for a partial regex hit.
-    fn original_columns(&self, columns: Range<usize>) -> Option<&str> {
+    fn original_columns(&self, columns: Range<usize>, cursor: &mut SourceCursor) -> Option<&str> {
         let (first, end) = if self.columns.is_empty() {
             (columns.start, columns.end)
         } else {
@@ -226,15 +266,16 @@ impl SearchRow<'_> {
         {
             return None;
         }
-        if self.text.is_ascii() {
+        if cursor.ascii {
             return self.text.get(first..end);
         }
-        let mut offsets = self.text.char_indices();
-        let start = offsets.nth(first)?.0;
-        let stop = offsets
-            .nth(end - first - 1)
-            .map_or(self.text.len(), |(i, _)| i);
-        self.text.get(start..stop)
+        let tail = self.text.get(cursor.byte..)?;
+        let mut offsets = tail.char_indices();
+        let start = offsets.nth(first.checked_sub(cursor.scalar)?)?.0;
+        cursor.scalar = first;
+        cursor.byte += start;
+        let stop = offsets.nth(end - first - 1).map_or(tail.len(), |(i, _)| i);
+        tail.get(start..stop)
     }
 }
 
@@ -242,7 +283,7 @@ impl SearchRow<'_> {
 mod tests {
     use super::*;
     use crate::terminal::{NativeGraphemeLayout, FIND_SOURCE_ROWS};
-    use FindCopy::{Line, Match};
+    use FindCopy::{Line, Match, Matches};
 
     fn find(terminal: &TerminalState, query: &str, regex: bool) -> SearchState {
         let mut state = SearchState::new();
@@ -280,10 +321,62 @@ mod tests {
                 Ok(expected)
             );
             assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 4);
+            FIND_SOURCE_ROWS.with(|n| n.set(0));
+            assert_eq!(
+                state.copy_text(&terminal, 7, false, Matches).as_deref(),
+                Ok("Hit\nHIT\nhit\nHit\nHIT\nHit\nHIT")
+            );
+            assert_eq!(FIND_SOURCE_ROWS.with(|n| n.get()), 4);
             assert_eq!(state.current_match(), selected);
             assert!(Arc::ptr_eq(&identity, &state.copy_identity()));
             assert_eq!(terminal.viewport_absolute_start(), viewport);
         }
+    }
+
+    #[test]
+    fn copy_hits_preserves_overlapping_literals_folded_text_and_complete_glyphs() {
+        let mut terminal = TerminalState::new(64, 3);
+        assert!(terminal.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+        terminal.process_batch("界界界 İk İK\r\nXxXx e\u{301} e\u{301}\r\nαβ αβ".as_bytes());
+        for (query, regex, expected) in [
+            ("界界", false, "界界\n界界"),
+            ("xx", false, "Xx\nxX\nXx"),
+            ("xx", true, "Xx\nXx"),
+            ("i\u{307}k", false, "İk\nİK"),
+            ("\u{301}", true, "e\u{301}\ne\u{301}"),
+            ("[αβ]", true, "α\nβ\nα\nβ"),
+            ("αβ αβ", true, "αβ αβ"),
+        ] {
+            let state = find(&terminal, query, regex);
+            assert_eq!(
+                state.copy_text(&terminal, 7, false, Matches).as_deref(),
+                Ok(expected),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_hits_rechecks_every_span_and_rejects_unsafe_or_stale_results_atomically() {
+        let mut terminal = TerminalState::new(32, 3);
+        terminal.process_batch("ok ok\r\nok \u{fffd}".as_bytes());
+        let unsafe_hits = find(&terminal, r"ok|\x{fffd}", true);
+        assert_eq!(
+            unsafe_hits.copy_text(&terminal, 7, false, Matches),
+            Err(UNSAFE)
+        );
+        let mut state = find(&terminal, "ok", false);
+        assert_eq!(
+            state.copy_text(&terminal, 7, false, Matches).as_deref(),
+            Ok("ok\nok\nok")
+        );
+        assert_eq!(state.copy_text(&terminal, 8, false, Matches), Err(STALE));
+        assert_eq!(state.copy_text(&terminal, 7, true, Matches), Err(STALE));
+        state.matches[1].col_start += 1;
+        assert_eq!(state.copy_text(&terminal, 7, false, Matches), Err(STALE));
+        state.refresh_matches(&terminal, 7, false);
+        let _ = state.begin_opening_paste();
+        assert_eq!(state.copy_text(&terminal, 7, false, Matches), Err(STALE));
     }
 
     #[test]
@@ -346,6 +439,7 @@ mod tests {
         terminal.process_batch(&b"foo\r\n".repeat(MAX_RETAINED_FIND_ROWS + 1));
         let state = find(&terminal, "foo", false);
         assert_eq!(state.batch_copy_error(), Some(PARTIAL));
+        assert_eq!(state.copy_text(&terminal, 7, false, Matches), Err(PARTIAL));
         FIND_SOURCE_ROWS.with(|n| n.set(0));
         assert_eq!(
             state.copy_text(&terminal, 7, false, FindCopy::Rows),
@@ -376,6 +470,7 @@ mod tests {
         let state = find(&dense, "x", false);
         assert_eq!(state.matches.len(), MAX_SEARCH_MATCHES);
         assert_eq!(state.batch_copy_error(), Some(CAPPED));
+        assert_eq!(state.copy_text(&dense, 7, false, Matches), Err(CAPPED));
         FIND_SOURCE_ROWS.with(|n| n.set(0));
         assert_eq!(
             state.copy_text(&dense, 7, false, FindCopy::Rows),
@@ -400,11 +495,23 @@ mod tests {
                 .len(),
             MAX_COPY_BYTES
         );
+        let full_hits = find(&terminal, ".+", true);
+        assert_eq!(
+            full_hits
+                .copy_text(&terminal, 7, false, Matches)
+                .map(|text| text.len()),
+            Ok(MAX_COPY_BYTES)
+        );
         // Replace a single cell by a two-byte scalar. Appending a cell
         // could wrap to the next (nonmatching) physical line.
         terminal.process_batch("\rAé".as_bytes());
         let state = find(&terminal, "A", false);
         assert_eq!(state.matching_rows, 1024);
+        let full_hits = find(&terminal, ".+", true);
+        assert_eq!(
+            full_hits.copy_text(&terminal, 7, false, Matches),
+            Err(TOO_LARGE)
+        );
         assert_eq!(
             state
                 .copy_text(&terminal, 7, false, FindCopy::Rows)

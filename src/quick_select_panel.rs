@@ -56,7 +56,9 @@ pub(super) fn enter_copy(
     if repeat {
         return None;
     }
-    let format = if mods == (Modifiers::CTRL | Modifiers::ALT) {
+    let format = if mods == (Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT) {
+        MatchFormat::Locations
+    } else if mods == (Modifiers::CTRL | Modifiers::ALT) {
         MatchFormat::Args
     } else if mods == (Modifiers::CTRL | Modifiers::SHIFT) {
         MatchFormat::Paths
@@ -211,12 +213,14 @@ mod tests {
         let mut picker = QuickSelect::new();
         picker.scan("./a.rs:3 ./a.rs:9");
         let args = Modifiers::CTRL | Modifiers::ALT;
+        let locations = picker.copy_locations().unwrap();
         for (mods, expected) in [
             (Modifiers::NONE, "./a.rs:9"),
             (Modifiers::CTRL, "./a.rs:3\n./a.rs:9"),
             (Modifiers::SHIFT, r#"["./a.rs:3","./a.rs:9"]"#),
             (Modifiers::CTRL | Modifiers::SHIFT, "./a.rs"),
             (args, "'./a.rs'"),
+            (args | Modifiers::SHIFT, locations.as_str()),
         ] {
             assert_eq!(
                 enter_copy(&picker, 1, mods, false).as_deref(),
@@ -226,8 +230,9 @@ mod tests {
         }
         for other in [
             Modifiers::ALT,
-            args | Modifiers::SHIFT,
+            Modifiers::ALT | Modifiers::SHIFT,
             args | Modifiers::LOGO,
+            args | Modifiers::SHIFT | Modifiers::LOGO,
         ] {
             assert_eq!(enter_copy(&picker, 1, other, false), None);
         }
