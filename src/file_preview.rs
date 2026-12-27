@@ -63,12 +63,52 @@ fn line_jump_input(raw: &str) -> String {
     crate::review_text::visible_bounded_chars(raw, 128, 32)
 }
 
-fn line_jump_target(input: &str, selected: Option<usize>, count: usize) -> Result<usize, String> {
+/// One-based, inclusive source lines. A reload may invalidate the whole
+/// selection, in which case neither display nor copy a partial range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineSelection {
+    first: usize,
+    last: usize,
+}
+
+impl LineSelection {
+    fn single(line: usize) -> Self {
+        Self {
+            first: line,
+            last: line,
+        }
+    }
+
+    fn fits(self, count: usize) -> bool {
+        self.first > 0 && self.first <= self.last && self.last <= count
+    }
+
+    fn multiple(self) -> bool {
+        self.first != self.last
+    }
+
+    fn text<'a>(self, source: &'a str, offsets: &[usize]) -> Option<&'a str> {
+        if source.is_empty() || !self.fits(offsets.len()) {
+            return None;
+        }
+        // Preserve separators inside the selection, including CRLF. Only
+        // the final selected line omits its terminator, just like Copy line.
+        let last = self.last - 1;
+        let end = offsets[last] + source_line(source, offsets, last).len();
+        Some(&source[offsets[self.first - 1]..end])
+    }
+}
+
+fn line_jump_target(
+    input: &str,
+    selected: Option<usize>,
+    count: usize,
+) -> Result<LineSelection, String> {
     if count == 0 {
         return Err("No source lines to jump to.".into());
     }
     let input = input.trim();
-    let invalid = || format!("Choose a line from 1 to {count}. Try L1, #L1, $, .+N or .-N.");
+    let invalid = || format!("Choose lines within 1 to {count}. Try 1-3, #L1-L3, $, .+N or .-N.");
     let target = if input == "$" {
         Some(count)
     } else if let Some(offset) = input
@@ -84,17 +124,28 @@ fn line_jump_target(input: &str, selected: Option<usize>, count: usize) -> Resul
         } else {
             current.checked_sub(offset)
         }
-    } else {
+    } else if let Some(number) = input.strip_prefix('+') {
         // +42 was already accepted as an absolute line by usize::from_str.
+        positive_number(number)
+    } else {
         let digits = input
             .strip_prefix("#L")
             .or_else(|| input.strip_prefix("#l"))
-            .or_else(|| input.strip_prefix(['L', 'l', '+']))
+            .or_else(|| input.strip_prefix(['L', 'l']))
             .unwrap_or(input);
+        if let Some((first, last)) = digits.split_once('-') {
+            let last = last.strip_prefix(['L', 'l']).unwrap_or(last);
+            let range = LineSelection {
+                first: positive_number(first).ok_or_else(invalid)?,
+                last: positive_number(last).ok_or_else(invalid)?,
+            };
+            return range.fits(count).then_some(range).ok_or_else(invalid);
+        }
         positive_number(digits)
     };
     target
-        .filter(|line| (1..=count).contains(line))
+        .map(LineSelection::single)
+        .filter(|selection| selection.fits(count))
         .ok_or_else(invalid)
 }
 
@@ -599,7 +650,7 @@ pub(crate) enum Action {
     Reload,
     CopyPath,
     CopyText,
-    CopyLine,
+    CopyLine(LineSelection),
     CopySnippet(String),
     EditLine(String),
     Jump,
@@ -643,7 +694,7 @@ struct Page {
     phase: Phase,
     notice: Option<String>,
     line_input: String,
-    selected_line: Option<usize>,
+    selection: Option<LineSelection>,
     reported_column: Option<usize>,
     find_open: bool,
     find_query: String,
@@ -665,7 +716,48 @@ struct Page {
 }
 
 impl Page {
-    fn selected_line_text(&self) -> Option<&str> {
+    fn new(
+        session: usize,
+        token: u64,
+        target: ReadTarget,
+        confirm: bool,
+        window_height: f32,
+    ) -> Self {
+        Self {
+            session,
+            token,
+            view_token: token,
+            target,
+            phase: if confirm {
+                Phase::Confirm
+            } else {
+                Phase::Failed(None)
+            },
+            notice: None,
+            line_input: String::new(),
+            selection: None,
+            reported_column: None,
+            find_open: false,
+            find_query: String::new(),
+            match_case: true,
+            whole_word: false,
+            matches: SourceMatches::default(),
+            line_states: Vec::new(),
+            markdown_blocks: Vec::new(),
+            outline: Vec::new(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_width: 340.0,
+            viewport_height: (window_height - 240.0).max(80.0),
+            zoom: ImageZoom::Fit,
+            wrap_enabled: false,
+            markdown_rendered: false,
+            outline_open: false,
+            checkerboard: true,
+        }
+    }
+
+    fn selected_text(&self) -> Option<&str> {
         let Phase::Ready(Preview {
             content: Content::Text(text),
             lines,
@@ -674,12 +766,7 @@ impl Page {
         else {
             return None;
         };
-        if text.is_empty() {
-            return None;
-        }
-        let index = self.selected_line?.checked_sub(1)?;
-        lines.get(index)?;
-        Some(source_line(text, lines, index))
+        self.selection?.text(text, lines)
     }
 
     fn update_matches(&mut self) {
@@ -699,13 +786,13 @@ impl Page {
     }
 
     fn reported_column_range(&self, row: usize, line: &str) -> Option<Range<usize>> {
-        self.selected_line.filter(|&selected| selected == row)?;
+        self.selection.filter(|selection| selection.first == row)?;
         source_column(line, self.reported_column?)
     }
 
     fn reveal_prefix(&self) -> Option<String> {
-        let row = self.selected_line?;
-        let line = self.selected_line_text()?;
+        let row = self.selection?.first;
+        let line = self.selected_text()?;
         let Phase::Ready(preview) = &self.phase else {
             return None;
         };
@@ -724,9 +811,17 @@ impl Page {
     }
 
     fn select_line(&mut self, line: usize) {
-        self.selected_line = Some(line);
+        self.select_lines(LineSelection::single(line));
+    }
+
+    fn select_lines(&mut self, selection: LineSelection) {
+        self.selection = Some(selection);
         self.reported_column = None;
-        self.line_input = line.to_string();
+        self.line_input = if selection.multiple() {
+            format!("{}-{}", selection.first, selection.last)
+        } else {
+            selection.first.to_string()
+        };
         self.notice = None;
     }
 
@@ -750,6 +845,9 @@ impl Page {
             self.target.fallback = None;
         }
         if let Some((line, column)) = preview.location {
+            // The original link sets the first reading position. Later
+            // reloads keep the user's selection, just like plain paths.
+            self.target.location = None;
             self.select_line(line);
             self.reported_column = column;
         }
@@ -1238,38 +1336,13 @@ impl Frost {
         self.file_preview.notebook.close();
         self.file_preview.release_keyboard();
         self.file_preview.next_token = token;
-        self.file_preview.page = Some(Page {
-            session: session_id,
+        self.file_preview.page = Some(Page::new(
+            session_id,
             token,
-            view_token: token,
             target,
-            phase: if confirm {
-                Phase::Confirm
-            } else {
-                Phase::Failed(None)
-            },
-            notice: None,
-            line_input: String::new(),
-            selected_line: None,
-            reported_column: None,
-            find_open: false,
-            find_query: String::new(),
-            match_case: true,
-            whole_word: false,
-            matches: SourceMatches::default(),
-            line_states: Vec::new(),
-            markdown_blocks: Vec::new(),
-            outline: Vec::new(),
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            viewport_width: 340.0,
-            viewport_height: (self.win_size.height - 240.0).max(80.0),
-            zoom: ImageZoom::Fit,
-            wrap_enabled: false,
-            markdown_rendered: false,
-            outline_open: false,
-            checkerboard: true,
-        });
+            confirm,
+            self.win_size.height,
+        ));
         self.show_file_inspector();
         if confirm {
             self.file_preview.keyboard_owner = self
@@ -1368,6 +1441,7 @@ impl Frost {
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
         let active = self.sessions.get(self.active);
+        let reading = self.file_preview.reader.is_some_and(|(_, id)| id == token);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
             page.token == token
                 && Some(page.session) == active.map(|session| session.id)
@@ -1411,7 +1485,7 @@ impl Frost {
                     return iced::clipboard::write(copied);
                 }
             }
-            Action::CopyText => {
+            Action::CopyText if !reading => {
                 if let Phase::Ready(Preview {
                     content: Content::Text(value),
                     ..
@@ -1422,10 +1496,15 @@ impl Frost {
                     return iced::clipboard::write(copied);
                 }
             }
-            Action::CopyLine => {
-                if let Some(line) = page.selected_line_text() {
-                    let copied = line.to_owned();
-                    self.push_toast("Copied selected line", ToastKind::Info);
+            Action::CopyLine(selection) if !reading && page.selection == Some(selection) => {
+                if let Some(text) = page.selected_text() {
+                    let copied = text.to_owned();
+                    let notice = if selection.multiple() {
+                        "Copied selected lines"
+                    } else {
+                        "Copied selected line"
+                    };
+                    self.push_toast(notice, ToastKind::Info);
                     return iced::clipboard::write(copied);
                 }
             }
@@ -1438,13 +1517,11 @@ impl Frost {
             }
             Action::Jump => {
                 if let Phase::Ready(preview) = &page.phase {
-                    match line_jump_target(
-                        &page.line_input,
-                        page.selected_line,
-                        preview.lines.len(),
-                    ) {
-                        Ok(line) => {
-                            page.select_line(line);
+                    let count = preview.lines.len();
+                    let anchor = page.selection.filter(|s| s.fits(count)).map(|s| s.first);
+                    match line_jump_target(&page.line_input, anchor, count) {
+                        Ok(selection) => {
+                            page.select_lines(selection);
                             page.matches.clear_active();
                             return self.reveal_file_preview_line();
                         }
@@ -1474,7 +1551,7 @@ impl Frost {
                 if page.wrap_enabled {
                     page.scroll_x = 0.0;
                 }
-                if page.selected_line.is_some() {
+                if page.selection.is_some() {
                     return self.reveal_file_preview_line();
                 }
             }
@@ -1507,7 +1584,7 @@ impl Frost {
                 page.update_matches();
             }
             Action::FindStep { previous } if page.find_open => {
-                if let Some(hit) = page.matches.step(page.selected_line, previous) {
+                if let Some(hit) = page.matches.step(page.selection.map(|s| s.first), previous) {
                     page.select_line(hit.line);
                     return self.reveal_file_preview_line();
                 }
@@ -1556,12 +1633,12 @@ impl Frost {
             return Task::none();
         };
         let count = preview.lines.len();
-        let Some(line) = page.selected_line.filter(|line| (1..=count).contains(line)) else {
+        let Some(selection) = page.selection.filter(|s| s.fits(count)) else {
             return Task::none();
         };
         let stride = row_height + sidebar::SIDEBAR_TREE_ROW_GAP;
         let viewport = page.viewport_height.max(stride);
-        if page.wrap_enabled {
+        let (top, bottom, total) = if page.wrap_enabled {
             let Content::Text(value) = &preview.content else {
                 return Task::none();
             };
@@ -1574,21 +1651,31 @@ impl Frost {
                 row_height,
                 page.viewport_width,
             );
-            let total = offsets.last().copied().unwrap_or(0.0);
-            let max_offset = (total - viewport).max(0.0);
-            let row_top = offsets.get(line - 1).copied().unwrap_or(0.0);
-            let row_bottom = offsets.get(line).copied().unwrap_or(row_top + stride);
-            let centered = row_top - (viewport - (row_bottom - row_top)) / 2.0;
             page.scroll_x = 0.0;
-            page.scroll_y = centered.clamp(0.0, max_offset);
+            (
+                offsets[selection.first - 1],
+                offsets[selection.last],
+                offsets[count],
+            )
         } else {
-            let max_offset = (count as f32 * stride - viewport).max(0.0);
-            let centered = (line - 1) as f32 * stride - (viewport - stride) / 2.0;
             page.scroll_x = page.reveal_prefix().map_or(0.0, |prefix| {
                 (source_text_width(&prefix, font_size) - 28.0).max(0.0)
             });
-            page.scroll_y = centered.clamp(0.0, max_offset);
-        }
+            (
+                (selection.first - 1) as f32 * stride,
+                selection.last as f32 * stride,
+                count as f32 * stride,
+            )
+        };
+        // Center a short selection. For a range taller than the viewport,
+        // reveal its first line instead of jumping into the middle.
+        let centered = top - (viewport - (bottom - top)) / 2.0;
+        let offset = if selection.multiple() {
+            centered.min(top)
+        } else {
+            centered
+        };
+        page.scroll_y = offset.clamp(0.0, (total - viewport).max(0.0));
         self.restore_file_preview_scroll()
     }
 
@@ -1810,12 +1897,28 @@ impl Frost {
                                 );
                             }
                         }
+                        let copy_label = if page.selection.is_some_and(LineSelection::multiple) {
+                            "Copy lines"
+                        } else {
+                            "Copy line"
+                        };
+                        let copy_selection = page.selection.filter(|s| {
+                            !reading && !value.is_empty() && s.fits(preview.lines.len())
+                        });
                         tools = tools
-                            .push(control("Copy text", false).on_press(event(Action::CopyText)))
-                            .push(control("Copy line", false).on_press_maybe(
-                                page.selected_line_text().map(|_| event(Action::CopyLine)),
+                            .push(
+                                control("Copy text", false)
+                                    .on_press_maybe((!reading).then(|| event(Action::CopyText))),
+                            )
+                            .push(control(copy_label, false).on_press_maybe(
+                                copy_selection.map(|s| event(Action::CopyLine(s))),
                             ));
-                        body = body.push(tools.wrap());
+                        // Do not transfer a held press to new content or a
+                        // different range when a reload completes.
+                        body = body.push(crate::widget_identity_scope::scope_key(
+                            (page.token, reading, page.selection),
+                            tools.wrap(),
+                        ));
 
                         if page.outline_open && !page.outline.is_empty() {
                             body = body.push(self.file_preview_outline(page, light, chrome_size));
@@ -1832,17 +1935,17 @@ impl Frost {
                                 .height(Length::Fill)
                                 .into();
                         }
-                        let line_input = text_input("Line #", &page.line_input)
+                        let line_input = text_input("Line or range", &page.line_input)
                             .id(line_input_id(page.view_token))
                             .size(chrome_size - 0.5)
-                            .width(Length::Fixed(72.0))
+                            .width(Length::Fixed(104.0))
                             .on_input(move |value| event(Action::EditLine(value)))
                             .on_submit(event(Action::Jump));
                         let navigation = row![
                             line_input,
                             iced::widget::tooltip(
                                 control("Go", false).on_press(event(Action::Jump)),
-                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n$ for the last line\n.+N or .-N from the selected line")
+                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line")
                                     .size(chrome_size - 0.5),
                                 iced::widget::tooltip::Position::Bottom,
                             ),
@@ -2299,10 +2402,11 @@ impl Frost {
             text::Wrapping::None
         };
         let mut lines = column![Space::new().height(pad_top)];
+        let selection = page.selection.filter(|s| s.fits(preview.lines.len()));
         for index in start..start + count {
             let line = source_line(value, &preview.lines, index);
             let row = index + 1;
-            let is_selected = page.selected_line == Some(row);
+            let is_selected = selection.is_some_and(|s| (s.first..=s.last).contains(&row));
             let hits = if page.find_open {
                 page.matches.hits(Some(row))
             } else {
@@ -2970,16 +3074,18 @@ fn source_text_width(value: &str, font_size: f32) -> f32 {
 }
 
 fn source_status(page: &Page, count: usize) -> String {
-    match page.selected_line {
-        Some(line) if line > count => format!(
-            "{} is outside this file · {count} lines",
-            location_label(line, page.reported_column)
-        ),
-        Some(line) => format!(
-            "{} · {count} lines",
-            location_label(line, page.reported_column)
-        ),
-        None => format!("{count} lines"),
+    let Some(selection) = page.selection else {
+        return format!("{count} lines");
+    };
+    let label = if selection.multiple() {
+        format!("Lines {}–{}", selection.first, selection.last)
+    } else {
+        location_label(selection.first, page.reported_column)
+    };
+    if selection.fits(count) {
+        format!("{label} · {count} lines")
+    } else {
+        format!("{label} outside this file · {count} lines")
     }
 }
 
@@ -2994,12 +3100,84 @@ mod tests {
     #[test]
     fn line_jump_accepts_anchors_offsets_and_absolute_plus_syntax() {
         for input in ["42", "+42", "  #L42 ", "L42", "l42", "#l0042", ".+2"] {
-            assert_eq!(line_jump_target(input, Some(40), 50), Ok(42), "{input}");
+            assert_eq!(
+                line_jump_target(input, Some(40), 50),
+                Ok(LineSelection::single(42)),
+                "{input}"
+            );
         }
-        assert_eq!(line_jump_target(".-39", Some(40), 50), Ok(1));
-        assert_eq!(line_jump_target(".+10", Some(40), 50), Ok(50));
-        assert_eq!(line_jump_target("$", None, 50), Ok(50));
-        assert_eq!(line_jump_target("L1", Some(900), 1), Ok(1));
+        assert_eq!(
+            line_jump_target(".-39", Some(40), 50),
+            Ok(LineSelection::single(1))
+        );
+        assert_eq!(
+            line_jump_target(".+10", Some(40), 50),
+            Ok(LineSelection::single(50))
+        );
+        assert_eq!(
+            line_jump_target("$", None, 50),
+            Ok(LineSelection::single(50))
+        );
+        assert_eq!(
+            line_jump_target("L1", Some(900), 1),
+            Ok(LineSelection::single(1))
+        );
+    }
+
+    #[test]
+    fn line_jump_accepts_inclusive_github_gitlab_and_plain_ranges() {
+        for input in ["8-12", " L8-L12 ", "#L8-L12", "#L8-12", "#l08-l012"] {
+            let lines = line_jump_target(input, None, 12).unwrap();
+            assert_eq!(lines, LineSelection { first: 8, last: 12 }, "{input}");
+            assert!(lines.multiple());
+        }
+        assert_eq!(
+            line_jump_target("#L8-L8", None, 8),
+            Ok(LineSelection::single(8))
+        );
+        for input in [
+            "0-1",
+            "2-1",
+            "1-13",
+            "1-0",
+            "L-L2",
+            "#L1-",
+            "#L1-#L4",
+            "#L2-L3-5",
+            "1--2",
+            "1-+2",
+            "+1-2",
+            ".+1-2",
+            "$-1",
+            "1-18446744073709551616",
+        ] {
+            assert!(line_jump_target(input, Some(2), 12).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn line_jump_copy_keeps_internal_separators_without_clipping_a_stale_range() {
+        let selection = line_jump_target("#L2-L4", None, 4).unwrap();
+        for (source, expected) in [
+            ("skip\r\n雪\r\n\r\n🌱\r\nskip", Some("雪\r\n\r\n🌱")),
+            ("skip\na\r\nb\nc", Some("a\r\nb\nc")),
+            ("skip\na\nb\n", Some("a\nb\n")),
+            ("skip\na\nb", None),
+        ] {
+            let preview = decode_preview(
+                source.as_bytes().to_owned(),
+                "sample.txt".into(),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(selection.text(source, &preview.lines), expected);
+            assert_eq!(
+                LineSelection::single(1).text(source, &preview.lines),
+                Some("skip")
+            );
+        }
+        assert_eq!(LineSelection::single(1).text("", &[0]), None);
     }
 
     #[test]
@@ -3009,7 +3187,7 @@ mod tests {
             assert!(line_jump_target(".+1", selected, 10).is_err());
         }
         for input in [
-            "", "0", "+0", "11", "#4", "L", "L+3", "#L3-L6", "2:3", ".+0", ".--3", ".++3", ".+6",
+            "", "0", "+0", "11", "#4", "L", "L+3", "#L3-L", "2:3", ".+0", ".--3", ".++3", ".+6",
             ".-5", "-1", "３", "$1",
         ] {
             assert!(line_jump_target(input, Some(5), 10).is_err(), "{input}");
@@ -3057,6 +3235,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reloading_a_link_preserves_the_chosen_range_or_refuses_a_partial_copy() {
+        let dir = Fixture::new();
+        let path = dir.0.join("linked.txt");
+        let location = SourceLocation {
+            line: 1,
+            column: Some(2),
+        };
+        let target = ReadTarget::reference("linked.txt", &dir.0, Some(location)).unwrap();
+        let mut page = Page::new(1, 2, target, false, 600.0);
+        let reload = |page: &mut Page| page.finish_read(page.target.clone().load());
+        // A failed first read must not consume the link before a retry.
+        assert!(!reload(&mut page));
+        std::fs::write(&path, "one\ntwo\nthree").unwrap();
+        assert!(reload(&mut page));
+        assert_eq!(page.reported_column, Some(2));
+        assert_eq!(page.selected_text(), Some("one"));
+        let selection = LineSelection { first: 2, last: 3 };
+        page.select_lines(selection);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!reload(&mut page));
+        assert_eq!(page.selected_text(), Some("two\nthree"));
+        std::fs::write(&path, "one\nchanged\nthree").unwrap();
+        assert!(!reload(&mut page));
+        assert_eq!(page.selection, Some(selection));
+        assert_eq!(page.reported_column, None);
+        assert_eq!(page.selected_text(), Some("changed\nthree"));
+        std::fs::write(&path, "one\nchanged").unwrap();
+        assert!(!reload(&mut page));
+        assert_eq!(page.selected_text(), None);
+        page.select_line(2);
+        assert_eq!(page.selected_text(), Some("changed"));
     }
 
     #[test]
