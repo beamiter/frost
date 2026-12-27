@@ -1341,9 +1341,9 @@ impl Panel {
     }
 
     fn quote_code(&mut self, owner: &Id, id: u64, index: usize, shown: &str) -> bool {
-        if !self
+        if self
             .draft_source(owner, id, shown)
-            .is_some_and(|e| e.kind == "assistant")
+            .is_none_or(|e| e.kind != "assistant")
         {
             return false;
         }

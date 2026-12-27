@@ -17220,9 +17220,9 @@ impl Frost {
             return RedrawMouse::Forward;
         }
         if session.terminal.pixel_mouse_mode()
-            || !identity
+            || identity
                 .size
-                .is_some_and(|(cols, rows, _, _)| (cols, rows) == (current.cols, current.rows))
+                .is_none_or(|(cols, rows, _, _)| (cols, rows) != (current.cols, current.rows))
             || !vim_grid_repaint(captured, &current, input, paired_left)
             || !owner.owns_vim(session.foreground_job())
         {
@@ -30916,12 +30916,12 @@ impl Frost {
             })
             .flatten()
             .and_then(|id| {
-                sess.terminal
+                let zone = sess
+                    .terminal
                     .command_zones
                     .iter()
-                    .find(|zone| zone.id == id)
-                    .and_then(|zone| zone.command.as_deref())
-                    .map(|command| (id, command))
+                    .find(|zone| zone.id == id)?;
+                Some((id, zone.command.as_deref()?))
             });
         let selected_count = sess.block_selection.len();
         let status_label = context.map_or(status_label, |(_, command)| {

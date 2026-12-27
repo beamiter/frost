@@ -330,7 +330,7 @@ mod tests {
         assert!(!diff.contains(WARNINGS[2]));
         let coarse = diff.replacen("@@ -", &format!("{}@@ -", WARNINGS[2]), 1);
         for diff in [&diff, &coarse] {
-            let layout = analyze(&diff).unwrap();
+            let layout = analyze(diff).unwrap();
             assert_eq!(layout.full.len(), 1);
             let change = &layout.full[0];
             assert_eq!((change.deletions, change.additions), (1500, 1500));

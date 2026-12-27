@@ -554,10 +554,10 @@ impl KittyGraphicsState {
     // Anonymous OSC images must never be replaced by a client-chosen Kitty ID.
     fn relocate_media(&mut self, id: u32, alternate: bool) {
         let key = (id, alternate);
-        if !self
+        if self
             .images
             .get(&key)
-            .is_some_and(|image| image.playback.is_some())
+            .is_none_or(|image| image.playback.is_none())
         {
             return;
         }
