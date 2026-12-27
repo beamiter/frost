@@ -24,7 +24,7 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement, lin
 use crate::workflows;
 use crate::workflows::{ArgsForm, Workflow};
 use jterm_core::workflows::{PickerPolicy, RefreshSnapshot, WorkflowPicker, MAX_WORKFLOWS};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One page of widgets. The shared picker's cached ranking covers the entire
 /// bounded library, so navigation never needs a second search or a new query.
@@ -386,6 +386,9 @@ pub(crate) struct WorkflowArgsState {
     identity: WorkflowArgsIdentity,
     pending: Option<Arc<()>>,
     form: ArgsForm,
+    /// Only the bounded display text is cached. Submission always uses the
+    /// real form values and a fresh validation through ArgsForm::render.
+    preview: OnceLock<Result<String, String>>,
     /// 最近一次渲染错误，内联显示在表单上（correction 卡片的 feedback 惯例）。
     pub feedback: Option<String>,
 }
@@ -397,6 +400,7 @@ impl WorkflowArgsState {
             identity: WorkflowArgsIdentity::default(),
             pending: None,
             form: ArgsForm::new(workflow),
+            preview: OnceLock::new(),
             feedback: None,
         }
     }
@@ -472,23 +476,24 @@ impl WorkflowArgsState {
         self.form.missing()
     }
 
-    /// Live command preview: rendered output when valid, otherwise the command
-    /// template with currently set argument values substituted inline
-    /// (supporting `{name}`, `{ name }`, `{{name}}`, `{{ name }}`, and explicit
-    /// empty defaults).
-    pub(crate) fn live_command_preview(&self) -> String {
-        if let Ok(rendered) = self.form.render() {
-            return rendered;
-        }
-        let bindings: Vec<(&str, &str)> = self
-            .form
-            .args()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.form.is_set(*index))
-            .map(|(index, arg)| (arg.name.as_str(), self.form.value(index)))
-            .collect();
-        substitute_preview_placeholders(&self.form.workflow().command, &bindings)
+    /// Show missing arguments by name, including a required field that
+    /// was cleared or contains only spaces. These display bindings never
+    /// enter the form or the review/insert path. Use the shared parser for
+    /// escapes, nested braces and the expansion limit even before completion.
+    pub(crate) fn live_command_preview(&self) -> Result<&str, &str> {
+        self.preview
+            .get_or_init(|| {
+                let mut values = self.form.values();
+                for name in self.form.missing() {
+                    values.insert(name.to_owned(), format!("{{{name}}}"));
+                }
+                crate::workflows::render(self.workflow(), &values)
+                    .and_then(insertable_rendered_command)
+                    .map(|command| crate::review_text::visible_bounded(&command, 4 * 1024))
+                    .map_err(bound_workflow_feedback)
+            })
+            .as_deref()
+            .map_err(String::as_str)
     }
 
     pub(crate) fn set_value(&mut self, index: usize, value: String) {
@@ -501,6 +506,7 @@ impl WorkflowArgsState {
             return;
         }
         self.form.set(index, value);
+        self.preview.take();
         self.feedback = None;
     }
 
@@ -514,6 +520,7 @@ impl WorkflowArgsState {
     pub(crate) fn reset_value(&mut self, index: usize) {
         self.pending = None;
         self.form.clear(index);
+        self.preview.take();
         self.feedback = None;
     }
 
@@ -548,45 +555,6 @@ impl WorkflowOverlay {
     pub(crate) fn accepts_picker_close(&self, snapshot: u64) -> bool {
         matches!(self, Self::Picker(state) if state.snapshot_identity() == snapshot)
     }
-}
-
-fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                if let Some(rel_end) = template[i + 2..].find("}}") {
-                    let end = i + 2 + rel_end;
-                    let name = template[i + 2..end].trim();
-                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                        out.push_str(value);
-                        i = end + 2;
-                        continue;
-                    }
-                    out.push_str(&template[i..end + 2]);
-                    i = end + 2;
-                    continue;
-                }
-            } else if let Some(rel_end) = template[i + 1..].find('}') {
-                let end = i + 1 + rel_end;
-                let name = template[i + 1..end].trim();
-                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                    out.push_str(value);
-                    i = end + 1;
-                    continue;
-                }
-                out.push_str(&template[i..=end]);
-                i = end + 1;
-                continue;
-            }
-        }
-        let ch = template[i..].chars().next().expect("UTF-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1274,6 +1242,66 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_preview_uses_the_same_brace_rules_as_submission() {
+        let mut definition = argument_form("awk").workflow().clone();
+        definition.command =
+            r#"awk '{{print $1}' {{ value }} # {{"a":{{"b":1}}}} {{ env }}"#.into();
+        definition.args.push(WorkflowArg {
+            name: "env".into(),
+            description: String::new(),
+            default: None,
+        });
+        let mut form = WorkflowArgsState::new(0, definition);
+        let incomplete = r#"awk '{{print $1}' default # {"a":{"b":1}} {env}"#;
+        assert_eq!(form.live_command_preview(), Ok(incomplete));
+        form.set_value(1, "   ".into());
+        assert_eq!(form.live_command_preview(), Ok(incomplete));
+        assert!(form.render().unwrap_err().contains("missing values: env"));
+        form.set_value(1, "prod".into());
+        assert_eq!(form.live_command_preview().unwrap(), form.render().unwrap());
+        form.reset_value(1);
+        assert_eq!(form.live_command_preview(), Ok(incomplete));
+        assert_eq!(form.missing(), ["env"]);
+    }
+
+    #[test]
+    fn workflow_preview_clips_only_the_display_and_reuses_it_until_edited() {
+        let mut form = argument_form("unicode");
+        let value = "界".repeat(1365);
+        form.set_value(0, value.clone());
+        let shown = form.live_command_preview().unwrap();
+        assert!(std::ptr::eq(shown, form.live_command_preview().unwrap()));
+        assert!(shown.len() <= 4 * 1024);
+        let command = form.render().unwrap();
+        assert_eq!(command, format!("echo {value}"));
+        assert!(command.starts_with(shown.strip_suffix('…').unwrap()));
+        form.set_value(0, "short".into());
+        assert_eq!(form.live_command_preview(), Ok("echo short"));
+    }
+
+    #[test]
+    fn preview_rejects_oversized_expansion_even_with_a_missing_argument_then_recovers() {
+        let mut definition = argument_form("oversized").workflow().clone();
+        definition.command = "{value}".repeat(17) + " {env}";
+        definition.args.push(WorkflowArg {
+            name: "env".into(),
+            description: String::new(),
+            default: None,
+        });
+        let mut form = WorkflowArgsState::new(0, definition);
+        // A valid 4 KiB field repeated 17 times exceeds the shared 64 KiB limit.
+        form.set_value(0, "x".repeat(4 * 1024));
+        assert!(form.live_command_preview().is_err());
+        assert!(form.render().is_err());
+        form.reset_value(0);
+        assert_eq!(
+            form.live_command_preview().unwrap(),
+            "default".repeat(17) + " {env}"
+        );
+        assert!(form.render().unwrap_err().contains("missing values: env"));
+    }
+
+    #[test]
     fn live_command_preview_handles_trimmed_double_braces_and_explicit_empty_defaults() {
         let mut wf = workflow("deploy", "", &[]);
         wf.command = "deploy {{ service }} --env {env} --tag {tag}".to_string();
@@ -1295,8 +1323,14 @@ mod tests {
             },
         ];
         let mut form = WorkflowArgsState::new(0, wf);
-        assert_eq!(form.live_command_preview(), "deploy api --env {env} --tag ");
+        assert_eq!(
+            form.live_command_preview().unwrap(),
+            "deploy api --env {env} --tag "
+        );
         form.set_value(1, "prod".to_string());
-        assert_eq!(form.live_command_preview(), "deploy api --env prod --tag ");
+        assert_eq!(
+            form.live_command_preview().unwrap(),
+            "deploy api --env prod --tag "
+        );
     }
 }

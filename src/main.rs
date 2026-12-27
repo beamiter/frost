@@ -29273,13 +29273,18 @@ impl Frost {
                 .color(self.c_text_dim()),
             );
         }
-        let preview_text =
-            crate::review_text::visible_bounded(&form.live_command_preview(), 4 * 1024);
-        let preview = container(
-            self.popup_text(preview_text)
-                .font(iced::Font::MONOSPACE)
-                .wrapping(text::Wrapping::WordOrGlyph)
+        let preview_text = match form.live_command_preview() {
+            Ok(command) => self
+                .popup_text(command.to_owned())
                 .color(Color::from_rgb8(220, 232, 255)),
+            Err(reason) => self
+                .popup_text(format!("Preview unavailable — {reason}"))
+                .color(Color::from_rgb8(245, 188, 108)),
+        };
+        let preview = container(
+            preview_text
+                .font(iced::Font::MONOSPACE)
+                .wrapping(text::Wrapping::WordOrGlyph),
         )
         .width(Length::Fill)
         .padding([7, 10])
