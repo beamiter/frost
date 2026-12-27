@@ -34275,7 +34275,9 @@ impl Frost {
             root
         };
         let root: Element<'_, Message> = if let Some(review) = &self.block_review {
-            stack![root, self.block_review_view(review)].into()
+            // Keep the sidebar and terminal from receiving hover or click
+            // events through the scrim. Review handles backdrop clicks first.
+            stack![root, iced::widget::opaque(self.block_review_view(review))].into()
         } else {
             root
         };
