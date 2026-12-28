@@ -4,6 +4,8 @@
 use super::{config::TerminalMode, Tab};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use std::sync::LazyLock;
+#[path = "../vendor/tab_pane_count.rs"]
+mod tab_pane_count;
 
 /// Both parts survive index shifts. A pane moved into a different tab no
 /// longer belongs to the selection, even if its session is still running.
@@ -27,6 +29,7 @@ pub(super) struct Hit {
     pub target: Target,
     pub tab_index: usize,
     pub pane_position: Option<usize>,
+    pub pane_count: usize,
     pub mode: TerminalMode,
     pub label: String,
     score: i64,
@@ -37,6 +40,7 @@ pub(super) struct TabFilter<'a> {
     index: Option<usize>,
     panes: bool,
     pane_index: Option<usize>,
+    counts: tab_pane_count::PaneCounts,
     zoomed: Option<bool>,
     pinned: Option<bool>,
     marked: Option<bool>,
@@ -81,7 +85,7 @@ impl<'a> TabFilter<'a> {
             return Err("Invalid tab filter");
         }
         let mut filter = Self::default();
-        let mut rest = query.trim_start_matches(' ');
+        let mut rest = query.trim_matches(' ');
         while !rest.is_empty() {
             let (token, tail) = rest.split_once(' ').unwrap_or((rest, ""));
             if let Some(number) = token
@@ -123,6 +127,11 @@ impl<'a> TabFilter<'a> {
                 let (field, positive) = field
                     .strip_prefix('-')
                     .map_or((field, true), |name| (name, false));
+                if field.eq_ignore_ascii_case("panes") || field == "窗格数" {
+                    filter.counts.add(value, positive)?;
+                    rest = tail.trim_start_matches(' ');
+                    continue;
+                }
                 if field.eq_ignore_ascii_case("mode") || field == "模式" {
                     filter.filter_mode(value, positive)?;
                     rest = tail.trim_start_matches(' ');
@@ -136,8 +145,8 @@ impl<'a> TabFilter<'a> {
                     "marked" | "标记" => &mut filter.marked,
                     "split" | "分屏" => &mut filter.split,
                     "zoomed" | "放大" => &mut filter.zoomed,
-                    "private" | "隐藏标题" => &mut filter.private,
-                    "active" | "当前" => &mut filter.active,
+                    "private" | "私密" | "隐藏标题" => &mut filter.private,
+                    "active" | "current" | "当前" => &mut filter.active,
                     _ => return Err("Use is:pinned, marked, split, zoomed, private or active"),
                 };
                 if flag.replace(positive).is_some_and(|was| was != positive) {
@@ -191,7 +200,8 @@ impl<'a> TabFilter<'a> {
         Some(self)
     }
 
-    /// Ordinary queries never walk split trees. For pane queries the ordinal
+    /// Only pane and count queries need to traverse a split tree before a hit.
+    /// For pane queries the ordinal
     /// is the one printed in the header, independent of the session vector.
     pub(super) fn ranked(
         &self,
@@ -220,6 +230,12 @@ impl<'a> TabFilter<'a> {
             {
                 continue;
             }
+            // Zoom changes visibility, not membership. Count each split once
+            // even when every pane is going to produce a separate result.
+            let count = std::cell::LazyCell::new(|| tab.tree.leaf_count());
+            if self.counts.active() && !self.counts.matches(*count) {
+                continue;
+            }
             let mut add = |pane_position, session| {
                 let mut target = Target::tab(tab.id);
                 if let Some(session) = session {
@@ -244,6 +260,7 @@ impl<'a> TabFilter<'a> {
                     target,
                     tab_index: index,
                     pane_position,
+                    pane_count: *count,
                     mode,
                     label,
                     score,
@@ -362,6 +379,53 @@ mod tests {
             assert_eq!(rows.len(), count);
             assert!(rows.iter().all(|r| r.label == "Private"));
         }
+    }
+
+    #[test]
+    fn counts_use_the_full_layout_and_invalidate_clicks_after_a_split_closes() {
+        let (mut tabs, labels) = fixture();
+        tabs[0].zoomed = true;
+        for query in [
+            "panes:2",
+            "窗格数：2+ -状态：当前",
+            "PANES:2-4 -panes:3+ is:split",
+        ] {
+            let rows = hits(TabFilter::parse(query).unwrap(), &tabs, &labels);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].target, Target::tab(8));
+            assert_eq!(rows[0].pane_count, 2);
+        }
+        let rows = hits(
+            TabFilter::parse("is:current panes:1").unwrap(),
+            &tabs,
+            &labels,
+        );
+        assert_eq!(rows[0].target, Target::tab(4));
+        assert!(hits(TabFilter::parse("panes:1 panes:2").unwrap(), &tabs, &labels).is_empty());
+        assert_eq!(TabFilter::parse("title:panes:2").unwrap().title, "panes:2");
+        assert_eq!(TabFilter::parse("  server  ").unwrap().title, "server");
+        tabs[0].private_title = true;
+        let masked = |tabs: &[Tab]| {
+            TabFilter::parse("状态：私密 panes:2 pane:")
+                .unwrap()
+                .restrict_to(0)
+                .unwrap()
+                .ranked(
+                    tabs,
+                    1,
+                    TerminalMode::Unified,
+                    |_| panic!("private tab"),
+                    Some,
+                    |_| panic!("private pane"),
+                )
+        };
+        let rows = masked(&tabs);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.label == "Private" && row.pane_count == 2));
+        tabs[0].tree = PaneTree::Leaf(1);
+        assert!(masked(&tabs).is_empty());
     }
 
     #[test]
@@ -521,6 +585,9 @@ mod tests {
             "mode:",
             "-模式：",
             "mode:normal",
+            "panes:0",
+            "-panes:2-",
+            "窗格数：4-1",
             "mode:bloc",
             "模式：终端 -mode:SHELL",
             "mode:unified mode:chat",

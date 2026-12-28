@@ -2264,8 +2264,9 @@ impl<S> RestoredState<S> {
 }
 
 /// State for the Ctrl+Shift+L quick tab switcher overlay.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 struct TabSwitcherState {
+    viewport: std::cell::RefCell<command_palette::viewport::Viewport>,
     /// Widget events only belong to the opening that rendered them.
     identity: Arc<()>,
     keys: find_focus::SwitcherKeys,
@@ -2308,6 +2309,7 @@ impl TabSwitcherState {
                 || crate::review_text::contains_spoofing_or_replacement(&raw)
             {
                 self.selected_id = None;
+                self.viewport.get_mut().reset(0.);
                 self.rejected_input = true;
                 return true;
             }
@@ -2323,6 +2325,7 @@ impl TabSwitcherState {
             return false;
         }
         self.rejected_input = false;
+        self.viewport.get_mut().reset(0.);
         self.query = query;
         self.selected_id = None;
         true
@@ -2345,6 +2348,7 @@ impl TabSwitcherState {
         if self.query.pop().is_none() {
             return false;
         }
+        self.viewport.get_mut().reset(0.);
         self.rejected_input = false;
         self.selected_id = None;
         true
@@ -2366,8 +2370,12 @@ impl TabSwitcherState {
         let next = match step {
             Next => current.map_or(0, |i| (i + 1) % filtered.len()),
             Previous => current.and_then(|i| i.checked_sub(1)).unwrap_or(last),
-            PageDown => current.map_or(0, |i| i.saturating_add(6).min(last)),
-            PageUp => current.map_or(last, |i| i.saturating_sub(6)),
+            PageDown => current.map_or(0, |i| {
+                self.viewport.get_mut().target(i, filtered.len(), true)
+            }),
+            PageUp => current.map_or(last, |i| {
+                self.viewport.get_mut().target(i, filtered.len(), false)
+            }),
             First => 0,
             Last => last,
         };
@@ -27012,6 +27020,10 @@ impl Frost {
                 }
             }
             Message::TabSwitcherJump(opening, id) => {
+                // A click queued before deactivation cannot switch a hidden window.
+                if !self.focused {
+                    return Task::none();
+                }
                 let Some(tab) = self.tab_index_by_id(id.tab_id) else {
                     return Task::none();
                 };
@@ -29142,7 +29154,7 @@ impl Frost {
     }
 
     /// Ctrl+Shift+L fuzzy tab switcher overlay (palette-style).
-    fn tab_switcher_view(&self, state: &TabSwitcherState) -> Element<'_, Message> {
+    fn tab_switcher_view<'a>(&'a self, state: &'a TabSwitcherState) -> Element<'a, Message> {
         let (filtered, panes, empty_hint) = match state.filter() {
             Ok(filter) => (
                 self.tab_switcher_hits(&filter),
@@ -29163,7 +29175,7 @@ impl Frost {
         let query: Element<'_, Message> = find_focus::switcher_input(
             TAB_SWITCHER_INPUT_ID.clone(),
             &state.query,
-            text_input("Title, #3.2, pane:, is:split or mode:shell…", &state.query)
+            text_input("Title, #3.2, pane:, panes:2+ or is:split…", &state.query)
                 .style(self.popup_input_style())
                 .font(self.mono)
                 .on_input(move |query| Message::TabSwitcherInput(Arc::clone(&opening), query))
@@ -29240,7 +29252,7 @@ impl Frost {
                         details.push("Zoomed".to_string());
                     }
                     if !tab.tree.is_leaf() {
-                        details.push(format!("{} panes", tab.tree.leaf_count()));
+                        details.push(format!("{} panes", hit.pane_count));
                     }
                     title = title.push(
                         self.popup_text(details.join(" · "))
@@ -29315,10 +29327,13 @@ impl Frost {
         let body = column![
             query_line,
             help,
-            scrollable(list)
-                .id(TAB_SWITCHER_LIST_ID)
-                .spacing(4)
-                .height(Length::Shrink),
+            widget_identity_scope::palette_results(
+                &state.viewport,
+                scrollable(list)
+                    .id(TAB_SWITCHER_LIST_ID)
+                    .spacing(4)
+                    .height(Length::Shrink),
+            ),
         ]
         .spacing(8);
         let panel = container(body)
@@ -58027,10 +58042,41 @@ expect(b'.')
     }
 
     #[test]
+    fn tab_switcher_pages_follow_wrapped_rows_and_forget_previous_query_geometry() {
+        let mut state = TabSwitcherState::default();
+        let tabs = (0..12).map(|i| Tab::new(10 + i, i)).collect::<Vec<_>>();
+        let rows = state.filter().unwrap().ranked(
+            &tabs,
+            0,
+            config::TerminalMode::Shell,
+            |i| format!("project {i}"),
+            Some,
+            |_| unreachable!(),
+        );
+        let viewport = state.viewport.get_mut();
+        viewport.reset(100.);
+        for i in 0..rows.len() {
+            let top = if i == 0 {
+                0.
+            } else {
+                55. + (i - 1) as f32 * 20.
+            };
+            viewport.record(top, top + if i == 0 { 52. } else { 18. });
+        }
+        state.step(&rows, TabSwitcherStep::PageDown);
+        assert_eq!(state.selected_position(&rows), Some(2));
+        state.step(&rows, TabSwitcherStep::PageUp);
+        assert_eq!(state.selected_position(&rows), Some(0));
+        state.set_query("panes:1");
+        state.step(&rows, TabSwitcherStep::PageDown);
+        assert_eq!(state.selected_position(&rows), Some(1));
+    }
+
+    #[test]
     fn tab_switcher_render_and_close_actions_keep_tab_semantics() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
         let view = source
-            .split_once("    fn tab_switcher_view(")
+            .split_once("    fn tab_switcher_view<")
             .unwrap()
             .1
             .split_once("    fn remote_picker_view(")
