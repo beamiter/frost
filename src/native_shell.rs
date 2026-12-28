@@ -2717,7 +2717,6 @@ impl Frost {
     pub(crate) fn uses_workspace_wallpaper(&self, session: &Session) -> bool {
         self.config.workspace_wallpaper
             && session.view_attachment.attached()
-            && !session.terminal.is_alt_buffer_active()
             && session.terminal.background_override().is_none()
             && !self.vim9_tabs.contains_key(&session.id)
             && !self.image_presentation_blocked.contains(&session.id)
@@ -2726,8 +2725,9 @@ impl Frost {
     }
 
     /// Wrap after the dock has partitioned input and history. A split has no
-    /// translated dock, so wrap each leaf instead, respecting per-pane TUI and
-    /// OSC 11 ownership. Keep the terminal at the same child index throughout.
+    /// translated dock, so wrap each leaf instead. Alternate-screen clients
+    /// retain the wallpaper behind default cells; OSC 11 and native editors own
+    /// their backdrop. Keep the terminal at the same child index throughout.
     pub(crate) fn with_terminal_wallpaper<'a>(
         &self,
         terminal: Element<'a, Message>,

@@ -47,7 +47,7 @@ Frost 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 
 **Dunes** 展示暮色沙丘与流沙，**Fireflies** 展示林间萤火，**Orbit** 展示行星与星轨。配置名称分别是 `dunes`、`fireflies`、`orbit`。
 
-Block、Chat、Unified 和 Shell 默认沿用选中的背景，即使跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 可让壁纸只在欢迎页显示。工作时背景会变淡，终端配色、选区和程序指定的底色保持不变。进入备用屏幕的全屏程序会隐藏壁纸。
+Block、Chat、Unified 和 Shell 默认沿用选中的背景，即使跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 可让壁纸只在欢迎页显示。工作时背景会变淡。Codex CLI 等程序进入备用屏幕后，使用默认底色的区域仍能看到壁纸。程序指定的 ANSI 彩色底色、反色和选区仍照常绘制。通过 OSC 11 修改整个终端底色或进入内置编辑器时会让出背景。
 
 命令面板还提供 **Toggle workspace wallpaper**、**Next wallpaper** 和 **Previous wallpaper**，分别支持搜索“切换壁纸”“下一张壁纸”“上一张壁纸”。前后切换会启用工作区背景，并记住场景，跳过欢迎页也可使用。**Copy current directory**（“复制当前目录”）按当前聚焦窗格和会话上下文的隐私规则复制目录，并显示结果提示。私密标签和受管理的远程会话不提供该复制。四项操作不占用默认快捷键，可选命令 ID 为 `wallpaper:toggle`、`wallpaper:next`、`wallpaper:previous`、`edit:copy_directory`。
 
