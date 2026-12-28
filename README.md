@@ -41,9 +41,11 @@ Frost 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
-在欢迎页右上角点主题名或按 **Ctrl+Shift+F6** 打开九宫格预览。用方向键浏览，按 **Enter** 应用，按 **Esc** 取消。也可以点主题名两侧的箭头快速切换，或在 **Appearance & Terminal → Wallpaper** 中选择。Frost 会记住选择。
+在欢迎页右上角点主题名或按 **Ctrl+Shift+F6** 打开四列三行的十二款壁纸预览。用方向键浏览，按 **Enter** 应用，按 **Esc** 取消。也可以点主题名两侧的箭头快速切换，或在 **Appearance & Terminal → Wallpaper** 中选择。Frost 会记住选择。 鼠标悬停或用方向键浏览时，大背景会同步预览。点击或按 Enter 才会保存，Esc 取消并恢复当前壁纸。
 
 默认的 **Winter** 会飘雪，**Christmas** 有走动的驯鹿，**Aura** 的四色光晕每 6.4 秒呼吸一次。还可以选 **Rain** 雨夜玻璃、**Aurora** 北极光、**Sakura** 飘落的樱花、**Ocean** 深海、**Meteors** 流星雨，或让 **Daylight** 随本机时间在昼夜之间变化。配置文件中的 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
+
+**Dunes** 展示暮色沙丘与流沙，**Fireflies** 展示林间萤火，**Orbit** 展示行星与星轨。配置名称分别是 `dunes`、`fireflies`、`orbit`。
 
 Block、Chat、Unified 和 Shell 默认沿用选中的背景，即使跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 可让壁纸只在欢迎页显示。工作时背景会变淡，终端配色、选区和程序指定的底色保持不变。进入备用屏幕的全屏程序会隐藏壁纸。
 

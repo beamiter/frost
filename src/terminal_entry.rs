@@ -4,7 +4,7 @@ use crate::welcome_scene::{self, Scene, Shape, WelcomeTheme};
 use crate::{glass_profile::FONT_SANS, keybindings::KeyBindings, Message};
 use iced::advanced::image::Handle;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
-use iced::widget::{button, checkbox, column, container, row, stack, text, Space};
+use iced::widget::{button, checkbox, column, container, mouse_area, row, stack, text, Space};
 use iced::{Alignment, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -626,6 +626,9 @@ fn theme_accent(theme: WelcomeTheme) -> Color {
         WelcomeTheme::Ocean => Color::from_rgb8(112, 224, 255),
         WelcomeTheme::Meteors => Color::from_rgb8(207, 183, 255),
         WelcomeTheme::Daylight => Color::from_rgb8(255, 200, 136),
+        WelcomeTheme::Dunes => Color::from_rgb8(255, 186, 134),
+        WelcomeTheme::Fireflies => Color::from_rgb8(181, 246, 156),
+        WelcomeTheme::Orbit => Color::from_rgb8(186, 196, 255),
     }
 }
 
@@ -659,8 +662,10 @@ pub(crate) fn picker_key(
         Key::Named(Named::Enter) if !repeat => Some(Action::SetWelcomeTheme(theme)),
         Key::Named(Named::ArrowLeft) => Some(Action::BrowseThemes(Some(offset(theme, -1)))),
         Key::Named(Named::ArrowRight) => Some(Action::BrowseThemes(Some(offset(theme, 1)))),
-        Key::Named(Named::ArrowUp) => Some(Action::BrowseThemes(Some(offset(theme, -3)))),
-        Key::Named(Named::ArrowDown) => Some(Action::BrowseThemes(Some(offset(theme, 3)))),
+        Key::Named(Named::Home) => Some(Action::BrowseThemes(WelcomeTheme::ALL.first().copied())),
+        Key::Named(Named::End) => Some(Action::BrowseThemes(WelcomeTheme::ALL.last().copied())),
+        Key::Named(Named::ArrowUp) => Some(Action::BrowseThemes(Some(offset(theme, -4)))),
+        Key::Named(Named::ArrowDown) => Some(Action::BrowseThemes(Some(offset(theme, 4)))),
         _ => None,
     }
 }
@@ -800,10 +805,10 @@ fn gallery(
     height: f32,
     scale: f32,
 ) -> Element<'static, Message> {
-    let w = ((width / scale - 72.) / 3.).min(180.) * scale;
+    let w = ((width / scale - 88.) / 4.).clamp(68., 150.) * scale;
     let h = ((height / scale - 180.) / 3.).clamp(36., 90.) * scale;
     let mut grid = column![].spacing(7. * scale).align_x(Alignment::Center);
-    for themes in WelcomeTheme::ALL.chunks(3) {
+    for themes in WelcomeTheme::ALL.chunks(4) {
         let mut line = row![].spacing(8. * scale);
         for &theme in themes {
             let active = theme == current;
@@ -852,7 +857,10 @@ fn gallery(
                     ..Default::default()
                 }
             });
-            line = line.push(tile);
+            line = line.push(mouse_area(tile).on_enter(Message::TerminalEntry(
+                id,
+                Action::BrowseThemes(Some(theme)),
+            )));
         }
         grid = grid.push(line);
     }
@@ -1172,7 +1180,7 @@ pub(crate) fn view(
 
     let backdrop = clipped_canvas(
         Wallpaper {
-            theme,
+            theme: browse.unwrap_or(theme),
             paper: None,
             playback,
         },
@@ -1182,9 +1190,9 @@ pub(crate) fn view(
     let mut bar = row![].align_y(Alignment::Center);
     let (body, bottom) = if let Some(focus) = browse {
         let hint = if width >= 650. * scale {
-            "Wallpapers     ↑ ↓ ← →  Browse     Enter  Apply     Esc  Close"
+            "Preview     ↑ ↓ ← →     Enter Apply     Esc Cancel"
         } else {
-            "Wallpapers    ↑ ↓ ← →    Enter    Esc"
+            "Preview    ↑ ↓ ← →    Enter    Esc"
         };
         bar = bar.push(
             container(caption(hint, 12. * scale, TEXT, true))
@@ -1562,11 +1570,11 @@ mod tests {
         assert_eq!(key(Named::ArrowDown, Modifiers::CTRL, Some(Winter)), None);
         assert_eq!(
             key(Named::ArrowDown, Modifiers::NONE, Some(Winter)),
-            Some(Action::BrowseThemes(Some(Aurora)))
+            Some(Action::BrowseThemes(Some(Sakura)))
         );
         assert_eq!(
             key(Named::ArrowLeft, Modifiers::NONE, Some(Aura)),
-            Some(Action::BrowseThemes(Some(Daylight)))
+            Some(Action::BrowseThemes(Some(Orbit)))
         );
         assert_eq!(
             key(Named::Enter, Modifiers::NONE, Some(Ocean)),
@@ -1726,7 +1734,8 @@ mod tests {
                         &Rectangle::with_size(size),
                     );
                 }
-                let [Message::TerminalEntry(42, action)] = messages.as_slice() else {
+                // Entering a thumbnail emits a transient preview before release applies it.
+                let Some(Message::TerminalEntry(42, action)) = messages.last() else {
                     panic!("unexpected messages for gallery click at {x}, {y}");
                 };
                 *action
@@ -1741,13 +1750,17 @@ mod tests {
             );
             let gallery = Some(WelcomeTheme::Winter);
             assert_eq!(
-                click(gallery, width * 0.5, height * 0.5 + 27. * scale),
-                Action::SetWelcomeTheme(WelcomeTheme::Aurora)
+                click(
+                    gallery,
+                    width * 0.5 - 60. * scale,
+                    height * 0.5 + 27. * scale
+                ),
+                Action::SetWelcomeTheme(WelcomeTheme::Sakura)
             );
             if width == 500. * scale {
                 for (i, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
-                    let x = (90. + 160. * (i % 3) as f32) * scale;
-                    let y = (94. + 74. * (i / 3) as f32) * scale;
+                    let x = (71.5 + 119. * (i % 4) as f32) * scale;
+                    let y = (94. + 74. * (i / 4) as f32) * scale;
                     assert_eq!(click(gallery, x, y), Action::SetWelcomeTheme(theme));
                 }
             }
