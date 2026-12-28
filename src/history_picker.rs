@@ -1493,6 +1493,46 @@ mod tests {
     }
 
     #[test]
+    fn command_fragments_limit_groups_before_sort_and_invalidate_stale_copies() {
+        let mut state = session_picker(
+            8,
+            vec![
+                record("cargo test --doc", Some("/work"), 0),
+                record("cargo test --lib", Some("/work"), 1),
+                record("cargo test --lib --dry-run", Some("/work"), 0),
+                record("cargo test --lib", Some("/work"), 1),
+                record("cargo test --lib", Some("/else"), 0),
+                record("echo ignore", Some("/test"), 0),
+            ],
+        );
+        state.apply_action(HistoryAction::ToggleFrequent);
+        state.set_query("@contains:test -@contains:--dry-run");
+        assert_eq!(state.matching_runs(), 4);
+        assert_eq!(state.page_indices().collect::<Vec<_>>(), [1, 0, 4]);
+        state.set_editor_query("@包含：“test --”　-@contains:--dry-run @次数：>=2".into());
+        let rows = copied_page(&mut state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["command"], "cargo test --lib");
+        assert_eq!(rows[0]["runs"], 2);
+        let old = state.copy_request(CopyPart::PageJson).unwrap();
+        state.set_query("@contains:test -@contains:--");
+        assert_eq!(state.match_count(), 0);
+        assert!(state.selected_recall().is_none());
+        assert!(state.copy_selected(&old).is_none());
+        assert!(state.push_query_text("lib"));
+        assert_eq!(
+            state.selected_recall(),
+            Some((8, "cargo test --doc".into()))
+        );
+        state.apply_action(HistoryAction::ToggleRegex);
+        state.set_query("@contains:--lib --lib$");
+        assert_eq!(state.matching_runs(), 3);
+        state.set_query("-@contains:\"test");
+        assert!(state.query_error().is_some());
+        assert!(state.copy_request(CopyPart::PageJson).is_none());
+    }
+
+    #[test]
     fn recent_and_invalid_age_edits_reject_queued_actions() {
         let mut state = session_picker(
             4,

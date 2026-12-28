@@ -342,6 +342,7 @@ impl WorkflowPickerState {
         };
         self.picker.set_query(query.text);
         let entries = self.picker.entries();
+        let mut scan = query::Scan::default();
         for rank in 0..entries.len() {
             let Some(row) = self.picker.workflow_at_filtered(rank) else {
                 break;
@@ -350,10 +351,16 @@ impl WorkflowPickerState {
                 .element_offset(row)
                 .expect("ranked row belongs to picker");
             let workflow = &self.library[entry];
-            if !query.matches(workflow) {
-                continue;
+            match query.matches(workflow, &mut scan) {
+                Ok(true) => self.ranked.push(entry),
+                Ok(false) => {}
+                Err(error) => {
+                    // A partial list could activate the wrong template.
+                    self.ranked.clear();
+                    self.query_state = QueryState::Invalid(error);
+                    return;
+                }
             }
-            self.ranked.push(entry);
         }
         if let Some(path) = selected_path {
             self.selected = self
@@ -1199,6 +1206,95 @@ mod tests {
     }
 
     #[test]
+    fn workflow_fragments_are_literal_and_search_only_the_requested_fields() {
+        let mut check = workflow("Check 服务", "Local build", &["rust"]);
+        check.command = "cargo check --profile {{profile}} *.rs".into();
+        check.args.push(WorkflowArg {
+            name: "profile".into(),
+            description: "hidden".into(),
+            default: Some("sensitive".into()),
+        });
+        let mut build = workflow("Build 服务", "Check 服务", &["check"]);
+        build.command = "cargo build".into();
+        let mut state = WorkflowPickerState::new(0, vec![check, build]);
+        for (input, names) in [
+            ("name:CHECK", vec!["Check 服务"]),
+            ("desc:check", vec!["Build 服务"]),
+            ("cmd:BUILd", vec!["Build 服务"]),
+            ("name:服务 -desc:LOCAL", vec!["Build 服务"]),
+            (
+                "名称：服务　描述：「Local build」　命令：*.rs",
+                vec!["Check 服务"],
+            ),
+            (
+                r#"cmd:"CARGO CHECK" -name:build optional:profile"#,
+                vec!["Check 服务"],
+            ),
+            ("tag:rust cmd:{{profile}} cmd:--pro", vec!["Check 服务"]),
+            ("-命令：『cargo build』 name:e", vec!["Check 服务"]),
+            ("cmd:CA cmd:go", vec!["Check 服务", "Build 服务"]),
+            ("cmd:.*", vec![]),
+            ("cmd:sensitive", vec![]),
+            ("desc:hidden", vec![]),
+            ("cargo", vec![]),
+        ] {
+            state.set_query(input);
+            assert_eq!(state.query_error(), None, "{input}");
+            let rows: Vec<_> = state.filtered().iter().map(|wf| wf.name.as_str()).collect();
+            assert_eq!(rows, names, "{input}");
+        }
+        assert!(state.picker.entries().iter().all(|w| w.command.is_empty()));
+    }
+
+    #[test]
+    fn command_fragments_recheck_uncropped_templates_on_library_change() {
+        let mut first = workflow("deploy", "", &[]);
+        first.command = format!("{}服务", "a".repeat(64 * 1024 - "服务".len()));
+        first.source_path = Some("first.toml".into());
+        let mut second = workflow("deploy safely", "", &[]);
+        second.command = "echo 服务".into();
+        second.source_path = Some("second.toml".into());
+        let mut state = WorkflowPickerState::new(0, vec![second.clone(), first.clone()]);
+        state.set_query("deploy");
+        let ranking = state.ranked.clone();
+        state.set_query("cmd:服务 deploy");
+        assert_eq!(state.ranked, ranking);
+        assert_eq!(state.match_count(), 2);
+        state.select(state.ranked.iter().position(|&id| id == 1).unwrap());
+        let old = state
+            .choice_for(state.selected_workflow().unwrap())
+            .unwrap();
+        first.command = "false".into();
+        let next = Arc::new(vec![first, second.clone()]);
+        assert!(state.apply_snapshot(library_snapshot(next, 1, false, None)));
+        assert!(state.resolve_choice(old).is_none());
+        assert_eq!(state.selected_workflow(), Some(&second));
+        assert_eq!(state.match_count(), 1);
+    }
+
+    #[test]
+    fn fragment_scan_budget_rejects_partial_rankings_and_recovers() {
+        let mut template = workflow("build", "", &["rust"]);
+        template.command = "x".repeat(jterm_core::workflows::MAX_WORKFLOW_COMMAND_BYTES);
+        let mut state = WorkflowPickerState::new(0, vec![template; 16]);
+        // 16 × 64 KiB × 256 distinct needles fits exactly. A duplicate is free.
+        let terms = (0..256).map(|n| format!("-cmd:z{n} ")).collect::<String>();
+        state.set_query(format!("{terms}-cmd:Z1"));
+        assert_eq!(state.match_count(), 16);
+        let old = state.choice_for(state.filtered()[0]).unwrap();
+        state.set_query(format!("{terms}-cmd:extra"));
+        assert!(state.query_error().is_some());
+        assert!(state.resolve_choice(old).is_none());
+        assert_eq!(state.match_count(), 0);
+        assert!(state.selected_workflow().is_none());
+        state.set_query(format!("{terms}-cmd:extra -tag:rust"));
+        assert_eq!(state.query_error(), None);
+        assert_eq!(state.match_count(), 0);
+        state.set_query("cmd:x");
+        assert_eq!(state.match_count(), 16);
+    }
+
+    #[test]
     fn named_parameters_preserve_quoted_spaces_and_keep_values_private() {
         let mut wf = workflow("deploy", "", &[]);
         for (name, default) in [("target dir", None), ("build profile", Some("private"))] {
@@ -1248,6 +1344,10 @@ mod tests {
             ("deploy tag:git", "deploy tag:git"),
             (r"\logs", r"\logs"),
             (r"\tag:git", "tag:git"),
+            (r"\cmd:git", "cmd:git"),
+            (r"name:git \-desc:old", "-desc:old"),
+            (r"\名称：服务", "名称：服务"),
+            ("deploy cmd:git", "deploy cmd:git"),
             (r"\-has:args", "-has:args"),
             (r"tag:local \tag:git", "tag:git"),
             ("标签：git　foo  bar ", "foo  bar "),
@@ -1344,6 +1444,12 @@ mod tests {
             "has:bad",
             "-has:",
             "tag:git -tag:GIT",
+            "name:",
+            r#"desc:"""#,
+            "-命令：“unterminated",
+            "cmd:deploy -cmd:DEPLOY",
+            "name:deploy -name:ploy",
+            "-描述：build desc:『local build』",
             "has:args -has:args",
             "-has:args has:required",
             "-arg:",
@@ -1370,6 +1476,7 @@ mod tests {
             "-tag:\u{fffd}git",
             "tag:\"my　project\"",
             "arg:「target　dir」",
+            "cmd:「cargo　check」",
             "tag:git foo　bar",
             "tag:g\nit",
         ] {

@@ -319,6 +319,15 @@ impl SourceMatches {
         self.hits.is_empty()
     }
 
+    /// Numbers refer to occurrences in the current index, not source lines.
+    /// A partial scan still exposes all its indexed matches for navigation.
+    pub fn select_number(&mut self, number: usize) -> Option<Occurrence> {
+        let index = number.checked_sub(1)?;
+        let hit = *self.hits.get(index)?;
+        self.current = Some(index);
+        Some(hit)
+    }
+
     /// Row moves always land on the first occurrence of a line. Before
     /// navigation begins they start at the first/last indexed line. The
     /// occurrence anchor is reserved for ordinary Find steps (F3).

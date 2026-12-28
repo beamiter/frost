@@ -764,6 +764,11 @@ fn preview_hit_shortcut(
 
 fn preview_find_hint(bindings: &crate::keybindings::KeyBindings) -> String {
     let mut help = String::from("Find in source · F3 / Shift+F3");
+    help.push_str(if bindings.get_command("alt+g").is_none() {
+        "\nAlt+G · Go to match by number"
+    } else {
+        "\nCtrl+G · Enter @N to go to match N"
+    });
     for (motion, hint) in [
         (FindMove::PreviousRow, "\nCtrl+Up · Previous matching line"),
         (FindMove::NextRow, "\nCtrl+Down · Next matching line"),
@@ -783,6 +788,45 @@ fn preview_find_hint(bindings: &crate::keybindings::KeyBindings) -> String {
     help
 }
 
+fn preview_number_shortcut(
+    bindings: &crate::keybindings::KeyBindings,
+    page: &Page,
+    event: &keyboard::Event,
+) -> Option<Action> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        physical_key,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !crate::find_focus::find_number_chord(key, *modifiers) {
+        return None;
+    }
+    if bindings.get_command("alt+g").is_some() {
+        return crate::search_workspace_navigation_command(bindings, key, *modifiers)
+            .map(Action::WorkspaceNavigation);
+    }
+    Some(Action::BeginNumber(
+        page.match_identity.clone(),
+        *physical_key,
+    ))
+}
+
+// Dispatch Enter through query_input's shortcut guard instead of on_submit:
+// a held Enter can span the focus handoff from Go to line back to Find.
+fn preview_enter(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        }
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
     Confirm,
@@ -795,8 +839,9 @@ pub(crate) enum Action {
     CopyHits(HitCopy, Arc<()>),
     CopyLocation(Arc<()>),
     CopySnippet(String),
-    EditLine(String),
-    Jump,
+    BeginNumber(Arc<()>, keyboard::key::Physical),
+    EditLine(Arc<()>, String),
+    Jump(Arc<()>),
     JumpToLine(usize),
     SelectLine(usize),
     ToggleWrap,
@@ -838,6 +883,8 @@ struct Page {
     phase: Phase,
     notice: Option<String>,
     line_input: String,
+    // Reuse Go to line for @N without losing an unsubmitted line or range.
+    match_draft: Option<String>,
     selection: Option<LineSelection>,
     column: Option<SelectedColumn>,
     find_open: bool,
@@ -885,6 +932,7 @@ impl Page {
             },
             notice: None,
             line_input: String::new(),
+            match_draft: None,
             selection: None,
             column: None,
             find_open: false,
@@ -983,6 +1031,8 @@ impl Page {
     }
 
     fn reset_find_identity(&mut self) {
+        // An ordinal from another query, scope or reload can mean a different hit.
+        self.cancel_number();
         self.match_identity = Arc::new(());
         self.location_identity = Arc::new(());
     }
@@ -1201,6 +1251,30 @@ impl Page {
         Some((format!("{row:>digits$} │ {prefix}"), suffix))
     }
 
+    fn jump_input(&self) -> &str {
+        self.match_draft.as_deref().unwrap_or(&self.line_input)
+    }
+
+    fn edit_jump_input(&mut self, value: &str) {
+        let value = line_jump_input(value);
+        if value.trim_start().starts_with('@') {
+            self.match_draft = Some(value);
+        } else {
+            self.match_draft = None;
+            self.line_input = value;
+        }
+    }
+
+    fn cancel_number(&mut self) -> bool {
+        if self.match_draft.take().is_none() {
+            return false;
+        }
+        if self.snapshot_current {
+            self.notice = None;
+        }
+        true
+    }
+
     fn jump_to_input(&mut self) -> Result<(), String> {
         let Phase::Ready(Preview {
             content: Content::Text(source),
@@ -1211,7 +1285,25 @@ impl Page {
             return Err("No source lines to jump to.".into());
         };
         let count = lines.len();
-        let input = self.line_input.trim();
+        let input = self.jump_input().trim();
+        if let Some(number) = input.strip_prefix('@') {
+            if !self.find_open || self.markdown_rendered || self.matches.is_empty() {
+                return Err("Find matches first, then enter @N to select match N.".into());
+            }
+            if !self.snapshot_current {
+                return Err("Reload the file before jumping by match number.".into());
+            }
+            let hit = positive_number(number)
+                .and_then(|number| self.matches.select_number(number))
+                .ok_or_else(|| {
+                    format!(
+                        "Enter a match number from @1 to @{}.",
+                        self.matches.hits(None).len()
+                    )
+                })?;
+            self.select_line(hit.line);
+            return Ok(());
+        }
         if let Some((row, column)) = input.split_once(':') {
             // Only absolute, single-line addresses accept a column. Validate
             // both coordinates before touching the selection or active hit.
@@ -1277,6 +1369,7 @@ impl Page {
 
     fn select_lines(&mut self, selection: LineSelection) {
         // A Find step can move the column without changing the selected line.
+        self.match_draft = None;
         self.location_identity = Arc::new(());
         self.selection = Some(selection);
         self.column = None;
@@ -1571,6 +1664,9 @@ impl Frost {
                     .as_mut()
                     .filter(|page| page.find_open)
                 {
+                    if page.cancel_number() {
+                        return Some(crate::find_focus::refocus(find_input_id(page.view_token)));
+                    }
                     page.set_find_open(false);
                     return Some(Task::none());
                 }
@@ -1618,6 +1714,7 @@ impl Frost {
                 match ch.to_ascii_lowercase().as_str() {
                     "f" if has_text => {
                         if let Some(page) = self.file_preview.page.as_mut() {
+                            page.cancel_number();
                             page.markdown_rendered = false;
                             page.set_find_open(true);
                         }
@@ -1907,6 +2004,8 @@ impl Frost {
             Action::CopyMatchingLines(_)
                 | Action::CopyHits(_, _)
                 | Action::CopyLocation(_)
+                | Action::BeginNumber(..)
+                | Action::Jump(_)
                 | Action::FindNavigate(_)
                 | Action::WorkspaceNavigation(_)
         ) && (!self.focused
@@ -2013,13 +2112,35 @@ impl Frost {
                 self.push_toast("Copied code block", ToastKind::Info);
                 return iced::clipboard::write(snippet);
             }
-            Action::EditLine(value) => {
-                page.line_input = line_jump_input(&value);
+            Action::BeginNumber(identity, key) if page.find_open => {
+                self.clipboard_key_hold.claim(key);
+                if page.snapshot_current
+                    && !page.matches.is_empty()
+                    && Arc::ptr_eq(&identity, &page.match_identity)
+                {
+                    page.edit_jump_input("@");
+                    let input = line_input_id(page.view_token);
+                    return crate::find_focus::refocus(input.clone())
+                        .chain(iced::widget::operation::move_cursor_to_end(input));
+                }
             }
-            Action::Jump if matches!(page.phase, Phase::Ready(_)) => match page.jump_to_input() {
-                Ok(()) => return self.reveal_file_preview_line(),
-                Err(notice) => page.notice = Some(notice),
-            },
+            Action::EditLine(identity, value)
+                if Arc::ptr_eq(&identity, &page.location_identity) =>
+            {
+                page.edit_jump_input(&value);
+            }
+            Action::Jump(identity)
+                if !reading && Arc::ptr_eq(&identity, &page.location_identity) =>
+            {
+                match page.jump_to_input() {
+                    Ok(()) if page.matches.active().is_some() => {
+                        let focus = crate::find_focus::refocus(find_input_id(page.view_token));
+                        return Task::batch([self.reveal_file_preview_line(), focus]);
+                    }
+                    Ok(()) => return self.reveal_file_preview_line(),
+                    Err(notice) => page.notice = Some(notice),
+                }
+            }
             Action::JumpToLine(line) => {
                 if let Phase::Ready(preview) = &page.phase {
                     if (1..=preview.lines.len()).contains(&line) {
@@ -2488,25 +2609,45 @@ impl Frost {
                                 .height(Length::Fill)
                                 .into();
                         }
+                        let jump = move || event(Action::Jump(page.location_identity.clone()));
                         let line_input = crate::find_focus::query_input(
                             line_input_id(page.view_token),
-                            &page.line_input,
-                            text_input("Line or range", &page.line_input)
-                                .size(chrome_size - 0.5)
-                                .width(Length::Fixed(104.0))
-                                .on_input(move |value| event(Action::EditLine(value)))
-                                .on_submit(event(Action::Jump)),
-                            Some(Box::new(location_shortcut)),
+                            page.jump_input(),
+                            text_input(
+                                if page.find_open {
+                                    "Line or @N"
+                                } else {
+                                    "Line or range"
+                                },
+                                page.jump_input(),
+                            )
+                            .size(chrome_size - 0.5)
+                            .width(Length::Fixed(104.0))
+                            .on_input(move |value| {
+                                event(Action::EditLine(page.location_identity.clone(), value))
+                            }),
+                            Some(Box::new(move |key| {
+                                if preview_enter(key)
+                                    || matches!(key, keyboard::Event::KeyPressed {
+                                    repeat: true, physical_key, ..
+                                } if self.clipboard_key_hold.held() == Some(*physical_key))
+                                {
+                                    // query_input captures repeats without publishing.
+                                    Some(jump())
+                                } else {
+                                    location_shortcut(key)
+                                }
+                            })),
                             !self.overlay_owns_escape(),
                         );
                         let navigation = row![
                             line_input,
-                            iced::widget::tooltip(
-                                control("Go", false).on_press(event(Action::Jump)),
-                                text("Go to line (Ctrl+G)\n42, L42 or #L42\n12:5 for the fifth character on line 12\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line\nShift+click to extend a selection")
+                            crate::widget_identity_scope::scope(page.location_identity.clone(), iced::widget::tooltip(
+                                control("Go", false).on_press_maybe((!reading).then(jump)),
+                                text("Go to line (Ctrl+G)\n@N for match N while Find is open\n42, L42 or #L42\n12:5 for the fifth character on line 12\n8-12, #L8-L12 or #L8-12\n$ for the last line\n.+N or .-N from the first selected line\nShift+click to extend a selection")
                                     .size(chrome_size - 0.5),
                                 iced::widget::tooltip::Position::Bottom,
-                            ).style(preview_surface_style),
+                            ).style(preview_surface_style)),
                             control(
                                 if page.find_open { "Hide find" } else { "Find" },
                                 page.find_open
@@ -2546,9 +2687,11 @@ impl Frost {
                                 )
                                 .size(chrome_size - 0.5)
                                 .width(Length::Fill)
-                                .on_input(move |value| event(Action::EditFind(value)))
-                                .on_submit(event(Action::FindNavigate(FindMove::Next))),
+                                .on_input(move |value| event(Action::EditFind(value))),
                                 Some(Box::new(move |key| match key {
+                                    _ if preview_enter(key) => {
+                                        Some(event(Action::FindNavigate(FindMove::Next)))
+                                    }
                                     keyboard::Event::KeyPressed {
                                         key: keyboard::Key::Character(ch),
                                         modifiers,
@@ -2578,7 +2721,10 @@ impl Frost {
                                     {
                                         Some(copy_matches())
                                     }
-                                    _ => preview_hit_shortcut(&self.keybindings, page, key)
+                                    _ => preview_number_shortcut(&self.keybindings, page, key)
+                                        .or_else(|| {
+                                            preview_hit_shortcut(&self.keybindings, page, key)
+                                        })
                                         .or_else(|| preview_find_motion(&self.keybindings, key))
                                         .map(event)
                                         .or_else(|| location_shortcut(key)),
@@ -4382,6 +4528,124 @@ mod tests {
     }
 
     #[test]
+    fn numbered_find_jump_keeps_scope_source_columns_and_following_navigation() {
+        let mut page = text_page("R0\n雪 R1 R2\r\ngap\nR3 R4\nR5");
+        page.set_find_open(true);
+        page.edit_jump_input("#L2-L4");
+        page.jump_to_input().unwrap();
+        let scope = page.selection;
+        page.set_find_selection(scope);
+        page.use_regex = true;
+        page.edit_find(r"R\d+");
+        let all = page.match_identity.clone();
+        for (input, suffix, expected) in [
+            ("@4", "4:4", "R4"),
+            ("@01", "2:3", "R1"),
+            (" @2 ", "2:6", "R2"),
+        ] {
+            let old = page.location_identity.clone();
+            page.edit_jump_input(input);
+            page.jump_to_input().unwrap();
+            assert_eq!(page.find_selection, scope);
+            assert!(page.location_text(&old).is_none());
+            assert_eq!(
+                page.location_text(&page.location_identity),
+                Some(format!("/tmp/sample.txt:{suffix}"))
+            );
+            assert_eq!(
+                page.hit_text(HitCopy::Current, &page.location_identity)
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                page.hit_text(HitCopy::All, &all).as_deref(),
+                Some("R1\nR2\nR3\nR4")
+            );
+        }
+        assert_eq!(page.jump_input(), "2");
+        assert_eq!(page.matches.status(), "2/4 · 2 lines");
+        assert!(page.navigate_find(FindMove::Next));
+        assert_eq!(page.matches.status(), "3/4 · 2 lines");
+        assert!(page.navigate_find(FindMove::Previous));
+        assert_eq!(page.matches.status(), "2/4 · 2 lines");
+        page.edit_jump_input("#L2");
+        page.jump_to_input().unwrap();
+        assert!(page.matches.active().is_none());
+    }
+
+    #[test]
+    fn numbered_find_rejects_invalid_ordinals_and_retires_stale_drafts() {
+        let mut page = text_page("hi hi\nother");
+        page.edit_jump_input("@1");
+        assert!(page.jump_to_input().is_err());
+        page.set_find_open(true);
+        page.edit_jump_input("@1");
+        assert!(page.jump_to_input().is_err());
+        page.edit_find("hi");
+        assert!(page.navigate_find(FindMove::Last));
+        let old = page.location_identity.clone();
+        page.edit_jump_input("2:4");
+        for input in [
+            "@",
+            "@0",
+            "@-1",
+            "@+2",
+            "@ 1",
+            "@3",
+            "@1:1",
+            "@1-2",
+            "@１",
+            "@2\u{202e}",
+            "@1\n2",
+            "@18446744073709551616",
+            "@000000000000000000000000000000019",
+        ] {
+            page.edit_jump_input(input);
+            assert!(page.jump_to_input().is_err(), "{input}");
+            assert_eq!(
+                page.location_text(&old).as_deref(),
+                Some("/tmp/sample.txt:1:4")
+            );
+        }
+        assert!(page.cancel_number());
+        assert_eq!(page.jump_input(), "2:4");
+        page.edit_jump_input("@1");
+        page.edit_find("other");
+        assert_eq!(page.jump_input(), "2:4");
+        assert!(!page.cancel_number());
+        page.edit_jump_input("@1");
+        page.finish_read(Err("file missing".into()));
+        assert_eq!(page.jump_input(), "2:4");
+        page.edit_jump_input("@1");
+        assert!(page.jump_to_input().is_err());
+        page.finish_read(decode_preview(
+            b"other\nother".to_vec(),
+            "/tmp/sample.txt".into(),
+            None,
+            false,
+        ));
+        assert_eq!(page.jump_input(), "2:4");
+        page.edit_jump_input("@1");
+        page.set_find_open(false);
+        assert_eq!(page.jump_input(), "2:4");
+    }
+
+    #[test]
+    fn numbered_find_allows_only_indexed_matches_of_a_partial_scan() {
+        let mut page = text_page(&"x".repeat(65536));
+        page.set_find_open(true);
+        page.edit_find("x");
+        assert!(page.matches.copyable_hits().is_err());
+        page.edit_jump_input("@4096");
+        page.jump_to_input().unwrap();
+        page.edit_jump_input("@4097");
+        assert!(page.jump_to_input().is_err());
+        assert_eq!(page.matches.active().unwrap().start, 4095);
+        assert!(page.navigate_find(FindMove::Next));
+        assert_eq!(page.matches.active().unwrap().start, 0);
+    }
+
+    #[test]
     fn preview_line_navigation_retains_frozen_rows_and_absolute_locations() {
         let mut page = text_page("R0\n雪 R1 R2\r\ngap\nR3 R4\nR5");
         page.set_find_open(true);
@@ -5011,6 +5275,51 @@ mod tests {
         let help = preview_find_hint(&bindings);
         assert!(help.contains("Ctrl+End") && help.contains("Ctrl+Up"));
         assert!(!help.contains("Ctrl+Home") && !help.contains("Ctrl+Down"));
+    }
+
+    #[test]
+    fn numbered_find_chord_respects_existing_bindings() {
+        use crate::keybindings::{Command, KeyBindings};
+        use keyboard::{
+            key::{Code, Physical},
+            Event, Key, Location, Modifiers,
+        };
+        let page = text_page("item");
+        let key = |modifiers| Event::KeyPressed {
+            key: Key::Character("g".into()),
+            modified_key: Key::Character("g".into()),
+            physical_key: Physical::Code(Code::KeyG),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+        let mut bindings = KeyBindings::default_bindings();
+        assert!(matches!(
+            preview_number_shortcut(&bindings, &page, &key(Modifiers::ALT)),
+            Some(Action::BeginNumber(identity, _)) if Arc::ptr_eq(&identity, &page.match_identity)
+        ));
+        assert!(preview_find_hint(&bindings).contains("Alt+G"));
+        for mods in [
+            Modifiers::NONE,
+            Modifiers::CTRL,
+            Modifiers::ALT | Modifiers::SHIFT,
+        ] {
+            assert!(preview_number_shortcut(&bindings, &page, &key(mods)).is_none());
+        }
+        bindings
+            .bindings
+            .insert("alt+g".into(), "pane:focus_left".into());
+        assert!(matches!(
+            preview_number_shortcut(&bindings, &page, &key(Modifiers::ALT)),
+            Some(Action::WorkspaceNavigation(Command::PaneFocusLeft))
+        ));
+        assert!(!preview_find_hint(&bindings).contains("Alt+G"));
+        assert!(preview_find_hint(&bindings).contains("@N"));
+        bindings
+            .bindings
+            .insert("alt+g".into(), "terminal:prompt_next".into());
+        assert!(preview_number_shortcut(&bindings, &page, &key(Modifiers::ALT)).is_none());
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub(crate) struct Query<'a> {
     age: Conditions<NumberFilter>,
     age_window: history_age::Window,
     command: Conditions<&'a str>,
+    contains: Conditions<&'a str>,
+    excluded_fragments: Option<regex::Regex>,
     /// Applied by the history picker after per-run predicates.
     count: Conditions<NumberFilter>,
     cwd: Conditions<Directory<'a>>,
@@ -155,6 +157,7 @@ impl Query<'_> {
             || self.age.active()
             || self.age_window.active()
             || self.command.active()
+            || self.contains.active()
             || self.count.active()
             || self.cwd.active()
     }
@@ -179,18 +182,31 @@ impl Query<'_> {
         self.age.matches(age_ms.map(i128::from)) && self.age_window.matches(age_ms, Some(0))
     }
 
-    /// Literal leading words, independent of how the suffix is searched.
+    /// Literal leading words and substrings, independent of the suffix search.
     /// Do not interpret shell syntax, aliases, assignments or executable paths.
     pub fn matches_command(&self, command: Option<&str>) -> bool {
-        if !self.command.active() {
+        if !self.command.active() && !self.contains.active() {
             return true;
         }
-        let start = command.map(str::trim_start);
-        self.command.accepts(|&prefix| {
-            start
-                .and_then(|line| line.strip_prefix(prefix))
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-        })
+        let Some(command) = command else {
+            return self.command.required.is_none() && self.contains.required.is_none();
+        };
+        if self.command.active() {
+            let start = command.trim_start();
+            if !self.command.accepts(|&prefix| {
+                start
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+            }) {
+                return false;
+            }
+        }
+        if let Some(excluded) = &self.excluded_fragments {
+            self.contains.required.is_none_or(|s| command.contains(s))
+                && !excluded.is_match(command)
+        } else {
+            self.contains.accepts(|&s| command.contains(s))
+        }
     }
 
     fn matches_context(&self, exit: Option<i32>, cwd: Option<&str>) -> bool {
@@ -242,8 +258,12 @@ fn quoted_value<'a>(
     }
 }
 
-fn command(input: &str) -> Result<(&str, &str), &'static str> {
-    let invalid = r#"Use @cmd:git or @cmd:"cargo test" for literal leading words."#;
+fn command_value(input: &str, fragment: bool) -> Result<(&str, &str), &'static str> {
+    let invalid = if fragment {
+        r#"Use @contains:--lib or @contains:"test --lib" for literal command text."#
+    } else {
+        r#"Use @cmd:git or @cmd:"cargo test" for literal leading words."#
+    };
     let (value, rest) = quoted_value(input, invalid)?;
     if value.is_empty()
         || value.trim() != value
@@ -371,8 +391,12 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
             query.cwd.add(dir, exclude)?;
             rest
         } else if matches!(field, "cmd" | "命令") {
-            let (prefix, rest) = command(input)?;
+            let (prefix, rest) = command_value(input, false)?;
             query.command.add(prefix, exclude)?;
+            rest
+        } else if matches!(field, "contains" | "包含") {
+            let (fragment, rest) = command_value(input, true)?;
+            query.contains.add(fragment, exclude)?;
             rest
         } else {
             let (value, rest) = word(input);
@@ -387,6 +411,20 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
             rest
         };
         query.text = rest.trim_start();
+    }
+    // A pasted query can contain hundreds of exclusions. Scan each command
+    // once for their union instead of rescanning the whole history per term.
+    // Keep the usual short lists on the allocation-free str::contains path.
+    if query.contains.excluded.len() >= 8 {
+        let mut pattern = String::new();
+        for fragment in &query.contains.excluded {
+            if !pattern.is_empty() {
+                pattern.push('|');
+            }
+            pattern.push_str(&regex::escape(fragment));
+        }
+        query.excluded_fragments =
+            Some(regex::Regex::new(&pattern).map_err(|_| "Use fewer -@contains filters.")?);
     }
     Ok(query)
 }
@@ -774,6 +812,95 @@ mod tests {
             assert!(literal.matches_command(None));
             assert_eq!(literal.text, "@cmd:git");
             assert_eq!(parse("@cmd:git @@age:2h").unwrap().text, "@age:2h");
+        }
+    }
+
+    #[test]
+    fn command_fragments_match_literal_interior_text_before_the_suffix_search() {
+        for parse in [parse, parse_history] {
+            let q = parse(
+                r#"@cmd:cargo @包含：“test --lib”　-@contains:--dry-run -@包含：[slow] ^error\s+  "#,
+            )
+            .unwrap();
+            assert!(q.has_filters());
+            assert_eq!(q.text, r"^error\s+  ");
+            for (command, wanted) in [
+                ("  cargo +nightly test --lib --no-run", true),
+                ("cargo test --library", true),
+                ("cargo test --lib --dry-run", false),
+                ("cargo test --lib [slow]", false),
+                ("cargo test --lib slow", true),
+                ("cargo test  --lib", false),
+                ("cargo test --Lib", false),
+                ("cargo-nextest --lib", false),
+            ] {
+                assert_eq!(q.matches_command(Some(command)), wanted, "{command}");
+            }
+            assert!(!q.matches_command(None));
+            let q = parse(r#"@contains:"路径/a.*""#).unwrap();
+            assert!(q.has_filters() && q.text.is_empty());
+            assert!(q.matches_command(Some("cp ./路径/a.* ./data")));
+            assert!(!q.matches_command(Some("cp ./路径/abc ./data")));
+            assert!(!q.matches_command(None));
+            let q = parse("-@contains:--quiet").unwrap();
+            assert!(q.has_filters() && q.matches_command(None));
+            assert!(!q.matches_command(Some("test --quiet=true")));
+            assert!(q.matches_command(Some("test --QUIET")));
+            assert_eq!(parse("@@contains:x").unwrap().text, "@contains:x");
+            assert_eq!(parse("@-@包含：x").unwrap().text, "-@包含：x");
+            assert_eq!(
+                parse("error @contains:x").unwrap().text,
+                "error @contains:x"
+            );
+        }
+    }
+
+    #[test]
+    fn many_fragment_exclusions_preserve_literal_semantics_and_positive_requirements() {
+        let terms = [
+            "a|b", ".+", "^$", "x[", "(?i)", r"\d", "附件", "{}", "--quiet",
+        ];
+        let mut raw = String::new();
+        for term in terms {
+            raw.push_str(&format!("-@contains:{term} "));
+        }
+        let required = format!("{raw}@contains:log");
+        for parse in [parse, parse_history] {
+            let exclude = parse(&raw).unwrap();
+            let both = parse(&required).unwrap();
+            assert!(exclude.matches_command(None));
+            assert!(!both.matches_command(None));
+            assert!(exclude.matches_command(Some("echo abc 9")));
+            assert!(!both.matches_command(Some("echo abc 9")));
+            assert!(both.matches_command(Some("echo abc 9 > log")));
+            for term in terms {
+                let command = format!("echo {term} > log");
+                assert!(!exclude.matches_command(Some(&command)), "{term}");
+                assert!(!both.matches_command(Some(&command)), "{term}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_command_fragments_do_not_broaden_results() {
+        for parse in [parse, parse_history] {
+            for raw in [
+                "@contains:",
+                "-@包含：“”",
+                r#"@contains:" cargo""#,
+                "-@contains:“test”extra",
+                "-@contains:\"test",
+                "@contains:--\u{202e}no",
+                "@contains:\"git\ntest\"",
+                "@contains:foo @包含：bar",
+            ] {
+                assert!(parse(raw).is_err(), "{raw:?}");
+            }
+        }
+        for normalize in [normalize_history_spaces, normalize_block_spaces] {
+            let mut raw = "@包含：“test --lib”　-@contains:--quiet　a　b".to_owned();
+            normalize(&mut raw);
+            assert_eq!(raw, "@包含：“test --lib” -@contains:--quiet a　b");
         }
     }
 

@@ -9,18 +9,43 @@ pub(super) struct Query<'a> {
     pub(super) text: &'a str,
     tags: Vec<(&'a str, bool)>,
     parameters: BTreeMap<&'a str, ParameterFilter>,
+    fragments: BTreeMap<TextField, BTreeMap<String, bool>>,
     args: Option<bool>,
     required: Option<bool>,
 }
 
 const INVALID_TAG: &str = r#"Use tag:git or tag:"code review"."#;
+const INVALID_FRAGMENT: &str = r#"Use name:build, desc:local or cmd:"cargo test"."#;
 const INVALID_PARAMETER: &str = "Use arg:target, required:target or optional:target.";
 const INVALID_HAS: &str = "Use has:args or has:required.";
 const CONFLICT: &str = "Conflicting workflow filters.";
 const SPACES: [char; 2] = [' ', '　'];
 
+// Inspect cheaper metadata before potentially long commands. Ordered fields
+// and deduplicated needles give the same scan cost for reordered prefixes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TextField {
+    Name,
+    Description,
+    Command,
+}
+
+// A library can contain 64 MiB of commands and a valid pasted query can
+// contain hundreds of exclusions. Charge one field length per literal test.
+const MAX_SCAN_BYTES: usize = 256 * 1024 * 1024;
+const SCAN_LIMIT: &str = "Too much text to search. Narrow the library or use fewer filters.";
+
+#[derive(Default)]
+pub(super) struct Scan {
+    bytes: usize,
+    // One reusable scratch allocation per ranking, never a second command
+    // library. No command is read unless explicitly requested via cmd:.
+    lower: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
+    Text(TextField),
     Tag,
     Has,
     Arg,
@@ -31,6 +56,9 @@ enum Field {
 impl Field {
     fn parse(name: &str) -> Option<Self> {
         [
+            ("name", "名称", Self::Text(TextField::Name)),
+            ("desc", "描述", Self::Text(TextField::Description)),
+            ("cmd", "命令", Self::Text(TextField::Command)),
             ("tag", "标签", Self::Tag),
             ("has", "有", Self::Has),
             ("arg", "参数", Self::Arg),
@@ -63,6 +91,7 @@ impl ParameterFilter {
 fn value(input: &str, field: Field) -> Result<(&str, &str), &'static str> {
     let error = match field {
         Field::Has => return Ok(input.split_once(SPACES).unwrap_or((input, ""))),
+        Field::Text(_) => INVALID_FRAGMENT,
         Field::Tag => INVALID_TAG,
         _ => INVALID_PARAMETER,
     };
@@ -113,6 +142,21 @@ impl<'a> Query<'a> {
             }
             let (term, rest) = value(tail, field)?;
             match field {
+                Field::Text(field) => {
+                    let terms = query.fragments.entry(field).or_default();
+                    let needle = term.to_ascii_lowercase();
+                    // A required phrase cannot contain an excluded phrase.
+                    if terms.iter().any(|(old, &include)| {
+                        if positive {
+                            !include && needle.contains(old)
+                        } else {
+                            include && old.contains(&needle)
+                        }
+                    }) {
+                        return Err(CONFLICT);
+                    }
+                    terms.insert(needle, positive);
+                }
                 Field::Tag => {
                     if let Some((_, old)) = query
                         .tags
@@ -168,11 +212,12 @@ impl<'a> Query<'a> {
     pub(super) fn has_filters(&self) -> bool {
         !self.tags.is_empty()
             || !self.parameters.is_empty()
+            || !self.fragments.is_empty()
             || self.args.is_some()
             || self.required.is_some()
     }
 
-    pub(super) fn matches(&self, workflow: &Workflow) -> bool {
+    fn matches_metadata(&self, workflow: &Workflow) -> bool {
         self.args.is_none_or(|yes| yes != workflow.args.is_empty())
             && self
                 .required
@@ -189,6 +234,36 @@ impl<'a> Query<'a> {
                     == *positive
             })
     }
+
+    pub(super) fn matches(
+        &self,
+        workflow: &Workflow,
+        scan: &mut Scan,
+    ) -> Result<bool, &'static str> {
+        if !self.matches_metadata(workflow) {
+            return Ok(false);
+        }
+        for (field, terms) in &self.fragments {
+            let original = match field {
+                TextField::Name => &workflow.name,
+                TextField::Description => &workflow.description,
+                TextField::Command => &workflow.command,
+            };
+            scan.lower.clear();
+            scan.lower.push_str(original);
+            scan.lower.make_ascii_lowercase();
+            for (needle, &include) in terms {
+                scan.bytes += original.len();
+                if scan.bytes > MAX_SCAN_BYTES {
+                    return Err(SCAN_LIMIT);
+                }
+                if scan.lower.contains(needle) != include {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Never reinterpret a full-width space in a quoted field or fuzzy text.
@@ -202,6 +277,10 @@ pub(super) fn normalize_spaces(input: &mut String) {
     if query.has_filters()
         && !query.tags.iter().any(|(tag, _)| tag.contains('　'))
         && !query.parameters.keys().any(|name| name.contains('　'))
+        && !query
+            .fragments
+            .values()
+            .any(|terms| terms.keys().any(|part| part.contains('　')))
     {
         let end = input.len() - query.text.len();
         let normalized = input[..end].replace('　', " ");

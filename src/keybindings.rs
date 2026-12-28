@@ -498,7 +498,10 @@ impl ShortcutFilter {
         }
     }
 
-    fn matches(self, chord: Chord) -> bool {
+    fn matches(self, chord: Option<Chord>) -> bool {
+        let Some(chord) = chord else {
+            return self == Self::Unbound;
+        };
         match self {
             Self::Bound => true,
             Self::Unbound => false,
@@ -513,18 +516,41 @@ impl ShortcutFilter {
             }
         }
     }
+}
 
-    pub(crate) fn matches_row(self, chords: &[Chord]) -> bool {
-        if self == Self::Unbound {
-            chords.is_empty()
+/// Each shortcut must satisfy the whole query on its own. An unbound row
+/// participates once as None, never as the result of excluding its last key.
+#[derive(Default)]
+pub(crate) struct ShortcutFilters {
+    pub required: Option<ShortcutFilter>,
+    pub excluded: Vec<ShortcutFilter>,
+}
+
+impl ShortcutFilters {
+    pub(crate) fn active(&self) -> bool {
+        self.required.is_some() || !self.excluded.is_empty()
+    }
+
+    fn accepts(&self, chord: Option<Chord>) -> bool {
+        self.required.is_none_or(|field| field.matches(chord))
+            && !self.excluded.iter().any(|field| field.matches(chord))
+    }
+
+    pub(crate) fn matches_row(&self, chords: &[Chord]) -> bool {
+        if chords.is_empty() {
+            self.accepts(None)
         } else {
-            chords.iter().any(|&chord| self.matches(chord))
+            chords.iter().any(|&chord| self.accepts(Some(chord)))
         }
     }
 
-    pub(crate) fn label(self, chords: &[Chord]) -> Option<String> {
-        let matches = chords.iter().copied().filter(|&chord| self.matches(chord));
-        shortcut_display(matches)
+    pub(crate) fn label(&self, chords: &[Chord]) -> Option<String> {
+        shortcut_display(
+            chords
+                .iter()
+                .copied()
+                .filter(|&chord| self.accepts(Some(chord))),
+        )
     }
 }
 
@@ -1197,6 +1223,10 @@ mod tests {
             "ctrl+ю",
         ]
         .map(|s| parse(s).unwrap());
+        let required = |value| ShortcutFilters {
+            required: Some(ShortcutFilter::parse(value).unwrap()),
+            ..Default::default()
+        };
         for (value, label) in [
             ("Control", "Ctrl+A / Ctrl+Shift+Alt+Super+Left / Ctrl+Ю"),
             ("A", "Ctrl+A"),
@@ -1210,18 +1240,16 @@ mod tests {
             ("shift++", "Shift++"),
             ("ctrl+Ю", "Ctrl+Ю"),
         ] {
-            let filter = ShortcutFilter::parse(value).unwrap();
+            let filter = required(value);
             assert!(filter.matches_row(&chords), "{value}");
             assert_eq!(filter.label(&chords).as_deref(), Some(label), "{value}");
         }
         for value in ["ctrl+left", "ctrl+b", "shift+a", "ctrl+alt+a"] {
-            let filter = ShortcutFilter::parse(value).unwrap();
+            let filter = required(value);
             assert!(!filter.matches_row(&chords), "{value}");
             assert_eq!(filter.label(&chords), None);
         }
-        assert!(!ShortcutFilter::parse("ctrl+alt")
-            .unwrap()
-            .matches_row(&chords[..2]));
+        assert!(!required("ctrl+alt").matches_row(&chords[..2]));
         for value in [
             "",
             "ctrl+",

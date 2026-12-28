@@ -2663,9 +2663,9 @@ fn block_search_bookmark_button_help(bookmarked: bool, stale: bool) -> &'static 
     }
 }
 
-const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:\"cargo test\" @age:<24h @exit:>0 -@tree:/work/vendor panic. @cmd matches literal leading words. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values. Repeat -@ to exclude matches. -@exit:0 keeps unknown exits. Use @@ or @-@ for literal @ or -@.";
-const HISTORY_FILTER_HELP: &str = "Try @tree:/work -@tree:/work/vendor -@cmd:git -@exit:0 build. @cmd:\"cargo test\" matches literal leading words. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Repeat -@ to exclude matches. Use @@ or @-@ for literal @ or -@. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
-const WORKFLOW_FILTER_HELP: &str = r#"Try tag:git -tag:remote log or tag:"code review". Use has:args, has:required or -has:args. Match exact parameter names with arg:target, required:container or optional:tail. Use - to exclude. Prefix a literal field with \. Use Copy for a command or Review to check parameters first."#;
+const BLOCK_SEARCH_FILTER_HELP: &str = "Try @cmd:cargo @contains:--lib -@exit:0 panic. @cmd matches leading words, @contains matches literal text anywhere in the command. @age measures time since completion at open. Use @time:>=2s for duration or @id:0..9 for block IDs. Use @cwd: for one directory or @tree: to include subdirectories. Quote paths with spaces. Use ms, s, m or h (also d for @age), unknown for missing values. Repeat -@ to exclude matches. -@exit:0 keeps unknown exits. Use @@ or @-@ for literal @ or -@.";
+const HISTORY_FILTER_HELP: &str = "Try @cmd:cargo -@contains:--dry-run @exit:1 build. @cmd matches leading words, @contains matches literal text anywhere in the command. Use @cwd: for one directory, @tree: to include subdirectories. Quote paths with spaces. Try @age:1d..7d, @age:unknown or @cwd:unknown. Use @count:>=3 for at least 3 matching runs of a command in the same directory. Repeat -@ to exclude matches. Use @@ or @-@ for literal @ or -@. Regex (Ctrl+E) searches commands only. Try (?i)^cargo +test for a case-insensitive match. Empty matches are skipped.";
+const WORKFLOW_FILTER_HELP: &str = r#"Try tag:build cmd:"cargo test" -name:slow. Search name:, desc: or cmd: for text. Use has:args or has:required. Match parameter names with arg:target, required:container or optional:tail. Use - to exclude. Prefix a literal field with \. Use Copy for a command or Review to check parameters first."#;
 
 const BLOCK_SEARCH_KEYBOARD_HELP: &str = "Ctrl+Shift+B toggle bookmark on selected result · F1 filters · F2 context · F3 copy context · F5 refresh · Tab filter · Ctrl+I case · Ctrl+R regex · Ctrl+W whole word · Ctrl+G one per block · \
      ↑↓ select · Ctrl+↑↓ switch blocks · Ctrl+Home/End first/last · Enter reveal · Shift+Enter step · Ctrl+U clear · Ctrl+Shift+U reset · Esc close";
@@ -36169,7 +36169,7 @@ impl Frost {
                     "Enter row · Ctrl+Enter all · Shift+Enter JSON · Ctrl+Shift+Enter paths · Ctrl+Alt+Enter POSIX args"
                 }
                 None if self.palette.filtering_shortcuts() => {
-                    "key:ctrl · key:f · key:unbound · Enter run · Esc close"
+                    "key:ctrl -key:alt · key:unbound · Enter run · Esc close"
                 }
                 None => "↑↓ navigate · PgUp/PgDn jump · Enter run · Esc close",
             })

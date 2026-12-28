@@ -465,6 +465,22 @@ fn command_and_age_use_complete_zone_metadata_before_counting() {
     );
     let age_only = parsed_block_query("@age:<1s").unwrap();
     assert_eq!(age_only.zones(&terminal, opened).count(), 4);
+    // A fragment reads the complete command only, never the displayed output
+    // or a clipped prefix. Exclusions do not reject unknown commands.
+    let ids = |raw| {
+        parsed_block_query(raw)
+            .unwrap()
+            .zones(&terminal, opened)
+            .map(|zone| zone.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("@cmd:cargo @包含：est @age:<1s -@contains:--lib panic"),
+        [1]
+    );
+    assert!(ids("@contains:panic").is_empty());
+    assert!(ids("@contains:--cut").is_empty());
+    assert_eq!(ids("-@contains:test panic"), [6]);
 }
 
 #[test]

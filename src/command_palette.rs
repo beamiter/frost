@@ -1,7 +1,7 @@
 //! 命令面板模块。Ctrl+Shift+P 打开可模糊搜索的动作列表。
 #[path = "../vendor/palette_viewport.rs"]
 pub(crate) mod viewport;
-use crate::keybindings::{KeyBindings, ShortcutFilter};
+use crate::keybindings::{KeyBindings, ShortcutFilter, ShortcutFilters};
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
@@ -194,7 +194,7 @@ impl PaletteItem {
 
     #[cfg(test)]
     fn shortcut_label(&self, bindings: &KeyBindings) -> Option<String> {
-        ShortcutFilter::Bound.label(&self.shortcuts(bindings))
+        ShortcutFilters::default().label(&self.shortcuts(bindings))
     }
 }
 
@@ -251,7 +251,7 @@ pub struct PaletteState {
     pub(crate) quick_select: Option<crate::quick_select::QuickSelect>,
     pub is_open: bool,
     query: String,
-    shortcut_filter: Option<ShortcutFilter>,
+    shortcut_filter: ShortcutFilters,
     command_error: Option<&'static str>,
     /// 当前过滤结果中的高亮位置。
     pub selected: usize,
@@ -447,12 +447,14 @@ fn binding_query(query: &str) -> Option<(&str, &str)> {
     command_text(query).split_once([':', '：'])
 }
 
-fn shortcut_field(word: &str) -> Option<&str> {
+fn shortcut_field(word: &str) -> Option<(bool, &str)> {
+    let stripped = word.strip_prefix(['-', '－']);
+    let word = stripped.unwrap_or(word);
     let (field, value) = word.split_once([':', '：'])?;
     (field.eq_ignore_ascii_case("key")
         || field.eq_ignore_ascii_case("shortcut")
         || field == "快捷键")
-        .then_some(value)
+        .then_some((stripped.is_some(), value))
 }
 
 fn has_shortcut_field(text: &str) -> bool {
@@ -461,25 +463,29 @@ fn has_shortcut_field(text: &str) -> bool {
         .any(|word| shortcut_field(word).is_some())
 }
 
-/// Remove only the shortcut token, leaving the usual name, alias or command
-/// ID query to determine rank. A malformed field must never become fuzzy text.
-fn shortcut_query(query: &str) -> Result<Option<(ShortcutFilter, String)>, &'static str> {
+/// Leave the usual name, alias or command ID query to determine rank.
+/// A malformed exclusion must never fall through to fuzzy search.
+fn shortcut_query(query: &str) -> Result<Option<(ShortcutFilters, String)>, &'static str> {
     let text = command_text(query);
-    let mut fields = text.split_ascii_whitespace().filter_map(shortcut_field);
-    let Some(value) = fields.next() else {
-        return Ok(None);
-    };
-    if fields.next().is_some() {
-        return Err("Use one shortcut filter, e.g. key:ctrl+shift");
+    let mut filters = ShortcutFilters::default();
+    for (negative, value) in text.split_ascii_whitespace().filter_map(shortcut_field) {
+        let filter =
+            ShortcutFilter::parse(value).ok_or("Try key:ctrl -key:alt, key:f or key:unbound")?;
+        if negative {
+            filters.excluded.push(filter);
+        } else if filters.required.replace(filter).is_some() {
+            return Err("Use one key: filter and repeat -key: to exclude shortcuts");
+        }
     }
-    let filter = ShortcutFilter::parse(value)
-        .ok_or("Try key:ctrl+shift+f, key:ctrl, key:f or key:unbound")?;
+    if !filters.active() {
+        return Ok(None);
+    }
     let terms = text
         .split_ascii_whitespace()
         .filter(|word| shortcut_field(word).is_none())
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(Some((filter, terms)))
+    Ok(Some((filters, terms)))
 }
 
 // An IME can commit a whole phrase with ideographic spaces. Normalize
@@ -1287,7 +1293,7 @@ impl PaletteState {
             quick_select: None,
             is_open: false,
             query: String::new(),
-            shortcut_filter: None,
+            shortcut_filter: ShortcutFilters::default(),
             command_error: None,
             selected: 0,
             all,
@@ -1506,7 +1512,7 @@ impl PaletteState {
         for (entry, item) in self.search.iter_mut().zip(&self.all) {
             entry.shortcuts = item.shortcuts(bindings);
         }
-        if self.quick_select.is_none() && self.shortcut_filter.is_some() {
+        if self.filtering_shortcuts() {
             let previous = self.filtered_indices.get(self.selected).copied();
             self.rebuild_filtered();
             self.selected = previous
@@ -1516,12 +1522,11 @@ impl PaletteState {
     }
 
     pub(crate) fn filtering_shortcuts(&self) -> bool {
-        self.quick_select.is_none() && self.shortcut_filter.is_some()
+        self.quick_select.is_none() && self.shortcut_filter.active()
     }
 
     pub(crate) fn shortcut_label(&self, index: usize) -> Option<String> {
         self.shortcut_filter
-            .unwrap_or(ShortcutFilter::Bound)
             .label(&self.search.get(index)?.shortcuts)
     }
 
@@ -1577,7 +1582,7 @@ impl PaletteState {
         {
             self.rebuild_count += 1;
         }
-        self.shortcut_filter = None;
+        self.shortcut_filter = ShortcutFilters::default();
         self.command_error = None;
         if let Some(picker) = &mut self.quick_select {
             self.quick_revision = std::sync::Arc::new(());
@@ -1601,15 +1606,15 @@ impl PaletteState {
                 return;
             }
             Ok(Some((filter, terms))) => {
-                self.shortcut_filter = Some(filter);
+                self.shortcut_filter = filter;
                 Some(terms)
             }
             Ok(None) => None,
         };
         self.filter_commands(terms.as_deref());
-        if let Some(filter) = self.shortcut_filter {
+        if self.shortcut_filter.active() {
             self.filtered_indices
-                .retain(|&i| filter.matches_row(&self.search[i].shortcuts));
+                .retain(|&i| self.shortcut_filter.matches_row(&self.search[i].shortcuts));
         }
     }
 
@@ -1824,7 +1829,7 @@ impl PaletteState {
         self.input_rejected = true;
         self.filtered_indices.clear();
         self.selected = 0;
-        self.shortcut_filter = None;
+        self.shortcut_filter = ShortcutFilters::default();
         self.command_error =
             Some("Input rejected. Edit the query or paste a shorter, single line.");
     }
@@ -2383,6 +2388,81 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_exclusions_preserve_name_ranking_and_distinguish_unbound_rows() {
+        use PaletteAction::*;
+        let mut palette = PaletteState::new();
+        palette.open();
+        for (query, action) in [
+            ("key:f -key:alt", OpenSearch),
+            ("　>　－快捷键：Shift　快捷键：f　", BlockSearch),
+            ("-key:ctrl+alt+f key:f", OpenSearch),
+            ("-Shortcut:ctrl+shift+f 跨块搜索", BlockSearch),
+            ("pane: right -key:shift key:ctrl+alt", FocusPaneRight),
+            (
+                "pane: right key:ctrl+alt -key:ctrl+alt+right",
+                ResizePaneRight,
+            ),
+            ("-key:shift -key:alt 切换窗格", QuickPaneSwitch),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(action), "{query}");
+            assert!(palette.filtering_shortcuts());
+        }
+        for (field, inverse) in [("bound", "unbound"), ("unbound", "bound")] {
+            palette.set_query(format!("key:{field}"));
+            let expected = palette.filtered_indices.clone();
+            assert!(!expected.is_empty());
+            palette.set_query(format!("-key:{inverse}"));
+            assert_eq!(palette.filtered_indices, expected);
+        }
+        for query in [
+            "key:f -key:shift -key:alt",
+            "-key:bound -key:unbound",
+            "key:unbound -key:unbound",
+            "key:bound -key:bound",
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), None, "{query}");
+            assert_eq!(palette.command_error, None);
+        }
+    }
+
+    #[test]
+    fn excluded_aliases_cannot_qualify_another_chord_or_hide_later_labels() {
+        let mut palette = PaletteState::new();
+        palette.open();
+        let epoch = palette.epoch();
+        let custom = KeyBindings::from_toml_with_diagnostics(
+            r#"
+            "ctrl+shift+f" = "unbind"
+            "ctrl+f2" = "search:open"
+            "ctrl+f3" = "search:open"
+            "ctrl+f4" = "search:open"
+            "super+enter" = "search:open"
+            "#,
+        )
+        .unwrap();
+        assert!(custom.diagnostics.is_empty());
+        palette.update_bindings(&custom.bindings);
+        palette.set_query("search:open -key:ctrl");
+        let find = palette.filtered()[0].0;
+        assert_eq!(palette.shortcut_label(find).as_deref(), Some("Super+Enter"));
+        palette.set_query("search:open key:ctrl -key:f2 -key:ctrl+f4");
+        assert_eq!(palette.shortcut_label(find).as_deref(), Some("Ctrl+F3"));
+        palette.set_query("search:open key:ctrl -key:f2 -key:f3 -key:f4");
+        assert_eq!(palette.action_at(&epoch, find), None);
+        assert_eq!(palette.selected_action(), None);
+        palette.set_query("search:open -key:ctrl");
+        assert_eq!(palette.selected_action(), Some(PaletteAction::OpenSearch));
+        palette.update_bindings(&KeyBindings::default_bindings());
+        assert_eq!(palette.action_at(&epoch, find), None);
+        assert_eq!(palette.selected_action(), None);
+        palette.update_bindings(&custom.bindings);
+        assert_eq!(palette.shortcut_label(find).as_deref(), Some("Super+Enter"));
+        assert_eq!(palette.selected_action(), Some(PaletteAction::OpenSearch));
+    }
+
+    #[test]
     fn hot_reload_updates_all_aliases_before_the_label_cap_and_retires_stale_clicks() {
         let mut palette = PaletteState::new();
         palette.open();
@@ -2444,6 +2524,12 @@ mod tests {
             "key:ctrl+",
             "key:f25",
             "key:shift+shift",
+            "key:ctrl -key:",
+            "－快捷键：",
+            "-key:ctrl+",
+            "-shortcut:ctrl+\nalt",
+            "key:ctrl -key:shift+shift",
+            &format!("{}-key:alt", " ".repeat(MAX_PALETTE_QUERY_BYTES)),
             "find key:ctrl shortcut:shift",
             "key:ctrl+f",
             "key:ctrl+shift+alt+super+f",

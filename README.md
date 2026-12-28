@@ -241,6 +241,7 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
 | 字段 | 中文写法 | 匹配规则 |
 | --- | --- | --- |
 | `@cmd` | `@命令：“cargo test”` | 按命令开头的完整词匹配，多个词用英文或中文双引号括起 |
+| `@contains` | `@包含：“test --lib”` | 在命令的任意位置查找连续原文，区分大小写 |
 | `@age` | `@距今：<1天` | 从命令结束到打开面板时的间隔，可用 `ms`、`s`、`m`、`h`、`d` 或对应中文单位 |
 | `@id` | `@编号：4..9` | 块编号，可从 0 开始 |
 | `@exit` | `@退出码：-1` | 整数退出码，可为负数 |
@@ -252,6 +253,12 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
 **Out**，即可只在这些命令的输出里查找 `panic`。`@cmd` 忽略行首空白，区分大小写，保留词间原有空格。
 它匹配 `cargo test --lib`，排除 `cargo test-next`、`echo cargo test` 和命令缺失或被截断的块。
 不展开别名或路径。正则、大小写和整词开关只控制筛选条件后面的搜索文字。用 `@@cmd:git` 搜索字面量 `@cmd:git`。
+
+例如，输入 `@cmd:cargo @contains:--lib -@contains:--dry-run error` 并选择 **Out**，
+可在带 `--lib` 的 Cargo 命令输出中查找 `error`，同时跳过命令中含 `--dry-run` 的块。
+`@contains` 直接匹配命令原文，因此 `--lib` 也能匹配 `--library`。
+正向条件只能写一次，排除条件可以重复。命令缺失或被截断时，正向条件不匹配，排除条件保留该块。
+输入 `@@contains:--lib` 可以搜索字面文本 `@contains:--lib`。
 
 `@age` 的基准时间在打开面板时固定，重新打开时更新。结果显示已过的整秒、分钟、小时或天数，
 比较时使用原始毫秒值。`@age:unknown` 匹配结束时间缺失或晚于打开面板的记录。
@@ -398,6 +405,8 @@ SSH/Docker 的浏览、新建和单文件上传不需要 Python。远端重命�
   打开 **Find** 后，`F3` 和 `Shift+F3` 从定位的字符开始向后或向前查找。如果该字符在命中词内，先选中这个词。
   在预览的查找框内按 `Ctrl+↓` 或 `Ctrl+↑`，跳到下一个或上一个命中行的第一处匹配，越过末尾或开头时循环。尚未选中结果时，分别从首个或末个命中行开始。
   `Ctrl+Home` / `Ctrl+End` 直达第一处或最后一处匹配。同一行多次命中时，`2/5 · 3 lines` 表示当前是第 2 处，5 处匹配分布在 3 行。将鼠标移到计数上可查看可用快捷键。
+  在预览查找框按 `Alt+G`，输入匹配编号并按 `Enter`。也可以按 `Ctrl+G`，在行号框输入 `@4` 跳到第 4 处匹配。只输入 `4` 仍然跳到第 4 行。
+  编号从 1 开始，按文件顺序计算当前范围内已找到的每一处匹配，同一行也可有多个编号。跳转后按 `F3` 继续查找。编号越界时保留原选择，按 `Esc` 可取消编号输入。
   勾选 **Regex**，或在查找框内按 `Alt+R`（未自定义该快捷键时），可按行使用 Rust 正则。比如 `^warn(ing)?\b` 匹配行首的 warn 或 warning。可同时使用 **Case** 和 **Whole word**。`Ctrl+R` 仍用于刷新文件。
   用行号框选中一行或一段（如 `8-12`），再打开 **Find** 并勾选 **In selection**。查找框内也可按未被自定义的 `Alt+S`。
   搜索、前后跳转和复制命中行将限定在原行号范围。修改查询或另行跳转不会改变范围，位置仍使用文件原始行号。
@@ -709,7 +718,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 跳到上一个 / 下一个命中行 | 终端或文件预览的查找框内按 `Ctrl+↑` / `Ctrl+↓` |
 | 跳到文件预览中的第一处 / 最后一处匹配 | 预览的查找框内按 `Ctrl+Home` / `Ctrl+End`，自定义快捷键优先 |
 | 跳到首个 / 末个匹配 | 终端查找框内按 `Ctrl+Home` / `Ctrl+End` |
-| 按编号跳到匹配项 | 终端查找框内按 `Alt+G`，输入编号后按 `Enter`，按 `Esc` 取消 |
+| 按编号跳到匹配项 | 终端或文件预览查找框内按 `Alt+G`，输入编号后按 `Enter`，按 `Esc` 取消 |
 | 仅在选中行内查找 | 在文件预览查找框按 `Alt+S` 或勾选 **In selection** |
 | 复制文件预览中的全部命中行 | 文件预览查找框内按 `Ctrl+Shift+Y` |
 | 复制预览中的源文件位置 | 行号框或文件预览查找框内按 `Ctrl+Alt+Y` |
@@ -776,12 +785,18 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 用 `pane:` 列出窗格命令，再加空格分隔的关键词缩小范围。例如 `pane: right focus` 会选中向右切换焦点的命令。
 也可以用全角冒号和空格输入 `pane：　right　focus`。
 
-也可按当前生效的快捷键反查命令面板中的操作。用空格将一个 `key:` 条件与命令名、中文别名或命令 ID 组合。
+也可按当前生效的快捷键反查命令面板中的操作。可将一个 `key:` 条件和多个 `-key:` 排除条件与命令名、中文别名或命令 ID 组合，用空格隔开。
 `shortcut:` 和 `快捷键：` 也可用。修改并重载按键配置后，提示和查询都会更新。
 
 - `key:ctrl+shift+f` 或 `快捷键：Ctrl＋Shift＋F` 精确匹配整个组合。
 - `key:f` 查找主键为 F 的操作。`key:ctrl+shift pane:` 查找同时包含 Ctrl 和 Shift 的窗格快捷键，允许额外修饰键。
 - `key:bound`（`快捷键：已绑定`）只看有快捷键的操作。`key:unbound`（`快捷键：未绑定`）也会列出仅能从面板调用的操作。
+- `key:f -key:alt` 查找主键为 F 且不需要 Alt 的快捷键。在默认配置下，保留终端查找，排除跨块搜索。
+- `pane: key:ctrl+alt -key:shift` 查找同时使用 Ctrl 和 Alt、无需 Shift 的窗格快捷键。也可写成 `pane: 快捷键：Ctrl＋Alt -快捷键：Shift`。
+
+一项操作可以绑定多组按键。每组按键分别接受所有条件筛选，面板只显示合格的组合。
+单独使用 `-key:alt` 也会保留未绑定的操作。要限定在有快捷键的操作内，输入 `key:bound -key:alt`。
+条件未填完时（例如 `key:f -key:`），按 Enter 不会执行旧结果。
 
 按 `Ctrl+Shift+Space` 打开 **Quick Select**，也可按 `Ctrl+Shift+P`，搜索 `Quick Select` 后按 `Enter`。
 从当前窗格复制路径、链接、网络地址、哈希或 UUID 时，输入关键词或类型名（`path`、`url`、`address`、`hash`、`uuid`）
@@ -1074,12 +1089,13 @@ Frost 原有的 `@age`、`Ctrl+Shift+Y` 与其他历史快捷键继续可用。
 Failed**（`Ctrl+O` 循环）按退出码筛选，0 为成功，非零为失败。
 
 按 `F1` 或点击 **Filters** 查看示例。查询开头支持与[命令块浏览器](#命令块浏览器)相同的
-`@cmd`、`@age`、`@tree`、`@cwd` 和 `@exit` 条件，可叠加面板上的筛选按钮。先筛选执行记录，再折叠和统计次数。
+`@cmd`、`@contains`、`@age`、`@tree`、`@cwd` 和 `@exit` 条件，可叠加面板上的筛选按钮。先筛选执行记录，再折叠和统计次数。
 
 - `@tree:/work -@tree:/work/vendor -@cmd:git build` 搜索工作区中与 `build` 匹配的记录，跳过依赖目录和 Git 命令。
 - `-@退出码：0` 只保留已知失败记录。用 `@-@cmd:git` 可搜索字面文本 `-@cmd:git`。
 - `@命令：git @次数：>=2 status` 在同一目录至少执行两次的 `git` 命令中搜索 `status`。
 - `@cmd:"cargo test" @age:<1d` 保留过去一天以 `cargo test` 开头的命令，包括带其他参数的记录。
+- `@cmd:cargo @contains:--lib -@contains:--dry-run @count:>=2` 查找同一目录下重复执行过的库命令，跳过试运行。含空格的片段可写成 `@包含：“test --lib”`。
 - `@tree:/work @exit:1 build` 在 `/work` 及其子目录中，查找退出码为 1 且匹配 `build` 的记录。
 - `@目录树：“/my dir” @退出码：1..3 build` 使用带空格的目录名，退出码范围包含两端。
 - `@cwd:/work` 只查该目录，`@cwd:unknown` 只查缺少目录的记录。
@@ -1174,6 +1190,9 @@ workflow 是一个 TOML 或 YAML 文件：名字、可选描述与标签、一�
 其余文字仍用于模糊搜索。标签按全名匹配，英文字母忽略大小写。
 
 - `tag:git -tag:remote log` 只在含 `git` 且不含 `remote` 标签的模板中搜索 `log`。
+- `tag:build cmd:"cargo test" -name:slow` 在构建模板中查找命令含 `cargo test` 且名称不含 `slow` 的条目。
+- `name:build desc:local` 限定名称和描述。也可以写成 `名称：build 描述：local`。三个字段都按连续原文匹配，忽略 ASCII 字母大小写。
+- `命令：“{{profile}}”` 搜索未展开的占位符。要把字段名作为普通查询文字，在开头加反斜杠，例如 `\cmd:git`。
 - `tag:"build tools" has:required` 或 `标签：“build tools” 有：必填参数` 查找带指定标签且需要填写参数的模板。
 - `tag:git arg:target` 查找声明了 `target` 参数的 Git 模板。参数名按完整拼写匹配，区分大小写。含空格时用引号括起。
 - `required:container optional:tail` 匹配内置的 Docker 日志模板。也可写成 `必填：container 可选：tail`。声明了默认值的参数算作可选，空字符串也算默认值。
@@ -1181,7 +1200,9 @@ workflow 是一个 TOML 或 YAML 文件：名字、可选描述与标签、一�
 - `has:args -has:required` 查找所有参数都有默认值的带参模板。`-has:args` 只显示无参数模板。
 - `\tag:git` 将 `tag:git` 作为搜索文字。条件不完整或冲突时，面板会提示原因并暂停选择。
 
-列表显示前四个参数的名称和必填状态。筛选会检查所有声明的参数名，命令正文和默认值不参与搜索。
+列表显示前四个参数的名称和必填状态。参数筛选会检查所有声明的参数名。
+只有显式使用 `cmd:` 或 `命令：` 条件时才搜索命令模板。搜索不会展开参数或读取参数默认值。
+名称、描述和命令片段的累计扫描上限为 256 MiB。超限时会暂停选择，可先加标签或参数条件缩小范围，或减少片段条件。
 
 面板先显示上次加载的模板，并在后台刷新。首次加载时可先输入查询。刷新会保留查询和输入焦点，
 并按文件路径找回仍然匹配的选中模板。关闭重开不会重复启动读取，刷新失败时保留原列表并显示提示。
@@ -1784,6 +1805,10 @@ In the Find field, press `Ctrl+Down` or `Ctrl+Up` to visit the first match on
 the next or previous matching line. `Ctrl+Home` and `Ctrl+End` select the first
 or last indexed occurrence. These keys respect **In selection** and custom
 bindings. Hover over the match count to see available shortcuts.
+In **Find**, press `Alt+G` when unassigned, type a match number and press
+`Enter`. You can also enter `@4` in **Go to line** for the fourth match.
+Numbers count individual occurrences within the current search scope, starting
+at one. Press `Esc` to cancel or `F3` to continue after a successful jump.
 The toolbar offers **Copy text**, **Copy line**, **Copy path**, and **Reload**. To copy
 several lines, enter a range such as `8-12` or `#L8-L12` in **Go to line**,
 or click the first line and Shift+click the other end. Further Shift+clicks
