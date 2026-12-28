@@ -49,6 +49,7 @@ pub enum PaletteAction {
     ToggleSidebar,
     CopyDirectory,
     WallpaperToggle,
+    WallpaperMotion,
     WallpaperNext,
     WallpaperPrevious,
     ToggleAgent,
@@ -138,6 +139,7 @@ impl PaletteAction {
                     | Self::QuickTabSwitch
                     | Self::QuickPaneSwitch
                     | Self::WallpaperToggle
+                    | Self::WallpaperMotion
                     | Self::WallpaperNext
                     | Self::WallpaperPrevious
                     | Self::ToggleSidebar
@@ -418,6 +420,7 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
             Some(PaletteAction::CopyDirectory)
         }
         "切换壁纸" | "切换工作区壁纸" => Some(PaletteAction::WallpaperToggle),
+        "切换壁纸动画" | "壁纸动画" => Some(PaletteAction::WallpaperMotion),
         "下一张壁纸" | "下一个壁纸" => Some(PaletteAction::WallpaperNext),
         "上一张壁纸" | "上一个壁纸" => Some(PaletteAction::WallpaperPrevious),
         "滚动到顶部" | "滚到顶部" => Some(PaletteAction::ScrollToTop),
@@ -772,6 +775,13 @@ impl PaletteState {
                 binding: Some("wallpaper:toggle"),
                 shortcut: "",
                 action: PaletteAction::WallpaperToggle,
+            },
+            PaletteItem {
+                name: "Toggle wallpaper animation",
+                description: "Pause or resume wallpaper motion while keeping the background visible",
+                binding: Some("wallpaper:motion"),
+                shortcut: "",
+                action: PaletteAction::WallpaperMotion,
             },
             PaletteItem {
                 name: "Next wallpaper",
@@ -1897,6 +1907,10 @@ mod tests {
             ("复制当前目录", CopyDirectory),
             ("切换壁纸", WallpaperToggle),
             ("Toggle workspace wallpaper", WallpaperToggle),
+            ("Toggle wallpaper animation", WallpaperMotion),
+            ("切换壁纸动画", WallpaperMotion),
+            ("壁纸动画", WallpaperMotion),
+            ("wallpaper:motion", WallpaperMotion),
             ("下一张壁纸", WallpaperNext),
             ("wallpaper:next", WallpaperNext),
             ("上一张壁纸", WallpaperPrevious),
@@ -1907,7 +1921,12 @@ mod tests {
         }
         assert!(!CopyDirectory.accepts_source(Some(7), Some(8)));
         assert!(!CopyDirectory.accepts_source(Some(7), None));
-        for action in [WallpaperToggle, WallpaperNext, WallpaperPrevious] {
+        for action in [
+            WallpaperToggle,
+            WallpaperMotion,
+            WallpaperNext,
+            WallpaperPrevious,
+        ] {
             assert!(action.accepts_source(Some(7), Some(8)));
         }
         palette.record_use(CopyDirectory);

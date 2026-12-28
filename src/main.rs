@@ -5856,6 +5856,7 @@ enum Message {
     SetBlockCompact(bool),
     SetShowWelcomeOnStartup(bool),
     SetWorkspaceWallpaper(bool),
+    SetWallpaperAnimation(bool),
     SetWelcomeTheme(welcome_scene::WelcomeTheme),
     SetShowRepoStrip(bool),
     SetBottomBar(bool),
@@ -14291,10 +14292,13 @@ impl Frost {
                     Task::none()
                 }
             }
-            C::WallpaperToggle | C::WallpaperNext | C::WallpaperPrevious => {
+            C::WallpaperToggle | C::WallpaperMotion | C::WallpaperNext | C::WallpaperPrevious => {
                 match cmd {
                     C::WallpaperToggle => {
                         self.config.workspace_wallpaper = !self.config.workspace_wallpaper
+                    }
+                    C::WallpaperMotion => {
+                        self.config.wallpaper_animation = !self.config.wallpaper_animation;
                     }
                     C::WallpaperNext => {
                         self.set_welcome_theme(self.config.welcome_theme.offset(1));
@@ -14310,12 +14314,17 @@ impl Frost {
                 self.welcome_picker = None;
                 self.push_toast(
                     format!(
-                        "{} wallpaper {}",
+                        "{} wallpaper {} · animation {}",
                         self.config.welcome_theme.label(),
                         if self.config.workspace_wallpaper {
                             "enabled"
                         } else {
                             "hidden"
+                        },
+                        if self.config.wallpaper_animation {
+                            "on"
+                        } else {
+                            "paused"
                         }
                     ),
                     ToastKind::Wallpaper,
@@ -18854,6 +18863,9 @@ impl Frost {
                 .unwrap_or_else(Task::none),
             PaletteAction::WallpaperToggle => self
                 .dispatch_command(keybindings::Command::WallpaperToggle)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperMotion => self
+                .dispatch_command(keybindings::Command::WallpaperMotion)
                 .unwrap_or_else(Task::none),
             PaletteAction::WallpaperNext => self
                 .dispatch_command(keybindings::Command::WallpaperNext)
@@ -26501,6 +26513,10 @@ impl Frost {
             }
             Message::SetWorkspaceWallpaper(enabled) => {
                 self.config.workspace_wallpaper = enabled;
+                self.config_dirty = true;
+            }
+            Message::SetWallpaperAnimation(enabled) => {
+                self.config.wallpaper_animation = enabled;
                 self.config_dirty = true;
             }
             Message::SetWelcomeTheme(theme) => self.set_welcome_theme(theme),
@@ -36853,6 +36869,17 @@ impl Frost {
                 .into(),
         );
 
+        let wallpaper_animation_row = responsive_control_row(
+            compact,
+            self.effective_font_size(),
+            "Motion",
+            checkbox(self.config.wallpaper_animation)
+                .label("Animate wallpaper")
+                .text_size(self.effective_font_size())
+                .on_toggle(Message::SetWallpaperAnimation)
+                .into(),
+        );
+
         let show_welcome_row = responsive_control_row(
             compact,
             self.effective_font_size(),
@@ -37309,6 +37336,7 @@ impl Frost {
             show_welcome_row,
             wallpaper_row,
             keep_background_row,
+            wallpaper_animation_row,
             theme_row,
             font_family_row,
             font_size,

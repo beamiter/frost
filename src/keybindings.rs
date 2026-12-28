@@ -130,6 +130,7 @@ pub enum Command {
     SidebarToggle,
     CopyDirectory,
     WallpaperToggle,
+    WallpaperMotion,
     WallpaperNext,
     WallpaperPrevious,
 
@@ -266,6 +267,7 @@ impl std::fmt::Display for Command {
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
             Command::CopyDirectory => write!(f, "edit:copy_directory"),
             Command::WallpaperToggle => write!(f, "wallpaper:toggle"),
+            Command::WallpaperMotion => write!(f, "wallpaper:motion"),
             Command::WallpaperNext => write!(f, "wallpaper:next"),
             Command::WallpaperPrevious => write!(f, "wallpaper:previous"),
 
@@ -379,6 +381,7 @@ impl std::str::FromStr for Command {
             "sidebar:toggle" => Ok(Command::SidebarToggle),
             "edit:copy_directory" => Ok(Command::CopyDirectory),
             "wallpaper:toggle" => Ok(Command::WallpaperToggle),
+            "wallpaper:motion" => Ok(Command::WallpaperMotion),
             "wallpaper:next" => Ok(Command::WallpaperNext),
             "wallpaper:previous" => Ok(Command::WallpaperPrevious),
 
@@ -1018,6 +1021,7 @@ mod tests {
         for (id, expected) in [
             ("edit:copy_directory", Command::CopyDirectory),
             ("wallpaper:toggle", Command::WallpaperToggle),
+            ("wallpaper:motion", Command::WallpaperMotion),
             ("wallpaper:next", Command::WallpaperNext),
             ("wallpaper:previous", Command::WallpaperPrevious),
         ] {

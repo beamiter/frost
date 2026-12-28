@@ -2673,9 +2673,8 @@ impl Frost {
     fn wallpaper_playback(&self) -> terminal_entry::Playback {
         let active =
             self.focused && self.terminal_overlays_clear() && !self.reference_eva_full_width();
-        let animate = !self.organism_motion_control.system_reduced()
-            && self.organism_motion_control.resolution().effective
-                != jterm_core::organism_motion::Motion::Static;
+        let animate =
+            self.config.wallpaper_animation && !self.organism_motion_control.system_reduced();
         self.wallpaper_clock.playback(active, animate)
     }
 

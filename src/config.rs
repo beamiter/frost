@@ -451,6 +451,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub workspace_wallpaper: bool,
 
+    /// Animate the wallpaper independently of the companion motion preference.
+    #[serde(default = "default_true")]
+    pub wallpaper_animation: bool,
+
     /// Append each OSC 133 completed command to the family-shared JSONL
     /// history index (same keys and file format as anvil/forge), so the
     /// Ctrl+Shift+H picker can recall commands across restarts. Only the
@@ -808,6 +812,7 @@ impl Default for Config {
             show_welcome_on_startup: true,
             welcome_theme: crate::welcome_scene::WelcomeTheme::default(),
             workspace_wallpaper: true,
+            wallpaper_animation: true,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
@@ -1422,6 +1427,34 @@ mod tests {
             assert!(!restored.workspace_wallpaper);
             assert!(!restored.show_welcome_on_startup);
             assert_eq!(restored.theme, config.theme);
+        }
+    }
+
+    #[test]
+    fn wallpaper_animation_defaults_and_round_trips_independently_of_companion_and_visibility() {
+        let mut config = super::Config::from_toml("").unwrap();
+        assert!(config.wallpaper_animation && super::Config::default().wallpaper_animation);
+        config.ascii_organism_motion = Some(crate::organism::Motion::Static);
+        config.workspace_wallpaper = false;
+        for animate in [false, true] {
+            config.wallpaper_animation = animate;
+            for theme in crate::welcome_scene::WelcomeTheme::ALL {
+                config.welcome_theme = theme;
+                let restored =
+                    super::Config::from_toml(&toml::to_string(&config).unwrap()).unwrap();
+                assert_eq!(restored.wallpaper_animation, animate);
+                assert_eq!(restored.welcome_theme, theme);
+                assert!(!restored.workspace_wallpaper);
+                assert_eq!(
+                    restored.ascii_organism_motion,
+                    Some(crate::organism::Motion::Static)
+                );
+                for mode in super::TerminalMode::PRESENTATIONS {
+                    let next = restored.for_new_tab(Some(mode));
+                    assert_eq!(next.wallpaper_animation, animate);
+                    assert!(!next.workspace_wallpaper);
+                }
+            }
         }
     }
 

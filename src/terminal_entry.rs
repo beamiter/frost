@@ -1265,9 +1265,16 @@ mod tests {
         assert!(scene
             .update(&mut state, &redraw(160), bounds, cursor)
             .is_none());
+        assert!(state.last_frame.is_none() && state.requested_frame.is_none());
+        assert_eq!(state.elapsed.get(), paused);
+        assert!(scene
+            .update(&mut state, &redraw(50_000), bounds, cursor)
+            .is_none());
+        assert_eq!(state.elapsed.get(), paused);
         scene.playback.animate = true;
         scene.update(&mut state, &redraw(60_000), bounds, cursor);
         assert_eq!(state.elapsed.get(), paused);
+        assert!(state.requested_frame.is_some());
     }
 
     #[test]
