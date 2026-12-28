@@ -44,21 +44,28 @@ impl Frost {
         mods: Modifiers,
         repeat: bool,
     ) -> Option<Task<Message>> {
-        if !find_focus::is_copy_key(key) {
+        let directory_key = mods == Modifiers::ALT
+            && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("d"));
+        if directory_key && self.keybindings.get_command("alt+d").is_some() {
+            return None;
+        }
+        if !directory_key && !find_focus::is_copy_key(key) {
             return None;
         }
         let state = self.history_picker.as_mut()?;
         if state.copy_key_claimed && repeat {
             return Some(Task::none());
         }
-        if !find_focus::is_picker_copy_chord(key, mods) {
+        if !directory_key && !find_focus::is_picker_copy_chord(key, mods) {
             return None;
         }
         if repeat {
             return Some(Task::none());
         }
         state.copy_key_claimed = true;
-        let part = if mods.alt() {
+        let part = if directory_key {
+            CopyPart::Directory
+        } else if mods.alt() {
             CopyPart::PageJson
         } else if mods.shift() {
             CopyPart::Directory
@@ -73,6 +80,16 @@ impl Frost {
 
     pub(super) fn copy_history_result(&mut self, request: &CopyRequest) -> Task<Message> {
         if !self.focused {
+            return Task::none();
+        }
+        let source = self
+            .history_picker
+            .as_ref()
+            .and_then(HistoryPickerState::target_session_id);
+        let available = self.sessions.get(self.active).is_some_and(|session| {
+            Some(session.id) == source && session.view_attachment.attached()
+        }) && !self.reference_private_title();
+        if !available || self.native_enter_ownership.lock().ime_composing() {
             return Task::none();
         }
         let Some(state) = self.history_picker.as_mut() else {
@@ -161,7 +178,7 @@ impl Frost {
                     "Copy directory"
                 },
                 if has_directory {
-                    "Copy the recorded working directory (Ctrl+Shift+Y)"
+                    "Copy the recorded working directory (Alt+D or Ctrl+Shift+Y)"
                 } else {
                     "No working directory was recorded for this command"
                 },

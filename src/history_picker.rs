@@ -1056,9 +1056,15 @@ impl HistoryPickerState {
         Arc::clone(&self.copy_selection)
     }
 
+    pub(crate) fn target_session_id(&self) -> Option<usize> {
+        self.target_session_id
+    }
+
     pub(crate) fn selected_has_directory(&self) -> bool {
-        self.selected_index()
-            .is_some_and(|index| record_directory(&self.entries[index]).is_some())
+        self.selected_index().is_some_and(|index| {
+            record_directory(&self.entries[index])
+                .is_some_and(crate::block_query::history_age::copyable_directory)
+        })
     }
 
     pub(crate) fn copy_request(&self, part: CopyPart) -> Option<CopyRequest> {
@@ -1135,7 +1141,9 @@ impl HistoryPickerState {
                 Some(Cow::Borrowed(record.command.as_str())),
                 CopyFeedback::Command,
             ),
-            CopyPart::Directory => match record_directory(record) {
+            CopyPart::Directory => match record_directory(record)
+                .filter(|cwd| crate::block_query::history_age::copyable_directory(cwd))
+            {
                 Some(cwd) => (Some(Cow::Borrowed(cwd)), CopyFeedback::Directory),
                 None => (None, CopyFeedback::NoDirectory),
             },
@@ -1183,7 +1191,11 @@ impl HistoryPickerState {
             // both forms for metadata. Never run the unmarked projection.
             let filtered = |input: &str| {
                 let token = input.trim_start();
-                (token.starts_with('@') || token.starts_with("-@"))
+                (token.starts_with('@')
+                    || token.starts_with("-@")
+                    || token
+                        .split_once([':', '：'])
+                        .is_some_and(|(key, _)| crate::block_query::history_age::is_key(key)))
                     && (input.len() > MAX_HISTORY_QUERY_BYTES
                         || !matches!(crate::block_query::parse_history(input), Ok(q) if !q.has_filters()))
             };

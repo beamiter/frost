@@ -551,7 +551,7 @@ impl Frost {
         )
     }
 
-    fn reference_private_title(&self) -> bool {
+    pub(crate) fn reference_private_title(&self) -> bool {
         self.tabs
             .get(self.active_tab)
             .is_some_and(|tab| tab.private_title)

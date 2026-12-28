@@ -672,7 +672,9 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                         }
                         PickerKeys::Blocks => is_picker_copy_chord(key, *modifiers),
                         PickerKeys::History => {
-                            is_picker_copy_chord(key, *modifiers)
+                            (*modifiers == keyboard::Modifiers::ALT
+                                && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("d")))
+                                || is_picker_copy_chord(key, *modifiers)
                                 || (*modifiers == keyboard::Modifiers::CTRL
                                     && matches!(key, keyboard::Key::Character(c)
                                         if crate::history_picker::HistoryAction::ctrl_filter(c).is_some()))

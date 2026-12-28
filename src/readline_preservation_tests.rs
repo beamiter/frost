@@ -74,6 +74,8 @@ fn search_and_split_preserve_readline_draft_cursor_and_undo() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     )));
     std::fs::create_dir_all(&root.0).unwrap();
+    // Match the history reader's private-parent requirement even with umask 002.
+    std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
         .env(CHILD, &root.0)
@@ -164,7 +166,7 @@ fn run_child(root: &Path) {
         let original_cols = app.sessions[0].terminal.vt.screen.grid.cols();
         assert!(app.sessions[0].terminal.scrollback_len() > 0);
 
-        check_history_frequency_shortcut(&mut app);
+        check_history_frequency_shortcut(&mut app, root);
         check_quick_path_copy(&mut app);
         assert_eq!(app.sessions[0].terminal.get_cursor_pos(), cursor);
         assert_eq!(
@@ -694,7 +696,7 @@ fn check_comparison_keys(app: &mut Frost) {
     app.sessions[0].block_selection = original;
 }
 
-fn check_history_frequency_shortcut(app: &mut Frost) {
+fn check_history_frequency_shortcut(app: &mut Frost, root: &Path) {
     use keyboard::{
         key::{Code, Physical},
         Key, Location, Modifiers,
@@ -709,8 +711,25 @@ fn check_history_frequency_shortcut(app: &mut Frost) {
                 end_time_ms: None,
             },
         )
-        .collect();
-    app.history_picker = Some(history_picker::HistoryPickerState::new(records));
+        .collect::<Vec<_>>();
+    // Follow the real picker opening path so copy requests retain the active
+    // attached pane's identity. The reader returns newest records first.
+    let history_path = root.join("copy-history.jsonl");
+    let mut history = String::new();
+    for record in records.iter().rev() {
+        history.push_str(&serde_json::to_string(record).unwrap());
+        history.push('\n');
+    }
+    std::fs::write(&history_path, history).unwrap();
+    std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let source = &app.sessions[app.active];
+    assert!(source.view_attachment.attached());
+    assert!(!app.reference_private_title());
+    let (mut picker, request) =
+        history_picker::HistoryPickerState::begin_load(source.id, None);
+    let snapshot = history_picker::HistoryPickerState::load_snapshot(&history_path);
+    assert!(picker.finish_load(&request, &snapshot));
+    app.history_picker = Some(picker);
     assert!(app.overlay_owns_editor_keys());
     let _ = app.update(Message::HistoryPickerInput("build".into()));
     let ctrl = Modifiers::CTRL;

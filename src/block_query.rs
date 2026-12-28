@@ -1,6 +1,12 @@
 //! Metadata prefixes shared by command blocks and history. Borrow the search
 //! suffix verbatim so literal, fuzzy and regex matching keep their semantics.
 
+#[path = "../vendor/history_age.rs"]
+#[allow(
+    dead_code,
+    reason = "The common history helper also serves other terminal hosts"
+)]
+pub(crate) mod history_age;
 use crate::block_numbers::{
     parse_age, parse_count, parse_exit, parse_id, parse_time, NumberFilter,
 };
@@ -92,6 +98,7 @@ pub(crate) struct Query<'a> {
     exit: Conditions<NumberFilter>,
     time: Conditions<NumberFilter>,
     age: Conditions<NumberFilter>,
+    age_window: history_age::Window,
     command: Conditions<&'a str>,
     /// Applied by the history picker after per-run predicates.
     count: Conditions<NumberFilter>,
@@ -126,7 +133,7 @@ pub(crate) fn age_label(age: u64) -> String {
 
 impl Query<'_> {
     pub fn filters_age(&self) -> bool {
-        self.age.active()
+        self.age.active() || self.age_window.active()
     }
 
     pub fn filters_time(&self) -> bool {
@@ -146,6 +153,7 @@ impl Query<'_> {
             || self.exit.active()
             || self.time.active()
             || self.age.active()
+            || self.age_window.active()
             || self.command.active()
             || self.count.active()
             || self.cwd.active()
@@ -168,7 +176,7 @@ impl Query<'_> {
     }
 
     pub fn matches_age(&self, age_ms: Option<u64>) -> bool {
-        self.age.matches(age_ms.map(i128::from))
+        self.age.matches(age_ms.map(i128::from)) && self.age_window.matches(age_ms, Some(0))
     }
 
     /// Literal leading words, independent of how the suffix is searched.
@@ -326,6 +334,18 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
     };
     loop {
         let token = query.text.trim_start();
+        if !blocks {
+            if let Some((field, values)) = token.split_once([':', '：']) {
+                if history_age::is_key(field) {
+                    let (value, rest) = word(values);
+                    if !query.age_window.add(field, value) {
+                        return Err(history_age::HINT);
+                    }
+                    query.text = rest.trim_start();
+                    continue;
+                }
+            }
+        }
         let (prefix, exclude) = if let Some(prefix) = token.strip_prefix("-@") {
             (prefix, true)
         } else if let Some(prefix) = token.strip_prefix('@') {
@@ -374,6 +394,34 @@ fn parse_prefixes(input: &str, blocks: bool) -> Result<Query<'_>, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_relative_aliases_intersect_legacy_age_and_preserve_literal_suffix() {
+        let q = parse_history("within:24h older:1h @exit:1 cargo older:7d").unwrap();
+        assert_eq!(q.text, "cargo older:7d");
+        assert!(q.filters_age() && q.has_filters());
+        assert!(q.matches_history(1, None, Some(3_600_001)));
+        assert!(q.matches_history(1, None, Some(86_400_000)));
+        assert!(!q.matches_history(1, None, Some(3_600_000)));
+        assert!(!q.matches_history(1, None, None));
+        let q = parse_history("近：24小时 早于：1小时 @age:<12h git").unwrap();
+        assert!(q.matches_history(0, None, Some(7_200_000)));
+        assert!(!q.matches_history(0, None, Some(43_200_000)));
+        assert_eq!(parse("within:24h git").unwrap().text, "within:24h git");
+        assert_eq!(
+            parse_history("@@age:2d older:7d").unwrap().text,
+            "@age:2d older:7d"
+        );
+        for raw in [
+            "within:",
+            "older:0h",
+            "-within:24h",
+            "早于：7日",
+            "within:1h30m",
+        ] {
+            assert!(parse_history(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn exclusions_share_aliases_word_boundaries_and_tree_semantics() {
