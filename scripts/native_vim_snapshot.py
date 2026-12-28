@@ -11,6 +11,24 @@ from pathlib import Path
 import time
 
 
+# The bridge caches a complete object for legacy/unsupported frames. With
+# RenderMetadata and row deltas, previousRender is the common JSON prefix
+# without its final brace. These probes only need metadata, never paint runs.
+# Use the bridge's layout flag, since nested fields can also end in a brace.
+VIM_RENDER_SAMPLE = """\
+  let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})
+  if empty(scripts) | return {} | endif
+  let info = getscriptinfo({'sid': scripts[-1].sid})[0]
+  let vars = get(info, 'variables', {})
+  let encoded = get(vars, 'previousRender', '')
+  if empty(encoded) | return {} | endif
+  if !empty(get(vars, 'previousRenderLayout', '')) && index(info.functions, '<SNR>' . info.sid . '_RenderMetadata') >= 0
+    let encoded .= '}'
+  endif
+  let frame = json_decode(encoded)
+"""
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)

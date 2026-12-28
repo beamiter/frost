@@ -15,7 +15,7 @@ import time
 
 from PIL import Image, ImageChops, ImageGrab
 from native_x11_capture import X11StripCapture
-from native_vim_snapshot import FixtureSnapshotReader, validate_geometry
+from native_vim_snapshot import VIM_RENDER_SAMPLE, FixtureSnapshotReader, validate_geometry
 
 
 def wait_for(probe, label, process, timeout=25):
@@ -77,12 +77,7 @@ def main():
         "autocmd BufEnter * syntax match NativeDecoration /^Styled_underlines/\n"
         "augroup END\n"
         "function! NativeFixtureRender() abort\n"
-        "let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})\n"
-        "if empty(scripts) | return {} | endif\n"
-        "let info = getscriptinfo({'sid': scripts[-1].sid})\n"
-        "let encoded = get(get(info[0], 'variables', {}), 'previousRender', '')\n"
-        "if empty(encoded) | return {} | endif\n"
-        "let frame = json_decode(encoded)\n"
+        f"{VIM_RENDER_SAMPLE}"
         "let first = get(get(frame, 'windows', []), 0, {})\n"
         "return {'mode': get(frame, 'mode', ''), 'topline': get(first, 'topline', 0), 'cursor': get(frame, 'cursor', {}), 'completion': get(frame, 'completion', {}), 'views': map(copy(get(frame, 'windows', [])), {_, w -> w.view}), 'supported': frame.supported, 'reason': frame.fallback_reason, 'rows': frame.rows, 'columns': frame.columns, 'leftcol': get(frame, 'leftcol', 0), 'native_pointer': get(first, 'native_pointer', 0), 'native_scroll': get(first, 'native_scroll', 0), 'scroll_ack': get(first, 'scroll_ack', 0)}\n"
         "endfunction\n"

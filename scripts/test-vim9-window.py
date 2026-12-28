@@ -24,7 +24,7 @@ import tarfile
 import tempfile
 import time
 
-from native_vim_snapshot import (FixtureSnapshotReader, require_unchanged_quickfix,
+from native_vim_snapshot import (VIM_RENDER_SAMPLE, FixtureSnapshotReader, require_unchanged_quickfix,
                                  validate_quickfix)
 
 
@@ -285,12 +285,7 @@ def main() -> None:
             # Channel callbacks can move the actual cursor without immediately
             # firing CursorMoved. Sample Vim's real position independently.
             'function! FrostInputRender() abort\n'
-            "  let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})\n"
-            '  if empty(scripts) | return {} | endif\n'
-            "  let info = getscriptinfo({'sid': scripts[-1].sid})\n"
-            "  let encoded = get(get(info[0], 'variables', {}), 'previousRender', '')\n"
-            '  if empty(encoded) | return {} | endif\n'
-            '  let frame = json_decode(encoded)\n'
+            f"{VIM_RENDER_SAMPLE}"
             "  return {'supported': frame.supported, 'rows': frame.rows, 'columns': frame.columns}\n"
             'endfunction\n'
             'let g:frost_fixture_sample_seq = 0\n'
