@@ -47468,7 +47468,10 @@ expect(b'.')
         // Pressed bulk buttons must expire on every change of the batch.
         // Keep the scrollable tied to the snapshot so marking doesn't reset it.
         assert!(palette.contains("widget_identity_scope::scope(batch.revision.clone(), header)"));
-        assert!(palette.contains("snapshot,\n                results.spacing("));
+        let compact: String = palette.split_whitespace().collect();
+        assert!(compact
+            .contains("letresults=widget_identity_scope::palette_results(&self.palette.viewport,"));
+        assert!(compact.contains("widget_identity_scope::scope(snapshot,results)"));
         assert!(include_str!("quick_select_panel.rs")
             .contains("widget_identity_scope::scope(batch.revision.clone(), controls)"));
         assert!(palette.contains("self.palette.quick_epoch()"));

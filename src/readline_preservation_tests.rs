@@ -725,8 +725,7 @@ fn check_history_frequency_shortcut(app: &mut Frost, root: &Path) {
     let source = &app.sessions[app.active];
     assert!(source.view_attachment.attached());
     assert!(!app.reference_private_title());
-    let (mut picker, request) =
-        history_picker::HistoryPickerState::begin_load(source.id, None);
+    let (mut picker, request) = history_picker::HistoryPickerState::begin_load(source.id, None);
     let snapshot = history_picker::HistoryPickerState::load_snapshot(&history_path);
     assert!(picker.finish_load(&request, &snapshot));
     app.history_picker = Some(picker);
