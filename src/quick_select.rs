@@ -1,5 +1,7 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
+#[path = "../vendor/quick_select_scope.rs"]
+mod directory_scope;
 use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, PositionRange, MAX_ITEMS, MAX_VALUE, URL_SCHEMES};
@@ -25,6 +27,7 @@ pub(crate) struct Item {
     pub kind: &'static str,
     pub value: Arc<str>,
     search: String,
+    parent_key: directory_scope::ParentKey,
     origin: Origin,
     // Filename offsets and coordinates are derived together on the first
     // file filter and reused across edits to the same frozen snapshot.
@@ -96,6 +99,7 @@ enum FilterError {
     Extension,
     Filename,
     Directory,
+    DirectoryPath,
     Glob,
     GlobLimit,
     Regex,
@@ -464,7 +468,9 @@ fn quoted_term(text: &str) -> Option<(&str, &str)> {
 }
 
 fn path_filter(field: &str) -> Option<FilterError> {
-    if field.eq_ignore_ascii_case("name") || field == "文件名" {
+    if directory_scope::is_scope(field) {
+        Some(FilterError::DirectoryPath)
+    } else if field.eq_ignore_ascii_case("name") || field == "文件名" {
         Some(FilterError::Filename)
     } else if field.eq_ignore_ascii_case("dir") || field == "目录" {
         Some(FilterError::Directory)
@@ -644,6 +650,7 @@ impl QuickSelect {
             let Candidate { kind, value } = candidate;
             visible.push(items.len());
             items.push(Item {
+                parent_key: directory_scope::ParentKey::default(),
                 kind,
                 origin,
                 search,
@@ -734,6 +741,7 @@ impl QuickSelect {
         let mut extensions = Vec::new();
         let mut names = Vec::new();
         let mut directories = Vec::new();
+        let mut scopes = Vec::new();
         let mut globs = Vec::new();
         let mut hosts = Vec::new();
         let mut ports = Vec::new();
@@ -762,6 +770,20 @@ impl QuickSelect {
                 words.push(token);
                 continue;
             };
+            if directory_scope::is_scope(field) {
+                let Some(scope) = directory_scope::Scope::parse(
+                    field,
+                    list,
+                    &input[token.len() - list.len()..],
+                    &mut rest,
+                    exclude,
+                ) else {
+                    self.error = Some(FilterError::DirectoryPath);
+                    return;
+                };
+                scopes.push(scope);
+                continue;
+            }
             if let Some(error) = path_filter(field) {
                 let pattern = if list.starts_with(['"', '“', '「', '『']) {
                     let Some((pattern, tail)) = quoted_term(&input[token.len() - list.len()..])
@@ -874,6 +896,8 @@ impl QuickSelect {
         words.dedup();
         phrases.sort_unstable();
         phrases.dedup();
+        scopes.sort_unstable();
+        scopes.dedup();
         directories.sort_unstable();
         directories.dedup();
         self.visible
@@ -887,6 +911,9 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
+                if !item.parent_key.accepts(&scopes, item.kind, value) {
+                    return None;
+                }
                 if !schemes.matches(item.kind, &item.value) {
                     return None;
                 }
@@ -1085,6 +1112,7 @@ impl QuickSelect {
             FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::DirectoryPath => Some("Invalid directory path"),
             FilterError::Glob => Some("Invalid glob"),
             FilterError::GlobLimit => Some("Glob too complex"),
             FilterError::Regex => Some("Invalid regex"),
@@ -1121,6 +1149,7 @@ impl QuickSelect {
             FilterError::Glob => {
                 Some("Try glob:**/src/*.rs · Use ** as a whole path segment")
             }
+            FilterError::DirectoryPath => Some("Try parent:src or tree:src -tree:src/build"),
             FilterError::Directory => {
                 Some("Try dir:ui/src or -目录：“My Files” · Use complete folder names")
             }

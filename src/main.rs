@@ -1910,6 +1910,7 @@ enum ToastKind {
     Info,
     FindCopy { identity: Arc<()>, warning: bool },
     CodexPreview(usize),
+    Wallpaper,
     Success,
     Warning,
 }
@@ -12877,7 +12878,7 @@ impl Frost {
         let expires_at = std::time::Instant::now() + ttl;
         // A new preview action supersedes the previous count or warning
         // from this session. Keep unrelated notifications in place.
-        if matches!(kind, ToastKind::CodexPreview(_)) {
+        if matches!(kind, ToastKind::CodexPreview(_) | ToastKind::Wallpaper) {
             self.toasts.retain(|toast| toast.kind != kind);
         } else if matches!(kind, ToastKind::FindCopy { .. }) {
             self.toasts
@@ -14256,6 +14257,69 @@ impl Frost {
             }
             C::ConfigToggle => {
                 self.set_config_panel_open(!self.config_panel_open);
+                Task::none()
+            }
+            C::CopyDirectory => {
+                if let Some(session) = self.sessions.get_mut(self.active) {
+                    session.refresh_cwd_cache();
+                }
+                let request = self.sessions.get(self.active).and_then(|session| {
+                    session
+                        .cwd_cache
+                        .clone()
+                        .filter(|directory| {
+                            directory.len() <= 4096
+                                && std::path::Path::new(directory).is_absolute()
+                                && !crate::review_text::contains_spoofing_or_replacement(directory)
+                                && !directory.chars().any(char::is_control)
+                        })
+                        .map(|expected| native_shell::ContextCopy::Directory {
+                            session_id: session.id,
+                            expected,
+                        })
+                });
+                if let Some(value) =
+                    request.and_then(|request| self.reference_context_copy(request))
+                {
+                    self.push_toast("Copied current directory", ToastKind::Success);
+                    iced::clipboard::write(value)
+                } else {
+                    self.push_toast(
+                        "The current local directory is unavailable or private",
+                        ToastKind::Warning,
+                    );
+                    Task::none()
+                }
+            }
+            C::WallpaperToggle | C::WallpaperNext | C::WallpaperPrevious => {
+                match cmd {
+                    C::WallpaperToggle => {
+                        self.config.workspace_wallpaper = !self.config.workspace_wallpaper
+                    }
+                    C::WallpaperNext => {
+                        self.set_welcome_theme(self.config.welcome_theme.offset(1));
+                        self.config.workspace_wallpaper = true;
+                    }
+                    C::WallpaperPrevious => {
+                        self.set_welcome_theme(self.config.welcome_theme.offset(-1));
+                        self.config.workspace_wallpaper = true;
+                    }
+                    _ => unreachable!(),
+                }
+                self.config_dirty = true;
+                self.welcome_picker = None;
+                self.push_toast(
+                    format!(
+                        "{} wallpaper {}",
+                        self.config.welcome_theme.label(),
+                        if self.config.workspace_wallpaper {
+                            "enabled"
+                        } else {
+                            "hidden"
+                        }
+                    ),
+                    ToastKind::Wallpaper,
+                );
                 Task::none()
             }
             C::SidebarToggle => self.toggle_sidebar(),
@@ -18789,6 +18853,18 @@ impl Frost {
                 Task::none()
             }
             PaletteAction::ClosePane => self.close_focused_pane(),
+            PaletteAction::CopyDirectory => self
+                .dispatch_command(keybindings::Command::CopyDirectory)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperToggle => self
+                .dispatch_command(keybindings::Command::WallpaperToggle)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperNext => self
+                .dispatch_command(keybindings::Command::WallpaperNext)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperPrevious => self
+                .dispatch_command(keybindings::Command::WallpaperPrevious)
+                .unwrap_or_else(Task::none),
             PaletteAction::ToggleSidebar => self.toggle_sidebar(),
             PaletteAction::ToggleAgent => {
                 if self.agent.is_open {
@@ -28812,7 +28888,7 @@ impl Frost {
                 // moves to the bottom of the window.
                 ToastKind::FindCopy { .. } => continue,
                 ToastKind::Info | ToastKind::CodexPreview(_) => ("ℹ", self.c_accent()),
-                ToastKind::Success => ("✓", Color::from_rgb8(88, 214, 152)),
+                ToastKind::Success | ToastKind::Wallpaper => ("✓", Color::from_rgb8(88, 214, 152)),
                 ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
             };
             // A Fill child makes the dismissable row consume the whole
@@ -35853,7 +35929,7 @@ impl Frost {
         let snapshot = self.palette.quick_epoch();
         let batch = picker.map(|_| quick_select_panel::Batch::capture(&self.palette));
         let placeholder = if picker.is_some() {
-            "Filter, e.g. ext:rs re:^src/ line:8…"
+            "Filter, e.g. tree:src ext:rs line:8…"
         } else if compact {
             "Commands or key:ctrl"
         } else {

@@ -45,6 +45,10 @@ pub enum PaletteAction {
     SwapPanes,
     EqualizePanes,
     ToggleSidebar,
+    CopyDirectory,
+    WallpaperToggle,
+    WallpaperNext,
+    WallpaperPrevious,
     ToggleAgent,
     ToggleAiChats,
     AskAiGenerate,
@@ -131,6 +135,9 @@ impl PaletteAction {
                     | Self::OpenSettings
                     | Self::QuickTabSwitch
                     | Self::QuickPaneSwitch
+                    | Self::WallpaperToggle
+                    | Self::WallpaperNext
+                    | Self::WallpaperPrevious
                     | Self::ToggleSidebar
                     | Self::ToggleTasks
                     | Self::ToggleAiChats
@@ -402,6 +409,12 @@ fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
         "交换窗格" | "交换分屏" => Some(PaletteAction::SwapPanes),
         "均分窗格" | "均分分屏" => Some(PaletteAction::EqualizePanes),
         "切换侧栏" | "切换侧边栏" => Some(PaletteAction::ToggleSidebar),
+        "复制当前目录" | "复制工作目录" | "复制目录" => {
+            Some(PaletteAction::CopyDirectory)
+        }
+        "切换壁纸" | "切换工作区壁纸" => Some(PaletteAction::WallpaperToggle),
+        "下一张壁纸" | "下一个壁纸" => Some(PaletteAction::WallpaperNext),
+        "上一张壁纸" | "上一个壁纸" => Some(PaletteAction::WallpaperPrevious),
         "滚动到顶部" | "滚到顶部" => Some(PaletteAction::ScrollToTop),
         "滚动到底部" | "滚到底部" => Some(PaletteAction::ScrollToBottom),
         "上一个提示符" | "上一提示符" => Some(PaletteAction::PromptJumpPrev),
@@ -740,6 +753,34 @@ impl PaletteState {
                 binding: Some("terminal:close_pane"),
                 shortcut: "",
                 action: PaletteAction::ClosePane,
+            },
+            PaletteItem {
+                name: "Copy current directory",
+                description: "Copy the focused local session directory using Session context privacy rules",
+                binding: Some("edit:copy_directory"),
+                shortcut: "",
+                action: PaletteAction::CopyDirectory,
+            },
+            PaletteItem {
+                name: "Toggle workspace wallpaper",
+                description: "Show or hide the current wallpaper behind terminal sessions",
+                binding: Some("wallpaper:toggle"),
+                shortcut: "",
+                action: PaletteAction::WallpaperToggle,
+            },
+            PaletteItem {
+                name: "Next wallpaper",
+                description: "Choose the next scene and enable the workspace wallpaper",
+                binding: Some("wallpaper:next"),
+                shortcut: "",
+                action: PaletteAction::WallpaperNext,
+            },
+            PaletteItem {
+                name: "Previous wallpaper",
+                description: "Choose the previous scene and enable the workspace wallpaper",
+                binding: Some("wallpaper:previous"),
+                shortcut: "",
+                action: PaletteAction::WallpaperPrevious,
             },
             PaletteItem {
                 name: "Toggle Sidebar",
@@ -1250,7 +1291,7 @@ impl PaletteState {
     pub fn record_use(&mut self, action: PaletteAction) {
         // Keep CLI actions in the list without making an empty palette's
         // default Enter action start a new process.
-        if action.opens_cli_tab() {
+        if action.opens_cli_tab() || action == PaletteAction::CopyDirectory {
             return;
         }
         if self.mru.first() == Some(&action) {
@@ -1836,6 +1877,33 @@ impl PaletteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_productivity_search_preserves_pane_copy_ownership() {
+        use PaletteAction::*;
+        let mut palette = PaletteState::new();
+        palette.open();
+        for (query, action) in [
+            ("Copy current directory", CopyDirectory),
+            ("复制当前目录", CopyDirectory),
+            ("切换壁纸", WallpaperToggle),
+            ("Toggle workspace wallpaper", WallpaperToggle),
+            ("下一张壁纸", WallpaperNext),
+            ("wallpaper:next", WallpaperNext),
+            ("上一张壁纸", WallpaperPrevious),
+            ("Previous wallpaper", WallpaperPrevious),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.selected_action(), Some(action), "{query}");
+        }
+        assert!(!CopyDirectory.accepts_source(Some(7), Some(8)));
+        assert!(!CopyDirectory.accepts_source(Some(7), None));
+        for action in [WallpaperToggle, WallpaperNext, WallpaperPrevious] {
+            assert!(action.accepts_source(Some(7), Some(8)));
+        }
+        palette.record_use(CopyDirectory);
+        assert!(!palette.mru.contains(&CopyDirectory));
+    }
 
     const MATCH_FORMATS: [MatchFormat; 6] = [
         MatchFormat::Lines,

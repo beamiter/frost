@@ -128,6 +128,11 @@ pub enum Command {
     ConfigClose,
     ConfigToggle,
     SidebarToggle,
+    CopyDirectory,
+    WallpaperToggle,
+    WallpaperNext,
+    WallpaperPrevious,
+
     AgentToggle,
     /// Show or hide the persistent AI chats library panel (anvil's
     /// `toggle_ai_panel` action and its Ctrl+Shift+Alt+A chord).
@@ -259,6 +264,11 @@ impl std::fmt::Display for Command {
             Command::ConfigClose => write!(f, "config:close"),
             Command::ConfigToggle => write!(f, "config:toggle"),
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
+            Command::CopyDirectory => write!(f, "edit:copy_directory"),
+            Command::WallpaperToggle => write!(f, "wallpaper:toggle"),
+            Command::WallpaperNext => write!(f, "wallpaper:next"),
+            Command::WallpaperPrevious => write!(f, "wallpaper:previous"),
+
             Command::AgentToggle => write!(f, "agent:toggle"),
             Command::AiChatToggle => write!(f, "ai_chat:toggle"),
             Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
@@ -367,6 +377,11 @@ impl std::str::FromStr for Command {
             "config:close" => Ok(Command::ConfigClose),
             "config:toggle" => Ok(Command::ConfigToggle),
             "sidebar:toggle" => Ok(Command::SidebarToggle),
+            "edit:copy_directory" => Ok(Command::CopyDirectory),
+            "wallpaper:toggle" => Ok(Command::WallpaperToggle),
+            "wallpaper:next" => Ok(Command::WallpaperNext),
+            "wallpaper:previous" => Ok(Command::WallpaperPrevious),
+
             "agent:toggle" => Ok(Command::AgentToggle),
             "ai_chat:toggle" => Ok(Command::AiChatToggle),
             "agent:sessions" => Ok(Command::AgentSessions),
@@ -996,6 +1011,21 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_productivity_commands_are_opt_in_bindings() {
+        let defaults = KeyBindings::default_bindings();
+        for (id, expected) in [
+            ("edit:copy_directory", Command::CopyDirectory),
+            ("wallpaper:toggle", Command::WallpaperToggle),
+            ("wallpaper:next", Command::WallpaperNext),
+            ("wallpaper:previous", Command::WallpaperPrevious),
+        ] {
+            assert_eq!(id.parse::<Command>().unwrap(), expected);
+            assert_eq!(expected.to_string(), id);
+            assert!(defaults.shortcut_label(id).is_none());
+        }
+    }
 
     #[test]
     fn quick_select_uses_the_family_chord_and_round_trips() {

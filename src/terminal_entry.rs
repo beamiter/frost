@@ -632,12 +632,6 @@ fn theme_accent(theme: WelcomeTheme) -> Color {
     }
 }
 
-fn offset(theme: WelcomeTheme, step: isize) -> WelcomeTheme {
-    let all = WelcomeTheme::ALL;
-    let index = all.iter().position(|t| *t == theme).unwrap_or_default();
-    all[(index as isize + step).rem_euclid(all.len() as isize) as usize]
-}
-
 pub(crate) fn picker_key(
     key: &iced::keyboard::Key,
     modifiers: iced::keyboard::Modifiers,
@@ -660,12 +654,12 @@ pub(crate) fn picker_key(
     match key {
         Key::Named(Named::Escape) => Some(Action::BrowseThemes(None)),
         Key::Named(Named::Enter) if !repeat => Some(Action::SetWelcomeTheme(theme)),
-        Key::Named(Named::ArrowLeft) => Some(Action::BrowseThemes(Some(offset(theme, -1)))),
-        Key::Named(Named::ArrowRight) => Some(Action::BrowseThemes(Some(offset(theme, 1)))),
+        Key::Named(Named::ArrowLeft) => Some(Action::BrowseThemes(Some(theme.offset(-1)))),
+        Key::Named(Named::ArrowRight) => Some(Action::BrowseThemes(Some(theme.offset(1)))),
         Key::Named(Named::Home) => Some(Action::BrowseThemes(WelcomeTheme::ALL.first().copied())),
         Key::Named(Named::End) => Some(Action::BrowseThemes(WelcomeTheme::ALL.last().copied())),
-        Key::Named(Named::ArrowUp) => Some(Action::BrowseThemes(Some(offset(theme, -4)))),
-        Key::Named(Named::ArrowDown) => Some(Action::BrowseThemes(Some(offset(theme, 4)))),
+        Key::Named(Named::ArrowUp) => Some(Action::BrowseThemes(Some(theme.offset(-4)))),
+        Key::Named(Named::ArrowDown) => Some(Action::BrowseThemes(Some(theme.offset(4)))),
         _ => None,
     }
 }
@@ -769,7 +763,7 @@ fn theme_picker(
         control(
             "‹".to_owned(),
             40.,
-            Action::SetWelcomeTheme(offset(current, -1)),
+            Action::SetWelcomeTheme(current.offset(-1)),
             false
         ),
         control(
@@ -781,7 +775,7 @@ fn theme_picker(
         control(
             "›".to_owned(),
             40.,
-            Action::SetWelcomeTheme(offset(current, 1)),
+            Action::SetWelcomeTheme(current.offset(1)),
             false
         )
     ];
