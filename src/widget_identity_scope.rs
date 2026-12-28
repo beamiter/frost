@@ -25,6 +25,7 @@ pub(crate) enum QuickShortcut {
     Slot(usize),
     FileNames,
     Directories,
+    Arguments,
 }
 
 impl QuickShortcut {
@@ -33,6 +34,7 @@ impl QuickShortcut {
         mods: keyboard::Modifiers,
         file_names: bool,
         directories: bool,
+        arguments: bool,
     ) -> Option<Self> {
         if mods != keyboard::Modifiers::ALT {
             return None;
@@ -41,6 +43,7 @@ impl QuickShortcut {
             [digit @ b'1'..=b'9'] => Some(Self::Slot(usize::from(*digit - b'1'))),
             [b'n' | b'N'] if file_names => Some(Self::FileNames),
             [b'd' | b'D'] if directories => Some(Self::Directories),
+            [b'a' | b'A'] if arguments => Some(Self::Arguments),
             _ => None,
         }
     }
@@ -49,6 +52,7 @@ impl QuickShortcut {
 struct QuickSelectInput<'a, Message> {
     file_names: bool,
     directories: bool,
+    arguments: bool,
     on_press: Box<dyn Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a>,
 }
 
@@ -142,6 +146,7 @@ pub(crate) fn scope_key<
 pub(crate) fn quick_select_input<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
     file_names: bool,
     directories: bool,
+    arguments: bool,
     on_press: impl Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
@@ -152,6 +157,7 @@ pub(crate) fn quick_select_input<'a, Message: 'a, Theme: 'a, Renderer: renderer:
         quick_select: Some(QuickSelectInput {
             file_names,
             directories,
+            arguments,
             on_press: Box::new(on_press),
         }),
         focus_pair: None,
@@ -328,6 +334,7 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
                 *modifiers,
                 shortcuts.file_names,
                 shortcuts.directories,
+                shortcuts.arguments,
             ) {
                 if !repeat && !shell.is_event_captured() {
                     if let Some(message) = (shortcuts.on_press)(action, *physical_key) {
@@ -464,17 +471,40 @@ mod tests {
         use keyboard::Modifiers as M;
         for key in ["d", "D"] {
             assert_eq!(
-                QuickShortcut::resolve(key, M::ALT, false, true),
+                QuickShortcut::resolve(key, M::ALT, false, true, false),
                 Some(QuickShortcut::Directories)
             );
-            assert_eq!(QuickShortcut::resolve(key, M::ALT, true, false), None);
+            assert_eq!(
+                QuickShortcut::resolve(key, M::ALT, true, false, false),
+                None
+            );
             for mods in [
                 M::NONE,
                 M::ALT | M::CTRL,
                 M::ALT | M::SHIFT,
                 M::ALT | M::LOGO,
             ] {
-                assert_eq!(QuickShortcut::resolve(key, mods, true, true), None);
+                assert_eq!(QuickShortcut::resolve(key, mods, true, true, false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn arguments_shortcut_requires_an_unbound_exact_alt_chord() {
+        use keyboard::Modifiers as M;
+        for key in ["a", "A"] {
+            assert_eq!(
+                QuickShortcut::resolve(key, M::ALT, false, false, true),
+                Some(QuickShortcut::Arguments)
+            );
+            assert_eq!(QuickShortcut::resolve(key, M::ALT, true, true, false), None);
+            for mods in [
+                M::NONE,
+                M::ALT | M::CTRL,
+                M::ALT | M::SHIFT,
+                M::ALT | M::LOGO,
+            ] {
+                assert_eq!(QuickShortcut::resolve(key, mods, true, true, true), None);
             }
         }
     }
@@ -483,7 +513,7 @@ mod tests {
     fn quick_select_names_and_slots_require_distinct_exact_alt_chords() {
         use keyboard::Modifiers as Mods;
         use QuickShortcut::{FileNames, Slot};
-        let resolve = |key, mods, names| QuickShortcut::resolve(key, mods, names, false);
+        let resolve = |key, mods, names| QuickShortcut::resolve(key, mods, names, false, false);
 
         assert_eq!(resolve("1", Mods::ALT, true), Some(Slot(0)));
         assert_eq!(resolve("9", Mods::ALT, false), Some(Slot(8)));

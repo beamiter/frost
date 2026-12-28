@@ -26272,6 +26272,9 @@ impl Frost {
                                 widget_identity_scope::QuickShortcut::Directories => {
                                     picker.copy_directories()
                                 }
+                                widget_identity_scope::QuickShortcut::Arguments => {
+                                    picker.copy_args()
+                                }
                             });
                     return self.finish_quick_select(value);
                 }
@@ -35933,6 +35936,7 @@ impl Frost {
         let picker = self.palette.quick_select.as_ref();
         let names_key = picker.is_some() && self.keybindings.get_command("alt+n").is_none();
         let directories_key = picker.is_some() && self.keybindings.get_command("alt+d").is_none();
+        let arguments_key = picker.is_some() && self.keybindings.get_command("alt+a").is_none();
         // Leave space for the result count even with “Copy marked”.
         let max_width = if picker.is_some() { 752.0 } else { 640.0 };
         let panel_width = (self.win_size.width - 32.0).clamp(1.0, max_width);
@@ -35965,6 +35969,7 @@ impl Frost {
             widget_identity_scope::quick_select_input(
                 names_key,
                 directories_key,
+                arguments_key,
                 move |shortcut, physical| {
                     ready.then(|| Message::QuickSelectShortcut(epoch.clone(), shortcut, physical))
                 },
@@ -36241,7 +36246,11 @@ impl Frost {
                 copy(
                     "Args",
                     MatchFormat::Args,
-                    "POSIX shells only (Ctrl+Alt+Enter). If a path starts with -, add -- before the paths when supported."
+                    if arguments_key {
+                        "Copy POSIX shell arguments from marked paths or all matches (Alt+A or Ctrl+Alt+Enter). No -- is added; include it when the command supports it."
+                    } else {
+                        "Copy POSIX shell arguments from marked paths or all matches (Ctrl+Alt+Enter). No -- is added; include it when the command supports it."
+                    }
                 ),
                 copy(
                     "Locations",

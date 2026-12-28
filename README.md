@@ -744,7 +744,7 @@ install -Dm755 target/release/frost "$HOME/.local/bin/frost"
 | 复核跨查询勾选项 | 在 Quick Select 内按 `Ctrl+R` 查看所有勾选项，再按一次返回 |
 | 复制文件位置 JSON 数组 | Quick Select 内按 `Ctrl+Alt+Shift+Enter` 或点击 **Locations** |
 | 复制工作流命令 | 工作流面板内按 `F2`，带参数的模板先打开表单，确认后再次按 `F2` |
-| 复制 POSIX Shell 路径参数 | Quick Select 内按 `Ctrl+Alt+Enter` |
+| 复制 POSIX Shell 路径参数 | Quick Select 内按 `Alt+A` 或 `Ctrl+Alt+Enter` |
 | 复制去重后的文件名 | Quick Select 内按 `Alt+N` 或点击 **Names** |
 | 快速提取与复制（Quick Select） | `Ctrl+Shift+Space` 打开，`Insert` 勾选，`Ctrl+Enter` 批量复制，`Ctrl+Shift+Enter` 只复制去重后的路径 |
 | JWM 远程桌面 | 命令面板 **Remote Desktop**（可绑定 `remote:desktop`） |
@@ -900,7 +900,9 @@ JSON 字符串数组。即使只有一项，复制内容也会保留方括号，
 它优先使用全部勾选项，包含当前筛选隐藏的项。未勾选时使用所有匹配项。
 如果已给 `Alt+N` 绑定其他命令，仍可使用按钮。
 
-要拿这些路径当作 POSIX Shell 命令的参数，按 `Ctrl+Alt+Enter` 或点击 **Args**。
+用 `has:space` 或 `有：空格` 找出含空格的路径，用 `has:absolute` 或 `有：绝对路径` 匹配以 `/` 开头的路径、带根目录的 Windows 盘符路径和 UNC 路径。它们只检查提取到的拼写，不展开 `~`，也不访问文件。条件可组合或用减号排除。例如 `has:absolute has:space ext:rs` 只看绝对路径中带空格的 Rust 文件。
+
+要拿这些路径当作 POSIX Shell 命令的参数，按 `Alt+A`、`Ctrl+Alt+Enter` 或点击 **Args**。已有 `Alt+A` 绑定时仍可使用按钮。
 范围和去重规则与 **Paths** 相同。每个路径单独用单引号引用，再用空格连接，保留空格、美元符号和单引号等字符。
 例如终端中的 `src/app.rs:4 "src/My File.rs:7:2"` 会复制为 `'src/app.rs' 'src/My File.rs'`。
 路径以 `-` 开头时，若命令支持，请先在命令后加 `--`，再粘贴参数。引用格式适用于 Bash、sh 等 POSIX Shell。
