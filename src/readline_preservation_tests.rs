@@ -543,6 +543,23 @@ fn check_find_copy(app: &mut Frost) {
         assert_eq!(app.search.query, "needle");
     }
     assert_eq!(app.search.current_match(), hit);
+    // The confirmation may arrive immediately after the final digit. A
+    // held confirmation must not also navigate in the restored query.
+    let open = find_number::Action::Open(app.search.copy_identity());
+    let _ = app.update(Message::SearchNumber(open));
+    let token = app.search.number.as_ref().unwrap().token.clone();
+    let _ = app.update(Message::SearchNumber(find_number::Action::Edit(
+        token,
+        "２".into(),
+    )));
+    let enter = |repeat| named_press(Named::Enter, Code::Enter, Modifiers::NONE, repeat);
+    let _ = app.update(enter(false));
+    assert!(app.search.number.is_none());
+    assert_eq!(app.search.current_match_index, 1);
+    let _ = app.update(enter(true));
+    assert_eq!(app.search.current_match_index, 1);
+    let _ = app.update(named_press(Named::Home, Code::Home, Modifiers::CTRL, false));
+    assert_eq!(app.search.current_match(), hit);
     let copy = request(app);
     let _ = app.update(Message::SearchCopy(copy.clone()));
     assert!(app.toasts.last().is_some_and(|t| t.text == "Copied match"));
@@ -570,11 +587,23 @@ fn check_find_copy(app: &mut Frost) {
         .last()
         .is_some_and(|t| t.text == "Copied terminal row"));
 
+    assert_eq!(
+        app.find_copy_feedback(),
+        Some(("Copied terminal row", false))
+    );
+    assert_eq!(
+        app.toasts
+            .iter()
+            .filter(|toast| matches!(toast.kind, ToastKind::FindCopy { .. }))
+            .count(),
+        1
+    );
     // Search input might change and return to the exact same visible row
     // between pointer down and the delayed action.
     let _ = app.update(Message::SearchInput("history".into()));
     let _ = app.update(Message::SearchInput("needle".into()));
     assert_eq!(app.search.current_match(), hit);
+    assert!(app.find_copy_feedback().is_none());
     let _ = app.update(Message::SearchCopy(copy));
     let _ = app.update(Message::SearchCopy(find_copy::Request {
         session_id: session_id.wrapping_add(1),

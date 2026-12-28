@@ -154,14 +154,41 @@ impl Frost {
                     }
                     FindCopy::Line | FindCopy::Rows => "Copied terminal row".to_owned(),
                 };
-                self.push_toast(note, ToastKind::Success);
+                self.push_toast(
+                    note,
+                    ToastKind::FindCopy {
+                        identity: request.identity,
+                        warning: false,
+                    },
+                );
                 Task::batch([iced::clipboard::write(value), refocus])
             }
             Err(reason) => {
-                self.push_toast(reason, ToastKind::Warning);
+                self.push_toast(
+                    reason,
+                    ToastKind::FindCopy {
+                        identity: request.identity,
+                        warning: true,
+                    },
+                );
                 refocus
             }
         }
+    }
+
+    /// Use the normal expiry timer, but hide a notice as soon as the
+    /// selection, query, pane or active screen changes.
+    pub(super) fn find_copy_feedback(&self) -> Option<(&str, bool)> {
+        let current = self.search.copy_identity();
+        self.toasts
+            .iter()
+            .rev()
+            .find_map(|toast| match &toast.kind {
+                ToastKind::FindCopy { identity, warning } if Arc::ptr_eq(identity, &current) => {
+                    Some((toast.text.as_str(), *warning))
+                }
+                _ => None,
+            })
     }
 
     pub(super) fn find_copy_buttons(&self) -> Element<'static, Message> {

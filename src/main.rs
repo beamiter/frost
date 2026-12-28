@@ -59,6 +59,7 @@ mod eva_workspace_materials;
 mod file_preview;
 mod find_copy;
 mod find_focus;
+mod find_number;
 mod fold_preview;
 mod font_zoom;
 mod font_zoom_scope;
@@ -1903,10 +1904,11 @@ static AI_ASK_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
 static AI_SUGGESTION_INPUT_ID: once_cell::sync::Lazy<iced::widget::Id> =
     once_cell::sync::Lazy::new(|| iced::widget::Id::new("jterm-ai-suggestion-input"));
 
-/// Toast kind drives the accent color of the floating notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Toast kind determines placement and accent color.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ToastKind {
     Info,
+    FindCopy { identity: Arc<()>, warning: bool },
     CodexPreview(usize),
     Success,
     Warning,
@@ -5798,6 +5800,7 @@ enum Message {
     SearchInput(String),
     SearchNavigate(search::FindMove),
     SearchDismiss,
+    SearchNumber(find_number::Action),
     SearchCopy(find_copy::Request),
     SearchOpeningPaste(usize, std::sync::Arc<()>, Option<String>),
     SearchRevealMatch(Box<SearchRevealTarget>),
@@ -12876,6 +12879,9 @@ impl Frost {
         // from this session. Keep unrelated notifications in place.
         if matches!(kind, ToastKind::CodexPreview(_)) {
             self.toasts.retain(|toast| toast.kind != kind);
+        } else if matches!(kind, ToastKind::FindCopy { .. }) {
+            self.toasts
+                .retain(|toast| !matches!(toast.kind, ToastKind::FindCopy { .. }));
         }
         // Key auto-repeat — holding a chord that refuses, like prompt
         // navigation at the oldest prompt — would otherwise stack four copies
@@ -24299,6 +24305,15 @@ impl Frost {
                         return task;
                     }
                     let find_key = find_focus::shortcut_key(&key, &modified_key, location);
+                    if let Some(task) = self.find_number_key(
+                        find_key,
+                        physical_key,
+                        modifiers,
+                        repeat,
+                        text.as_deref(),
+                    ) {
+                        return task;
+                    }
                     if let Some(task) =
                         self.find_command_key(find_key, physical_key, modifiers, repeat)
                     {
@@ -26050,6 +26065,7 @@ impl Frost {
                     post_update_task = find_focus::refocus(SEARCH_INPUT_ID.clone());
                 }
             }
+            Message::SearchNumber(action) => return self.find_number_action(action),
             Message::SearchCopy(request) => return self.copy_find_result(request),
             Message::SearchOpeningPaste(session, token, text) => {
                 return self.finish_find_paste(session, &token, text);
@@ -26074,7 +26090,7 @@ impl Frost {
                 }
             }
             Message::SearchInput(value) => {
-                if self.search.set_query(value) {
+                if self.search.number.is_none() && self.search.set_query(value) {
                     self.recompute_search();
                 }
             }
@@ -28792,6 +28808,9 @@ impl Frost {
                 {
                     continue;
                 }
+                // Copy feedback belongs to the Find bar, even when it
+                // moves to the bottom of the window.
+                ToastKind::FindCopy { .. } => continue,
                 ToastKind::Info | ToastKind::CodexPreview(_) => ("ℹ", self.c_accent()),
                 ToastKind::Success => ("✓", Color::from_rgb8(88, 214, 152)),
                 ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
@@ -35326,7 +35345,10 @@ impl Frost {
         };
         let root = crate::widget_identity_scope::transient_overlay(
             root,
-            (!self.toasts.is_empty()).then(|| self.toast_overlay()),
+            self.toasts
+                .iter()
+                .any(|toast| !matches!(toast.kind, ToastKind::FindCopy { .. }))
+                .then(|| self.toast_overlay()),
         );
         // Resize grips sit above everything, including the overlays: the
         // window border has to stay grabbable whatever panel is open.
@@ -35467,26 +35489,37 @@ impl Frost {
         let shortcuts = move |event: &keyboard::Event| {
             focused_find_shortcut(&self.keybindings, event, reveal_key.as_ref())
         };
+        let editing_number = self.search.number.is_some();
         let input = find_focus::input_with_keys(
             SEARCH_INPUT_ID.clone(),
             &self.search.query,
             text_input("Find in terminal…", &self.search.query)
                 .style(self.popup_input_style())
-                .on_input(Message::SearchInput)
+                .on_input_maybe((!editing_number).then_some(Message::SearchInput))
                 .size(self.effective_font_size())
                 .width(Length::Fixed(
                     220.0_f32.min((self.win_size.width - 40.0).max(1.0)),
                 )),
             Some(Box::new(shortcuts)),
-            self.terminal_mouse_active(),
+            self.terminal_mouse_active() && !editing_number,
             Some(find_focus::PickerKeys::TerminalFind),
         );
         // Keep counts with navigation so wrapped copy controls can share
         // the last line with Close on narrow panes.
-        let mut bar = row![input, regex_btn, case_btn, word_btn, navigation]
-            .spacing(6)
-            .align_y(iced::Alignment::Center);
-        if !status.is_empty() {
+        let mut bar = row![input].spacing(6).align_y(iced::Alignment::Center);
+        if let Some(number) = &self.search.number {
+            bar = bar.push(self.find_number_controls(number));
+        } else {
+            bar = bar
+                .push(regex_btn)
+                .push(case_btn)
+                .push(word_btn)
+                .push(navigation);
+            if self.search.matches.len() >= 2 {
+                bar = bar.push(self.find_number_button(hint_position));
+            }
+        }
+        if !editing_number && !status.is_empty() {
             let err = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[1]);
             let warn = Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
             let pill_text = self.c_text();
@@ -35541,9 +35574,19 @@ impl Frost {
             };
             bar = bar.push(status);
         }
-        let bar = bar.push(self.find_copy_buttons()).push(close_btn);
+        if !editing_number {
+            bar = bar.push(self.find_copy_buttons()).push(close_btn);
+            if let Some((note, warning)) = self.find_copy_feedback() {
+                let color = if warning {
+                    Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3])
+                } else {
+                    self.c_text()
+                };
+                bar = bar.push(text(note).size(self.effective_font_size()).color(color));
+            }
+        }
         let mut content = column![bar.wrap()].spacing(6);
-        if let Some(target) = reveal {
+        if let Some(target) = reveal.filter(|_| !editing_number) {
             content = content.push(
                 row![
                     text("Match is hidden in a collapsed block").size(self.effective_font_size()),

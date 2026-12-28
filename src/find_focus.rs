@@ -28,6 +28,8 @@ struct Input<'a, Message, Theme, Renderer> {
 #[derive(Clone, Copy)]
 pub(crate) enum PickerKeys {
     TerminalFind,
+    // Preserve the key that opened this editor across the widget change.
+    TerminalNumber(Option<keyboard::key::Physical>),
     PreviewFind,
     QuickSelect,
     Workflows,
@@ -100,6 +102,11 @@ pub(crate) fn find_move(
     }
 }
 
+pub(crate) fn find_number_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    modifiers == keyboard::Modifiers::ALT
+        && matches!(key, keyboard::Key::Character(letter) if letter.eq_ignore_ascii_case("g"))
+}
+
 pub(crate) fn is_copy_key(key: &keyboard::Key) -> bool {
     matches!(key, keyboard::Key::Character(s) if s.eq_ignore_ascii_case("y"))
 }
@@ -147,7 +154,9 @@ impl PickerKeys {
         // Home/End/Insert keys can be digits, which still belong to the query.
         let edge = matches!(modified_key, Key::Named(Named::Home | Named::End));
         match self {
-            Self::TerminalFind | Self::PreviewFind | Self::Commands => false,
+            Self::TerminalFind | Self::TerminalNumber(_) | Self::PreviewFind | Self::Commands => {
+                false
+            }
             Self::Workflows | Self::History | Self::Blocks => edge && *modifiers == Modifiers::CTRL,
             Self::QuickSelect => {
                 // Preserve the base letter for Ctrl+M/U, but distinguish a
@@ -231,6 +240,10 @@ pub(crate) fn composition_owns_focus_traversal(state: &mut dyn Any) -> bool {
 pub(crate) struct ShortcutHold(Option<keyboard::key::Physical>);
 
 impl ShortcutHold {
+    pub(crate) fn held(&self) -> Option<keyboard::key::Physical> {
+        self.0
+    }
+
     pub(crate) fn claim(&mut self, key: keyboard::key::Physical) {
         self.0 = Some(key);
     }
@@ -259,6 +272,9 @@ impl ShortcutHold {
 }
 
 struct InputState {
+    // After Alt+G keep the suffix of this Iced event batch on the ordered
+    // WindowKey stream until the dedicated number editor is installed.
+    number_handoff: bool,
     shortcut_hold: ShortcutHold,
     composition: Composition,
     window_focused: bool,
@@ -395,7 +411,11 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
 
     fn state(&self) -> tree::State {
         tree::State::new(InputState {
-            shortcut_hold: ShortcutHold::default(),
+            number_handoff: false,
+            shortcut_hold: match self.picker {
+                Some(PickerKeys::TerminalNumber(key)) => ShortcutHold(key),
+                _ => ShortcutHold::default(),
+            },
             composition: Composition::Idle,
             window_focused: true,
         })
@@ -405,6 +425,7 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         vec![Tree::new(self.content.as_widget())]
     }
     fn diff(&self, tree: &mut Tree) {
+        tree.state.downcast_mut::<InputState>().number_handoff = false;
         tree.diff_children(std::slice::from_ref(&self.content));
         sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
     }
@@ -532,13 +553,33 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 // IME commit should never fall through to the terminal.
                 if self.switcher.is_some()
                     || self.picker.is_some_and(|mode| {
-                        !matches!(mode, PickerKeys::TerminalFind | PickerKeys::PreviewFind)
+                        !matches!(
+                            mode,
+                            PickerKeys::TerminalFind
+                                | PickerKeys::TerminalNumber(_)
+                                | PickerKeys::PreviewFind
+                        )
                     })
                     || matches!(event, Event::InputMethod(_))
                 {
                     shell.capture_event();
                 }
                 return;
+            }
+        }
+        if state.number_handoff {
+            match event {
+                Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) => {
+                    if *repeat {
+                        shell.capture_event();
+                    }
+                    return;
+                }
+                Event::InputMethod(_) => {
+                    shell.capture_event();
+                    return;
+                }
+                _ => {}
             }
         }
         if let Some(keys) = &self.switcher {
@@ -599,8 +640,10 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     ..
                 } = event
                 {
-                    if matches!(mode, PickerKeys::TerminalFind)
-                        && owns_input
+                    if matches!(
+                        mode,
+                        PickerKeys::TerminalFind | PickerKeys::TerminalNumber(_)
+                    ) && owns_input
                         && is_editor_paste(key, *modifiers)
                     {
                         // Leave the original press with the child text editor:
@@ -614,8 +657,9 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                     let hold = match mode {
                         // Keep copying in order with Enter and history navigation.
                         // Explicit pane bindings stay with the shortcut handler.
-                        PickerKeys::TerminalFind => {
-                            (find_copy_chord(key, *modifiers).is_some()
+                        PickerKeys::TerminalFind | PickerKeys::TerminalNumber(_) => {
+                            (find_number_chord(key, *modifiers)
+                                || find_copy_chord(key, *modifiers).is_some()
                                 || find_move(
                                     shortcut_key(key, modified_key, *location),
                                     *modifiers,
@@ -642,6 +686,11 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                         state.shortcut_hold.claim(*physical_key);
                         if owns_input && (*repeat || state.composition.owns_key()) {
                             shell.capture_event();
+                        } else if owns_input
+                            && matches!(mode, PickerKeys::TerminalFind)
+                            && find_number_chord(key, *modifiers)
+                        {
+                            state.number_handoff = true;
                         }
                         // Leave fresh presses on the ordered stream with arrows.
                         return;
@@ -713,6 +762,7 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
                 self.picker,
                 Some(
                     PickerKeys::TerminalFind
+                        | PickerKeys::TerminalNumber(_)
                         | PickerKeys::PreviewFind
                         | PickerKeys::History
                         | PickerKeys::Blocks
@@ -1041,6 +1091,137 @@ mod tests {
                 assert_eq!(messages.remove(0), Message::Input(String::new()));
             }
             assert_eq!(messages, [Message::Input(letter.into())]);
+        }
+    }
+
+    #[test]
+    fn find_number_field_adopts_the_opening_physical_key_but_accepts_a_fresh_press() {
+        use keyboard::{
+            key::{Code, Physical},
+            Key, Location, Modifiers,
+        };
+        let renderer = software_renderer();
+        let physical = Physical::Code(Code::KeyG);
+        let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = input_with_keys(
+            Id::new("match-number"),
+            "",
+            text_input("", "").on_input(Message::Input),
+            None,
+            true,
+            Some(PickerKeys::TerminalNumber(Some(physical))),
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = Rectangle::with_size(Size::new(220.0, 60.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        tree.children[0].state.downcast_mut::<InputState>().focus();
+        for repeat in [true, true, false] {
+            let press = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character("g".into()),
+                modified_key: Key::Character("g".into()),
+                location: Location::Standard,
+                physical_key: physical,
+                modifiers: Modifiers::NONE,
+                repeat,
+                text: Some("g".into()),
+            });
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &press,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut Paste(""),
+                &mut shell,
+                &viewport,
+            );
+            assert!(shell.is_event_captured());
+            if repeat {
+                assert!(messages.is_empty());
+            } else {
+                assert_eq!(messages, [Message::Input("g".into())]);
+            }
+        }
+    }
+
+    #[test]
+    fn find_number_prefix_moves_only_the_rest_of_the_query_batch_to_window_key() {
+        use keyboard::{
+            key::{Code, Physical},
+            Key, Location, Modifiers,
+        };
+        let renderer = software_renderer();
+        let viewport = Rectangle::with_size(Size::new(340.0, 60.0));
+        let press = |key: &'static str, modifiers: Modifiers, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(key.into()),
+                modified_key: Key::Character(key.into()),
+                location: Location::Standard,
+                physical_key: Physical::Code(if key == "g" { Code::KeyG } else { Code::Digit3 }),
+                modifiers,
+                repeat,
+                text: Some(key.into()),
+            })
+        };
+        for claimed in [false, true] {
+            let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = input_with_keys(
+                Id::new("query"),
+                "",
+                text_input("", "").on_input(Message::Input),
+                Some(Box::new(move |event| match event {
+                    keyboard::Event::KeyPressed { key, modifiers, .. }
+                        if claimed && find_number_chord(key, *modifiers) =>
+                    {
+                        Some(Message::Toggle)
+                    }
+                    _ => None,
+                })),
+                true,
+                Some(PickerKeys::TerminalFind),
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            tree.children[0].state.downcast_mut::<InputState>().focus();
+            let mut messages = Vec::new();
+            let mut send = |event| {
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut Paste(""),
+                    &mut shell,
+                    &viewport,
+                );
+                shell.is_event_captured()
+            };
+            assert!(send(press("3", Modifiers::NONE, false)));
+            assert_eq!(send(press("g", Modifiers::ALT, false)), claimed);
+            assert!(send(press("g", Modifiers::NONE, true)));
+            assert_eq!(send(press("3", Modifiers::NONE, false)), claimed);
+            if claimed {
+                assert_eq!(
+                    messages,
+                    [
+                        Message::Input("3".into()),
+                        Message::Toggle,
+                        Message::Input("33".into())
+                    ]
+                );
+            } else {
+                assert_eq!(messages, [Message::Input("3".into())]);
+            }
         }
     }
 

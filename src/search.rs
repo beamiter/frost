@@ -10,9 +10,12 @@ use std::sync::Arc;
 
 #[path = "search/copy.rs"]
 mod copy;
+#[path = "search/number.rs"]
+mod number;
 pub(crate) use copy::FindCopy;
+pub(crate) use number::MatchNumber;
 
-pub(crate) const MAX_SEARCH_MATCHES: usize = 20_000;
+pub(crate) use jterm_core::terminal_find::MAX_SEARCH_MATCHES;
 pub(crate) const MAX_RETAINED_FIND_ROWS: usize = 8192;
 pub(crate) const MAX_RETAINED_FIND_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MATCH_LIMIT_MESSAGE: &str = "Showing 20,000 matches (limit)";
@@ -83,6 +86,9 @@ pub struct SearchState {
     /// Keep a floating Find bar clear of its own active line. Hidden or
     /// transiently invalidated results leave the previous edge unchanged.
     pub(crate) panel_below: bool,
+
+    /// Numbered jumps belong to the current query, pane and screen.
+    pub(crate) number: Option<MatchNumber>,
 
     /// 搜索输入框中的文本
     pub query: String,
@@ -182,6 +188,14 @@ impl SearchState {
             return false;
         }
         let criteria_changed = !self.results_for(session_id);
+        if criteria_changed
+            || self
+                .number
+                .as_ref()
+                .is_some_and(|number| !number.owns(terminal, session_id))
+        {
+            self.number = None;
+        }
         let selected = self.current_match_anchor.filter(|(_, found)| {
             !criteria_changed && preserve_match && self.current_match() == Some(*found)
         });
@@ -206,6 +220,9 @@ impl SearchState {
             .then_some(window);
         if criteria_changed {
             self.results_criteria = Some((self.query.clone(), self.mode()));
+        }
+        if matches.len() < 2 {
+            self.number = None;
         }
         self.matches = matches;
         self.results_session_id = Some(session_id);
@@ -251,7 +268,7 @@ impl SearchState {
         session_id: usize,
         movement: FindMove,
     ) {
-        if self.query_suspended() {
+        if self.query_suspended() || self.number.is_some() {
             return;
         }
         if *dirty || !self.results_for(session_id) {
@@ -328,6 +345,7 @@ impl SearchState {
     }
 
     pub(crate) fn invalidate_results(&mut self) {
+        self.number = None;
         self.retire_copy();
         self.matches.clear();
         self.matching_rows = 0;
@@ -430,6 +448,7 @@ impl SearchState {
     pub fn new() -> Self {
         Self {
             is_open: false,
+            number: None,
             panel_below: false,
             query: String::new(),
             use_regex: false,
@@ -466,6 +485,7 @@ impl SearchState {
     /// 关闭搜索面板
     pub fn close(&mut self) {
         self.is_open = false;
+        self.number = None;
         self.panel_below = false;
         self.opening_paste = None;
         self.retire_copy();
@@ -534,6 +554,7 @@ impl SearchState {
     }
 
     pub fn set_query(&mut self, query: impl Into<String>) -> bool {
+        self.number = None;
         self.cancel_opening_paste();
         let query = query.into();
         if query.len() > MAX_SEARCH_QUERY_BYTES {

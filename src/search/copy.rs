@@ -1,25 +1,12 @@
 //! Copy the exact physical source rows used by Find. No terminal selection,
 //! reflowed viewport text, style escapes, or non-matching continuations.
 use super::{
-    Arc, FindLine, SearchEngine, SearchRow, SearchScratch, SearchState, TerminalState,
+    Arc, SearchEngine, SearchRow, SearchScratch, SearchState, TerminalState,
     MAX_RETAINED_FIND_ROWS, MAX_RETAINED_FIND_SOURCE_BYTES, MAX_SEARCH_MATCHES,
 };
-use crate::block_hit_copy::MAX_COPY_BYTES;
+pub(crate) use jterm_core::terminal_find::FindCopy;
+use jterm_core::terminal_find::{SourceCursor, CAPPED, PARTIAL, STALE};
 use std::ops::Range;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FindCopy {
-    Match,
-    Line,
-    Rows,
-    Matches,
-}
-
-impl FindCopy {
-    pub(crate) fn batch(self) -> bool {
-        matches!(self, Self::Rows | Self::Matches)
-    }
-}
 
 // Scrolling the viewport alone never changes a physical hit. PTY batches,
 // resizes, history edits and screen changes do.
@@ -31,6 +18,10 @@ pub(super) struct CopySource {
 }
 
 impl CopySource {
+    pub(super) fn same_screen(self, terminal: &TerminalState) -> bool {
+        self.alternate == terminal.is_alt_buffer_active()
+    }
+
     pub(super) fn capture(terminal: &TerminalState) -> Self {
         Self {
             grid: terminal.grid_version,
@@ -39,13 +30,6 @@ impl CopySource {
         }
     }
 }
-
-const STALE: &str = "Find result changed. Choose a current match to copy.";
-const UNSAFE: &str = "Not copied. Text contains control or visual-spoofing characters.";
-
-const PARTIAL: &str = "Only part of the terminal was searched. Copy a single row instead.";
-const CAPPED: &str = "Match limit reached. Narrow the search to copy all results.";
-const TOO_LARGE: &str = "Find results exceed 1 MiB. Narrow the search to copy them.";
 
 impl SearchState {
     pub(crate) fn copy_identity(&self) -> Arc<()> {
@@ -64,7 +48,8 @@ impl SearchState {
         session_id: usize,
         dirty: bool,
     ) -> bool {
-        self.can_present(session_id, dirty)
+        self.number.is_none()
+            && self.can_present(session_id, dirty)
             && self.copy_source == Some(CopySource::capture(terminal))
             && self.current_match_anchor.is_some_and(|(row, found)| {
                 self.current_match() == Some(found)
@@ -182,18 +167,24 @@ impl SearchState {
                 &group[..1]
             };
             for hit in fragments {
-                let columns = matches!(part, FindCopy::Match | FindCopy::Matches)
-                    .then_some(hit.col_start..hit.col_end);
-                let text = original.copy_fragment(terminal, &line, columns, &mut cursor)?;
-                if part.batch()
-                    && output.len() + usize::from(!output.is_empty()) + text.len() > MAX_COPY_BYTES
-                {
-                    return Err(TOO_LARGE);
-                }
-                if !output.is_empty() {
-                    output.push('\n');
-                }
-                output.push_str(text);
+                let (text, columns) = if matches!(part, FindCopy::Match | FindCopy::Matches) {
+                    let span = hit.col_start..hit.col_end;
+                    (
+                        original
+                            .original_columns(span.clone(), &mut cursor)
+                            .ok_or(STALE)?,
+                        span,
+                    )
+                } else {
+                    // Only rich rows have annotated spans to certify.
+                    (
+                        original.text,
+                        0..original.columns.last().map_or(0, |&(_, end)| end),
+                    )
+                };
+                part.append(&mut output, text, || {
+                    terminal.find_columns_are_certified(&line, columns, text)
+                })?;
             }
             scratch.release_oversized();
         }
@@ -201,55 +192,14 @@ impl SearchState {
     }
 }
 
-// Remember the previous *start*, not end, since literal hits can overlap.
-// A dense Unicode row only walks the gaps and the text being copied.
-struct SourceCursor {
-    ascii: bool,
-    scalar: usize,
-    byte: usize,
-}
-
-impl SourceCursor {
-    fn new(text: &str) -> Self {
-        Self {
-            ascii: text.is_ascii(),
-            scalar: 0,
-            byte: 0,
-        }
-    }
-}
-
 impl SearchRow<'_> {
-    fn copy_fragment(
-        &self,
-        terminal: &TerminalState,
-        line: &FindLine<'_>,
-        columns: Option<Range<usize>>,
-        cursor: &mut SourceCursor,
-    ) -> Result<&str, &'static str> {
-        let (text, columns) = match columns {
-            Some(span) => (
-                self.original_columns(span.clone(), cursor).ok_or(STALE)?,
-                span,
-            ),
-            // Only rich rows have annotated spans to certify. Plain text
-            // with an unsafe character must fail regardless of its length.
-            None => (self.text, 0..self.columns.last().map_or(0, |&(_, end)| end)),
-        };
-        if text.is_empty() {
-            return Err(STALE);
-        }
-        if crate::review_text::line_is_unsafe(text)
-            && !terminal.find_columns_are_certified(line, columns, text)
-        {
-            return Err(UNSAFE);
-        }
-        Ok(text)
-    }
-
     /// Map physical edges back to original scalar boundaries. Every scalar
     /// of an annotated glyph shares one span, even for a partial regex hit.
-    fn original_columns(&self, columns: Range<usize>, cursor: &mut SourceCursor) -> Option<&str> {
+    fn original_columns<'a>(
+        &self,
+        columns: Range<usize>,
+        cursor: &mut SourceCursor<'a>,
+    ) -> Option<&'a str> {
         let (first, end) = if self.columns.is_empty() {
             (columns.start, columns.end)
         } else {
@@ -266,16 +216,7 @@ impl SearchRow<'_> {
         {
             return None;
         }
-        if cursor.ascii {
-            return self.text.get(first..end);
-        }
-        let tail = self.text.get(cursor.byte..)?;
-        let mut offsets = tail.char_indices();
-        let start = offsets.nth(first.checked_sub(cursor.scalar)?)?.0;
-        cursor.scalar = first;
-        cursor.byte += start;
-        let stop = offsets.nth(end - first - 1).map_or(tail.len(), |(i, _)| i);
-        tail.get(start..stop)
+        cursor.fragment(first..end)
     }
 }
 
@@ -283,6 +224,7 @@ impl SearchRow<'_> {
 mod tests {
     use super::*;
     use crate::terminal::{NativeGraphemeLayout, FIND_SOURCE_ROWS};
+    use jterm_core::terminal_find::{MAX_COPY_BYTES, TOO_LARGE, UNSAFE};
     use FindCopy::{Line, Match, Matches};
 
     fn find(terminal: &TerminalState, query: &str, regex: bool) -> SearchState {
