@@ -2,10 +2,12 @@
 //! Remote editor, workflow forms and palette items use it; unrelated widgets stay intact.
 //! Message tokens reject queued callbacks; this scope also retires pressed/input
 //! state before a newly rendered callback can inherit it.
+use crate::command_palette::viewport::Viewport;
 use iced::advanced::widget::{operation, tree, Id, Operation, Tree};
 use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
 use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 use std::any::Any;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Keep the content's parent stable while a transient overlay appears or expires.
@@ -22,16 +24,23 @@ pub(crate) fn transient_overlay<'a, Message: 'a, Theme: 'a, Renderer: renderer::
 pub(crate) enum QuickShortcut {
     Slot(usize),
     FileNames,
+    Directories,
 }
 
 impl QuickShortcut {
-    fn resolve(value: &str, mods: keyboard::Modifiers, file_names: bool) -> Option<Self> {
+    fn resolve(
+        value: &str,
+        mods: keyboard::Modifiers,
+        file_names: bool,
+        directories: bool,
+    ) -> Option<Self> {
         if mods != keyboard::Modifiers::ALT {
             return None;
         }
         match value.as_bytes() {
             [digit @ b'1'..=b'9'] => Some(Self::Slot(usize::from(*digit - b'1'))),
             [b'n' | b'N'] if file_names => Some(Self::FileNames),
+            [b'd' | b'D'] if directories => Some(Self::Directories),
             _ => None,
         }
     }
@@ -39,11 +48,13 @@ impl QuickShortcut {
 
 struct QuickSelectInput<'a, Message> {
     file_names: bool,
+    directories: bool,
     on_press: Box<dyn Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a>,
 }
 
 struct Scope<'a, Message, Theme, Renderer, Key> {
     identity: Key,
+    palette: Option<&'a RefCell<Viewport>>,
     close_trace: bool,
     quick_select: Option<QuickSelectInput<'a, Message>>,
     focus_pair: Option<FocusPair>,
@@ -117,6 +128,7 @@ pub(crate) fn scope_key<
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        palette: None,
         quick_select: None,
         identity,
         close_trace: false,
@@ -129,14 +141,17 @@ pub(crate) fn scope_key<
 /// can handle the shortcut. Keep this policy local to the requesting editor.
 pub(crate) fn quick_select_input<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
     file_names: bool,
+    directories: bool,
     on_press: impl Fn(QuickShortcut, keyboard::key::Physical) -> Option<Message> + 'a,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        palette: None,
         identity: (),
         close_trace: false,
         quick_select: Some(QuickSelectInput {
             file_names,
+            directories,
             on_press: Box::new(on_press),
         }),
         focus_pair: None,
@@ -151,6 +166,7 @@ pub(crate) fn focus_pair<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rendere
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        palette: None,
         quick_select: None,
         identity: (),
         close_trace: false,
@@ -163,12 +179,29 @@ pub(crate) fn focus_pair<'a, Message: 'a, Theme: 'a, Renderer: renderer::Rendere
     })
 }
 
+/// Measure the scrollable after the header and its wrapped controls have
+/// taken their space. The only child is the result column, one node per row.
+pub(crate) fn palette_results<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
+    viewport: &'a RefCell<Viewport>,
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Element<'a, Message, Theme, Renderer> {
+    Element::new(Scope {
+        identity: (),
+        close_trace: false,
+        palette: Some(viewport),
+        quick_select: None,
+        focus_pair: None,
+        content: content.into(),
+    })
+}
+
 /// Observe the real close button without changing input ownership or callbacks.
 pub(crate) fn close_button<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a>(
     revision: u64,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Element::new(Scope {
+        palette: None,
         quick_select: None,
         identity: revision,
         close_trace: true,
@@ -218,9 +251,21 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
+        let node = self
+            .content
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+            .layout(&mut tree.children[0], renderer, limits);
+        if let Some(viewport) = self.palette {
+            let mut page = viewport.borrow_mut();
+            page.reset(node.size().height);
+            if let Some(column) = node.children().first() {
+                for row in column.children() {
+                    let rect = row.bounds();
+                    page.record(rect.y, rect.y + rect.height);
+                }
+            }
+        }
+        node
     }
 
     fn draw(
@@ -278,7 +323,12 @@ impl<Message, Theme, Renderer: renderer::Renderer, Key: Clone + PartialEq + 'sta
             }),
         ) = (&self.quick_select, event)
         {
-            if let Some(action) = QuickShortcut::resolve(value, *modifiers, shortcuts.file_names) {
+            if let Some(action) = QuickShortcut::resolve(
+                value,
+                *modifiers,
+                shortcuts.file_names,
+                shortcuts.directories,
+            ) {
                 if !repeat && !shell.is_event_captured() {
                     if let Some(message) = (shortcuts.on_press)(action, *physical_key) {
                         shell.publish(message);
@@ -410,10 +460,30 @@ mod tests {
     use iced::widget::{button, Space};
 
     #[test]
+    fn directory_shortcut_requires_an_unbound_exact_alt_chord() {
+        use keyboard::Modifiers as M;
+        for key in ["d", "D"] {
+            assert_eq!(
+                QuickShortcut::resolve(key, M::ALT, false, true),
+                Some(QuickShortcut::Directories)
+            );
+            assert_eq!(QuickShortcut::resolve(key, M::ALT, true, false), None);
+            for mods in [
+                M::NONE,
+                M::ALT | M::CTRL,
+                M::ALT | M::SHIFT,
+                M::ALT | M::LOGO,
+            ] {
+                assert_eq!(QuickShortcut::resolve(key, mods, true, true), None);
+            }
+        }
+    }
+
+    #[test]
     fn quick_select_names_and_slots_require_distinct_exact_alt_chords() {
         use keyboard::Modifiers as Mods;
         use QuickShortcut::{FileNames, Slot};
-        let resolve = QuickShortcut::resolve;
+        let resolve = |key, mods, names| QuickShortcut::resolve(key, mods, names, false);
 
         assert_eq!(resolve("1", Mods::ALT, true), Some(Slot(0)));
         assert_eq!(resolve("9", Mods::ALT, false), Some(Slot(8)));

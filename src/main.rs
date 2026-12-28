@@ -18509,17 +18509,13 @@ impl Frost {
         block_search_layout::reveal_target(PALETTE_PANEL_ID, PALETTE_LIST_ID, PALETTE_SELECTED_ID)
     }
 
-    fn palette_page_selection(&mut self, delta: isize) {
+    fn palette_page_selection(&mut self, forward: bool) {
         let len = self.palette.result_count();
-        if len == 0 {
-            self.palette.selected = 0;
-            return;
-        }
-        self.palette.selected = self
-            .palette
-            .selected
-            .saturating_add_signed(delta)
-            .min(len - 1);
+        self.palette.selected =
+            self.palette
+                .viewport
+                .borrow()
+                .target(self.palette.selected, len, forward);
     }
 
     /// Route a keypress into the command palette while it is open. Returns
@@ -18598,11 +18594,11 @@ impl Frost {
                 return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::PageUp) => {
-                self.palette_page_selection(-8);
+                self.palette_page_selection(false);
                 return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::PageDown) => {
-                self.palette_page_selection(8);
+                self.palette_page_selection(true);
                 return Some(self.reveal_palette_selection());
             }
             Key::Named(Named::Home) => {
@@ -26260,6 +26256,9 @@ impl Frost {
                                 }
                                 widget_identity_scope::QuickShortcut::FileNames => {
                                     picker.copy_file_names()
+                                }
+                                widget_identity_scope::QuickShortcut::Directories => {
+                                    picker.copy_directories()
                                 }
                             });
                     return self.finish_quick_select(value);
@@ -35917,6 +35916,7 @@ impl Frost {
         let dismiss_epoch = std::sync::Arc::clone(&epoch);
         let picker = self.palette.quick_select.as_ref();
         let names_key = picker.is_some() && self.keybindings.get_command("alt+n").is_none();
+        let directories_key = picker.is_some() && self.keybindings.get_command("alt+d").is_none();
         // Leave space for the result count even with “Copy marked”.
         let max_width = if picker.is_some() { 752.0 } else { 640.0 };
         let panel_width = (self.win_size.width - 32.0).clamp(1.0, max_width);
@@ -35948,6 +35948,7 @@ impl Frost {
             let ready = !self.palette.awaiting_opening_paste();
             widget_identity_scope::quick_select_input(
                 names_key,
+                directories_key,
                 move |shortcut, physical| {
                     ready.then(|| Message::QuickSelectShortcut(epoch.clone(), shortcut, physical))
                 },
@@ -36143,7 +36144,13 @@ impl Frost {
             .popup_text(count_text)
             .size((font_size - 2.0).max(9.0))
             .color(self.c_text_dim());
-        let results = scrollable(list).id(PALETTE_LIST_ID);
+        let results = widget_identity_scope::palette_results(
+            &self.palette.viewport,
+            scrollable(list)
+                .id(PALETTE_LIST_ID)
+                .spacing(4)
+                .height(Length::Shrink),
+        );
         let body = if let (Some(picker), Some(batch)) = (picker, batch) {
             use command_palette::MatchFormat;
             let small = compact || panel_width < 48.0 * font_size;
@@ -36160,6 +36167,7 @@ impl Frost {
                         picker.has_paths()
                     }
                     MatchFormat::FileNames => picker.has_file_names(),
+                    MatchFormat::Directories => picker.has_directories(),
                     _ => picker.has_matches(),
                 };
                 let button = button(self.popup_text(label).size((font_size - 1.0).max(9.0)))
@@ -36206,6 +36214,15 @@ impl Frost {
                     }
                 ),
                 copy(
+                    "Dirs",
+                    MatchFormat::Directories,
+                    if directories_key {
+                        "Copy distinct explicit parent directories from marks or all matches (Alt+D)"
+                    } else {
+                        "Copy distinct explicit parent directories from marks or all matches"
+                    }
+                ),
+                copy(
                     "Args",
                     MatchFormat::Args,
                     "POSIX shells only (Ctrl+Alt+Enter). If a path starts with -, add -- before the paths when supported."
@@ -36238,7 +36255,7 @@ impl Frost {
             ]
             .spacing(if small { 2 } else { 6 })
             .align_y(iced::Alignment::Center);
-            let header: Element<'_, Message> = if panel_width < 37.0 * font_size {
+            let header: Element<'_, Message> = if panel_width < 43.0 * font_size {
                 column![title, actions.wrap()].spacing(2).into()
             } else {
                 row![title, actions].align_y(iced::Alignment::Center).into()
@@ -36254,10 +36271,7 @@ impl Frost {
             }
             // Let the list claim only the space needed by the filtered rows.
             // Keeping it last reserves the controls even with a very long URL.
-            body.push(widget_identity_scope::scope(
-                snapshot,
-                results.spacing(4).height(Length::Shrink),
-            ))
+            body.push(widget_identity_scope::scope(snapshot, results))
         } else {
             let help: Element<'_, Message> = if compact {
                 tooltip(count, hints, tooltip::Position::Top)
@@ -36271,7 +36285,7 @@ impl Frost {
             };
             // As in the tab switcher, reserve the controls before measuring
             // the scrollable. Short lists leave the terminal visible.
-            column![query_line, help, results.spacing(4).height(Length::Shrink)]
+            column![query_line, help, results]
         };
         let inner = container(body.spacing(8))
             .id(PALETTE_PANEL_ID)

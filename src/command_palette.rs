@@ -1,4 +1,6 @@
-/// 命令面板模块：可模糊搜索的动作列表（Ctrl+Shift+P 打开）。
+//! 命令面板模块。Ctrl+Shift+P 打开可模糊搜索的动作列表。
+#[path = "../vendor/palette_viewport.rs"]
+pub(crate) mod viewport;
 use crate::keybindings::{KeyBindings, ShortcutFilter};
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -200,6 +202,7 @@ pub(crate) enum MatchFormat {
     Json,
     Paths,
     FileNames,
+    Directories,
     Args,
     Locations,
 }
@@ -211,6 +214,7 @@ impl MatchFormat {
             Self::Json => picker.copy_json(),
             Self::Paths => picker.copy_paths(),
             Self::FileNames => picker.copy_file_names(),
+            Self::Directories => picker.copy_directories(),
             Self::Args => picker.copy_args(),
             Self::Locations => picker.copy_locations(),
         }
@@ -230,6 +234,7 @@ pub(crate) enum MarkAction {
 
 /// 命令面板状态。
 pub struct PaletteState {
+    pub(crate) viewport: std::cell::RefCell<viewport::Viewport>,
     epoch: std::sync::Arc<()>,
     // Refresh replaces result gestures without retiring the query editor.
     quick_epoch: std::sync::Arc<()>,
@@ -1264,6 +1269,7 @@ impl PaletteState {
         Self {
             epoch: std::sync::Arc::new(()),
             quick_epoch: std::sync::Arc::new(()),
+            viewport: Default::default(),
             quick_revision: std::sync::Arc::new(()),
             input_rejected: false,
             opening_paste: None,
@@ -1414,6 +1420,7 @@ impl PaletteState {
                 MarkAction::Clear => picker.clear_marks(),
             };
         if changed {
+            self.viewport.get_mut().reset(0.);
             if picker.reviewing() && !matches!(action, MarkAction::ToggleReview) {
                 // Removing the highlight picks the next or last mark.
                 self.selected = self
@@ -1555,6 +1562,7 @@ impl PaletteState {
     /// Matching belongs to query/MRU changes, never repaint, navigation or
     /// activation. Names/descriptions are immutable and prepared only once.
     fn rebuild_filtered(&mut self) {
+        self.viewport.get_mut().reset(0.);
         #[cfg(test)]
         {
             self.rebuild_count += 1;
@@ -1802,6 +1810,7 @@ impl PaletteState {
     }
 
     fn reject_command_input(&mut self) {
+        self.viewport.get_mut().reset(0.);
         self.input_rejected = true;
         self.filtered_indices.clear();
         self.selected = 0;
@@ -1905,11 +1914,12 @@ mod tests {
         assert!(!palette.mru.contains(&CopyDirectory));
     }
 
-    const MATCH_FORMATS: [MatchFormat; 6] = [
+    const MATCH_FORMATS: [MatchFormat; 7] = [
         MatchFormat::Lines,
         MatchFormat::Json,
         MatchFormat::Paths,
         MatchFormat::FileNames,
+        MatchFormat::Directories,
         MatchFormat::Args,
         MatchFormat::Locations,
     ];
