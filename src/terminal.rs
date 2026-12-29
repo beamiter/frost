@@ -19036,6 +19036,10 @@ mod tests {
         for title in [
             "JVide [W] · 测试.rs",
             "JVide [E] · 测试.rs",
+            "JVide [E+] · 测试.rs",
+            "JVide [E*] · 测试.rs",
+            "JVide [W+] · 测试.rs",
+            "JVide [W*] · 测试.rs",
             "JVide [SH]",
             "JVide [SH*]",
         ] {
