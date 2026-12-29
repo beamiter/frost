@@ -40,7 +40,16 @@ pub(crate) struct Preview {
     pub location: Option<(usize, Option<usize>)>,
     lines: Vec<usize>,
     document: Option<DocumentPage>,
-    cjk_table: bool,
+    use_cjk_font: bool,
+    table: bool,
+}
+
+// Keep glyph choice and table-only width corrections together so column
+// navigation measures the same runs the preview paints.
+#[derive(Debug, Clone, Copy)]
+struct SourceFont {
+    face: iced::Font,
+    table: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -58,14 +67,12 @@ impl Preview {
         document: Option<DocumentPage>,
     ) -> Self {
         let mut lines = Vec::new();
-        let mut cjk_table = false;
+        let mut use_cjk_font = false;
+        let mut table = false;
         if let Content::Text(value) = &content {
-            // Discover this once per decoded page, not on every paint. A
-            // generic monospace face can trigger a font database search for
-            // each CJK break opportunity in every visible cell.
             // Archive tables share a suffix across ZIP, TAR, CBZ and
             // other package types, including continuation pages.
-            cjk_table = document.as_ref().is_some_and(|doc| {
+            table = document.as_ref().is_some_and(|doc| {
                 doc.label.ends_with(" · bytes / name")
                     || matches!(
                         doc.label.split_whitespace().next(),
@@ -82,12 +89,24 @@ impl Preview {
                                 | "SQLite"
                         )
                     )
-            }) && value.chars().any(|c| {
-                matches!(c as u32,
-                    0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
-                    0xf900..=0xfaff | 0x20000..=0x2fa1f
-                )
             });
+            // A generic face can cause a font database search at each CJK
+            // break opportunity. Keep its metrics for short snippets and
+            // occasional comments, but switch after a few lines of prose.
+            // Tables rely on matching column widths even for a single cell.
+            const CJK_THRESHOLD: usize = 128;
+            let threshold = if table { 1 } else { CJK_THRESHOLD };
+            use_cjk_font = !value.is_ascii()
+                && value
+                    .chars()
+                    .filter(|&c| {
+                        matches!(c as u32,
+                            0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
+                            0xf900..=0xfaff | 0x20000..=0x2fa1f
+                        )
+                    })
+                    .nth(threshold - 1)
+                    .is_some();
             lines.push(0);
             lines.extend(value.match_indices('\n').map(|(offset, _)| offset + 1));
         }
@@ -97,26 +116,32 @@ impl Preview {
             location,
             lines,
             document,
-            cjk_table,
+            use_cjk_font,
+            table,
         }
     }
 
     // Keep advanced shaping and its missing-glyph fallback. Use the same
     // primary font for the gutter, cells, highlight runs and jump metrics.
-    fn source_font(&self, cjk_mono: Option<iced::Font>) -> iced::Font {
-        if !self.cjk_table {
-            return iced::Font::MONOSPACE;
-        }
+    fn source_font(&self, cjk_mono: Option<iced::Font>) -> SourceFont {
         // Fontconfig can time out while building a cold desktop cache.
         // Share the editor's cached coverage check before falling back.
-        cjk_mono.unwrap_or_else(|| {
-            crate::terminal_view::native_editor_glyph_font(
-                iced::Font::MONOSPACE,
-                "中",
-                false,
-                false,
-            )
-        })
+        let face = if self.use_cjk_font {
+            cjk_mono.unwrap_or_else(|| {
+                crate::terminal_view::native_editor_glyph_font(
+                    iced::Font::MONOSPACE,
+                    "中",
+                    false,
+                    false,
+                )
+            })
+        } else {
+            iced::Font::MONOSPACE
+        };
+        SourceFont {
+            face,
+            table: self.table,
+        }
     }
 
     fn document(path: PathBuf, index: usize) -> Result<Self, String> {
@@ -4506,7 +4531,7 @@ impl Frost {
             );
             let label = rich_text::<(), Message, _, _>(table_spans(spans, font, font_size))
                 .size(font_size)
-                .font(font)
+                .font(font.face)
                 .wrapping(wrapping);
             let mut row_box = container(label)
                 .padding(SOURCE_LINE_PADDING)
@@ -5143,7 +5168,7 @@ struct WrappedColumnReveal {
     prefix: String,
     suffix: String,
     font_size: f32,
-    font: iced::Font,
+    font: SourceFont,
     viewport: Option<iced::Rectangle>,
     row: Option<iced::Rectangle>,
 }
@@ -5198,10 +5223,11 @@ impl Operation<Message> for WrappedColumnReveal {
 // colors and selection backgrounds intact for find, copy and navigation.
 fn table_spans<'a>(
     spans: Vec<iced::widget::text::Span<'a>>,
-    font: iced::Font,
+    font: SourceFont,
     size: f32,
 ) -> Vec<iced::widget::text::Span<'a>> {
-    if !matches!(font.family, iced::font::Family::Name(name) if name.starts_with("Noto Sans Mono CJK"))
+    if !font.table
+        || !matches!(font.face.family, iced::font::Family::Name(name) if name.starts_with("Noto Sans Mono CJK"))
     {
         return spans;
     }
@@ -5228,7 +5254,7 @@ fn wrapped_column_center(
     suffix: &str,
     width: f32,
     font_size: f32,
-    font: iced::Font,
+    font: SourceFont,
 ) -> Option<f32> {
     use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
     let (glyph, tail) = suffix.split_at(suffix.chars().next()?.len_utf8());
@@ -5240,7 +5266,7 @@ fn wrapped_column_center(
         bounds: iced::Size::new(width, f32::INFINITY),
         size: iced::Pixels(font_size),
         line_height: Default::default(),
-        font,
+        font: font.face,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Shaping::Advanced,
@@ -5252,7 +5278,7 @@ fn wrapped_column_center(
         .map(|rect| rect.center_y())
 }
 
-fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32, font: iced::Font) -> f32 {
+fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32, font: SourceFont) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
     let spans = table_spans(vec![span(value)], font, font_size);
     let width = <iced::Renderer as Renderer>::Paragraph::with_spans(Text {
@@ -5260,7 +5286,7 @@ fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32, font: iced:
         bounds: iced::Size::INFINITE,
         size: iced::Pixels(font_size),
         line_height: Default::default(),
-        font,
+        font: font.face,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Shaping::Advanced,
@@ -5512,7 +5538,10 @@ mod tests {
 
     #[test]
     fn table_width_adjustment_preserves_text_and_highlights() {
-        let font = iced::Font::with_name("Noto Sans Mono CJK SC");
+        let font = SourceFont {
+            face: iced::Font::with_name("Noto Sans Mono CJK SC"),
+            table: true,
+        };
         let line = "末列… │ ───┼─";
         let runs = table_spans(vec![span(line).color(Color::WHITE)], font, 14.);
         assert_eq!(
@@ -5523,10 +5552,11 @@ mod tests {
         assert!(runs
             .iter()
             .any(|s| s.text == "───" && s.size == Some(iced::Pixels(7.))));
-        assert_eq!(
-            table_spans(vec![span(line)], iced::Font::MONOSPACE, 14.).len(),
-            1
-        );
+        let mono = SourceFont {
+            face: iced::Font::MONOSPACE,
+            table: true,
+        };
+        assert_eq!(table_spans(vec![span(line)], mono, 14.).len(), 1);
     }
 
     #[test]
@@ -5557,9 +5587,9 @@ mod tests {
             "TGZ · bytes / name",
         ] {
             let table = preview(label, "ID │ City\n01 │ 杭州");
-            assert_eq!(table.source_font(Some(named)), named);
+            assert_eq!(table.source_font(Some(named)).face, named);
             assert_eq!(
-                table.source_font(None),
+                table.source_font(None).face,
                 crate::terminal_view::native_editor_glyph_font(
                     iced::Font::MONOSPACE,
                     "中",
@@ -5576,15 +5606,53 @@ mod tests {
             ("CBZ · unavailable", "杭州"),
         ] {
             assert_eq!(
-                preview(label, text).source_font(Some(named)),
+                preview(label, text).source_font(Some(named)).face,
                 iced::Font::MONOSPACE
             );
         }
     }
 
     #[test]
+    fn dense_cjk_pages_use_the_fallback_face_without_narrowing_punctuation() {
+        let named = iced::Font::with_name("Noto Sans Mono CJK SC");
+        let style = |text: String, label: Option<&str>| {
+            Preview::new(
+                PathBuf::from("field.txt"),
+                Content::Text(text),
+                None,
+                label.map(|label| DocumentPage {
+                    label: label.into(),
+                    index: 1,
+                    pages: 3,
+                }),
+            )
+            .source_font(Some(named))
+        };
+        for (text, label) in [
+            ("山".repeat(128), None),
+            ("山\n".repeat(128), Some("Source · paged")),
+            ("あカ".repeat(64), Some("EPUB · text")),
+            ("서울".repeat(64), Some("iCalendar · Event")),
+        ] {
+            let font = style(text, label);
+            assert_eq!(font.face, named);
+            let line = "序章 ── 山野……";
+            let spans = table_spans(vec![span(line)], font, 14.);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].text, line);
+            assert_eq!(spans[0].size, None);
+        }
+        for text in ["山".repeat(127), "abcd".repeat(1000), "café".repeat(500)] {
+            assert_eq!(style(text, None).face, iced::Font::MONOSPACE);
+        }
+    }
+
+    #[test]
     fn horizontal_reveal_keeps_nearby_line_numbers_and_reaches_distant_columns() {
-        let font = iced::Font::MONOSPACE;
+        let font = SourceFont {
+            face: iced::Font::MONOSPACE,
+            table: false,
+        };
         assert_eq!(source_reveal_x(" 4 │ ab中", 14.0, 260.0, font), 0.0);
         let long = "12 │ ".to_owned() + &"a".repeat(1500);
         let narrow = source_reveal_x(&long, 14.0, 160.0, font);
@@ -5594,7 +5662,10 @@ mod tests {
 
     #[test]
     fn wrapped_column_uses_visual_rows_and_actual_width() {
-        let font = iced::Font::MONOSPACE;
+        let font = SourceFont {
+            face: iced::Font::MONOSPACE,
+            table: false,
+        };
         let prefix = "word ".repeat(100);
         let first = wrapped_column_center(" 1 │ ", &prefix, 140.0, 14.0, font).unwrap();
         let last = wrapped_column_center(&prefix, "雪 trailing text", 140.0, 14.0, font).unwrap();
