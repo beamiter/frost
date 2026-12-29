@@ -26,9 +26,13 @@ pub(crate) fn compact(label: &str, fits: impl Fn(&str) -> bool) -> Option<String
     // only suffixes starting on a visible character, never a combining mark.
     let prefix = format!("{mark}…");
     if !fits(&prefix) {
-        let tiny = [mark.trim_end(), if mark == "[*] " { "*" } else { "+" }]
-            .into_iter()
-            .find(|s| !mark.is_empty() && fits(s));
+        let choices: &[&str] = match mark {
+            "[+] " => &["[+]", "+"],
+            "[*] " => &["[*]", "*"],
+            "[RO] " => &["[RO]", "RO", "R"],
+            _ => &[],
+        };
+        let tiny = choices.iter().copied().find(|s| fits(s));
         return Some(tiny.unwrap_or("").to_owned());
     }
     let starts: Vec<_> = file
@@ -67,6 +71,14 @@ mod tests {
         assert_eq!(fit(other, 10).unwrap(), "[*] …细.py");
         assert_eq!(fit(other, 3).unwrap(), "[*]");
         assert_eq!(fit(other, 1).unwrap(), "*");
+        let readonly = "JVide [RO] · 订单明细.py";
+        assert_eq!(fit(readonly, 24).unwrap(), readonly);
+        assert_eq!(fit(readonly, 16).unwrap(), "[RO] 订单明细.py");
+        assert_eq!(fit(readonly, 11).unwrap(), "[RO] …细.py");
+        assert_eq!(fit(readonly, 4).unwrap(), "[RO]");
+        assert_eq!(fit(readonly, 2).unwrap(), "RO");
+        assert_eq!(fit(readonly, 1).unwrap(), "R");
+        assert_eq!(fit(readonly, 0).unwrap(), "");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 4).unwrap(), "….rs");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 5).unwrap(), "…e\u{301}.rs");
     }
