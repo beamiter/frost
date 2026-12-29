@@ -11599,7 +11599,9 @@ impl Frost {
     }
 
     fn block_reading_bar_compact(&self) -> bool {
-        self.term_width() < 680.0 * (self.effective_font_size() / 14.0).max(1.0)
+        let header_w = self.reference_layout().header.width.min(self.term_width());
+        let font = self.chrome_font_size().max(self.effective_font_size());
+        native_shell::block_reading_header_compact(header_w, font)
     }
 
     fn block_reading_menu_available(&self, owner: usize) -> bool {
@@ -28157,6 +28159,13 @@ impl Frost {
     fn c_accent(&self) -> Color {
         Theme::rgb_to_color32(self.theme.tabbar.active_border)
     }
+    fn c_semantic_accent(&self, ansi_index: usize) -> Color {
+        theme::legible_accent(
+            self.theme.ansi_color(ansi_index),
+            self.c_panel(),
+            self.c_text(),
+        )
+    }
 
     /// Top tab bar / status bar background, matching the theme's tabbar color.
     fn chrome_bar_style(&self) -> impl Fn(&iced::Theme) -> container::Style {
@@ -28340,16 +28349,14 @@ impl Frost {
                     ..Default::default()
                 })
         };
+        let danger_color = self.c_semantic_accent(1);
         let danger_row_btn = |t: &str, msg: Message| -> Element<'_, Message> {
-            button(
-                self.popup_text(t.to_string())
-                    .color(Color::from_rgb8(255, 134, 142)),
-            )
-            .on_press(msg)
-            .padding([4, 10])
-            .width(Length::Fill)
-            .style(self.ghost_btn_style())
-            .into()
+            button(self.popup_text(t.to_string()).color(danger_color))
+                .on_press(msg)
+                .padding([4, 10])
+                .width(Length::Fill)
+                .style(self.ghost_btn_style())
+                .into()
         };
 
         let mut menu = column![
@@ -28942,8 +28949,9 @@ impl Frost {
     /// Bottom-right toast stack. Each toast is click-dismissable.
     fn toast_overlay(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(6);
+        let panel_bg = self.c_panel();
         let border_color = self.c_border();
-        let text_color = Theme::rgb_to_color32(self.theme.ui.text);
+        let text_color = self.c_text();
         for (idx, t) in self.toasts.iter().enumerate() {
             let (glyph, accent) = match t.kind {
                 ToastKind::CodexPreview(id)
@@ -28955,8 +28963,8 @@ impl Frost {
                 // moves to the bottom of the window.
                 ToastKind::FindCopy { .. } => continue,
                 ToastKind::Info | ToastKind::CodexPreview(_) => ("ℹ", self.c_accent()),
-                ToastKind::Success | ToastKind::Wallpaper => ("✓", Color::from_rgb8(88, 214, 152)),
-                ToastKind::Warning => ("⚠", Color::from_rgb8(245, 194, 108)),
+                ToastKind::Success | ToastKind::Wallpaper => ("✓", self.c_semantic_accent(2)),
+                ToastKind::Warning => ("⚠", self.c_semantic_accent(3)),
             };
             // A Fill child makes the dismissable row consume the whole
             // window and intercepts terminal clicks behind a copy notice.
@@ -28974,7 +28982,10 @@ impl Frost {
                 ..Default::default()
             });
             let style = move |_t: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgba8(15, 23, 38, 0.96))),
+                background: Some(iced::Background::Color(Color {
+                    a: 0.96,
+                    ..panel_bg
+                })),
                 text_color: Some(text_color),
                 border: iced::Border {
                     color: border_color,
@@ -28982,7 +28993,7 @@ impl Frost {
                     radius: 8.0.into(),
                 },
                 shadow: iced::Shadow {
-                    color: Color::from_rgba8(3, 8, 18, 0.45),
+                    color: Color::from_rgba(0.02, 0.04, 0.08, 0.24),
                     offset: iced::Vector::new(0.0, 4.0),
                     blur_radius: 12.0,
                 },
@@ -29243,30 +29254,28 @@ impl Frost {
                     Some(pane) => format!("{}.{}", idx + 1, pane + 1),
                     None => (idx + 1).to_string(),
                 };
-                let index_chip =
-                    container(self.popup_text(number).font(iced::Font::MONOSPACE).color(
+                let chip_fg = self.c_text();
+                let index_chip = container(
+                    self.popup_text(number)
+                        .font(iced::Font::MONOSPACE)
+                        .color(if selected { chip_fg } else { self.c_text_dim() }),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(
                         if selected {
-                            self.c_text()
+                            Color { a: 0.26, ..accent }
                         } else {
-                            self.c_text_dim()
-                        },
-                    ))
-                    .padding([1, 6])
-                    .style(move |_| container::Style {
-                        background: Some(
-                            if selected {
-                                Color { a: 0.26, ..accent }
-                            } else {
-                                Color::from_rgba8(255, 255, 255, 0.07)
-                            }
-                            .into(),
-                        ),
-                        border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
+                            Color { a: 0.08, ..chip_fg }
+                        }
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        radius: 4.0.into(),
                         ..Default::default()
-                    });
+                    },
+                    ..Default::default()
+                });
                 let mut title = column![self
                     .popup_text(hit.label)
                     .width(Length::Fill)
@@ -29412,17 +29421,21 @@ impl Frost {
         let bounded_total = state.hosts.len().min(config::MAX_REMOTE_HOST_UI_ROWS);
         let mut list = column![].spacing(4);
         if state.hosts.is_empty() {
+            let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
+            let preview_fg = self.theme.terminal_foreground();
             let example = container(
                 self.popup_text(
                     "[[remote_hosts]]  # ssh\nname = \"dev\"\nhost = \"dev.example.com\"\nuser = \"yj\"\ndeploy = \"persist\"\nssh_args = [\"-p\", \"22\"]\n\n[[remote_hosts]]  # running container\nname = \"myubuntu\"\nhost = \"myubuntu\"\ndocker = true\ndeploy = \"persist\"",
                 )
                 .font(iced::Font::MONOSPACE)
-                .wrapping(text::Wrapping::WordOrGlyph),
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(preview_fg),
             )
             .width(Length::Fill)
             .padding([8, 10])
             .style(move |_| container::Style {
-                background: Some(Color::from_rgb8(10, 15, 26).into()),
+                background: Some(preview_bg.into()),
+                text_color: Some(preview_fg),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
@@ -29440,6 +29453,7 @@ impl Frost {
                 )
                 .push(example);
         }
+        let danger = self.c_semantic_accent(1);
         for (index, host) in state
             .hosts
             .iter()
@@ -29496,7 +29510,7 @@ impl Frost {
                             column![
                                 self.popup_text(format!("{display_name} · Invalid"))
                                     .wrapping(text::Wrapping::WordOrGlyph)
-                                    .color(Color::from_rgb8(245, 138, 138)),
+                                    .color(danger),
                                 self.popup_text(problem)
                                     .size((font_size * 0.78).max(9.0))
                                     .wrapping(text::Wrapping::WordOrGlyph)
@@ -29506,10 +29520,10 @@ impl Frost {
                         )
                         .width(Length::Fill)
                         .padding([5, 9])
-                        .style(|_| container::Style {
-                            background: Some(Color::from_rgba8(220, 92, 92, 0.09).into()),
+                        .style(move |_| container::Style {
+                            background: Some(Color { a: 0.10, ..danger }.into()),
                             border: iced::Border {
-                                color: Color::from_rgba8(220, 108, 108, 0.30),
+                                color: Color { a: 0.34, ..danger },
                                 width: 1.0,
                                 radius: 6.0.into(),
                             },
@@ -29770,23 +29784,22 @@ impl Frost {
                     } else {
                         format!("{} args", workflow.args.len())
                     };
+                    let pill_fg = self.c_text();
                     info = info.push(
-                        container(
-                            self.popup_text(label)
-                                .color(Color::from_rgb8(176, 198, 255)),
-                        )
-                        .padding([1, 6])
-                        .style(|_| container::Style {
-                            background: Some(Color::from_rgba8(92, 126, 240, 0.20).into()),
-                            border: iced::Border {
-                                color: Color::from_rgba8(120, 152, 255, 0.42),
-                                width: 1.0,
-                                radius: 999.0.into(),
-                            },
-                            ..Default::default()
-                        }),
+                        container(self.popup_text(label).color(pill_fg))
+                            .padding([1, 6])
+                            .style(move |_| container::Style {
+                                background: Some(Color { a: 0.18, ..accent }.into()),
+                                border: iced::Border {
+                                    color: Color { a: 0.44, ..accent },
+                                    width: 1.0,
+                                    radius: 999.0.into(),
+                                },
+                                ..Default::default()
+                            }),
                     );
                 }
+                let tag_tint = self.c_text();
                 for tag in workflow.tags.iter().take(if compact { 0 } else { 3 }) {
                     info = info.push(
                         container(
@@ -29797,7 +29810,13 @@ impl Frost {
                         .max_width(panel_size.width * 0.17)
                         .padding([1, 6])
                         .style(move |_| container::Style {
-                            background: Some(Color::from_rgba8(255, 255, 255, 0.06).into()),
+                            background: Some(
+                                Color {
+                                    a: 0.07,
+                                    ..tag_tint
+                                }
+                                .into(),
+                            ),
                             border: iced::Border {
                                 color: border_color,
                                 width: 1.0,
@@ -29987,13 +30006,16 @@ impl Frost {
                 .color(self.c_text_dim()),
             );
         }
+        let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
+        let preview_fg = self.theme.terminal_foreground();
+        let preview_warning =
+            theme::legible_accent(self.theme.ansi_color(3), preview_bg, preview_fg);
+        let panel_warning = self.c_semantic_accent(3);
         let preview_text = match form.live_command_preview() {
-            Ok(command) => self
-                .popup_text(command.to_owned())
-                .color(Color::from_rgb8(220, 232, 255)),
+            Ok(command) => self.popup_text(command.to_owned()).color(preview_fg),
             Err(reason) => self
                 .popup_text(format!("Preview unavailable — {reason}"))
-                .color(Color::from_rgb8(245, 188, 108)),
+                .color(preview_warning),
         };
         let preview = container(
             preview_text
@@ -30003,7 +30025,8 @@ impl Frost {
         .width(Length::Fill)
         .padding([7, 10])
         .style(move |_| container::Style {
-            background: Some(Color::from_rgb8(10, 15, 26).into()),
+            background: Some(preview_bg.into()),
+            text_color: Some(preview_fg),
             border: iced::Border {
                 color: border_color,
                 width: 1.0,
@@ -30022,7 +30045,7 @@ impl Frost {
             review = review.push(
                 self.popup_text(missing_summary)
                     .wrapping(text::Wrapping::WordOrGlyph)
-                    .color(Color::from_rgb8(245, 188, 108)),
+                    .color(panel_warning),
             );
         }
         // Keep the optional summary in the preview's slot so the argument
@@ -30054,7 +30077,7 @@ impl Frost {
                         self.popup_text(label)
                             .wrapping(text::Wrapping::WordOrGlyph)
                             .color(if is_missing {
-                                Color::from_rgb8(245, 188, 108)
+                                panel_warning
                             } else {
                                 self.c_text_dim()
                             }),
@@ -30360,19 +30383,17 @@ impl Frost {
                 .center_x(Length::Fill),
             );
         } else {
+            let success = self.c_semantic_accent(2);
+            let danger = self.c_semantic_accent(1);
             for (pos, (record, preview, runs)) in state.page_rows().enumerate() {
                 let selected = pos == state.page_selection();
                 let (badge_label, badge_bg, badge_fg) = if record.exit_code == 0 {
-                    (
-                        "✓ 0".to_owned(),
-                        Color::from_rgba8(46, 160, 96, 0.18),
-                        Color::from_rgb8(132, 232, 168),
-                    )
+                    ("✓ 0".to_owned(), Color { a: 0.16, ..success }, success)
                 } else {
                     (
                         format!("✗ {}", record.exit_code),
-                        Color::from_rgba8(220, 82, 82, 0.22),
-                        Color::from_rgb8(252, 148, 148),
+                        Color { a: 0.18, ..danger },
+                        danger,
                     )
                 };
                 let exit_pill = container(
@@ -30906,12 +30927,18 @@ impl Frost {
                 .spacing(1)
                 .width(Length::Fill);
                 let bookmark_help = block_search_bookmark_button_help(bookmarked, stale);
+                let bookmark_color = if bookmarked {
+                    self.c_semantic_accent(3)
+                } else {
+                    self.c_text_dim()
+                };
                 let bookmark_button = button(
                     text(block_search_bookmark_button_text(bookmarked))
-                        .size(self.effective_font_size()),
+                        .size(self.effective_font_size())
+                        .color(bookmark_color),
                 )
                 .padding([5, 8])
-                .style(button::text);
+                .style(self.ghost_btn_style());
                 let bookmark_button = if stale {
                     bookmark_button
                 } else {
@@ -31104,8 +31131,11 @@ impl Frost {
             return None;
         }
         let sess = &self.sessions[self.active];
-        let font_size = ui_typography::reference_role_size(10.5, self.chrome_font_size());
+        let chrome_font = self.chrome_font_size();
+        let font_size = ui_typography::reference_role_size(10.5, chrome_font);
         let compact = self.block_reading_bar_compact();
+        let ultra_narrow =
+            compact && self.reference_layout().header.width < 520.0 * (chrome_font / 14.0).max(1.0);
         let session_id = sess.id;
         let reading = if sess.transcript_canvas.enabled() {
             !sess.transcript_canvas.following()
@@ -31116,26 +31146,40 @@ impl Frost {
             .block_reading
             .unseen(sess.terminal.command_zones.iter().map(|z| z.id));
         let live_ids: Vec<_> = sess.terminal.command_zones.iter().map(|z| z.id).collect();
+        let selected_count = sess.block_selection.len();
         let status = if reading {
-            format!(
-                "Reading · {} selected · {unseen} new",
-                sess.block_selection.len()
-            )
+            format!("Reading · {selected_count} selected · {unseen} new")
         } else {
             format!("Live · {} blocks", live_ids.len())
         };
         let status_label = if compact {
             if reading {
-                if sess.block_selection.is_empty() {
-                    format!("Reading · {unseen} new")
+                if selected_count > 0 {
+                    format!("{selected_count} sel")
+                } else if unseen > 0 {
+                    if ultra_narrow {
+                        format!("{unseen} new")
+                    } else {
+                        format!("Reading · {unseen} new")
+                    }
                 } else {
-                    format!("{} selected", sess.block_selection.len())
+                    "Reading".to_owned()
                 }
+            } else if ultra_narrow {
+                "Live".to_owned()
             } else {
                 format!("Live · {}", live_ids.len())
             }
+        } else if reading {
+            // Unseen completions are shown on the dedicated `↓ N new` pill
+            // right beside this status pill, avoiding redundant text.
+            if selected_count > 0 {
+                format!("Reading · {selected_count} sel")
+            } else {
+                "Reading".to_owned()
+            }
         } else {
-            status.clone()
+            format!("Live · {} blocks", live_ids.len())
         };
         let context = reading
             .then(|| {
@@ -31154,9 +31198,14 @@ impl Frost {
                     .find(|zone| zone.id == id)?;
                 Some((id, zone.command.as_deref()?))
             });
-        let selected_count = sess.block_selection.len();
         let status_label = context.map_or(status_label, |(_, command)| {
-            let limit = if compact { 8 } else { 14 };
+            let limit = if ultra_narrow {
+                6
+            } else if compact {
+                8
+            } else {
+                14
+            };
             let clean = crate::review_text::bound_toast_text(command.to_owned());
             let mut label: String = clean.chars().take(limit).collect();
             if clean.chars().count() > limit {
@@ -31165,9 +31214,6 @@ impl Frost {
             if !compact {
                 if selected_count > 0 {
                     label.push_str(&format!(" · {selected_count} sel"));
-                }
-                if unseen > 0 {
-                    label.push_str(&format!(" · {unseen} new"));
                 }
             } else if unseen > 0 {
                 label.push_str(&format!(" · {unseen}"));
@@ -31279,7 +31325,7 @@ impl Frost {
                     .on_close(Message::BlockReadingMenuClosed)
                     .placeholder("Actions")
                     .text_size(font_size)
-                    .padding([3, 7])
+                    .padding([4, 8])
                     .style(move |_, status| {
                         let mut style = theme::popup_picker_style(&self.theme, status);
                         style.placeholder_color = self.c_text();
@@ -31288,18 +31334,19 @@ impl Frost {
                 ));
             }
         } else if reading {
-            let control = |label: &'static str, tip: &'static str, message| {
+            let control = |label: &'static str, pad_x: u16, tip: &'static str, message| {
                 help(
-                    button(text(label).size(font_size))
+                    button(text(label).size(font_size).wrapping(text::Wrapping::None))
                         .on_press(message)
-                        .padding([3, 8])
+                        .padding([4, pad_x])
                         .style(native_shell::header_outlined_style())
                         .into(),
                     tip.into(),
                 )
             };
             if context.is_some() || unseen > 0 {
-                let (live_text, live_tip) = if unseen > 0 {
+                let has_unseen = unseen > 0;
+                let (live_text, live_tip) = if has_unseen {
                     (
                         format!("↓ {unseen} new"),
                         format!("Go live ({unseen} new completions)"),
@@ -31307,28 +31354,33 @@ impl Frost {
                 } else {
                     ("↓".to_owned(), "Go live".to_owned())
                 };
-                let has_unseen = unseen > 0;
                 controls = controls.push(help(
-                    button(text(live_text).size(font_size))
-                        .on_press(Message::BlockGoLive)
-                        .padding([3, 8])
-                        .style(move |t, s| {
-                            if has_unseen {
-                                native_shell::header_pill_style(true)(t, s)
-                            } else {
-                                native_shell::header_outlined_style()(t, s)
-                            }
-                        })
-                        .into(),
+                    button(
+                        text(live_text)
+                            .size(font_size)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .on_press(Message::BlockGoLive)
+                    .padding(if has_unseen { [4, 10] } else { [4, 7] })
+                    .style(move |t, s| {
+                        if has_unseen {
+                            native_shell::header_unread_pill_style()(t, s)
+                        } else {
+                            native_shell::header_outlined_style()(t, s)
+                        }
+                    })
+                    .into(),
                     live_tip,
                 ));
             }
             if back {
-                controls = controls.push(control("‹", "Back", Message::BlockReadingNavigate(true)));
+                controls =
+                    controls.push(control("‹", 7, "Back", Message::BlockReadingNavigate(true)));
             }
             if forward {
                 controls = controls.push(control(
                     "›",
+                    7,
                     "Forward",
                     Message::BlockReadingNavigate(false),
                 ));
@@ -31336,13 +31388,15 @@ impl Frost {
             if has_blocks {
                 controls = controls.push(control(
                     "Details",
+                    8,
                     "Review active block",
                     Message::BlockReviewOpen,
                 ));
             }
             if has_selection {
                 controls = controls.push(control(
-                    "Review selection",
+                    "Review",
+                    8,
                     "Review selected blocks",
                     Message::BlockReviewSelected,
                 ));
@@ -32050,11 +32104,13 @@ impl Frost {
                 .width(Length::Fill)
                 .into()
         };
+        let preview_fg = self.theme.terminal_foreground();
         let preview: Element<'_, Message> = container(preview_content)
             .width(Length::Fill)
             .padding([10, 12])
             .style(move |_| container::Style {
                 background: Some(preview_bg.into()),
+                text_color: Some(preview_fg),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
@@ -32375,16 +32431,19 @@ impl Frost {
 
             let border_color = self.c_border();
             let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
+            let preview_fg = self.theme.terminal_foreground();
             let preview_box = container(
                 self.popup_text(preview)
                     .font(iced::Font::MONOSPACE)
                     .wrapping(text::Wrapping::Word)
+                    .color(preview_fg)
                     .width(Length::Fill),
             )
             .width(Length::Fill)
             .padding([5, 8])
             .style(move |_| container::Style {
                 background: Some(preview_bg.into()),
+                text_color: Some(preview_fg),
                 border: iced::Border {
                     color: border_color,
                     width: 1.0,
@@ -33333,18 +33392,28 @@ impl Frost {
             let fits = |needed: usize| {
                 block_mode::badge_fits(cells.iter().map(Self::block_badge_cell_char), needed)
             };
+            let bookmarked_unified = row.bookmarked
+                && self.config.effective_terminal_mode() == config::TerminalMode::Unified;
             let with_actions = badges.iter().find(|badge| {
                 self.config.supports_command_navigation()
                     && fits(badge.chars().count() + inset + terminal_view::BLOCK_ACTION_CELLS)
             });
             if let Some(badge) = with_actions {
-                row.badge = Some((badge.clone(), color));
+                let badge = Self::decorate_unified_bookmark_badge(
+                    badge,
+                    bookmarked_unified,
+                    inset + terminal_view::BLOCK_ACTION_CELLS,
+                    &fits,
+                );
+                row.badge = Some((badge, color));
                 row.actions = true;
             } else if let Some(badge) = badges
                 .iter()
                 .find(|badge| fits(badge.chars().count() + inset))
             {
-                row.badge = Some((badge.clone(), color));
+                let badge =
+                    Self::decorate_unified_bookmark_badge(badge, bookmarked_unified, inset, &fits);
+                row.badge = Some((badge, color));
             }
         }
 
@@ -33402,6 +33471,22 @@ impl Frost {
             }
         }
         paint
+    }
+
+    /// Append a crisp `★` bookmark mark to a Unified-mode capsule badge when
+    /// the trailing blank cells still accommodate two additional cells without
+    /// intruding on terminal text or action buttons.
+    fn decorate_unified_bookmark_badge(
+        badge: &str,
+        bookmarked_unified: bool,
+        extra_cells: usize,
+        fits: impl Fn(usize) -> bool,
+    ) -> String {
+        if bookmarked_unified && fits(badge.chars().count() + 2 + extra_cells) {
+            format!("{badge} ★")
+        } else {
+            badge.to_owned()
+        }
     }
 
     /// Scrollbar-track fractions of each FAILED zone's first row, for the red
@@ -36141,6 +36226,12 @@ impl Frost {
                     .then(|| self.palette.shortcut_label(*idx))
                     .flatten()
                 {
+                    let keycap_fg = if selected {
+                        self.c_text()
+                    } else {
+                        self.c_text_dim()
+                    };
+                    let keycap_tint = self.c_text();
                     let keycap = container(
                         self.popup_text(shortcut)
                             .font(iced::Font::MONOSPACE)
@@ -36150,16 +36241,18 @@ impl Frost {
                                 font_size
                             })
                             .wrapping(text::Wrapping::WordOrGlyph)
-                            .color(if selected {
-                                Color::from_rgb8(196, 218, 255)
-                            } else {
-                                Color::from_rgb8(168, 198, 248)
-                            }),
+                            .color(keycap_fg),
                     )
                     .max_width(panel_width * if compact { 0.55 } else { 0.32 })
                     .padding([2, 6])
                     .style(move |_| container::Style {
-                        background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                        background: Some(
+                            Color {
+                                a: 0.08,
+                                ..keycap_tint
+                            }
+                            .into(),
+                        ),
                         border: iced::Border {
                             color: border_color,
                             width: 1.0,
@@ -37354,19 +37447,17 @@ impl Frost {
         .align_y(iced::Alignment::Center);
         if self.config_dirty || self.config_write_blocked {
             let badge_fg = if self.config_write_blocked {
-                Color::from_rgb8(255, 134, 142)
+                self.c_semantic_accent(1)
             } else {
-                Color::from_rgb8(242, 197, 114)
+                self.c_semantic_accent(3)
             };
-            let badge_bg = if self.config_write_blocked {
-                Color::from_rgba8(230, 82, 92, 0.16)
-            } else {
-                Color::from_rgba8(242, 197, 114, 0.14)
+            let badge_bg = Color {
+                a: 0.15,
+                ..badge_fg
             };
-            let badge_border = if self.config_write_blocked {
-                Color::from_rgba8(230, 82, 92, 0.45)
-            } else {
-                Color::from_rgba8(242, 197, 114, 0.42)
+            let badge_border = Color {
+                a: 0.44,
+                ..badge_fg
             };
             panel_header = panel_header.push(
                 container(
@@ -37668,16 +37759,23 @@ impl Frost {
                     .color(self.c_text_dim())
                     .into()
             } else {
+                let keycap_fg = self.c_text();
                 container(
                     text(key.to_string())
                         .size((self.effective_font_size() - 0.5).max(9.0))
                         .font(iced::Font::MONOSPACE)
                         .wrapping(text::Wrapping::WordOrGlyph)
-                        .color(Color::from_rgb8(184, 210, 255)),
+                        .color(keycap_fg),
                 )
                 .padding([2, 6])
                 .style(move |_| container::Style {
-                    background: Some(Color::from_rgba8(255, 255, 255, 0.07).into()),
+                    background: Some(
+                        Color {
+                            a: 0.08,
+                            ..keycap_fg
+                        }
+                        .into(),
+                    ),
                     border: iced::Border {
                         color: border_color,
                         width: 1.0,
@@ -38077,22 +38175,20 @@ impl Frost {
             .join("\n");
         let copied = self.debug_copied_gen.is_some();
         let copy_btn = if copied {
-            button(
-                self.popup_text("Copied ✓")
-                    .color(Color::from_rgb8(132, 232, 168)),
-            )
-            .padding([2, 8])
-            .style(|_, _| button::Style {
-                background: Some(Color::from_rgba8(46, 160, 96, 0.22).into()),
-                text_color: Color::from_rgb8(132, 232, 168),
-                border: iced::Border {
-                    color: Color::from_rgba8(88, 210, 134, 0.55),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
-            .on_press(Message::DebugCopy(plain_summary))
+            let success = self.c_semantic_accent(2);
+            button(self.popup_text("Copied ✓").color(success))
+                .padding([2, 8])
+                .style(move |_, _| button::Style {
+                    background: Some(Color { a: 0.20, ..success }.into()),
+                    text_color: success,
+                    border: iced::Border {
+                        color: Color { a: 0.55, ..success },
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Message::DebugCopy(plain_summary))
         } else {
             button(self.popup_text("Copy"))
                 .padding([2, 8])
@@ -41864,6 +41960,7 @@ impl Frost {
 
         let accent = self.c_accent();
         let border_color = self.c_border();
+        let badge_text = self.c_text();
         let header = row![
             text(crate::command_correction::bound_correction_feedback(
                 candidate.display_title()
@@ -41875,7 +41972,7 @@ impl Frost {
                     candidate.display_badge(session.exit_code)
                 ))
                 .size((self.effective_font_size() - 1.0).max(9.0))
-                .color(Color::from_rgb8(184, 210, 255)),
+                .color(badge_text),
             )
             .padding([2, 8])
             .style(move |_| container::Style {
@@ -41952,6 +42049,7 @@ impl Frost {
         // false for every unverified proposal — so `rm -rf ~/work` reaches
         // this card and used to arrive in exactly the chrome `git status` got.
         if let Some(reason) = proposal.risk() {
+            let danger = self.c_semantic_accent(1);
             card = card.push(
                 container(
                     text(format!(
@@ -41959,14 +42057,14 @@ impl Frost {
                         crate::command_correction::bound_correction_feedback(reason)
                     ))
                     .size(self.effective_font_size())
-                    .color(Color::from_rgb8(255, 134, 142)),
+                    .color(danger),
                 )
                 .width(Length::Fill)
                 .padding([5, 8])
-                .style(|_| container::Style {
-                    background: Some(Color::from_rgba8(230, 82, 92, 0.14).into()),
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.14, ..danger }.into()),
                     border: iced::Border {
-                        color: Color::from_rgba8(230, 82, 92, 0.42),
+                        color: Color { a: 0.42, ..danger },
                         width: 1.0,
                         radius: 6.0.into(),
                     },
@@ -42416,6 +42514,7 @@ impl Frost {
         let generation = session.generation();
         let accent = self.c_accent();
         let border_color = self.c_border();
+        let badge_text = self.c_text();
 
         let header = row![
             text("✦").size(self.effective_font_size()).color(accent),
@@ -42427,7 +42526,7 @@ impl Frost {
                     crate::review_text::bound_provider_label(&session.provider)
                 ))
                 .size((self.effective_font_size() - 1.0).max(9.0))
-                .color(Color::from_rgb8(184, 210, 255)),
+                .color(badge_text),
             )
             .padding([2, 8])
             .style(move |_| container::Style {
@@ -42467,6 +42566,8 @@ impl Frost {
                 });
         let mut card = column![header, header_divider, request].spacing(8);
         if let Some(context) = session.block_context.as_ref() {
+            let preview_bg = Theme::rgb_to_color32(self.theme.terminal.background);
+            let preview_fg = self.theme.terminal_foreground();
             card = card.push(
                 container(
                     text(format!(
@@ -42482,12 +42583,16 @@ impl Frost {
                     .size((self.effective_font_size() - 0.5).max(9.0))
                     .font(iced::Font::MONOSPACE)
                     .wrapping(text::Wrapping::Word)
-                    .color(self.c_text_dim()),
+                    .color(Color {
+                        a: 0.85,
+                        ..preview_fg
+                    }),
                 )
                 .width(Length::Fill)
                 .padding([5, 8])
                 .style(move |_| container::Style {
-                    background: Some(Color::from_rgb8(9, 14, 24).into()),
+                    background: Some(preview_bg.into()),
+                    text_color: Some(preview_fg),
                     border: iced::Border {
                         color: border_color,
                         width: 1.0,
@@ -42596,22 +42701,19 @@ impl Frost {
         let query = self.ai_ask.as_deref().unwrap_or("");
         let accent = self.c_accent();
         let border_color = self.c_border();
+        let badge_text = self.c_text();
         let header = row![
-            container(
-                text("?")
-                    .size(self.effective_font_size())
-                    .color(Color::from_rgb8(184, 210, 255)),
-            )
-            .padding([1, 7])
-            .style(move |_| container::Style {
-                background: Some(Color { a: 0.18, ..accent }.into()),
-                border: iced::Border {
-                    color: Color { a: 0.45, ..accent },
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            }),
+            container(text("?").size(self.effective_font_size()).color(badge_text),)
+                .padding([1, 7])
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.18, ..accent }.into()),
+                    border: iced::Border {
+                        color: Color { a: 0.45, ..accent },
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
             text("Ask AI to draft a command").size(self.effective_font_size()),
             Space::new().width(Length::Fill),
             button(text("✕").size(self.effective_font_size()))
@@ -58935,6 +59037,142 @@ expect(b'.')
             assert!(
                 snippet.contains("Theme::rgb_to_color32(self.theme.terminal.background)"),
                 "{fn_head} must derive preview well background from the active theme"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_bookmark_badge_appends_star_only_when_room_allows() {
+        let plenty = |needed: usize| needed <= 24;
+        assert_eq!(
+            Frost::decorate_unified_bookmark_badge("✓ 120ms", true, 8, plenty),
+            "✓ 120ms ★"
+        );
+        // Tight row: base badge + extra fits (7 + 8 = 15), +2 for " ★" does not (17 > 16).
+        let tight = |needed: usize| needed <= 16;
+        assert_eq!(
+            Frost::decorate_unified_bookmark_badge("✓ 120ms", true, 8, tight),
+            "✓ 120ms"
+        );
+        // Unbookmarked or non-Unified rows never gain a trailing star.
+        assert_eq!(
+            Frost::decorate_unified_bookmark_badge("✓ 120ms", false, 8, plenty),
+            "✓ 120ms"
+        );
+    }
+
+    #[test]
+    fn unified_reading_header_compacts_and_reserves_scaled_width_without_squeezing_title() {
+        assert!(!native_shell::block_reading_header_compact(920.0, 14.0));
+        assert!(native_shell::block_reading_header_compact(680.0, 14.0));
+        // Zoomed chrome font compacts earlier so expanded pills cannot squeeze the title.
+        assert!(native_shell::block_reading_header_compact(920.0, 20.0));
+        assert!(!native_shell::block_reading_header_compact(1200.0, 20.0));
+
+        let normal_expanded = native_shell::block_reading_header_reserved_width(
+            true, false, true, true, true, true, 14.0,
+        );
+        let zoomed_expanded = native_shell::block_reading_header_reserved_width(
+            true, false, true, true, true, true, 21.0,
+        );
+        assert!(zoomed_expanded > normal_expanded * 1.45);
+
+        let compact_width = native_shell::block_reading_header_reserved_width(
+            true, true, true, true, true, true, 14.0,
+        );
+        assert!(compact_width < normal_expanded);
+        assert_eq!(
+            native_shell::block_reading_header_reserved_width(
+                false, false, true, true, true, true, 14.0
+            ),
+            0.0
+        );
+
+        // Even at the exact expanded threshold, fixed chrome + reading controls
+        // leave comfortable room for the workspace title.
+        for font in [14.0_f32, 18.0, 22.0] {
+            let scale = (font / 14.0).max(1.0);
+            let header_w = 760.0 * scale;
+            let reserved = native_shell::block_reading_header_reserved_width(
+                true, false, true, true, true, true, font,
+            );
+            let fixed_chrome = 190.0;
+            assert!(
+                header_w - reserved - fixed_chrome >= 140.0,
+                "workspace title squeezed at font={font}: header={header_w}, reserved={reserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_overlays_use_theme_derived_contrast_for_dark_and_light_themes() {
+        for name in ["dark", "light"] {
+            let theme = Theme::get_theme(name).unwrap_or_default();
+            let panel = Theme::rgb_to_color32(theme.ui.panel_bg);
+            let text = Theme::rgb_to_color32(theme.ui.text);
+            for ansi in [1usize, 2, 3] {
+                let color = theme::legible_accent(theme.ansi_color(ansi), panel, text);
+                assert!(
+                    color.relative_contrast(panel) >= 4.5,
+                    "semantic ANSI {ansi} lost contrast on {name} panel"
+                );
+            }
+        }
+        // Hybrid reference shell: light terminal theme inside dark glass chrome.
+        let light_cfg = config::Config {
+            theme: "light".to_string(),
+            ..config::Config::default()
+        };
+        let hybrid = Frost::reference_theme(&light_cfg);
+        let hybrid_panel = Theme::rgb_to_color32(hybrid.ui.panel_bg);
+        let hybrid_text = Theme::rgb_to_color32(hybrid.ui.text);
+        for ansi in [1usize, 2, 3] {
+            let color = theme::legible_accent(hybrid.ansi_color(ansi), hybrid_panel, hybrid_text);
+            assert!(
+                color.relative_contrast(hybrid_panel) >= 4.5,
+                "semantic ANSI {ansi} lost contrast on hybrid light-terminal glass panel"
+            );
+        }
+
+        let main_src = include_str!("main.rs");
+        for (fn_head, len) in [
+            ("    fn ai_suggestion_card(", 6000),
+            ("    fn block_review_view<'a>(", 10000),
+            ("    fn block_menu_view(", 8000),
+            ("    fn toast_overlay(", 3000),
+            ("    fn workflow_args_view(", 6000),
+            ("    fn remote_picker_view(", 6000),
+        ] {
+            let body = main_src
+                .split_once(fn_head)
+                .unwrap_or_else(|| panic!("missing {fn_head}"))
+                .1;
+            let snippet = &body[..body.len().min(len)];
+            for forbidden in [
+                "Color::from_rgb8(9, 14, 24)",
+                "Color::from_rgb8(10, 15, 26)",
+                "Color::from_rgba8(15, 23, 38",
+                "Color::from_rgb8(184, 210, 255)",
+            ] {
+                assert!(
+                    !snippet.contains(forbidden),
+                    "{fn_head} must not hardcode dark-only color {forbidden}"
+                );
+            }
+        }
+        for fn_head in [
+            "    fn ai_suggestion_card(",
+            "    fn block_review_view<'a>(",
+            "    fn block_menu_view(",
+        ] {
+            let body = main_src
+                .split_once(fn_head)
+                .unwrap_or_else(|| panic!("missing {fn_head}"))
+                .1;
+            let snippet = &body[..body.len().min(10000)];
+            assert!(
+                snippet.contains("self.theme.terminal_foreground()"),
+                "{fn_head} must pair terminal preview wells with theme terminal_foreground()"
             );
         }
     }

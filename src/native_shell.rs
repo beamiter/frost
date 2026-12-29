@@ -86,28 +86,28 @@ pub(crate) fn header_pill_style(
     move |theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
-        button::Style {
-            background: Some(
-                if pressed {
-                    rgb(color::ACCENT).scale_alpha(0.24)
+        let bg = if pressed {
+            rgb(color::ACCENT).scale_alpha(0.28)
+        } else if reading {
+            rgb(color::ACCENT).scale_alpha(if hovered { 0.22 } else { 0.13 })
+        } else {
+            shell::rgba(
+                if hovered {
+                    color::ACCENT_PALE
                 } else {
-                    shell::rgba(
-                        if hovered {
-                            color::ACCENT_PALE
-                        } else {
-                            color::CONTROL_SURFACE
-                        },
-                        theme.palette().background.a,
-                    )
-                }
-                .into(),
-            ),
+                    color::CONTROL_SURFACE
+                },
+                theme.palette().background.a,
+            )
+        };
+        button::Style {
+            background: Some(bg.into()),
             text_color: rgb(color::CHROME_TEXT),
             border: iced::Border {
                 color: if pressed {
-                    rgb(color::ACCENT).scale_alpha(0.8)
+                    rgb(color::ACCENT).scale_alpha(0.84)
                 } else if reading || hovered {
-                    rgb(color::ACCENT).scale_alpha(0.55)
+                    rgb(color::ACCENT).scale_alpha(0.58)
                 } else {
                     rgb(color::CONTROL_BORDER)
                 },
@@ -116,6 +116,76 @@ pub(crate) fn header_pill_style(
             },
             ..Default::default()
         }
+    }
+}
+
+/// High-contrast accent pill for the `↓ N new` unread Go Live button so unseen
+/// completions stand out cleanly beside the Reading status pill.
+pub(crate) fn header_unread_pill_style(
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let fill_alpha = if pressed {
+            0.38
+        } else if hovered {
+            0.30
+        } else {
+            0.22
+        };
+        button::Style {
+            background: Some(rgb(color::ACCENT).scale_alpha(fill_alpha).into()),
+            text_color: rgb(color::CHROME_TEXT),
+            border: iced::Border {
+                color: rgb(color::ACCENT).scale_alpha(if pressed {
+                    0.92
+                } else if hovered {
+                    0.85
+                } else {
+                    0.76
+                }),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Collapse the expanded reading controls (`↓ N new`, Back, Forward, Details,
+/// Review) into the compact Actions menu before narrow or zoomed-font headers
+/// can squeeze or clip the workspace title.
+pub(crate) fn block_reading_header_compact(header_width: f32, chrome_font_size: f32) -> bool {
+    let scale = (chrome_font_size / 14.0).max(1.0);
+    header_width < 760.0 * scale
+}
+
+/// Font-scaled width reserved for the optional reading header controls when
+/// budgeting the workspace title in the same row.
+pub(crate) fn block_reading_header_reserved_width(
+    has_reading: bool,
+    compact: bool,
+    expanded: bool,
+    has_unseen: bool,
+    has_selection: bool,
+    has_compact_actions: bool,
+    chrome_font_size: f32,
+) -> f32 {
+    if !has_reading {
+        return 0.0;
+    }
+    let scale = (chrome_font_size / 14.0).max(1.0);
+    if compact {
+        let pill = if expanded || has_unseen { 118.0 } else { 96.0 };
+        let actions = if has_compact_actions { 88.0 } else { 0.0 };
+        (pill + actions) * scale
+    } else if expanded {
+        let base = 264.0;
+        let unseen = if has_unseen { 78.0 } else { 0.0 };
+        let review = if has_selection { 64.0 } else { 0.0 };
+        (base + unseen + review) * scale
+    } else {
+        148.0 * scale
     }
 }
 
@@ -1512,18 +1582,33 @@ impl Frost {
             .then(|| self.block_reading_header())
             .flatten()
             .or_else(|| self.chat_reading_context_header());
-        let reading_expanded = self.sessions.get(self.active).is_some_and(|sess| {
-            sess.projection.scroll_offset() > 0 || !sess.block_selection.is_empty()
-        });
-        let reading_width = if reading.is_none() {
-            0.0
-        } else if self.block_reading_bar_compact() {
-            116.0
-        } else if reading_expanded {
-            288.0
-        } else {
-            178.0
-        };
+        let (reading_expanded, reading_unseen, reading_has_selection, reading_has_actions) = self
+            .sessions
+            .get(self.active)
+            .map_or((false, false, false, false), |sess| {
+                let expanded = if sess.transcript_canvas.enabled() {
+                    !sess.transcript_canvas.following()
+                } else {
+                    sess.projection.scroll_offset() > 0
+                } || !sess.block_selection.is_empty();
+                let unseen = sess
+                    .block_reading
+                    .unseen(sess.terminal.command_zones.iter().map(|z| z.id))
+                    > 0;
+                let has_selection = !sess.block_selection.is_empty();
+                let has_actions =
+                    expanded || !sess.terminal.command_zones.is_empty() || has_selection;
+                (expanded, unseen, has_selection, has_actions)
+            });
+        let reading_width = block_reading_header_reserved_width(
+            reading.is_some(),
+            self.block_reading_bar_compact(),
+            reading_expanded,
+            reading_unseen,
+            reading_has_selection,
+            reading_has_actions,
+            self.chrome_font_size(),
+        );
         let show_tile = layout.header.width >= 460.0;
         // A single session title shares the row with its status and actions.
         // Truncate only the visible label; the complete title stays in a tooltip.

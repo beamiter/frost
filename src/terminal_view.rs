@@ -468,6 +468,151 @@ fn block_action_geometry(
     (copy, more, copy.x - gap)
 }
 
+/// First-row amber bookmark indicator geometry. In card/docked modes this
+/// occupies the dedicated block gutter; in Unified mode (`block_gutter = false`)
+/// it sits as a crisp dot/notch directly on the left semantic rail without
+/// colliding with column 0 whenever horizontal padding allows.
+fn block_bookmark_notch_bounds(
+    mode: crate::config::TerminalMode,
+    bounds: Rectangle,
+    row_y: f32,
+    ox: f32,
+    metrics: Metrics,
+    block: &BlockPaintRow,
+) -> Rectangle {
+    let ch = metrics.cell_h;
+    if mode != crate::config::TerminalMode::Unified {
+        let size = ch
+            .min((metrics.block_gutter_width() - 2.0).max(1.0))
+            .clamp(1.0, 7.0);
+        return Rectangle {
+            x: bounds.x + 1.0,
+            y: row_y + (ch - size) / 2.0,
+            width: size,
+            height: size,
+        };
+    }
+
+    let rail_w = if block.card_selection_active {
+        3.5
+    } else if block.card_selected || block.card_kind == BlockCardKind::Active {
+        3.0
+    } else {
+        2.5
+    };
+    let rail_x = (ox - rail_w - 2.0).max(bounds.x + 1.0);
+    let rail_actual_w = rail_w.min((ox - rail_x).max(0.0));
+    let margin = (ox - bounds.x).max(0.0);
+
+    let (x, width, height) = if margin >= 6.0 {
+        let width = (margin - 2.0).clamp(4.0, 6.0).min((ch - 2.0).max(3.0));
+        let height = (ch * 0.42)
+            .clamp(5.0, 7.0)
+            .min((ch - 2.0).max(3.0))
+            .max(width);
+        let rail_center = rail_x + rail_actual_w * 0.5;
+        let max_x = (ox - width - 1.0).max(bounds.x + 1.0);
+        let x = (rail_center - width * 0.5).clamp(bounds.x + 1.0, max_x);
+        (x, width, height)
+    } else if margin >= 2.0 {
+        let gap = if margin >= 3.5 { 0.5 } else { 0.0 };
+        let width = (margin - gap).clamp(2.0, 5.0);
+        let height = (ch * 0.52).clamp(6.0, 9.0).min((ch - 2.0).max(3.0));
+        let x = (ox - width - gap).max(bounds.x);
+        (x, width, height)
+    } else {
+        let width = 3.0;
+        let height = (ch * 0.52).clamp(6.0, 9.0).min((ch - 2.0).max(3.0));
+        (bounds.x, width, height)
+    };
+
+    Rectangle {
+        x,
+        y: row_y + (ch - height) / 2.0,
+        width,
+        height,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BlockActionVisual {
+    background: Option<Color>,
+    border_color: Color,
+    border_width: f32,
+    radius: f32,
+    ink: Color,
+}
+
+/// Visual tokens for the inline Copy / Menu action buttons at the right edge of
+/// a command row. In Unified mode they get a subtle rounded pill border at rest
+/// and a theme-safe accent tint on hover with >= 4.5 contrast on dark & light
+/// themes.
+fn block_action_button_visual(
+    unified: bool,
+    hovered: bool,
+    card_hot: bool,
+    height: f32,
+    fg: Color,
+    bg: Color,
+    accent: Color,
+) -> BlockActionVisual {
+    if !unified {
+        return BlockActionVisual {
+            background: hovered.then_some(Color { a: 0.12, ..fg }),
+            border_color: Color::TRANSPARENT,
+            border_width: 0.0,
+            radius: 4.0,
+            ink: Color {
+                a: if hovered { 0.95 } else { 0.62 },
+                ..fg
+            },
+        };
+    }
+
+    let radius = (height * 0.5).max(4.0);
+    if hovered {
+        let fill_alpha = 0.20;
+        let composited = crate::blend(
+            Color { a: 1.0, ..bg },
+            Color { a: 1.0, ..accent },
+            fill_alpha,
+        );
+        let tinted = crate::blend(Color { a: 1.0, ..fg }, Color { a: 1.0, ..accent }, 0.28);
+        let ink_rgb = if tinted.relative_contrast(composited) >= 4.5 {
+            tinted
+        } else {
+            Color { a: 1.0, ..fg }
+        };
+        BlockActionVisual {
+            background: Some(Color {
+                a: fill_alpha,
+                ..accent
+            }),
+            border_color: Color { a: 0.68, ..accent },
+            border_width: 1.0,
+            radius,
+            ink: Color { a: 0.98, ..ink_rgb },
+        }
+    } else {
+        let fill_alpha = if card_hot { 0.085 } else { 0.05 };
+        let border_alpha = if card_hot { 0.26 } else { 0.16 };
+        let ink_alpha = if card_hot { 0.86 } else { 0.70 };
+        BlockActionVisual {
+            background: Some(Color {
+                a: fill_alpha,
+                ..fg
+            }),
+            border_color: Color {
+                a: border_alpha,
+                ..fg
+            },
+            border_width: 1.0,
+            radius,
+            ink: Color { a: ink_alpha, ..fg },
+        }
+    }
+}
+
 fn chat_card_mouse_action(button: MouseButton, completed: bool) -> Option<BlockMouseAction> {
     (completed && button == MouseButton::Right).then_some(BlockMouseAction::Menu)
 }
@@ -2849,18 +2994,20 @@ fn solid_quad(bounds: Rectangle) -> Quad {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{
-        app_mouse_surface_eligible, block_card_geometry, block_card_hover_contains,
-        block_card_segments, block_card_shadow, block_card_stripe_bounds, block_card_visual,
-        block_mouse_action, clipped_block_card_border_bounds, ctrl_link_eligible, glyph_joins_run,
-        glyph_shaping, link_surface_eligible, measure_mono_ascii_advance, owns_mouse_release,
-        run_layout_width, should_use_cjk_fallback_font, should_use_math_symbol_fallback_font,
+        app_mouse_surface_eligible, block_action_button_visual, block_bookmark_notch_bounds,
+        block_card_geometry, block_card_hover_contains, block_card_segments, block_card_shadow,
+        block_card_stripe_bounds, block_card_visual, block_mouse_action,
+        clipped_block_card_border_bounds, ctrl_link_eligible, glyph_joins_run, glyph_shaping,
+        link_surface_eligible, measure_mono_ascii_advance, owns_mouse_release, run_layout_width,
+        should_use_cjk_fallback_font, should_use_math_symbol_fallback_font,
         should_use_nerd_symbol_fallback_font, should_use_symbol_fallback_font,
         stable_summary_activation, summary_label_clip, terminal_glyph_font, BlockCardKind,
         BlockCardSegment, BlockMouseAction, BlockPaintRow, CollapsedSummaryPaint, Metrics,
-        MouseButton, SummaryPress, BLOCK_CARD_COMPACT_INSET, BLOCK_CARD_COMPACT_RADIUS,
+        MouseButton, SummaryPress, Theme, BLOCK_CARD_COMPACT_INSET, BLOCK_CARD_COMPACT_RADIUS,
         BLOCK_CARD_INSET, BLOCK_CARD_RADIUS, BLOCK_GUTTER_WIDTH,
     };
-    use iced::{Color, Point, Rectangle};
+    use crate::theme::ThemeExt;
+    use iced::{Color, Point, Rectangle, Size};
 
     #[test]
     fn search_row_paint_skips_clipped_rows_and_preserves_overlapping_hits() {
@@ -3980,6 +4127,99 @@ mod tests {
         // gutter off recovers exactly one additional cell without overlap.
         assert_eq!(with_gutter.grid_size(72.0, 20.0).0, 10);
         assert_eq!(without_gutter.grid_size(72.0, 20.0).0, 11);
+    }
+
+    #[test]
+    fn block_unified_bookmark_notch_renders_on_left_rail_without_gutter() {
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(640.0, 400.0));
+        let row = BlockPaintRow {
+            bookmarked: true,
+            card_kind: BlockCardKind::Finished,
+            ..BlockPaintRow::default()
+        };
+        for padding in [0.0_f32, 2.0, 4.0, 8.0, 12.0] {
+            let metrics = Metrics::new(14.0, 1.0, padding, false);
+            assert_eq!(metrics.block_gutter_width(), 0.0);
+            let ox = bounds.x + metrics.padding + metrics.block_gutter_width();
+            let notch = block_bookmark_notch_bounds(
+                crate::config::TerminalMode::Unified,
+                bounds,
+                bounds.y + metrics.padding,
+                ox,
+                metrics,
+                &row,
+            );
+            assert!(
+                notch.width >= 2.0 && notch.height >= 5.0,
+                "Unified bookmark notch must stay crisp at padding={padding}, got {notch:?}"
+            );
+            assert!(notch.x >= bounds.x);
+            if padding >= 2.0 {
+                assert!(
+                    notch.x + notch.width <= ox + 0.01,
+                    "Unified bookmark notch must not intrude on column 0 at padding={padding}: {notch:?} vs ox={ox}"
+                );
+            }
+            if padding >= 6.0 {
+                assert!(
+                    notch.width >= 4.0 && notch.x + notch.width <= ox - 0.99,
+                    "Unified bookmark dot should sit cleanly on the rail with a gap before column 0 at padding={padding}: {notch:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_unified_action_visual_uses_pill_border_accent_hover_and_theme_contrast() {
+        for theme_name in ["dark", "light"] {
+            let theme = Theme::get_theme(theme_name).unwrap_or_default();
+            let fg = theme.terminal_foreground();
+            let bg = theme.terminal_background();
+            let accent = Theme::rgb_to_color32(theme.tabbar.active_border);
+
+            let resting = block_action_button_visual(true, false, false, 16.0, fg, bg, accent);
+            assert!(resting.background.is_some());
+            assert_eq!(resting.border_width, 1.0);
+            assert_eq!(resting.radius, 8.0);
+            assert!(resting.border_color.a > 0.1);
+
+            let hovered = block_action_button_visual(true, true, false, 16.0, fg, bg, accent);
+            let hover_bg = hovered.background.expect("hover fill");
+            assert_eq!(hovered.border_width, 1.0);
+            assert_eq!(hovered.radius, 8.0);
+            assert_eq!(hover_bg.r, accent.r);
+            assert_eq!(hover_bg.g, accent.g);
+            assert_eq!(hover_bg.b, accent.b);
+            assert_eq!(hovered.border_color.r, accent.r);
+            assert!(hovered.border_color.a >= 0.6);
+
+            let composited = crate::blend(
+                Color { a: 1.0, ..bg },
+                Color { a: 1.0, ..accent },
+                hover_bg.a,
+            );
+            let ink_opaque = Color {
+                a: 1.0,
+                ..hovered.ink
+            };
+            assert!(
+                ink_opaque.relative_contrast(composited) >= 4.5,
+                "Unified hover action ink must keep >= 4.5 contrast on {theme_name} theme"
+            );
+        }
+
+        // Non-Unified modes preserve the existing borderless hover style.
+        let non_unified = block_action_button_visual(
+            false,
+            false,
+            false,
+            16.0,
+            Color::WHITE,
+            Color::BLACK,
+            Color::from_rgb8(80, 140, 255),
+        );
+        assert!(non_unified.background.is_none());
+        assert_eq!(non_unified.border_width, 0.0);
     }
 
     #[test]
@@ -5718,28 +5958,43 @@ impl<Message> TermWidget<'_, Message> {
             let y = self.row_y(bounds, row_idx);
             let text_right = bounds.x + bounds.width - pad - SCROLLBAR_WIDTH;
 
+            let unified_mode = self.terminal_mode == crate::config::TerminalMode::Unified;
             if block.bookmarked {
                 let marker = self.theme.ansi_color(3);
-                let size = ch
-                    .min((self.metrics.block_gutter_width() - 2.0).max(1.0))
-                    .clamp(1.0, 7.0);
+                let notch = block_bookmark_notch_bounds(
+                    self.terminal_mode,
+                    bounds,
+                    y,
+                    ox,
+                    self.metrics,
+                    block,
+                );
+                let notch_radius = if unified_mode {
+                    (notch.width.min(notch.height) * 0.5).max(1.0)
+                } else {
+                    1.5
+                };
+                let halo_border = if unified_mode && notch.width >= 4.0 {
+                    Border {
+                        color: alpha(default_bg, 0.78),
+                        width: 0.75,
+                        radius: notch_radius.into(),
+                    }
+                } else {
+                    Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: notch_radius.into(),
+                    }
+                };
                 renderer.fill_quad(
                     Quad {
-                        bounds: Rectangle {
-                            x: bounds.x + 1.0,
-                            y: y + (ch - size) / 2.0,
-                            width: size,
-                            height: size,
-                        },
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: 1.5.into(),
-                        },
+                        bounds: notch,
+                        border: halo_border,
                         shadow: Shadow::default(),
                         snap: true,
                     },
-                    Background::Color(Color { a: 0.95, ..marker }),
+                    Background::Color(Color { a: 0.96, ..marker }),
                 );
             }
             if let Some((badge, color)) = &block.badge {
@@ -5755,30 +6010,37 @@ impl<Message> TermWidget<'_, Message> {
                         block_action_geometry(text_right, card_inset, y, cw, ch);
                     right = badge_right;
                     let hover = cursor.position_over(bounds);
-                    let ink = |rect: Rectangle| {
+                    let card_hot = block.card_selected
+                        || block.card_selection_active
+                        || (block.card_group.is_some() && hovered_card == block.card_group);
+                    let action_visual = |rect: Rectangle| {
                         let hot = hover.is_some_and(|point| rect.contains(point));
-                        Color {
-                            a: if hot { 0.95 } else { 0.62 },
-                            ..self.theme.terminal_foreground()
-                        }
+                        block_action_button_visual(
+                            unified_mode,
+                            hot,
+                            card_hot,
+                            rect.height,
+                            default_fg,
+                            default_bg,
+                            block_accent,
+                        )
                     };
-                    for rect in [copy, more] {
-                        if hover.is_some_and(|point| rect.contains(point)) {
+                    let copy_visual = action_visual(copy);
+                    let more_visual = action_visual(more);
+                    for (rect, visual) in [(copy, copy_visual), (more, more_visual)] {
+                        if let Some(bg_fill) = visual.background {
                             renderer.fill_quad(
                                 Quad {
                                     bounds: rect,
                                     border: Border {
-                                        color: Color::TRANSPARENT,
-                                        width: 0.0,
-                                        radius: 4.0.into(),
+                                        color: visual.border_color,
+                                        width: visual.border_width,
+                                        radius: visual.radius.into(),
                                     },
                                     shadow: Shadow::default(),
                                     snap: true,
                                 },
-                                Background::Color(Color {
-                                    a: 0.12,
-                                    ..self.theme.terminal_foreground()
-                                }),
+                                Background::Color(bg_fill),
                             );
                         }
                     }
@@ -5794,7 +6056,7 @@ impl<Message> TermWidget<'_, Message> {
                                     height: unit,
                                 },
                                 border: Border {
-                                    color: ink(copy),
+                                    color: copy_visual.ink,
                                     width: 1.2,
                                     radius: 1.5.into(),
                                 },
@@ -5824,11 +6086,11 @@ impl<Message> TermWidget<'_, Message> {
                                 shadow: Shadow::default(),
                                 snap: true,
                             },
-                            Background::Color(ink(more)),
+                            Background::Color(more_visual.ink),
                         );
                     }
                 }
-                let unified_badge = self.terminal_mode == crate::config::TerminalMode::Unified;
+                let unified_badge = unified_mode;
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle {

@@ -166,6 +166,29 @@ pub(crate) fn search_match_span(value: String, panel: Color) -> iced::widget::te
         .background(paper)
 }
 
+/// Ensure a semantic accent (e.g. ANSI red/green/amber) maintains crisp
+/// contrast against `surface` on both dark and light panels by blending toward
+/// the theme's foreground `text` only when needed.
+pub(crate) fn legible_accent(color: Color, surface: Color, text: Color) -> Color {
+    let opaque_surface = Color { a: 1.0, ..surface };
+    let base = Color { a: 1.0, ..color };
+    if base.relative_contrast(opaque_surface) >= 4.5 {
+        return color;
+    }
+    let target = Color { a: 1.0, ..text };
+    let mut best = base;
+    for step in [0.28_f32, 0.45, 0.65, 0.82] {
+        let candidate = crate::blend(base, target, step);
+        if candidate.relative_contrast(opaque_surface) > best.relative_contrast(opaque_surface) {
+            best = candidate;
+        }
+        if best.relative_contrast(opaque_surface) >= 4.5 {
+            break;
+        }
+    }
+    Color { a: color.a, ..best }
+}
+
 /// Context menus stay readable independently of terminal transparency.
 /// Use the UI palette so custom and light themes update open popups too.
 pub(crate) fn popup_style(theme: &Theme) -> iced::widget::container::Style {
