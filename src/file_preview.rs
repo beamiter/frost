@@ -969,7 +969,7 @@ pub(crate) enum Action {
     OpenDefault,
     FocusDocument,
     FocusPageNumber,
-    DocumentPage(usize),
+    DocumentPage(PageStep),
     EditDocumentPage(String),
     JumpDocumentPage,
     CopyPath,
@@ -1008,6 +1008,22 @@ pub(crate) enum Action {
     ToggleCheckerboard,
 }
 
+// Resolve relative actions when handled, including two clicks delivered
+// before the next redraw. The visible page can be several turns behind.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PageStep {
+    First,
+    Previous,
+    Next,
+    Last,
+}
+
+#[derive(Clone, Copy)]
+struct PendingTurn {
+    destination: usize,
+    snapshot_current: bool,
+}
+
 enum Phase {
     Confirm,
     Reading,
@@ -1027,6 +1043,7 @@ struct Page {
     // turns. Dropping this page cannot deliver a late error to another file.
     pending_open: Option<codex_document::OpenRequest>,
     open_error: Option<String>,
+    pending_turn: Option<PendingTurn>,
     page_input: String,
     line_input: String,
     // Reuse Go to line for @N without losing an unsubmitted line or range.
@@ -1080,6 +1097,7 @@ impl Page {
             notice: None,
             pending_open: None,
             open_error: None,
+            pending_turn: None,
             page_input: String::new(),
             line_input: String::new(),
             match_draft: None,
@@ -1125,19 +1143,92 @@ impl Page {
         }
     }
 
-    fn current_page_number(&self) -> Option<usize> {
+    fn navigation(&self) -> Option<(usize, usize)> {
         match &self.phase {
             Phase::Ready(Preview {
                 document: Some(doc),
                 ..
-            }) if doc.pages > 1 => Some(doc.index + 1),
+            }) if doc.pages > 1 => Some((
+                self.pending_turn.map_or(doc.index, |turn| turn.destination),
+                doc.pages,
+            )),
             _ => None,
         }
     }
 
+    fn current_page_number(&self) -> Option<usize> {
+        self.navigation().map(|(index, _)| index + 1)
+    }
+
+    fn action_token(&self, action: &Action) -> u64 {
+        // A batch of navigation gestures belongs to one view even if its
+        // first click starts a read. Snapshot actions must still expire.
+        match action {
+            Action::DocumentPage(_)
+            | Action::FocusPageNumber
+            | Action::EditDocumentPage(_)
+            | Action::JumpDocumentPage => self.view_token,
+            _ => self.token,
+        }
+    }
+
     fn can_turn_to(&self, index: usize) -> bool {
-        matches!(&self.phase, Phase::Ready(Preview { document: Some(document), .. })
-            if index < document.pages && index != document.index)
+        self.navigation()
+            .is_some_and(|(current, pages)| index < pages && index != current)
+    }
+
+    fn step_target(&self, step: PageStep) -> Option<usize> {
+        let (current, pages) = self.navigation()?;
+        let index = match step {
+            PageStep::First => 0,
+            PageStep::Previous => current.checked_sub(1)?,
+            PageStep::Next => current + 1,
+            PageStep::Last => pages - 1,
+        };
+        self.can_turn_to(index).then_some(index)
+    }
+
+    // Only the reader holding this view's token may start a follow-up read.
+    // Keep a single destination, including when turning back to the visible page.
+    fn request_page(&mut self, index: usize) -> Option<usize> {
+        if !self.can_turn_to(index) {
+            return None;
+        }
+        self.page_input.clear();
+        if let Some(turn) = &mut self.pending_turn {
+            turn.destination = index;
+            None
+        } else {
+            Some(index)
+        }
+    }
+
+    fn begin_read(&mut self, requested: Option<usize>) {
+        self.pending_turn = self.navigation().map(|(current, _)| PendingTurn {
+            destination: requested.unwrap_or(current),
+            snapshot_current: self.snapshot_current,
+        });
+        self.snapshot_current = false;
+    }
+
+    fn take_queued_page(&mut self, result: &Result<Preview, String>) -> Option<usize> {
+        let turn = self.pending_turn.take()?;
+        let (_, pages) = self.navigation()?;
+        let Some(doc) = result.as_ref().ok().and_then(|p| p.document.as_ref()) else {
+            self.page_input.clear();
+            return None;
+        };
+        // A changed page count can mean the decoder already recovered to
+        // page one after a file replacement. Never replay an old destination.
+        if doc.pages != pages {
+            self.page_input.clear();
+            return None;
+        }
+        if doc.index == turn.destination {
+            return None;
+        }
+        self.snapshot_current = turn.snapshot_current;
+        Some(turn.destination)
     }
 
     fn page_number(&self) -> Result<Option<usize>, String> {
@@ -1158,7 +1249,7 @@ impl Page {
             .and_then(|n| n.checked_sub(1))
             .filter(|&index| index < doc.pages)
             .ok_or_else(|| format!("Enter a page number from 1 to {}.", doc.pages))?;
-        Ok((index != doc.index).then_some(index))
+        Ok(self.can_turn_to(index).then_some(index))
     }
 
     fn document_shortcut(
@@ -1196,35 +1287,20 @@ impl Page {
                 _ => None,
             };
         }
-        let Phase::Ready(Preview {
-            document: Some(doc),
-            ..
-        }) = &self.phase
-        else {
-            return None;
-        };
-        if doc.pages <= 1 {
-            return None;
-        }
-        let (binding, index) = match (*modifiers, key) {
-            (Modifiers::ALT, Key::Named(Named::Home)) => ("alt+home", 0),
-            (Modifiers::ALT, Key::Named(Named::End)) => ("alt+end", doc.pages - 1),
-            (Modifiers::ALT, Key::Named(Named::PageUp)) => {
-                ("alt+pageup", doc.index.saturating_sub(1))
-            }
-            (Modifiers::ALT, Key::Named(Named::PageDown)) => {
-                ("alt+pagedown", (doc.index + 1).min(doc.pages - 1))
-            }
-            (Modifiers::NONE, Key::Named(Named::PageUp)) => ("pageup", doc.index.saturating_sub(1)),
-            (Modifiers::NONE, Key::Named(Named::PageDown)) => {
-                ("pagedown", (doc.index + 1).min(doc.pages - 1))
-            }
+        self.navigation()?;
+        let (binding, step) = match (*modifiers, key) {
+            (Modifiers::ALT, Key::Named(Named::Home)) => ("alt+home", PageStep::First),
+            (Modifiers::ALT, Key::Named(Named::End)) => ("alt+end", PageStep::Last),
+            (Modifiers::ALT, Key::Named(Named::PageUp)) => ("alt+pageup", PageStep::Previous),
+            (Modifiers::ALT, Key::Named(Named::PageDown)) => ("alt+pagedown", PageStep::Next),
+            (Modifiers::NONE, Key::Named(Named::PageUp)) => ("pageup", PageStep::Previous),
+            (Modifiers::NONE, Key::Named(Named::PageDown)) => ("pagedown", PageStep::Next),
             _ => return None,
         };
         bindings
             .get_command(binding)
             .is_none()
-            .then_some(Action::DocumentPage(index))
+            .then_some(Action::DocumentPage(step))
     }
 
     fn selected_text(&self) -> Option<&str> {
@@ -1927,9 +2003,15 @@ impl Panel {
             return None;
         }
         self.reader = None;
-        self.page.as_mut().filter(|page| {
-            accepts_request(Some((page.session, page.token)), (session, token), active)
-        })
+        let page = self.page.as_mut()?;
+        let owner = (page.session, page.token);
+        if !accepts_request(Some(owner), (session, token), active) {
+            if owner == (session, token) {
+                page.pending_turn = None;
+            }
+            return None;
+        }
+        Some(page)
     }
 
     pub(crate) fn close(&mut self) {
@@ -2051,7 +2133,7 @@ impl Frost {
         let (token, view_token, has_text, has_image, find_open) = {
             let page = self.file_preview.page.as_ref()?;
             if let Some(action) = page.document_shortcut(&self.keybindings, event) {
-                return Some(self.update_file_preview(page.token, action));
+                return Some(self.update_file_preview(page.action_token(&action), action));
             }
             let (has_text, has_image) = match &page.phase {
                 Phase::Ready(Preview {
@@ -2356,8 +2438,7 @@ impl Frost {
             target.document_page = Some(index);
         }
         page.token = token;
-        page.snapshot_current = false;
-        page.page_input.clear();
+        page.begin_read(requested_page);
         page.open_error = None;
         if !matches!(page.phase, Phase::Ready(_)) {
             page.phase = Phase::Reading;
@@ -2392,6 +2473,15 @@ impl Frost {
             return Task::none();
         };
         let previous = page.target.document_page;
+        if let Some(index) = page.take_queued_page(&result) {
+            // Skip intermediate pages. Reversing to the visible page also
+            // preserves its scroll, selection and search without rereading it.
+            return if previous == Some(index) {
+                Task::none()
+            } else {
+                self.start_file_preview_read(Some(index))
+            };
+        }
         if page.finish_read(result) {
             self.reveal_file_preview_line()
         } else if previous != page.target.document_page {
@@ -2447,9 +2537,8 @@ impl Frost {
             && !self.file_preview.owns_keyboard()
             && self.terminal_input_unblocked();
         let active = self.sessions.get(self.active);
-        let reading = self.file_preview.reader.is_some_and(|(_, id)| id == token);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
-            page.token == token
+            page.action_token(&action) == token
                 && Some(page.session) == active.map(|session| session.id)
                 && page
                     .target
@@ -2457,6 +2546,7 @@ impl Frost {
         }) else {
             return Task::none();
         };
+        let reading = self.file_preview.reader == Some((page.session, page.token));
         if reclaim && page.target.document_page.is_some() {
             self.file_preview.keyboard_owner =
                 KeyboardOwner::capture(self.owner_window, active, page.view_token);
@@ -2488,12 +2578,15 @@ impl Frost {
             Action::Reload
                 if !reading && matches!(page.phase, Phase::Ready(_) | Phase::Failed(_)) =>
             {
+                page.page_input.clear();
                 return self.start_file_preview_read(None);
             }
-            Action::DocumentPage(index) if !reading && page.can_turn_to(index) => {
-                return self.start_file_preview_read(Some(index));
+            Action::DocumentPage(step) => {
+                if let Some(index) = page.step_target(step).and_then(|i| page.request_page(i)) {
+                    return self.start_file_preview_read(Some(index));
+                }
             }
-            Action::FocusPageNumber if !reading => {
+            Action::FocusPageNumber => {
                 if let Some(number) = page.current_page_number() {
                     page.page_input = number.to_string();
                     let input = page_input_id(page.view_token);
@@ -2501,13 +2594,17 @@ impl Frost {
                         .chain(iced::widget::operation::select_all(input));
                 }
             }
-            Action::EditDocumentPage(input) if !reading => {
+            Action::EditDocumentPage(input) if page.navigation().is_some() => {
                 if input.len() <= 5 && input.bytes().all(|b| b.is_ascii_digit()) {
                     page.page_input = input;
                 }
             }
-            Action::JumpDocumentPage if !reading => match page.page_number() {
-                Ok(Some(index)) => return self.start_file_preview_read(Some(index)),
+            Action::JumpDocumentPage => match page.page_number() {
+                Ok(Some(index)) => {
+                    if let Some(index) = page.request_page(index) {
+                        return self.start_file_preview_read(Some(index));
+                    }
+                }
                 Ok(None) => page.page_input.clear(),
                 Err(_) => {} // The page field displays its own validation error.
             },
@@ -2828,7 +2925,7 @@ impl Frost {
         }) else {
             return self.sidebar_files_view();
         };
-        let event = |action| Message::FilePreviewAction(page.token, action);
+        let event = |action| Message::FilePreviewAction(page.action_token(&action), action);
         let light = self.preview_is_light();
         let heading_fg = if light {
             Color::from_rgb8(15, 23, 42)
@@ -2964,7 +3061,7 @@ impl Frost {
         )
         .style(preview_surface_style)]
         .spacing(4);
-        if reading && matches!(page.phase, Phase::Ready(_)) {
+        if reading && page.pending_turn.is_none() && matches!(page.phase, Phase::Ready(_)) {
             details = details.push(preview_banner(
                 "Reloading file…",
                 false,
@@ -2992,9 +3089,9 @@ impl Frost {
             }) = &page.phase
             {
                 if doc.pages > 1 {
-                    let turn = |index: usize| {
-                        (!reading && page.can_turn_to(index))
-                            .then(|| event(Action::DocumentPage(index)))
+                    let turn = |step| {
+                        page.step_target(step)
+                            .map(|_| event(Action::DocumentPage(step)))
                     };
                     let mut hint = String::from("Type a page number and press Enter");
                     if shortcut_available("ctrl+j") {
@@ -3006,16 +3103,20 @@ impl Frost {
                     if shortcut_available("alt+end") {
                         hint.push_str("\nAlt+End  ·  Last page");
                     }
+                    // Changing the banner height during a turn would move
+                    // the buttons away from a second click.
+                    let placeholder = match page.pending_turn {
+                        Some(turn) => format!("{}…", turn.destination + 1),
+                        None => (doc.index + 1).to_string(),
+                    };
                     let number = crate::find_focus::query_input(
                         page_input_id(page.view_token),
                         &page.page_input,
-                        text_input(&(doc.index + 1).to_string(), &page.page_input)
+                        text_input(&placeholder, &page.page_input)
                             .width(Length::Fixed(56.0))
                             .padding([4, 6])
                             .size(chrome_size - 0.5)
-                            .on_input_maybe(
-                                (!reading).then_some(move |s| event(Action::EditDocumentPage(s))),
-                            ),
+                            .on_input(move |s| event(Action::EditDocumentPage(s))),
                         Some(Box::new(move |key| {
                             if preview_enter(key) {
                                 Some(event(Action::JumpDocumentPage))
@@ -3023,15 +3124,11 @@ impl Frost {
                                 document_shortcut(key)
                             }
                         })),
-                        !self.overlay_owns_escape() && !reading,
+                        !self.overlay_owns_escape(),
                     );
                     actions = actions.push(
                         row![
-                            shortcut_button(
-                                "Prev",
-                                "Alt+PageUp",
-                                doc.index.checked_sub(1).and_then(turn)
-                            ),
+                            shortcut_button("Prev", "Alt+PageUp", turn(PageStep::Previous)),
                             iced::widget::tooltip(
                                 number,
                                 text(hint).size(chrome_size - 0.5),
@@ -3041,7 +3138,7 @@ impl Frost {
                             text(format!("/ {}", doc.pages))
                                 .size(chrome_size - 1.0)
                                 .color(muted_fg),
-                            shortcut_button("Next", "Alt+PageDown", turn(doc.index + 1))
+                            shortcut_button("Next", "Alt+PageDown", turn(PageStep::Next))
                         ]
                         .spacing(6)
                         .align_y(iced::Alignment::Center),
@@ -3053,7 +3150,7 @@ impl Frost {
                 }
             }
             body = body.push(crate::widget_identity_scope::scope_key(
-                (page.token, reading),
+                page.view_token,
                 actions,
             ));
         }
@@ -6133,7 +6230,7 @@ mod tests {
         ] {
             let press = event(Key::Named(key), modifiers);
             assert!(
-                matches!(page.document_shortcut(&bindings, &press), Some(Action::DocumentPage(i)) if i == expected)
+                matches!(page.document_shortcut(&bindings, &press), Some(Action::DocumentPage(step)) if page.step_target(step) == Some(expected))
             );
             bindings
                 .bindings
@@ -6165,6 +6262,169 @@ mod tests {
             assert!(page.page_number().is_err());
         }
         assert_eq!(page.target.document_page, Some(2));
+    }
+
+    #[test]
+    fn same_frame_page_controls_survive_a_new_read_but_expire_with_the_view() {
+        let path = Path::new("/tmp/report.pdf");
+        let target = ReadTarget::codex_document(path).unwrap();
+        let mut page = Page::new(1, 2, target.clone(), false, 600.);
+        page.token = 3;
+        page.finish_read(Ok(Preview::new(
+            path.into(),
+            Content::Text("first".into()),
+            None,
+            Some(DocumentPage {
+                label: "PDF".into(),
+                index: 0,
+                pages: 5,
+            }),
+        )));
+        let next = Action::DocumentPage(PageStep::Next);
+        let batch = [
+            next.clone(),
+            next,
+            Action::FocusPageNumber,
+            Action::EditDocumentPage("4".into()),
+            Action::JumpDocumentPage,
+            Action::OpenDefault,
+            Action::Reload,
+            Action::CopyText,
+        ]
+        .map(|action| (page.action_token(&action), action));
+        let replacement = Page::new(1, 5, target, false, 600.);
+        for (token, action) in batch {
+            assert_ne!(token, replacement.action_token(&action));
+            if matches!(
+                action,
+                Action::OpenDefault | Action::Reload | Action::CopyText
+            ) {
+                assert_ne!(token, page.action_token(&action));
+                continue;
+            }
+            assert_eq!(token, page.action_token(&action));
+            if let Action::DocumentPage(step) = action {
+                let index = page.step_target(step).unwrap();
+                if let Some(index) = page.request_page(index) {
+                    page.token = 4;
+                    page.begin_read(Some(index));
+                }
+            }
+        }
+        assert_eq!(page.current_page_number(), Some(3));
+    }
+
+    #[test]
+    fn rapid_document_turns_skip_intermediate_pages_and_reverse_to_the_visible_page() {
+        let path = Path::new("/tmp/book.cbz");
+        let mut page = Page::new(1, 2, ReadTarget::codex_document(path).unwrap(), false, 600.);
+        let comic = |index| {
+            Ok(Preview::new(
+                path.into(),
+                Content::Text(format!("page {index}")),
+                None,
+                Some(DocumentPage {
+                    label: "CBZ".into(),
+                    index,
+                    pages: 9,
+                }),
+            ))
+        };
+        page.finish_read(comic(0));
+        page.select_line(1);
+        page.scroll_y = 72.;
+        let step = |p: &mut Page, step| p.step_target(step).and_then(|i| p.request_page(i));
+        let first = step(&mut page, PageStep::Next);
+        assert_eq!(first, Some(1));
+        page.begin_read(first);
+        for action in [
+            PageStep::Next,
+            PageStep::Next,
+            PageStep::Next,
+            PageStep::Previous,
+        ] {
+            assert_eq!(step(&mut page, action), None);
+        }
+        assert_eq!(page.current_page_number(), Some(4));
+        assert_eq!(page.target.document_page, Some(0));
+        assert_eq!(page.take_queued_page(&comic(1)), Some(3));
+        page.begin_read(Some(3));
+        assert_eq!(step(&mut page, PageStep::Last), None);
+        assert_eq!(page.current_page_number(), Some(9));
+        assert_eq!(page.step_target(PageStep::Next), None);
+        assert_eq!(step(&mut page, PageStep::First), None);
+        assert_eq!(page.step_target(PageStep::Previous), None);
+        assert_eq!(page.take_queued_page(&comic(3)), Some(0));
+        assert!(page.pending_turn.is_none());
+        assert!(page.snapshot_current);
+        assert_eq!(page.selected_text(), Some("page 0"));
+        assert_eq!(page.scroll_y, 72.);
+        assert_eq!(page.default_app_path().as_deref(), Some(path));
+    }
+
+    #[test]
+    fn document_turns_validate_jumps_and_drop_stale_destinations() {
+        let path = Path::new("/tmp/report.pdf");
+        let mut page = Page::new(1, 2, ReadTarget::codex_document(path).unwrap(), false, 600.);
+        let pdf = |index, pages| {
+            Ok(Preview::new(
+                path.into(),
+                Content::Text(format!("page {index}")),
+                None,
+                Some(DocumentPage {
+                    label: "PDF".into(),
+                    index,
+                    pages,
+                }),
+            ))
+        };
+        page.finish_read(pdf(0, 8));
+        page.begin_read(Some(1));
+        page.page_input = "7".into();
+        assert_eq!(
+            page.request_page(page.page_number().unwrap().unwrap()),
+            None
+        );
+        assert!(page.page_input.is_empty());
+        page.page_input = "9".into();
+        assert!(page.page_number().is_err());
+        assert_eq!(page.current_page_number(), Some(7));
+        page.page_input = "2".into();
+        assert_eq!(
+            page.request_page(page.page_number().unwrap().unwrap()),
+            None
+        );
+        let second = pdf(1, 8);
+        assert_eq!(page.take_queued_page(&second), None);
+        page.finish_read(second);
+        assert_eq!(page.current_page_number(), Some(2));
+
+        page.begin_read(Some(2));
+        assert_eq!(page.request_page(6), None);
+        let failed = Err("unreadable".to_owned());
+        assert_eq!(page.take_queued_page(&failed), None);
+        page.finish_read(failed);
+        assert!(!page.snapshot_current);
+        assert_eq!(page.current_page_number(), Some(2));
+        assert_eq!(page.request_page(4), Some(4));
+        page.begin_read(Some(4));
+        assert_eq!(page.request_page(7), None);
+        let smaller = pdf(0, 2);
+        assert_eq!(page.take_queued_page(&smaller), None);
+        page.finish_read(smaller);
+        assert_eq!(page.current_page_number(), Some(1));
+        page.begin_read(None);
+        assert_eq!(page.request_page(1), None);
+        let mut panel = Panel {
+            page: Some(page),
+            reader: Some((1, 2)),
+            ..Panel::default()
+        };
+        assert!(panel.accept_completion(1, 2, Some(7)).is_none());
+        assert!(panel.page.as_ref().unwrap().pending_turn.is_none());
+        panel.close();
+        assert!(panel.accept_completion(1, 2, Some(1)).is_none());
+        assert!(panel.page.is_none());
     }
 
     #[test]
