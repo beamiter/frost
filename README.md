@@ -2328,6 +2328,7 @@ transcripts.
 | --- | --- |
 | **Prev** / **Next** 或 `Alt+PageUp` / `Alt+PageDown` | 上一页或下一页，也可直接按 `PageUp` / `PageDown` |
 | `Alt+Home` / `Alt+End` | 第一页或最后一页 |
+| **Back** / **Forward** 或 `Alt+←` / `Alt+→` | 按访问顺序后退或前进。文本页还会恢复上次的滚动位置 |
 | `Ctrl+J` 或点击页码框 | 输入页码后按 `Enter` 跳转。`.+2` 向后翻两页，`.-2` 向前翻两页，`50%` 到中间页，`$` 到末页。支持全角输入 |
 | **Reload** 或 `Ctrl+R` | 重新读取当前页。文件缩短、原页码不存在时回到第一页。解码失败时保留上次成功的预览 |
 | **Open in default app** 或 `Ctrl+O` | 用系统默认应用打开原文件，即使预览解码失败也可使用。若系统报告打开失败，提示会显示在当前预览内 |
@@ -2341,7 +2342,9 @@ KRA、KRZ 和 ORA 优先显示合并图。Sketch、ODG、OTG、FCStd 和 3MF 可
 
 CSV、TSV、TAB、PSV、XLSX、ODS 和 SQLite 每页最多显示 200 条记录并重复表头。宽表每 16 列一页，后续列组重复首列方便对照，翻完所有列再看下一批记录。工作簿和数据库按连续页码切换到下一张表。按 `Ctrl+J` 可直接跳到指定页。
 
-侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。NPY、NPZ 可查看数组形状、类型和数值样本，ICS、IFB 与 vCard 文件按日程或联系人翻页。
+侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。ICS、IFB 与 vCard 文件按日程或联系人翻页。
+
+NPY、NPZ 的数值向量和矩阵支持分区翻页。长日志、字幕、JSONL 和 NDJSON 超出单页容量时会标出分段序号。独立的 gzip、bzip2 和 xz 压缩文本解压后不超过 4 MiB 时也可分页阅读。
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起缩放菜单、查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。
 

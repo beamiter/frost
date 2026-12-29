@@ -1047,17 +1047,43 @@ pub(crate) enum Action {
 
 // Resolve relative actions when handled, including two clicks delivered
 // before the next redraw. The visible page can be several turns behind.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageStep {
     First,
     Previous,
     Next,
     Last,
+    Back,
+    Forward,
+}
+
+// A repeated visit to the same page may have a different reading position.
+// Only the active preview keeps this trail. It never holds decoded content.
+const MAX_PAGE_VISITS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PageVisit {
+    index: usize,
+    x: f32,
+    y: f32,
+    wrapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageDestination {
+    index: usize,
+    visit: Option<usize>,
+}
+
+impl PageDestination {
+    fn new(index: usize) -> Self {
+        Self { index, visit: None }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct PendingTurn {
-    destination: usize,
+    destination: PageDestination,
     snapshot_current: bool,
 }
 
@@ -1081,6 +1107,8 @@ struct Page {
     pending_open: Option<codex_document::OpenRequest>,
     open_error: Option<String>,
     pending_turn: Option<PendingTurn>,
+    visits: Vec<PageVisit>,
+    visit: usize,
     page_input: String,
     line_input: String,
     // Reuse Go to line for @N without losing an unsubmitted line or range.
@@ -1135,6 +1163,8 @@ impl Page {
             pending_open: None,
             open_error: None,
             pending_turn: None,
+            visits: Vec::new(),
+            visit: 0,
             page_input: String::new(),
             line_input: String::new(),
             match_draft: None,
@@ -1186,7 +1216,8 @@ impl Page {
                 document: Some(doc),
                 ..
             }) if doc.pages > 1 => Some((
-                self.pending_turn.map_or(doc.index, |turn| turn.destination),
+                self.pending_turn
+                    .map_or(doc.index, |turn| turn.destination.index),
                 doc.pages,
             )),
             _ => None,
@@ -1214,58 +1245,134 @@ impl Page {
             .is_some_and(|(current, pages)| index < pages && index != current)
     }
 
-    fn step_target(&self, step: PageStep) -> Option<usize> {
+    fn step_target(&self, step: PageStep) -> Option<PageDestination> {
         let (current, pages) = self.navigation()?;
         let index = match step {
             PageStep::First => 0,
             PageStep::Previous => current.checked_sub(1)?,
             PageStep::Next => current + 1,
             PageStep::Last => pages - 1,
+            PageStep::Back | PageStep::Forward => {
+                let back = matches!(step, PageStep::Back);
+                let visit = match self.pending_turn.map(|turn| turn.destination) {
+                    // A new page still decoding is a provisional end of
+                    // the trail. Back cancels it without losing our place.
+                    Some(PageDestination { index, visit: None })
+                        if Some(index) != self.target.document_page =>
+                    {
+                        back.then_some(self.visit)?
+                    }
+                    pending => {
+                        let cursor = pending.and_then(|dest| dest.visit).unwrap_or(self.visit);
+                        if back {
+                            cursor.checked_sub(1)?
+                        } else {
+                            cursor + 1
+                        }
+                    }
+                };
+                return Some(PageDestination {
+                    index: self.visits.get(visit)?.index,
+                    visit: Some(visit),
+                });
+            }
         };
-        self.can_turn_to(index).then_some(index)
+        self.can_turn_to(index).then(|| PageDestination::new(index))
     }
 
     // Only the reader holding this view's token may start a follow-up read.
     // Keep a single destination, including when turning back to the visible page.
-    fn request_page(&mut self, index: usize) -> Option<usize> {
-        if !self.can_turn_to(index) {
+    fn request_page(&mut self, destination: PageDestination) -> Option<PageDestination> {
+        if !self.can_turn_to(destination.index) {
             return None;
         }
         self.page_input.clear();
         if let Some(turn) = &mut self.pending_turn {
-            turn.destination = index;
+            turn.destination = destination;
             None
         } else {
-            Some(index)
+            Some(destination)
         }
     }
 
-    fn begin_read(&mut self, requested: Option<usize>) {
+    fn begin_read(&mut self, requested: Option<PageDestination>) {
         self.pending_turn = self.navigation().map(|(current, _)| PendingTurn {
-            destination: requested.unwrap_or(current),
+            destination: requested.unwrap_or_else(|| PageDestination::new(current)),
             snapshot_current: self.snapshot_current,
         });
         self.snapshot_current = false;
     }
 
-    fn take_queued_page(&mut self, result: &Result<Preview, String>) -> Option<usize> {
-        let turn = self.pending_turn.take()?;
+    fn take_queued_page(&mut self, result: &Result<Preview, String>) -> Option<PageDestination> {
+        let turn = self.pending_turn?;
         let (_, pages) = self.navigation()?;
-        let Some(doc) = result.as_ref().ok().and_then(|p| p.document.as_ref()) else {
+        let doc = result.as_ref().ok().and_then(|p| p.document.as_ref());
+        // The history cursor moves only in finish_read, after the final
+        // successful decode. Never replay an old destination after a resize.
+        let Some(doc) = doc.filter(|doc| doc.pages == pages) else {
             self.page_input.clear();
+            self.pending_turn = None;
             return None;
         };
-        // A changed page count can mean the decoder already recovered to
-        // page one after a file replacement. Never replay an old destination.
-        if doc.pages != pages {
-            self.page_input.clear();
+        if doc.index == turn.destination.index {
             return None;
         }
-        if doc.index == turn.destination {
-            return None;
-        }
+        self.pending_turn = None;
         self.snapshot_current = turn.snapshot_current;
         Some(turn.destination)
+    }
+
+    // A new visit drops the forward branch only after the read succeeds.
+    // Return whether the new view needs a fresh selection and scroll position.
+    fn record_visit(&mut self, doc: &DocumentPage, turn: Option<PendingTurn>) -> bool {
+        let same_count = matches!(&self.phase, Phase::Ready(previous)
+            if previous.document.as_ref().is_some_and(|old| old.pages == doc.pages));
+        if !same_count || doc.pages <= 1 {
+            self.visits.clear();
+            self.visit = 0;
+        }
+        let restore = turn.and_then(|turn| turn.destination.visit).filter(|&v| {
+            self.visits
+                .get(v)
+                .is_some_and(|saved| saved.index == doc.index)
+        });
+        let moved = self.target.document_page != Some(doc.index)
+            || restore.is_some_and(|v| v != self.visit);
+        if let Some(current) = self.visits.get_mut(self.visit) {
+            if !moved {
+                return false;
+            }
+            current.x = self.scroll_x;
+            current.y = self.scroll_y;
+            current.wrapped = self.wrap_enabled;
+        }
+        // Appending to a file may increase the page count without moving
+        // the reader. Preserve its viewport even when rebuilding the trail.
+        if moved {
+            self.scroll_x = 0.;
+            self.scroll_y = 0.;
+        }
+        if let Some(visit) = restore {
+            self.visit = visit;
+            let saved = self.visits[visit];
+            if saved.wrapped == self.wrap_enabled {
+                self.scroll_x = saved.x;
+                self.scroll_y = saved.y;
+            }
+        } else if doc.pages > 1 {
+            self.visits.truncate(self.visit + 1);
+            if self.visits.len() == MAX_PAGE_VISITS {
+                self.visits.remove(0);
+            }
+            self.visit = self.visits.len();
+            self.visits.push(PageVisit {
+                index: doc.index,
+                x: self.scroll_x,
+                y: self.scroll_y,
+                wrapped: self.wrap_enabled,
+            });
+        }
+        moved
     }
 
     fn page_number(&self) -> Result<Option<usize>, String> {
@@ -1317,6 +1424,8 @@ impl Page {
         }
         self.navigation()?;
         let (binding, step) = match (*modifiers, key) {
+            (Modifiers::ALT, Key::Named(Named::ArrowLeft)) => ("alt+left", PageStep::Back),
+            (Modifiers::ALT, Key::Named(Named::ArrowRight)) => ("alt+right", PageStep::Forward),
             (Modifiers::ALT, Key::Named(Named::Home)) => ("alt+home", PageStep::First),
             (Modifiers::ALT, Key::Named(Named::End)) => ("alt+end", PageStep::Last),
             (Modifiers::ALT, Key::Named(Named::PageUp)) => ("alt+pageup", PageStep::Previous),
@@ -1759,6 +1868,7 @@ impl Page {
     fn finish_read(&mut self, result: Result<Preview, String>) -> bool {
         // A failed reload can leave the previous snapshot visible for
         // navigation. Bulk copy only uses a successfully refreshed snapshot.
+        let turn = self.pending_turn.take();
         self.snapshot_current = result.is_ok();
         self.reset_find_identity();
         let preview = match result {
@@ -1790,16 +1900,17 @@ impl Page {
             }
             // Commit navigation only after loading the requested page. Retry
             // and reload keep the last successful page on a decoding error.
-            if self.target.document_page != Some(document.index) {
+            if self.record_visit(document, turn) {
                 self.selection = None;
                 self.column = None;
                 self.line_input.clear();
                 self.find_selection = None;
                 self.matches.clear_active();
-                self.scroll_x = 0.0;
-                self.scroll_y = 0.0;
             }
             self.target.document_page = Some(document.index);
+        } else {
+            self.visits.clear();
+            self.visit = 0;
         }
         if let Ok(relative) = preview.path.strip_prefix(&self.target.base) {
             self.target.relative = relative.to_path_buf();
@@ -2441,7 +2552,10 @@ impl Frost {
         self.sync_reference_inspector_geometry();
     }
 
-    fn start_file_preview_read(&mut self, requested_page: Option<usize>) -> Task<Message> {
+    fn start_file_preview_read(
+        &mut self,
+        requested_page: Option<PageDestination>,
+    ) -> Task<Message> {
         let Some(page) = &mut self.file_preview.page else {
             return Task::none();
         };
@@ -2462,8 +2576,8 @@ impl Frost {
         self.file_preview.next_token = token;
         let session = page.session;
         let mut target = page.target.clone();
-        if let Some(index) = requested_page {
-            target.document_page = Some(index);
+        if let Some(destination) = requested_page {
+            target.document_page = Some(destination.index);
         }
         page.token = token;
         page.begin_read(requested_page);
@@ -2501,18 +2615,23 @@ impl Frost {
             return Task::none();
         };
         let previous = page.target.document_page;
-        if let Some(index) = page.take_queued_page(&result) {
+        let previous_visit = page.visit;
+        if let Some(destination) = page.take_queued_page(&result) {
             // Skip intermediate pages. Reversing to the visible page also
             // preserves its scroll, selection and search without rereading it.
-            return if previous == Some(index) {
+            return if previous == Some(destination.index)
+                && destination
+                    .visit
+                    .is_none_or(|visit| visit == previous_visit)
+            {
                 Task::none()
             } else {
-                self.start_file_preview_read(Some(index))
+                self.start_file_preview_read(Some(destination))
             };
         }
         if page.finish_read(result) {
             self.reveal_file_preview_line()
-        } else if previous != page.target.document_page {
+        } else if previous != page.target.document_page || previous_visit != page.visit {
             self.restore_file_preview_scroll()
         } else {
             Task::none()
@@ -2610,8 +2729,11 @@ impl Frost {
                 return self.start_file_preview_read(None);
             }
             Action::DocumentPage(step) => {
-                if let Some(index) = page.step_target(step).and_then(|i| page.request_page(i)) {
-                    return self.start_file_preview_read(Some(index));
+                if let Some(destination) = page
+                    .step_target(step)
+                    .and_then(|dest| page.request_page(dest))
+                {
+                    return self.start_file_preview_read(Some(destination));
                 }
             }
             Action::FocusPageNumber => {
@@ -2627,8 +2749,8 @@ impl Frost {
             }
             Action::JumpDocumentPage => match page.page_number() {
                 Ok(Some(index)) => {
-                    if let Some(index) = page.request_page(index) {
-                        return self.start_file_preview_read(Some(index));
+                    if let Some(destination) = page.request_page(PageDestination::new(index)) {
+                        return self.start_file_preview_read(Some(destination));
                     }
                 }
                 Ok(None) => page.page_input.clear(),
@@ -3103,22 +3225,32 @@ impl Frost {
         }
         body = body.push(details);
         if page.default_app_path().is_some() {
-            let mut actions = column![shortcut_button(
+            let mut open = row![shortcut_button(
                 "Open in default app",
                 "Ctrl+O",
                 (!reading).then(|| event(Action::OpenDefault))
             )]
             .spacing(4);
+            let turn = |step| {
+                page.step_target(step)
+                    .map(|_| event(Action::DocumentPage(step)))
+            };
+            if page.navigation().is_some() {
+                open = open.push(
+                    row![
+                        shortcut_button("Back", "Alt+Left", turn(PageStep::Back)),
+                        shortcut_button("Forward", "Alt+Right", turn(PageStep::Forward)),
+                    ]
+                    .spacing(4),
+                );
+            }
+            let mut actions = column![open.wrap()].spacing(4);
             if let Phase::Ready(Preview {
                 document: Some(doc),
                 ..
             }) = &page.phase
             {
                 if doc.pages > 1 {
-                    let turn = |step| {
-                        page.step_target(step)
-                            .map(|_| event(Action::DocumentPage(step)))
-                    };
                     let mut hint = String::from(
                         "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, or $ for the last page",
                     );
@@ -3134,7 +3266,7 @@ impl Frost {
                     // Changing the banner height during a turn would move
                     // the buttons away from a second click.
                     let placeholder = match page.pending_turn {
-                        Some(turn) => format!("{}…", turn.destination + 1),
+                        Some(turn) => format!("{}…", turn.destination.index + 1),
                         None => (doc.index + 1).to_string(),
                     };
                     let number = crate::find_focus::query_input(
@@ -6258,8 +6390,22 @@ mod tests {
         ] {
             let press = event(Key::Named(key), modifiers);
             assert!(
-                matches!(page.document_shortcut(&bindings, &press), Some(Action::DocumentPage(step)) if page.step_target(step) == Some(expected))
+                matches!(page.document_shortcut(&bindings, &press), Some(Action::DocumentPage(step)) if page.step_target(step) == Some(PageDestination::new(expected)))
             );
+            bindings
+                .bindings
+                .insert(chord.into(), "pane:focus_left".into());
+            assert!(page.document_shortcut(&bindings, &press).is_none());
+        }
+        for (key, chord, step) in [
+            (Named::ArrowLeft, "alt+left", PageStep::Back),
+            (Named::ArrowRight, "alt+right", PageStep::Forward),
+        ] {
+            let press = event(Key::Named(key), Modifiers::ALT);
+            assert!(matches!(
+                page.document_shortcut(&bindings, &press),
+                Some(Action::DocumentPage(actual)) if actual == step
+            ));
             bindings
                 .bindings
                 .insert(chord.into(), "pane:focus_left".into());
@@ -6395,6 +6541,137 @@ mod tests {
         assert_eq!(page.current_page_number(), Some(3));
     }
 
+    fn trail_page(index: usize, pages: usize) -> Preview {
+        Preview::new(
+            "/tmp/trail.txt".into(),
+            Content::Text(format!("page {index}")),
+            None,
+            Some(DocumentPage {
+                label: "Source · paged".into(),
+                index,
+                pages,
+            }),
+        )
+    }
+
+    fn trail_reader(pages: usize) -> Page {
+        let target = ReadTarget::codex_document(Path::new("/tmp/trail.txt")).unwrap();
+        let mut reader = Page::new(1, 2, target, false, 600.);
+        reader.finish_read(Ok(trail_page(0, pages)));
+        reader
+    }
+
+    fn visit_step(reader: &mut Page, step: PageStep) {
+        let destination = reader.step_target(step).unwrap();
+        let pages = reader.navigation().unwrap().1;
+        let read = reader.request_page(destination);
+        assert_eq!(read, Some(destination));
+        reader.begin_read(read);
+        let result = Ok(trail_page(destination.index, pages));
+        assert_eq!(reader.take_queued_page(&result), None);
+        reader.finish_read(result);
+    }
+
+    #[test]
+    fn page_history_restores_each_visit_and_discards_only_a_committed_branch() {
+        let mut page = trail_reader(8);
+        page.scroll_x = 24.;
+        page.scroll_y = 320.;
+        visit_step(&mut page, PageStep::Last);
+        assert_eq!((page.scroll_x, page.scroll_y), (0., 0.));
+        page.scroll_y = 160.;
+        visit_step(&mut page, PageStep::First);
+        page.scroll_y = 48.;
+        visit_step(&mut page, PageStep::Back);
+        assert_eq!((page.current_page_number(), page.scroll_y), (Some(8), 160.));
+        visit_step(&mut page, PageStep::Back);
+        assert_eq!((page.scroll_x, page.scroll_y), (24., 320.));
+        assert_eq!(page.step_target(PageStep::Back), None);
+        visit_step(&mut page, PageStep::Forward);
+        visit_step(&mut page, PageStep::Forward);
+        assert_eq!(page.scroll_y, 48.);
+        visit_step(&mut page, PageStep::Back);
+        page.begin_read(None);
+        page.finish_read(Ok(trail_page(7, 8)));
+        assert_eq!(page.scroll_y, 160.);
+        page.begin_read(Some(PageDestination::new(2)));
+        let failure = Err("no longer available".into());
+        assert_eq!(page.take_queued_page(&failure), None);
+        page.finish_read(failure);
+        assert_eq!(page.step_target(PageStep::Forward).unwrap().index, 0);
+        visit_step(&mut page, PageStep::Previous);
+        assert_eq!(page.step_target(PageStep::Forward), None);
+        assert_eq!(page.current_page_number(), Some(7));
+        page.wrap_enabled = true;
+        visit_step(&mut page, PageStep::Back);
+        assert_eq!(page.scroll_y, 0.);
+    }
+
+    #[test]
+    fn history_skips_decoding_targets_and_distinguishes_nonadjacent_same_page_visits() {
+        let mut page = trail_reader(8);
+        page.scroll_y = 36.;
+        visit_step(&mut page, PageStep::Last);
+        visit_step(&mut page, PageStep::First);
+        page.scroll_y = 72.;
+        page.select_line(1);
+        let first = page.step_target(PageStep::Back).unwrap();
+        page.begin_read(Some(first));
+        let second = page.step_target(PageStep::Back).unwrap();
+        assert_eq!(second.index, 0);
+        assert_eq!(second.visit, Some(0));
+        assert_eq!(page.request_page(second), None);
+        assert_eq!(page.step_target(PageStep::Back), None);
+        assert_eq!(page.take_queued_page(&Ok(trail_page(7, 8))), Some(second));
+        page.begin_read(Some(second));
+        let result = Ok(trail_page(0, 8));
+        assert_eq!(page.take_queued_page(&result), None);
+        page.finish_read(result);
+        assert_eq!(page.scroll_y, 36.);
+        assert!(page.selection.is_none());
+        assert_eq!(page.visit, 0);
+        page.begin_read(Some(PageDestination::new(3)));
+        let cancel = page.step_target(PageStep::Back).unwrap();
+        assert_eq!(cancel.index, 0);
+        assert_eq!(page.request_page(cancel), None);
+        assert_eq!(page.take_queued_page(&Ok(trail_page(3, 8))), Some(cancel));
+        assert!(page.snapshot_current);
+        assert_eq!(page.scroll_y, 36.);
+        assert_eq!(page.visits.len(), 3);
+        visit_step(&mut page, PageStep::Forward);
+        visit_step(&mut page, PageStep::Forward);
+        assert_eq!(page.scroll_y, 72.);
+    }
+
+    #[test]
+    fn history_is_bounded_and_restarts_on_page_count_changes() {
+        let mut page = trail_reader(1000);
+        for _ in 0..MAX_PAGE_VISITS + 5 {
+            visit_step(&mut page, PageStep::Next);
+        }
+        assert_eq!(page.visits.len(), MAX_PAGE_VISITS);
+        assert_eq!(page.visits[0].index, 6);
+        let index = page.target.document_page.unwrap();
+        page.scroll_y = 300.;
+        page.begin_read(None);
+        page.finish_read(Ok(trail_page(index, 1001)));
+        assert_eq!(page.scroll_y, 300.);
+        assert_eq!(page.visits.len(), 1);
+        assert_eq!(page.step_target(PageStep::Back), None);
+        visit_step(&mut page, PageStep::Last);
+        page.scroll_y = 180.;
+        page.begin_read(page.step_target(PageStep::Back));
+        let shorter = Ok(trail_page(0, 2));
+        assert_eq!(page.take_queued_page(&shorter), None);
+        page.finish_read(shorter);
+        assert_eq!(page.current_page_number(), Some(1));
+        assert_eq!(page.scroll_y, 0.);
+        assert_eq!(page.step_target(PageStep::Forward), None);
+        assert_eq!(page.step_target(PageStep::Back), None);
+        page.finish_read(Ok(trail_page(0, 1)));
+        assert!(page.visits.is_empty());
+    }
+
     #[test]
     fn rapid_document_turns_skip_intermediate_pages_and_reverse_to_the_visible_page() {
         let path = Path::new("/tmp/book.cbz");
@@ -6416,7 +6693,7 @@ mod tests {
         page.scroll_y = 72.;
         let step = |p: &mut Page, step| p.step_target(step).and_then(|i| p.request_page(i));
         let first = step(&mut page, PageStep::Next);
-        assert_eq!(first, Some(1));
+        assert_eq!(first, Some(PageDestination::new(1)));
         page.begin_read(first);
         for action in [
             PageStep::Next,
@@ -6428,14 +6705,20 @@ mod tests {
         }
         assert_eq!(page.current_page_number(), Some(4));
         assert_eq!(page.target.document_page, Some(0));
-        assert_eq!(page.take_queued_page(&comic(1)), Some(3));
-        page.begin_read(Some(3));
+        assert_eq!(
+            page.take_queued_page(&comic(1)),
+            Some(PageDestination::new(3))
+        );
+        page.begin_read(Some(PageDestination::new(3)));
         assert_eq!(step(&mut page, PageStep::Last), None);
         assert_eq!(page.current_page_number(), Some(9));
         assert_eq!(page.step_target(PageStep::Next), None);
         assert_eq!(step(&mut page, PageStep::First), None);
         assert_eq!(page.step_target(PageStep::Previous), None);
-        assert_eq!(page.take_queued_page(&comic(3)), Some(0));
+        assert_eq!(
+            page.take_queued_page(&comic(3)),
+            Some(PageDestination::new(0))
+        );
         assert!(page.pending_turn.is_none());
         assert!(page.snapshot_current);
         assert_eq!(page.selected_text(), Some("page 0"));
@@ -6460,10 +6743,10 @@ mod tests {
             ))
         };
         page.finish_read(pdf(0, 8));
-        page.begin_read(Some(1));
+        page.begin_read(Some(PageDestination::new(1)));
         page.page_input = "7".into();
         assert_eq!(
-            page.request_page(page.page_number().unwrap().unwrap()),
+            page.request_page(PageDestination::new(page.page_number().unwrap().unwrap())),
             None
         );
         assert!(page.page_input.is_empty());
@@ -6475,7 +6758,7 @@ mod tests {
         page.page_input = ".-5".into();
         assert_eq!(page.page_number(), Ok(Some(1)));
         assert_eq!(
-            page.request_page(page.page_number().unwrap().unwrap()),
+            page.request_page(PageDestination::new(page.page_number().unwrap().unwrap())),
             None
         );
         let second = pdf(1, 8);
@@ -6483,22 +6766,25 @@ mod tests {
         page.finish_read(second);
         assert_eq!(page.current_page_number(), Some(2));
 
-        page.begin_read(Some(2));
-        assert_eq!(page.request_page(6), None);
+        page.begin_read(Some(PageDestination::new(2)));
+        assert_eq!(page.request_page(PageDestination::new(6)), None);
         let failed = Err("unreadable".to_owned());
         assert_eq!(page.take_queued_page(&failed), None);
         page.finish_read(failed);
         assert!(!page.snapshot_current);
         assert_eq!(page.current_page_number(), Some(2));
-        assert_eq!(page.request_page(4), Some(4));
-        page.begin_read(Some(4));
-        assert_eq!(page.request_page(7), None);
+        assert_eq!(
+            page.request_page(PageDestination::new(4)),
+            Some(PageDestination::new(4))
+        );
+        page.begin_read(Some(PageDestination::new(4)));
+        assert_eq!(page.request_page(PageDestination::new(7)), None);
         let smaller = pdf(0, 2);
         assert_eq!(page.take_queued_page(&smaller), None);
         page.finish_read(smaller);
         assert_eq!(page.current_page_number(), Some(1));
         page.begin_read(None);
-        assert_eq!(page.request_page(1), None);
+        assert_eq!(page.request_page(PageDestination::new(1)), None);
         let mut panel = Panel {
             page: Some(page),
             reader: Some((1, 2)),
