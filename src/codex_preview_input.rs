@@ -78,6 +78,9 @@ struct Pending {
     ticket: TerminalAttachment,
     group: i32,
     preview: Preview,
+    // Both the editor and desktop targets may originate from the open
+    // gesture. The path alone cannot distinguish it from edit or folder.
+    native_open: bool,
     queue: Queue,
     stage: Stage,
     recheck: PathCheck,
@@ -358,6 +361,7 @@ impl Frost {
                         ticket: prior.ticket,
                         group: prior.group,
                         preview: prior.panel,
+                        native_open: false,
                         queue: Queue::default(),
                         stage: Stage::Clearing,
                         recheck: PathCheck::default(),
@@ -387,6 +391,7 @@ impl Frost {
                     ticket,
                     group,
                     preview,
+                    native_open: crate::codex_document::native_open(action),
                     queue: Queue::default(),
                     stage: Stage::ReadingPath,
                     recheck: PathCheck::default(),
@@ -461,7 +466,11 @@ impl Frost {
         }
     }
 
-    pub(super) fn sandbox_mouse(&mut self, id: usize, input: MouseInput) {
+    pub(super) fn sandbox_mouse(
+        &mut self,
+        id: usize,
+        input: MouseInput,
+    ) -> Option<std::path::PathBuf> {
         let candidate = |this: &Self, row, col| -> Option<(Press, String)> {
             if !this.focused
                 || !this.terminal_input_active()
@@ -508,8 +517,9 @@ impl Frost {
                     if candidate(self, row, col)
                         .is_some_and(|(current, link)| current.follows(&first) && link == uri)
                     {
-                        if let Err(error) = codex_preview::sandbox::open(&uri) {
-                            self.push_toast(error.to_string(), ToastKind::Warning);
+                        match crate::codex_document::artifact(&uri) {
+                            Ok(path) => return Some(path),
+                            Err(error) => self.push_toast(error.to_string(), ToastKind::Warning),
                         }
                     }
                 }
@@ -519,6 +529,7 @@ impl Frost {
             }
             _ => {}
         }
+        None
     }
 
     pub(super) fn preview_mouse(&mut self, id: usize, input: MouseInput) -> Option<Task<Message>> {
@@ -786,6 +797,11 @@ impl Frost {
         let mut copy = None;
         let collected = matches!(target, Some(Target::Collect(_)));
         match target {
+            Some(Target::System(path) | Target::Vim(path, _))
+                if pending.native_open && !crate::codex_document::is_html(&path) =>
+            {
+                return Some(self.preview_codex_document(id, &path));
+            }
             Some(Target::System(path)) => {
                 if let Err(error) =
                     codex_preview::open_system(&path, codex_preview::ZoomProfile::Steps)

@@ -34,6 +34,7 @@ mod block_review;
 mod block_search_layout;
 mod chat_mode;
 mod close_diagnostics;
+mod codex_document;
 use jterm_core::codex_preview;
 mod codex_preview_input;
 mod codex_wheel;
@@ -17617,7 +17618,7 @@ impl Frost {
             return task;
         }
 
-        self.sandbox_mouse(source_session_id, input);
+        let artifact = self.sandbox_mouse(source_session_id, input);
 
         // Resolve each event to the stable pane chosen at press time. Focus may
         // move (or an overlay may open) while buttons are held; neither may
@@ -17903,6 +17904,17 @@ impl Frost {
                             sess.last_app_motion = None;
                         }
                     }
+                }
+                // Keep the PTY's release paired with its press before opening
+                // the inspector changes terminal geometry.
+                if let Some(path) = artifact {
+                    if !report_to_app {
+                        sess.terminal.clear_text_selection();
+                        sess.refresh();
+                    }
+                    return self.preview_codex_document(target_session_id, &path);
+                }
+                if report_to_app {
                     return Task::none();
                 }
                 if button == MouseButton::Left {

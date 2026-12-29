@@ -1,4 +1,5 @@
 //! Read-only, bounded previews bound to their original local or remote source.
+use crate::codex_document;
 use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches, QUERY_LIMIT};
 use crate::preview_syntax::{
     extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
@@ -38,6 +39,84 @@ pub(crate) struct Preview {
     pub content: Content,
     pub location: Option<(usize, Option<usize>)>,
     lines: Vec<usize>,
+    document: Option<DocumentPage>,
+}
+
+#[derive(Debug, Clone)]
+struct DocumentPage {
+    label: String,
+    index: usize,
+    pages: usize,
+}
+
+impl Preview {
+    fn new(
+        path: PathBuf,
+        content: Content,
+        location: Option<(usize, Option<usize>)>,
+        document: Option<DocumentPage>,
+    ) -> Self {
+        let mut lines = Vec::new();
+        if let Content::Text(value) = &content {
+            lines.push(0);
+            lines.extend(value.match_indices('\n').map(|(offset, _)| offset + 1));
+        }
+        Self {
+            path,
+            content,
+            location,
+            lines,
+            document,
+        }
+    }
+
+    fn document(path: PathBuf, index: usize) -> Result<Self, String> {
+        let raw = match codex_document::load(&path, index) {
+            Ok(raw) => raw,
+            // Keep the built-in, bounded PNG/JPEG decoder available when
+            // optional desktop codecs are missing.
+            Err(error) if index == 0 && preview_format(&path).0 => {
+                let target = ReadTarget::tree_file(&path)?;
+                let file = open_regular(&target.base, &target.relative).map_err(|e| e.message)?;
+                return read_preview(file, path, None).map_err(|_| error);
+            }
+            Err(error) => return Err(error),
+        };
+        let content = match raw.content {
+            codex_document::Content::Text(text) => Content::Text(text),
+            codex_document::Content::Image {
+                width,
+                height,
+                rgba,
+            } => Content::Image {
+                handle: iced::widget::image::Handle::from_rgba(width, height, rgba),
+                width,
+                height,
+            },
+        };
+        let document = DocumentPage {
+            label: raw.label,
+            index,
+            pages: raw.pages,
+        };
+        Ok(Self::new(path, content, None, Some(document)))
+    }
+
+    fn extracted(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| d.label != "Source")
+    }
+
+    fn language(&self) -> Language {
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|doc| !doc.label.starts_with("Source") && doc.label != "JSON")
+        {
+            Language::Plain
+        } else {
+            Language::detect(&self.path)
+        }
+    }
 }
 
 fn positive_number(value: &str) -> Option<usize> {
@@ -351,6 +430,8 @@ struct ReadTarget {
     location: Option<SourceLocation>,
     remote: Option<RemoteRead>,
     codex_scope: Option<iced::widget::Id>,
+    // Only an explicit local Codex request may opt into document decoding.
+    document_page: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -379,6 +460,7 @@ impl ReadTarget {
             location,
             remote: None,
             codex_scope: None,
+            document_page: None,
         })
     }
 
@@ -386,6 +468,17 @@ impl ReadTarget {
         codex_project_reference(root, path).ok_or("Choose a safe Codex project reference")?;
         let mut target = Self::reference(path, root, None)?;
         target.codex_scope = Some(scope);
+        // Preserve the exact-name first, missing-final-component fallback
+        // for references with line numbers. Documents use literal paths.
+        if target.fallback.is_none() && codex_document::prefers_document(&target.relative) {
+            target.document_page = Some(0);
+        }
+        Ok(target)
+    }
+
+    fn codex_document(path: &Path) -> Result<Self, String> {
+        let mut target = Self::tree_file(path)?;
+        target.document_page = Some(0);
         Ok(target)
     }
 
@@ -407,6 +500,7 @@ impl ReadTarget {
             location: None,
             remote: None,
             codex_scope: None,
+            document_page: None,
         })
     }
 
@@ -430,6 +524,7 @@ impl ReadTarget {
             location,
             remote,
             codex_scope,
+            document_page,
         } = self;
         if let Some(remote) = remote {
             let path = base.join(relative);
@@ -437,6 +532,9 @@ impl ReadTarget {
             let bytes = remote_fs::read_preview(&remote.host, &path, limit as usize)
                 .map_err(|error| error.to_string())?;
             return decode_preview(bytes, path, None, image);
+        }
+        if let Some(index) = document_page {
+            return Preview::document(base.join(relative), index);
         }
         let mut location = location.map(|location| (location.line, location.column));
         // A project directory or an ancestor can be replaced while the
@@ -655,17 +753,7 @@ fn decode_preview(
         }
         Content::Text(text.to_owned())
     };
-    let mut lines = Vec::new();
-    if let Content::Text(value) = &content {
-        lines.push(0);
-        lines.extend(value.match_indices('\n').map(|(offset, _)| offset + 1));
-    }
-    Ok(Preview {
-        path,
-        content,
-        location,
-        lines,
-    })
+    Ok(Preview::new(path, content, location, None))
 }
 
 // Ctrl+Up/Down ship as terminal scroll shortcuts. While Find owns the
@@ -832,6 +920,8 @@ pub(crate) enum Action {
     Confirm,
     Close,
     Reload,
+    OpenDefault,
+    DocumentPage(usize),
     CopyPath,
     CopyText,
     CopyLine(LineSelection),
@@ -879,6 +969,7 @@ struct Page {
     session: usize,
     token: u64,
     view_token: u64,
+    close_inspector: bool,
     target: ReadTarget,
     phase: Phase,
     notice: Option<String>,
@@ -924,6 +1015,7 @@ impl Page {
             session,
             token,
             view_token: token,
+            close_inspector: false,
             target,
             phase: if confirm {
                 Phase::Confirm
@@ -960,6 +1052,26 @@ impl Page {
         }
     }
 
+    fn default_app_path(&self) -> Option<PathBuf> {
+        if self.target.remote.is_some()
+            || (self.target.document_page.is_none() && self.target.codex_scope.is_none())
+        {
+            return None;
+        }
+        match &self.phase {
+            Phase::Ready(preview) => Some(preview.path.clone()),
+            Phase::Failed(Some(_)) if self.target.fallback.is_none() => {
+                Some(self.target.base.join(&self.target.relative))
+            }
+            _ => None,
+        }
+    }
+
+    fn can_turn_to(&self, index: usize) -> bool {
+        matches!(&self.phase, Phase::Ready(Preview { document: Some(document), .. })
+            if index < document.pages && index != document.index)
+    }
+
     fn selected_text(&self) -> Option<&str> {
         let Phase::Ready(Preview {
             content: Content::Text(text),
@@ -983,7 +1095,9 @@ impl Page {
             return None;
         };
         let selection = self.selection.filter(|s| s.fits(lines.len()))?;
+        // Rows in a table or extracted document are not source locations.
         if !self.snapshot_current
+            || matches!(&self.phase, Phase::Ready(preview) if preview.extracted())
             || self.markdown_rendered
             || text.is_empty()
             || !path.is_absolute()
@@ -1400,6 +1514,34 @@ impl Page {
                 return false;
             }
         };
+        if let Some(document) = &preview.document {
+            if !matches!(self.phase, Phase::Ready(_))
+                && preview
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "docx" | "pptx" | "odt" | "odp" | "epub"
+                        )
+                    })
+            {
+                self.wrap_enabled = true;
+            }
+            // Commit navigation only after loading the requested page. Retry
+            // and reload keep the last successful page on a decoding error.
+            if self.target.document_page != Some(document.index) {
+                self.selection = None;
+                self.column = None;
+                self.line_input.clear();
+                self.find_selection = None;
+                self.matches.clear_active();
+                self.scroll_x = 0.0;
+                self.scroll_y = 0.0;
+            }
+            self.target.document_page = Some(document.index);
+        }
         if let Ok(relative) = preview.path.strip_prefix(&self.target.base) {
             self.target.relative = relative.to_path_buf();
             self.target.fallback = None;
@@ -1413,7 +1555,7 @@ impl Page {
         }
         match &preview.content {
             Content::Text(text) => {
-                let lang = Language::detect(&preview.path);
+                let lang = preview.language();
                 self.line_states = if text.len() <= 300_000 {
                     let lines =
                         (0..preview.lines.len()).map(|idx| source_line(text, &preview.lines, idx));
@@ -1451,6 +1593,7 @@ struct KeyboardOwner {
     window: iced::window::Id,
     attachment: Attachment,
     view_token: u64,
+    suspended: bool,
 }
 
 struct HeldEscape {
@@ -1478,7 +1621,31 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub(crate) fn owns_keyboard(&self) -> bool {
-        self.keyboard_owner.is_some()
+        self.keyboard_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.suspended)
+    }
+
+    fn sync_keyboard_focus(&mut self, current: bool, focused: bool) {
+        // Opening the default app temporarily blurs Frost. Keep the original
+        // document's ticket so Escape returns to Codex after switching back.
+        // Losing the pane, attachment or view still retires it immediately.
+        let document = self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.target.document_page.is_some());
+        if !current || (!focused && !document) {
+            self.release_keyboard();
+            return;
+        }
+        if let Some(owner) = &mut self.keyboard_owner {
+            owner.suspended = !focused;
+        }
+        if !focused {
+            if let Some(held) = &mut self.held_escape {
+                held.dismiss_on_release = false;
+            }
+        }
     }
 
     pub(crate) fn release_keyboard(&mut self) -> bool {
@@ -1626,8 +1793,7 @@ impl Frost {
         let Some(owner) = &self.file_preview.keyboard_owner else {
             return;
         };
-        let current = self.focused
-            && self.owner_window == Some(owner.window)
+        let current = self.owner_window == Some(owner.window)
             && self.terminal_input_unblocked()
             && !self.overlay_owns_escape()
             && self.reference_inspector_visible()
@@ -1643,9 +1809,7 @@ impl Frost {
                             && session.view_attachment.matches(&owner.attachment)
                     })
             });
-        if !current {
-            self.file_preview.release_keyboard();
-        }
+        self.file_preview.sync_keyboard_focus(current, self.focused);
     }
 
     pub(crate) fn route_file_preview_escape(
@@ -1708,6 +1872,31 @@ impl Frost {
                 can_reload,
             )
         };
+        if modifiers.is_empty() {
+            use keyboard::{key::Named, Key};
+            if let Phase::Ready(Preview {
+                document: Some(doc),
+                ..
+            }) = &self.file_preview.page.as_ref()?.phase
+            {
+                let index = match key {
+                    Key::Named(Named::PageDown)
+                        if self.keybindings.get_command("pagedown").is_none() =>
+                    {
+                        doc.index.checked_add(1)
+                    }
+                    Key::Named(Named::PageUp)
+                        if self.keybindings.get_command("pageup").is_none() =>
+                    {
+                        doc.index.checked_sub(1)
+                    }
+                    _ => None,
+                };
+                if let Some(index) = index.filter(|&index| index < doc.pages) {
+                    return Some(self.update_file_preview(token, Action::DocumentPage(index)));
+                }
+            }
+        }
         let ctrl = (modifiers.control() || modifiers.command()) && !modifiers.alt();
         if ctrl && !modifiers.shift() {
             if let keyboard::Key::Character(ch) = key {
@@ -1764,7 +1953,17 @@ impl Frost {
 
     fn close_file_preview_from_input(&mut self) -> Task<Message> {
         let return_focus = self.file_preview.owns_keyboard();
+        let close_inspector = self
+            .file_preview
+            .page
+            .as_ref()
+            .is_some_and(|p| p.close_inspector);
         self.file_preview.close();
+        if close_inspector {
+            self.reference_inspector_open = false;
+            self.reference_inspector_drawer = false;
+            self.sync_reference_inspector_geometry();
+        }
         if return_focus {
             Self::focus_terminal_input_widget()
         } else {
@@ -1802,11 +2001,37 @@ impl Frost {
             );
             return Task::none();
         };
-        self.present_file_preview(
-            session_id,
-            ReadTarget::reference(path, Path::new(&cwd), location),
-            true,
-        )
+        let target = ReadTarget::reference(path, Path::new(&cwd), location).map(|mut target| {
+            // Inline CLI links still require the same local confirmation
+            // and cwd check as terminal output. Keep literal :line handling.
+            if target.location.is_none()
+                && target.fallback.is_none()
+                && session.terminal.inline_text_scope().is_some()
+                && crate::codex_preview::foreground_codex(session.child_pid).is_some()
+            {
+                target.document_page = Some(0);
+            }
+            target
+        });
+        self.present_file_preview(session_id, target, true)
+    }
+
+    // The caller has verified the foreground Codex job, gesture and
+    // attachment. Opening the Files inspector can now resize the PTY.
+    pub(crate) fn preview_codex_document(
+        &mut self,
+        session_id: usize,
+        path: &Path,
+    ) -> Task<Message> {
+        if !self.sessions.get(self.active).is_some_and(|session| {
+            session.id == session_id
+                && !session.managed_remote
+                && !session.transcript_read_only()
+                && session.observed_ssh_command().is_none()
+        }) {
+            return Task::none();
+        }
+        self.present_file_preview(session_id, ReadTarget::codex_document(path), false)
     }
 
     pub(crate) fn preview_codex_path(&mut self, root: &Path, path: &str) -> Task<Message> {
@@ -1894,15 +2119,21 @@ impl Frost {
         self.file_preview.notebook.close();
         self.file_preview.release_keyboard();
         self.file_preview.next_token = token;
-        self.file_preview.page = Some(Page::new(
-            session_id,
-            token,
-            target,
-            confirm,
-            self.win_size.height,
-        ));
+        let claim_keyboard = confirm || target.document_page.is_some();
+        let mut page = Page::new(session_id, token, target, confirm, self.win_size.height);
+        // Esc should return a CLI user to the original terminal width,
+        // without hiding a Files panel that was already open.
+        page.close_inspector = !confirm
+            && claim_keyboard
+            && (!self.reference_inspector_visible()
+                || self
+                    .file_preview
+                    .page
+                    .as_ref()
+                    .is_some_and(|previous| previous.close_inspector));
+        self.file_preview.page = Some(page);
         self.show_file_inspector();
-        if confirm {
+        if claim_keyboard {
             self.file_preview.keyboard_owner = self
                 .owner_window
                 .zip(
@@ -1914,16 +2145,19 @@ impl Frost {
                     window,
                     attachment,
                     view_token: token,
+                    suspended: false,
                 });
             self.sync_file_preview_keyboard_owner();
-            if self.file_preview.owns_keyboard() {
-                // The approval has no text field. Clear any earlier chrome focus.
-                Self::focus_terminal_input_widget()
-            } else {
-                Task::none()
-            }
+        }
+        let mut task = Task::none();
+        if self.file_preview.owns_keyboard() {
+            // Clear any earlier chrome focus while the preview owns input.
+            task = Self::focus_terminal_input_widget();
+        }
+        if confirm {
+            task
         } else {
-            self.start_file_preview_read()
+            Task::batch([task, self.start_file_preview_read(None)])
         }
     }
 
@@ -1936,7 +2170,7 @@ impl Frost {
         self.sync_reference_inspector_geometry();
     }
 
-    fn start_file_preview_read(&mut self) -> Task<Message> {
+    fn start_file_preview_read(&mut self, requested_page: Option<usize>) -> Task<Message> {
         let Some(page) = &mut self.file_preview.page else {
             return Task::none();
         };
@@ -1956,7 +2190,10 @@ impl Frost {
         };
         self.file_preview.next_token = token;
         let session = page.session;
-        let target = page.target.clone();
+        let mut target = page.target.clone();
+        if let Some(index) = requested_page {
+            target.document_page = Some(index);
+        }
         page.token = token;
         page.snapshot_current = false;
         if !matches!(page.phase, Phase::Ready(_)) {
@@ -1991,8 +2228,11 @@ impl Frost {
         let Some(page) = self.file_preview.accept_completion(session, token, active) else {
             return Task::none();
         };
+        let previous = page.target.document_page;
         if page.finish_read(result) {
             self.reveal_file_preview_line()
+        } else if previous != page.target.document_page {
+            self.restore_file_preview_scroll()
         } else {
             Task::none()
         }
@@ -2001,7 +2241,9 @@ impl Frost {
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
         if matches!(
             action,
-            Action::CopyMatchingLines(_)
+            Action::OpenDefault
+                | Action::DocumentPage(_)
+                | Action::CopyMatchingLines(_)
                 | Action::CopyHits(_, _)
                 | Action::CopyLocation(_)
                 | Action::BeginNumber(..)
@@ -2048,10 +2290,26 @@ impl Frost {
                         Some("Terminal context changed. Click the file reference again.".into());
                     return Task::none();
                 }
-                return self.start_file_preview_read();
+                return self.start_file_preview_read(None);
             }
             Action::Reload if matches!(page.phase, Phase::Ready(_) | Phase::Failed(_)) => {
-                return self.start_file_preview_read();
+                return self.start_file_preview_read(None);
+            }
+            Action::DocumentPage(index) if !reading && page.can_turn_to(index) => {
+                return self.start_file_preview_read(Some(index));
+            }
+            Action::OpenDefault if !reading => {
+                if let Some(path) = page.default_app_path() {
+                    if active.is_none_or(|session| {
+                        session.managed_remote
+                            || session.transcript_read_only()
+                            || session.observed_ssh_command().is_some()
+                    }) {
+                        page.notice = Some("Local session changed. Reopen the preview.".into());
+                    } else if let Err(error) = codex_document::open_default(&path) {
+                        page.notice = Some(error);
+                    }
+                }
             }
             Action::Close => return self.close_file_preview_from_input(),
             Action::CopyPath => {
@@ -2470,6 +2728,39 @@ impl Frost {
             details = details.push(preview_banner(notice, true, light, chrome_size - 1.0));
         }
         body = body.push(details);
+        if page.default_app_path().is_some() {
+            let mut actions = column![control("Open in default app", false)
+                .on_press_maybe((!reading).then(|| event(Action::OpenDefault)))]
+            .spacing(4);
+            if let Phase::Ready(Preview {
+                document: Some(doc),
+                ..
+            }) = &page.phase
+            {
+                if doc.pages > 1 {
+                    let turn = |index: usize| {
+                        (!reading && page.can_turn_to(index))
+                            .then(|| event(Action::DocumentPage(index)))
+                    };
+                    actions = actions.push(
+                        row![
+                            control("Prev", false)
+                                .on_press_maybe(doc.index.checked_sub(1).and_then(turn)),
+                            text(format!("{} / {}", doc.index + 1, doc.pages))
+                                .size(chrome_size - 1.0)
+                                .color(muted_fg),
+                            control("Next", false).on_press_maybe(turn(doc.index + 1))
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    );
+                }
+            }
+            body = body.push(crate::widget_identity_scope::scope_key(
+                (page.token, reading),
+                actions,
+            ));
+        }
 
         match &page.phase {
             Phase::Reading => body
@@ -2485,7 +2776,7 @@ impl Frost {
                 }
             }
             Phase::Ready(preview) => {
-                let lang = Language::detect(&preview.path);
+                let lang = preview.language();
                 let mut tools = row![
                     control("Reload", false)
                         .on_press_maybe((!reading).then(|| event(Action::Reload))),
@@ -2496,7 +2787,14 @@ impl Frost {
                     Content::Text(value) => {
                         let meta = row![
                             preview_chip(
-                                lang.label(&preview.path).to_string(),
+                                preview
+                                    .document
+                                    .as_ref()
+                                    .filter(|_| preview.extracted())
+                                    .map_or_else(
+                                        || lang.label(&preview.path).to_string(),
+                                        |d| d.label.clone()
+                                    ),
                                 true,
                                 light,
                                 chrome_size - 2.0
@@ -2567,7 +2865,7 @@ impl Frost {
                             .push(control(copy_label, false).on_press_maybe(
                                 copy_selection.map(|s| event(Action::CopyLine(s))),
                             ));
-                        if !page.markdown_rendered {
+                        if !page.markdown_rendered && !preview.extracted() {
                             let ready = !reading && page.location_target().is_some();
                             let hint = if !ready {
                                 "Select a valid location in the current file."
@@ -2893,11 +3191,17 @@ impl Frost {
                         height,
                     } => {
                         let ext = preview
-                            .path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_ascii_uppercase())
-                            .unwrap_or_else(|| "IMAGE".into());
+                            .document
+                            .as_ref()
+                            .map(|doc| doc.label.clone())
+                            .unwrap_or_else(|| {
+                                preview
+                                    .path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|s| s.to_ascii_uppercase())
+                                    .unwrap_or_else(|| "IMAGE".into())
+                            });
                         let mut meta = row![
                             preview_chip(ext, true, light, chrome_size - 2.0),
                             preview_chip(
@@ -2987,6 +3291,10 @@ impl Frost {
                         } else {
                             image_body
                         };
+                        let stage = crate::widget_identity_scope::scope_key(
+                            (page.view_token, page.target.document_page),
+                            stage,
+                        );
                         let framed = container(stage)
                             .padding(4)
                             .width(Length::Fill)
@@ -5126,6 +5434,91 @@ mod tests {
     }
 
     #[test]
+    fn codex_documents_turn_pages_only_on_success_and_keep_the_original_path() {
+        let path = Path::new("/tmp/报告.xlsx");
+        let target = ReadTarget::codex_document(path).unwrap();
+        let mut page = Page::new(4, 7, target, false, 600.0);
+        let sheet = |index| {
+            Ok(Preview::new(
+                path.to_owned(),
+                Content::Text(format!("Sheet {index}\nitem,price")),
+                None,
+                Some(DocumentPage {
+                    label: "Workbook".into(),
+                    index,
+                    pages: 2,
+                }),
+            ))
+        };
+        assert_eq!(page.default_app_path(), None);
+        page.finish_read(sheet(0));
+        assert!(!page.can_turn_to(0));
+        assert!(page.can_turn_to(1));
+        assert!(!page.can_turn_to(2));
+        page.select_line(2);
+        assert_eq!(page.selected_text(), Some("item,price"));
+        assert!(
+            page.location_target().is_none(),
+            "extracted sheets are not source lines"
+        );
+        page.scroll_y = 300.;
+        page.finish_read(Err("broken sheet".into()));
+        assert_eq!(page.target.document_page, Some(0));
+        assert_eq!(page.selected_text(), Some("item,price"));
+        page.finish_read(sheet(1));
+        assert_eq!(page.target.document_page, Some(1));
+        assert_eq!(page.selection, None);
+        assert_eq!(page.scroll_y, 0.);
+        assert!(page.can_turn_to(0));
+        assert!(!page.can_turn_to(1));
+        assert_eq!(page.default_app_path().as_deref(), Some(path));
+    }
+
+    #[test]
+    fn only_explicit_codex_requests_offer_the_desktop_action() {
+        let root = Path::new("/work");
+        let target =
+            ReadTarget::codex_reference("report.pdf", root, iced::widget::Id::unique()).unwrap();
+        assert_eq!(target.document_page, Some(0));
+        let mut page = Page::new(4, 7, target, true, 600.0);
+        assert!(page.default_app_path().is_none());
+        page.phase = Phase::Reading;
+        assert!(page.default_app_path().is_none());
+        page.finish_read(Err("PDF decoder unavailable".into()));
+        assert_eq!(page.default_app_path(), Some(root.join("report.pdf")));
+        let plain = text_page("ordinary terminal output");
+        assert!(plain.default_app_path().is_none());
+        assert!(ReadTarget::codex_document(Path::new("relative.png")).is_err());
+        assert!(ReadTarget::codex_document(Path::new("/work/../image.png")).is_err());
+        let target =
+            ReadTarget::codex_reference("report.json:42", root, iced::widget::Id::unique())
+                .unwrap();
+        assert_eq!(target.document_page, None);
+        let mut ambiguous = Page::new(4, 8, target, true, 600.0);
+        ambiguous.finish_read(Err("unknown file".into()));
+        assert!(ambiguous.default_app_path().is_none());
+    }
+
+    #[test]
+    fn cli_source_retains_search_and_syntax_and_rejects_redirected_reloads() {
+        let dir = Fixture::new();
+        let path = dir.0.join("test.rs");
+        std::fs::write(&path, "fn run() {}\n").unwrap();
+        let target = ReadTarget::codex_document(&path).unwrap();
+        let preview = target.clone().load().unwrap();
+        assert_eq!(preview.language(), Language::Rust);
+        let mut page = Page::new(4, 7, target.clone(), false, 600.0);
+        page.finish_read(Ok(preview));
+        page.select_line(1);
+        assert!(page.location_target().is_some());
+        page.edit_find("run");
+        assert!(!page.matches.is_empty());
+        std::fs::rename(&path, dir.0.join("old.rs")).unwrap();
+        symlink(dir.0.join("old.rs"), &path).unwrap();
+        assert!(target.load().is_err());
+    }
+
+    #[test]
     fn codex_reference_rechecks_project_and_ancestors_on_exact_and_fallback_reads() {
         let f = Fixture::new();
         let root = f.0.join("parent/project");
@@ -5368,6 +5761,42 @@ mod tests {
     }
 
     #[test]
+    fn codex_document_regains_escape_after_external_viewer_only_for_same_view() {
+        use keyboard::key::{Code, Physical};
+        let mut panel = Panel {
+            page: Some(Page::new(
+                1,
+                1,
+                ReadTarget::codex_document(Path::new("/tmp/report.pdf")).unwrap(),
+                false,
+                600.0,
+            )),
+            keyboard_owner: Some(KeyboardOwner {
+                window: iced::window::Id::unique(),
+                attachment: crate::terminal_attachment::TerminalViewAttachment::new(1).ticket(),
+                view_token: 1,
+                suspended: false,
+            }),
+            ..Panel::default()
+        };
+        let (press, release) = escape_events(Physical::Code(Code::Escape), false);
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
+        panel.sync_keyboard_focus(true, false);
+        assert!(!panel.owns_keyboard());
+        panel.sync_keyboard_focus(true, true);
+        assert!(panel.owns_keyboard());
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Consume);
+        assert_eq!(panel.route_escape(&release, false), EscapeAction::Close);
+
+        panel.sync_keyboard_focus(true, false);
+        panel.sync_keyboard_focus(false, false);
+        panel.sync_keyboard_focus(true, true);
+        assert!(!panel.owns_keyboard());
+        assert_eq!(panel.route_escape(&press, false), EscapeAction::Pass);
+    }
+
+    #[test]
     fn preview_escape_closes_only_on_its_own_release() {
         use keyboard::key::{Code, Physical};
         let mut panel = Panel {
@@ -5375,6 +5804,7 @@ mod tests {
                 window: iced::window::Id::unique(),
                 attachment: crate::terminal_attachment::TerminalViewAttachment::new(1).ticket(),
                 view_token: 1,
+                suspended: false,
             }),
             ..Panel::default()
         };
