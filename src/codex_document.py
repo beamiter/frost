@@ -31,22 +31,6 @@ def check_page(pages):
         raise SystemExit(42)
 
 
-def window(records, per_page):
-    # Scan the bounded input once, retaining only the requested page.
-    start = page * per_page
-    items = []
-    count = 0
-    for count, record in enumerate(records, 1):
-        if start < count <= start + per_page:
-            items.append(record)
-        if count > per_page * 10000:
-            raise ValueError("too many pages")
-    pages = max(1, (count + per_page - 1) // per_page)
-    check_page(pages)
-    span = f" · {start + 1}–{start + len(items)} / {count}" if pages > 1 else ""
-    return items, pages, span
-
-
 def emit(label, data, pages=1, width=0, height=0):
     check_page(pages)
     if isinstance(data, str):
@@ -369,6 +353,36 @@ def record_pages(raw):
     emit(ext.upper() + span + note, body, pages)
 
 
+def notebook_pages(cells):
+    # Only cell type and source enter the renderer. Validate even the
+    # groups after the requested page before declaring a page missing.
+    if not isinstance(cells, list):
+        raise ValueError("invalid notebook cells")
+
+    def source_text(cell):
+        kind, body = cell["cell_type"], cell["source"]
+        if isinstance(body, list):
+            body = "".join(body)
+        if not isinstance(kind, str) or not isinstance(body, str):
+            raise ValueError("invalid notebook source")
+        return f"[{kind}]\n{body}"
+
+    pages = 0
+    span = body = ""
+    for start in range(0, len(cells), 20):
+        group = cells[start:start + 20]
+        part = page - pages
+        text = "\n\n".join(map(source_text, group))
+        chunk, pieces = text_page(text, part)
+        if 0 <= part < pieces:
+            body = chunk
+            span = f" · {start + 1}–{start + len(group)} / {len(cells)}"
+            if pieces > 1:
+                span += f" · part {part + 1}/{pieces}"
+        pages += pieces
+    emit("Notebook · source cells" + (span if pages > 1 else ""), body, max(1, pages))
+
+
 def data_file():
     import csv
     import json
@@ -433,20 +447,7 @@ def data_file():
     if ext in ("log", "srt", "vtt", "lrc", "jsonl", "ndjson"):
         return record_pages(raw)
     if ext == "ipynb":
-        # Validate every cell before declaring a page missing. Never fall
-        # back to raw JSON, which would include outputs and attachments.
-        def sources():
-            cells = json.loads(raw)["cells"]
-            if not isinstance(cells, list):
-                raise ValueError("invalid notebook cells")
-            for cell in cells:
-                kind, body = cell["cell_type"], cell["source"]
-                if not isinstance(kind, str) or not isinstance(body, (list, str)):
-                    raise ValueError("invalid notebook source")
-                yield f"[{kind}]\n" + ("".join(body) if isinstance(body, list) else body)
-
-        parts, pages, span = window(sources(), 20)
-        return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
+        return notebook_pages(json.loads(raw)["cells"])
     try:
         value = json.loads(raw)
         formatted = json.dumps(value, ensure_ascii=False, indent=2)
@@ -667,18 +668,8 @@ def comic_pages(z):
     return sorted(filter(picture, z.infolist()[:10000]), key=order)
 
 
-def comic(z, entries):
-    # Keep the original archive listing after the picture pages, including
-    # metadata. Decode only the selected image, even when jumping to the end.
-    items = comic_pages(z)
-    count = min(10000, len(entries))
-    index_pages = max(1, (count + 199) // 200)
-    pages = len(items) + index_pages
-    if pages > 10000:
-        return archive_list(entries)
-    check_page(pages)
-    if page >= len(items):
-        return archive_list(entries, len(items))
+def comic(z, items, pages):
+    # Decode only the selected image, even when jumping to the end.
     item = items[page]
     label = f"CBZ · {page + 1}/{len(items)}"
     rendered = packed_image(z, item, comic=True)
@@ -693,17 +684,33 @@ def comic(z, entries):
     emit(f"{label} · {size} · {name}", pic.tobytes(), pages, *pic.size)
 
 
-def archive_list(entries, offset=0):
+def archive_list(entries, comic_book=None):
+    # CBZ keeps the complete archive index after the pictures. Count every
+    # continuation even on picture pages so the last page stays reachable.
+    items = comic_pages(comic_book) if comic_book is not None else []
     count = min(10000, len(entries))
-    pages = offset + max(1, (count + 199) // 200)
+    pages = len(items)
+    span = body = ""
+    for start in range(0, max(1, count), 200):
+        end = min(count, start + 200)
+        lines = [f"{size:>12,}  {name[:512]!r}" for size, name in entries[start:end]]
+        if len(entries) > 10000:
+            lines.append("… [first 10,000 entries]")
+        part = page - pages
+        chunk, pieces = text_page("\n".join(lines) or "(empty)", part)
+        if 0 <= part < pieces:
+            body = chunk
+            if count > 200 or pieces > 1:
+                span = f" · {start + 1}–{end} / {count}"
+            if pieces > 1:
+                span += f" · part {part + 1}/{pieces}"
+        pages += pieces
+        if items and pages > 10000:
+            return archive_list(entries)
     check_page(pages)
-    start = (page - offset) * 200
-    end = min(count, start + 200)
-    span = f" · {start + 1}–{end} / {count}" if count > 200 else ""
-    lines = [f"{size:>12,}  {name[:512]!r}" for size, name in entries[start:end]]
-    if len(entries) > 10000:
-        lines.append("… [first 10,000 entries]")
-    emit(ext.upper() + span + " · bytes / name", "\n".join(lines) or "(empty)", pages)
+    if page < len(items):
+        return comic(comic_book, items, pages)
+    emit(ext.upper() + span + " · bytes / name", body, pages)
 
 
 def compressed_text(stream):
@@ -754,9 +761,7 @@ def archive():
     if ext in ("zip", "jar", "whl", "apk", "cbz", "ipa", "aab", "vsix", "xpi", "nupkg", "war", "ear", "kmz"):
         with zipfile.ZipFile(source) as z:
             entries = [(item.file_size, item.filename) for item in z.infolist()[:10001]]
-            if ext == "cbz":
-                return comic(z, entries)
-        return archive_list(entries)
+            return archive_list(entries, z if ext == "cbz" else None)
     if ext in ("gz", "bz2", "xz"):
         import bz2
         import gzip
@@ -1095,8 +1100,14 @@ def geography():
                         add((tuple(map(float, pair.split(",")[:2])) for pair in child.text.split()),
                             closed=tag(elem) == "LinearRing")
 
+    # Only a drawable map occupies the first page. Count the complete
+    # source on every read so the image and text share one page range.
+    offset = 1 if points else 0
+    body, parts = text_page(text, page - offset)
+    pages = parts + offset
     if not points or page:
-        return emit(ext.upper() + " · source", text, 2 if points else 1)
+        part = f" · part {page - offset + 1}/{parts}" if parts > 1 else ""
+        return emit(ext.upper() + " · source" + part, body, pages)
 
     from PIL import Image, ImageDraw, ImageFont
     # Cut through the widest empty arc so a track crossing ±180° stays short.
@@ -1141,7 +1152,9 @@ def geography():
     draw.text((512, 967), center, font=font, fill="#e0f1fc", anchor="mm")
     pic = pic.resize((768, 768), Image.Resampling.LANCZOS)
     unit = "point" if len(points) == 1 else "points"
-    emit(f"{ext.upper()} · {len(points)} {unit} · 2 = source", pic.tobytes(), 2, *pic.size)
+    source_range = "2" if parts == 1 else f"2–{pages}"
+    label = f"{ext.upper()} · {len(points)} {unit} · {source_range} = source"
+    emit(label, pic.tobytes(), pages, *pic.size)
 
 
 def array_members():

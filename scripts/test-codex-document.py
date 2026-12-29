@@ -62,6 +62,48 @@ class Documents(unittest.TestCase):
         empty = b'{"type":"FeatureCollection","features":[]}'
         self.assertEqual(json.loads(decode("map", "geojson", empty)[2]), json.loads(empty))
 
+    def test_map_source_continuations_follow_only_a_drawable_map(self):
+        for geometry in ({"type": "Point", "coordinates": [121.5, 31.2]}, None):
+            with self.subTest(geometry=geometry):
+                feature = {"type": "Feature", "geometry": geometry,
+                           "properties": {"notes": "观测🧭" * 39000, "last": "终点"}}
+                data = json.dumps(feature, ensure_ascii=False).encode("utf-16")
+                expected = json.dumps(feature, ensure_ascii=False, indent=2)
+                offset = int(geometry is not None)
+                if offset:
+                    pages, label, _ = decode("map", "geojson", data, dimensions=(768, 768))
+                    self.assertEqual((pages, label), (4, "GEOJSON · 1 point · 2–4 = source"))
+                parts = []
+                for index in range(3):
+                    pages, label, text = decode("map", "geojson", data, index + offset)
+                    self.assertEqual(pages, 3 + offset)
+                    self.assertEqual(label, f"GEOJSON · source · part {index + 1}/3")
+                    self.assertLessEqual(len(text.encode()), 180 * 1024)
+                    parts.append(text)
+                self.assertEqual("".join(parts), expected)
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    decode("map", "geojson", data, 3 + offset)
+                self.assertEqual(failure.exception.returncode, 42)
+
+    def test_map_xml_source_pages_keep_lines_and_validate_before_stale_page(self):
+        for ext, point, encoding in (("gpx", '<wpt lat="1" lon="2"/>', "gb18030"),
+                                     ("kml", '<Point><coordinates>2,1</coordinates></Point>', "utf-8")):
+            with self.subTest(ext=ext):
+                notes = "测站 / station 1234\r\n" * 10000
+                original = f"<{ext}><description>{notes}</description>{point}</{ext}>"
+                data = original.encode(encoding)
+                self.assertEqual(decode("map", ext, data)[0], 3)
+                first, last = [decode("map", ext, data, page) for page in (1, 2)]
+                self.assertEqual((first[0], last[0]), (3, 3))
+                self.assertTrue(first[2].endswith("\r\n"))
+                self.assertEqual(first[2] + last[2], original)
+                with self.assertRaises(subprocess.CalledProcessError) as stale:
+                    decode("map", ext, f"<{ext}>{point}</{ext}>".encode(), 2)
+                self.assertEqual(stale.exception.returncode, 42)
+                with self.assertRaises(subprocess.CalledProcessError) as broken:
+                    decode("map", ext, data[:-1], 2)
+                self.assertNotEqual(broken.exception.returncode, 42)
+
     def test_tracks_and_landmarks_parse_inline_coordinates_only(self):
         gpx = b'<gpx xmlns="urn:gpx"><trk><trkseg><trkpt lon="2" lat="3"/></trkseg></trk></gpx>'
         kml = b'<kml><Point><coordinates>2,3,123</coordinates></Point></kml>'
@@ -412,6 +454,52 @@ class Documents(unittest.TestCase):
         self.assertEqual(decode("data", "ipynb", json.dumps({"cells": [cell]}).encode())[2],
                          "[code]\nprint(42)")
 
+    def test_notebook_cell_groups_continue_without_outputs_or_attachments(self):
+        cells = [{"cell_type": "code", "source": [f"# cell {i}\n", f"print({i})"],
+                  "outputs": [{"text": "private output"}]} for i in range(1, 42)]
+        cells[3] = {"cell_type": "markdown", "source": "观测 🧪\r\n" * 15500,
+                    "attachments": {"private.png": {"image/png": "private attachment"}}}
+        # A short wire representation can still exceed the escaped display limit.
+        cells[32]["source"] = "\u202e" * 20000
+        raw = json.dumps({"cells": cells}, ensure_ascii=False).encode()
+        pages = [decode("data", "ipynb", raw, i) for i in range(5)]
+        self.assertEqual([n for n, _, _ in pages], [5] * 5)
+        self.assertEqual([label for _, label, _ in pages], [
+            "Notebook · source cells · " + span for span in (
+                "1–20 / 41 · part 1/2", "1–20 / 41 · part 2/2",
+                "21–40 / 41 · part 1/2", "21–40 / 41 · part 2/2", "41–41 / 41")])
+        for _, _, body in pages:
+            self.assertLessEqual(len(body.encode()), 180 * 1024)
+            self.assertNotIn("private", body)
+            self.assertFalse(body.endswith("\r"))
+        for group, parts in ((cells[:20], pages[:2]), (cells[20:40], pages[2:4]), (cells[40:], pages[4:])):
+            expected = "\n\n".join(f"[{cell['cell_type']}]\n" + "".join(cell["source"]) for cell in group)
+            self.assertEqual("".join(part[2] for part in parts), expected)
+
+    def test_notebook_single_cell_exact_limit_and_stale_pages(self):
+        def notebook(source):
+            return json.dumps({"cells": [{"cell_type": "code", "source": source}]}).encode("utf-16")
+
+        title = "[code]\n"
+        exact = "a" * (180 * 1024 - len(title))
+        label = "Notebook · source cells"
+        self.assertEqual(decode("data", "ipynb", b'{"cells":[]}'), (1, label, ""))
+        self.assertEqual(decode("data", "ipynb", notebook(exact)), (1, label, title + exact))
+        raw = notebook(exact[:-1] + "🧪末尾")
+        self.assertEqual(decode("data", "ipynb", raw)[2], title + exact[:-1])
+        self.assertEqual(decode("data", "ipynb", raw, 1), (2, label + " · 1–1 / 1 · part 2/2", "🧪末尾"))
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            decode("data", "ipynb", notebook("short"), 1)
+        self.assertEqual(stale.exception.returncode, 42)
+
+        cells = [{"cell_type": "raw", "source": "ok"}] * 20
+        cells.append({"cell_type": "code", "source": ["incomplete", None], "outputs": ["private"]})
+        for page in (0, 3):
+            with self.assertRaises(subprocess.CalledProcessError) as damaged:
+                decode("data", "ipynb", json.dumps({"cells": cells}).encode(), page)
+            self.assertNotEqual(damaged.exception.returncode, 42)
+            self.assertFalse(damaged.exception.stdout)
+
     def test_logs_and_subtitles_preserve_lines_and_encodings(self):
         raw = "日志\r\n" * 300 + "第301行"
         pages, label, end = decode("records", "log", raw.encode("utf-16"), 1)
@@ -510,6 +598,68 @@ class Documents(unittest.TestCase):
             self.assertIn(paths[-1], text)
             self.assertNotIn(paths[399], text)
             self.assertNotIn("contents", text)
+
+    def test_archive_index_continuations_keep_whole_entries_and_group_ranges(self):
+        import tarfile
+        prefix = ("记录" * 32 + "/") * 6
+        paths = [f"{prefix}站点-{i:03}.txt" for i in range(201)]
+        paths[-1] += "尾" * 200
+        buf = io.BytesIO()
+        with tarfile.open(mode="w:gz", fileobj=buf) as tar:
+            for path in paths:
+                tar.addfile(tarfile.TarInfo(path))
+        for ext, data in (("zip", archive(**dict.fromkeys(paths, b""))), ("tgz", buf.getvalue())):
+            chunks = []
+            for number in range(3):
+                total, label, body = decode("archive", ext, data, number)
+                self.assertEqual(total, 3)
+                self.assertLessEqual(len(body.encode()), 180 * 1024)
+                if number < 2:
+                    self.assertIn(f"1–200 / 201 · part {number + 1}/2", label)
+                else:
+                    self.assertIn("201–201 / 201", label)
+                chunks.extend(body.splitlines())
+            self.assertEqual(chunks, [f"{0:>12,}  {name[:512]!r}" for name in paths])
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                decode("archive", ext, data, 3)
+            self.assertEqual(caught.exception.returncode, 42)
+
+    def test_comic_page_counts_include_long_index_continuations(self):
+        prefix = ("目录" * 32 + "/") * 6
+        names = {f"{prefix}{i:03}.txt": b"" for i in range(192)}
+        book = archive(**{"10.jpg": b"broken", "2.png": self.packed_sample(), **names})
+        total, label, pixels = decode("archive", "cbz", book, 0)
+        self.assertEqual(total, 4)
+        self.assertIn("2.png", label)
+        self.assertIsInstance(pixels, bytes)
+        total, label, body = decode("archive", "cbz", book, 1)
+        self.assertEqual(total, 4)
+        self.assertIn("unavailable", label)
+        self.assertIn("10.jpg", body)
+        first, last = (decode("archive", "cbz", book, i) for i in (2, 3))
+        self.assertEqual((first[0], last[0]), (4, 4))
+        self.assertIn("part 1/2", first[1])
+        self.assertIn("part 2/2", last[1])
+        self.assertEqual(len((first[2] + last[2]).splitlines()), 194)
+        self.assertIn(next(reversed(names)), last[2])
+
+    def test_cbz_extra_index_page_falls_back_to_the_capped_listing(self):
+        # Exactly 9,950 pictures would fit alongside 50 short index pages.
+        # The first group needs a continuation, so only the index can fit.
+        prefix = ("目录" * 32 + "/") * 6
+        files = {f"{prefix if i < 200 else ''}{i:04}.jpg": b"" for i in range(9950)}
+        files.update({f"note{i:02}.txt": b"" for i in range(51)})
+        book = archive(**files)
+        total, label, body = decode("archive", "cbz", book, 0)
+        self.assertEqual(total, 51)
+        self.assertIn("1–200 / 10000 · part 1/2", label)
+        self.assertIn("0000.jpg", body)
+        total, label, body = decode("archive", "cbz", book, 50)
+        self.assertEqual(total, 51)
+        self.assertIn("9801–10000 / 10000", label)
+        self.assertIn("note49.txt", body)
+        self.assertNotIn("note50.txt", body)
+        self.assertIn("first 10,000 entries", body)
 
     def test_only_out_of_range_pages_signal_a_stale_preview(self):
         book = archive(**{"xl/worksheets/sheet1.xml": "<sheet/>"})
