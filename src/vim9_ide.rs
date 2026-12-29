@@ -146,7 +146,12 @@ fn target_from_args(args: &[OsString]) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     if args.first().and_then(|s| s.to_str()) != Some("--ide") {
-        if args.iter().any(|s| s == "--ide") {
+        // A literal --ide after the command boundary belongs to the child.
+        if args
+            .iter()
+            .take_while(|s| *s != "-e" && *s != "--execute")
+            .any(|s| s == "--ide")
+        {
             return Err("Use frost --ide [DIRECTORY|FILE], with --ide first".into());
         }
         return Ok(None);
@@ -3889,6 +3894,19 @@ mod tests {
     #[test]
     fn launch_contract_preserves_plain_terminal_and_literal_paths() {
         assert_eq!(target_from_args(&[]).unwrap(), None);
+        assert_eq!(
+            target_from_args(&args(&[
+                "--no-restore",
+                "-d",
+                ".",
+                "-e",
+                "vim",
+                "--",
+                "--ide"
+            ]))
+            .unwrap(),
+            None
+        );
         assert_eq!(
             target_from_args(&args(&["--terminal", "--", "--ide"])).unwrap(),
             None

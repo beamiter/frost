@@ -11986,16 +11986,18 @@ impl Frost {
         is_first_instance: bool,
     ) -> RestoredState {
         let default = |id_start: usize| {
-            let cwd = terminal_launch::Launch::current()
-                .terminal_directory
-                .as_deref();
-            let spawned =
-                Session::spawn(config, theme, id_start, cols, rows, cwd).map(|mut session| {
-                    if cwd.is_none() && config.show_welcome_on_startup {
-                        session.entry = terminal_entry::Phase::Welcome;
-                    }
-                    session
-                });
+            let launch = terminal_launch::Launch::current();
+            let cwd = launch.terminal_directory.as_deref();
+            let spawned = match launch.execute.as_deref() {
+                Some(argv) => Session::spawn_argv(config, id_start, cols, rows, cwd, Some(argv)),
+                None => Session::spawn(config, theme, id_start, cols, rows, cwd),
+            }
+            .map(|mut session| {
+                if cwd.is_none() && config.show_welcome_on_startup {
+                    session.entry = terminal_entry::Phase::Welcome;
+                }
+                session
+            });
             RestoredState::from_spawn_result(spawned, id_start)
         };
         if !config.restore_session || !is_first_instance {

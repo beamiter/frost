@@ -433,75 +433,58 @@ mod unix_pty {
                 }
             }
 
-            let shell_path = choose_shell(configured_shell, cwd)?;
-            log::info!("[PTY] starting shell: {shell_path}");
-
-            let shell_name = std::path::Path::new(&shell_path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("sh")
-                .to_string();
-
-            let shell_cstr = CString::new(shell_path.as_str())
-                .map_err(|_| anyhow!("shell path contains NUL"))?;
-            let dash_shell_cstr = CString::new(format!("-{shell_name}"))
-                .map_err(|_| anyhow!("shell name contains NUL"))?;
-            let login_arg = if shell_name == "bash" {
-                Some(CString::new("-l").unwrap())
-            } else {
-                None
-            };
-            let session_flag = CString::new("--session").unwrap();
-            let session_id_cstr = session_id.and_then(|s| CString::new(s).ok());
-            // `find_executable_in` is exec-bit checked and absolutizing, so
-            // the separate is_executable filter this used to carry is gone.
-            let bash_path = if shell_name == "jsh" {
-                jterm_core::host::find_executable_in("bash", search_path().as_deref())
-                    .map(|path| path.to_string_lossy().into_owned())
-            } else {
-                None
-            };
-
-            // A one-shot helper (for example the jsh installer) is exec'd
-            // exactly as given: no login-shell wrapping, no --session.
-            let command_cstrings: Option<(CString, Vec<CString>)> = match command_argv {
-                Some(argv) => {
-                    let program = argv
-                        .first()
-                        .ok_or_else(|| anyhow!("command argv must not be empty"))?;
-                    // execve does not search PATH, so resolve the helper's
-                    // program the way execvp would — against the cwd the
-                    // child will be in. On failure the token is passed
-                    // through unchanged so the child's exec error is
-                    // reported through the startup pipe with the name the
-                    // caller actually asked for.
-                    let program_path = jterm_core::host::resolve_executable(
-                        program,
-                        search_path().as_deref(),
-                        cwd,
-                    )
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| program.clone());
-                    let mut args = Vec::with_capacity(argv.len());
-                    for arg in argv {
-                        args.push(
-                            CString::new(arg.as_str())
-                                .map_err(|_| anyhow!("command argument contains NUL"))?,
-                        );
-                    }
-                    Some((
-                        CString::new(program_path)
-                            .map_err(|_| anyhow!("command path contains NUL"))?,
-                        args,
-                    ))
+            // An explicit program is the PTY child. It needs neither a
+            // working login shell nor a shell startup file.
+            let (exec_cstr, argv_cstrings, interactive) = if let Some(argv) = command_argv {
+                let program_path =
+                    jterm_core::host::resolve_executable(&argv[0], search_path().as_deref(), cwd)
+                        .map_err(|error| anyhow!("Cannot start command '{}': {error}", argv[0]))?;
+                let mut args = Vec::with_capacity(argv.len());
+                for arg in argv {
+                    args.push(
+                        CString::new(arg.as_str())
+                            .map_err(|_| anyhow!("command argument contains NUL"))?,
+                    );
                 }
-                None => None,
-            };
+                (
+                    CString::new(program_path.as_os_str().as_encoded_bytes())
+                        .map_err(|_| anyhow!("command path contains NUL"))?,
+                    args,
+                    false,
+                )
+            } else {
+                let shell_path = choose_shell(configured_shell, cwd)?;
+                log::info!("[PTY] starting shell: {shell_path}");
 
-            let (exec_cstr, argv_cstrings): (CString, Vec<CString>) =
-                if let Some(command) = command_cstrings {
-                    command
-                } else if let ("jsh", Some(bash_path)) = (shell_name.as_str(), bash_path) {
+                let shell_name = std::path::Path::new(&shell_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("sh")
+                    .to_string();
+
+                let shell_cstr = CString::new(shell_path.as_str())
+                    .map_err(|_| anyhow!("shell path contains NUL"))?;
+                let dash_shell_cstr = CString::new(format!("-{shell_name}"))
+                    .map_err(|_| anyhow!("shell name contains NUL"))?;
+                let login_arg = if shell_name == "bash" {
+                    Some(CString::new("-l").unwrap())
+                } else {
+                    None
+                };
+                let session_flag = CString::new("--session").unwrap();
+                let session_id_cstr = session_id.and_then(|s| CString::new(s).ok());
+                // `find_executable_in` is exec-bit checked and absolutizing, so
+                // the separate is_executable filter this used to carry is gone.
+                let bash_path = if shell_name == "jsh" {
+                    jterm_core::host::find_executable_in("bash", search_path().as_deref())
+                        .map(|path| path.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+
+                let (program, args) = if let ("jsh", Some(bash_path)) =
+                    (shell_name.as_str(), bash_path)
+                {
                     // Bash sources user startup first; restore the managed
                     // child PATH immediately before exec so rc files cannot
                     // accidentally hide native Vim from the jsh prompt.
@@ -533,6 +516,11 @@ mod unix_pty {
                     (shell_cstr.clone(), argv)
                 };
 
+                let interactive =
+                    jterm_core::vim9::shell_argv_eligible(std::slice::from_ref(&shell_path));
+                (program, args, interactive)
+            };
+
             // Codex checks TERM_PROGRAM to select the Kitty graphics protocol.
             // Keep the xterm-256color terminfo entry for terminal capabilities.
             let child_overrides: Vec<_> = [("TERM_PROGRAM", "frost-kitty")]
@@ -542,9 +530,7 @@ mod unix_pty {
             let env_cstrings = jterm_core::child_env::envp(&child_env_options(), &child_overrides)
                 .map(crate::agent_cli::environment)
                 .map(|mut block| {
-                    if command_argv.is_none()
-                        && jterm_core::vim9::shell_argv_eligible(std::slice::from_ref(&shell_path))
-                    {
+                    if interactive {
                         detach_parent(&mut block, &child_overrides, |entry| entry.as_bytes());
                     }
                     jvide_environment(block, command_argv.is_none(), background)
