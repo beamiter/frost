@@ -2332,9 +2332,12 @@ impl super::Frost {
                             iced::Font::default(),
                         );
                         tooltip(
-                            text(format!("{prefix}{short}"))
-                                .size(size)
-                                .wrapping(text::Wrapping::None),
+                            crate::native_shell::editor_sidebar_text(
+                                text(format!("{prefix}{short}")),
+                                editor,
+                            )
+                            .size(size)
+                            .wrapping(text::Wrapping::None),
                             text(format!("{prefix}{}", heading.tooltip())).size(size),
                             tooltip::Position::Right,
                         )

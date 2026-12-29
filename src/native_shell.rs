@@ -437,6 +437,18 @@ pub(crate) fn editor_heading(
     })
 }
 
+pub(crate) fn editor_sidebar_text<'a>(
+    label: iced::widget::Text<'a>,
+    editor: Option<crate::jvide_heading::Heading<'_>>,
+) -> iced::widget::Text<'a> {
+    use crate::jvide_heading::Diagnostic;
+    match editor.and_then(|heading| heading.diagnostic()) {
+        Some(Diagnostic::Error) => label.style(text::danger),
+        Some(Diagnostic::Warning) => label.style(text::warning),
+        None => label,
+    }
+}
+
 fn short(value: &str, count: usize) -> String {
     let mut result: String = value.chars().take(count).collect();
     if value.chars().count() > count {
@@ -1347,11 +1359,14 @@ impl Frost {
                     row![
                         vector_icon(Icon::Terminal, rgb(color::CHROME_MUTED), 14.0),
                         container(
-                            self.chrome_label(
-                                caption.as_deref().unwrap_or(&title),
-                                10.0,
-                                false,
-                                false
+                            editor_sidebar_text(
+                                self.chrome_label(
+                                    caption.as_deref().unwrap_or(&title),
+                                    10.0,
+                                    false,
+                                    false
+                                ),
+                                editor
                             )
                             .width(Length::Fill)
                             .wrapping(text::Wrapping::None)
