@@ -67,7 +67,18 @@ impl Preview {
                 document
                     .as_ref()
                     .and_then(|d| d.label.split_whitespace().next()),
-                Some("CSV" | "TSV" | "XLSX" | "XLSM" | "XLTX" | "XLTM" | "ODS" | "SQLite")
+                Some(
+                    "CSV"
+                        | "TSV"
+                        | "TAB"
+                        | "PSV"
+                        | "XLSX"
+                        | "XLSM"
+                        | "XLTX"
+                        | "XLTM"
+                        | "ODS"
+                        | "SQLite"
+                )
             ) && value.chars().any(|c| {
                 matches!(c as u32,
                     0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
@@ -4975,6 +4986,8 @@ mod tests {
         for label in [
             "CSV · 1–200",
             "TSV",
+            "TAB",
+            "PSV",
             "XLSX · sheet",
             "ODS · sheet",
             "SQLite · table",

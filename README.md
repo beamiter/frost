@@ -2319,7 +2319,7 @@ transcripts.
 
 详见[支持的格式、依赖和预览限制](docs/codex-native-preview.md)。
 
-XLSX、ODS 和 SQLite 支持在同一张表内翻页。每页最多显示 200 条记录并重复表头，翻过最后一页进入下一张表。按 `Ctrl+J` 可直接跳到指定页。
+CSV、TSV、TAB、PSV、XLSX、ODS 和 SQLite 每页最多显示 200 条记录并重复表头。宽表每 16 列一页，后续列组重复首列方便对照，翻完所有列再看下一批记录。工作簿和数据库按连续页码切换到下一张表。按 `Ctrl+J` 可直接跳到指定页。
 
 侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。NPY、NPZ 可查看数组形状、类型和数值样本，ICS、IFB 与 vCard 文件按日程或联系人翻页。
 
