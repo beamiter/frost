@@ -35,6 +35,7 @@ mod block_search_layout;
 mod chat_mode;
 mod close_diagnostics;
 mod codex_document;
+mod codex_hints;
 use jterm_core::codex_preview;
 mod codex_preview_input;
 mod codex_wheel;
@@ -10008,7 +10009,7 @@ impl Frost {
                     }
                     Side::Inspector if layout.inspector.is_some() => {
                         layout.inspector.map(|panel| panel.width).unwrap_or(0.0)
-                            + (layout.center.width - glass_layout::MIN_CENTER_WIDTH).max(0.0)
+                            + (layout.center.width - glass_layout::MIN_DOCKED_CENTER_WIDTH).max(0.0)
                     }
                     Side::Inspector => (self.win_size.width
                         - glass_shell_tokens::OUTER_LEFT
@@ -33924,6 +33925,11 @@ impl Frost {
             sess.projection.max_scroll_offset(),
         )
         .native_projection(&sess.projection)
+        .preview_hints(if focused && projection_available {
+            sess.preview_hints()
+        } else {
+            Vec::new()
+        })
         .sandbox_child(
             (focused
                 && !sess.managed_remote

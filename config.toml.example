@@ -22,8 +22,8 @@
 # Optional keybinding IDs: session:new_shell, session:new_block,
 # session:new_unified, session:new_chat (no default shortcuts).
 # Drag either sidebar's inner edge to resize; omit to retain responsive defaults.
-# sidebar_width = 216.0  # navigation, 180..480 logical pixels
-# inspector_width = 288.0  # right inspector, 260..520 logical pixels
+# sidebar_width = 280.0  # navigation, 240..360 logical pixels
+# inspector_width = 288.0  # right inspector, 96 minimum, up to available width
 
 # One shared Eva identity across upgraded terminals (enabled by default; restart window).
 eva_companion_enabled = true

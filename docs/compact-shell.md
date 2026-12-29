@@ -7,28 +7,26 @@ by reducing chrome rather than scaling the terminal.
 
 At the default 14px UI font, the top bar is 42px tall and the rail is 48px wide.
 The navigation panel starts at 280px and the inspector at 288px on wide windows.
-The session header uses 49px. The 36px tools row and the terminal share 10px
-side insets. The history and docked prompt are 8px apart. Both use the same
-native terminal widget. The welcome controls occupy only empty history space
-and leave the live prompt available for typing.
+The session header uses 49px. The terminal has a 10px left inset. Its right
+inset shrinks from 10px to 2px when the inspector is docked. The 36px tools
+row keeps its 10px side insets.
 
-Both sidebars keep the existing requested widths, resizing grips, collapse
-controls and narrow-window inspector drawer. The initial visibility preference
-is unchanged. Explicit `sidebar_width` and `inspector_width` values retain their
-existing bounds. Narrow windows no longer enlarge the rail beyond its compact
-44px default.
+Drag the inspector's left edge to resize it, including in drawer mode.
+The divider is 2px wide with an 8px drag target. The preferred width
+(`inspector_width`) has a 96px minimum and can grow to the available window
+width. A docked inspector leaves at least 128px for the terminal area.
+Narrowing the window temporarily preserves the requested width.
 
-| Logical window | Previous direct native pixels | Compact direct native pixels |
-| --- | --- | --- |
-| 1612 × 976 | 859 × 648 | 1028 × 836 |
-| 1356 × 704 | 603 × 430 | 772 × 564 |
-| 800 × 640 | 456 × 366 | 510 × 500 |
+| Logical window | Native viewport with default panels |
+| --- | --- |
+| 1612 × 976 | 982 × 821 |
+| 1356 × 704 | 726 × 549 |
+| 800 × 640 | 452 × 485 |
 
 These are native viewport rectangles before the terminal's own scrollbar,
 cell gutter and configured padding. The same rectangle feeds the PTY grid and
-native pane. Chat reserves the actual bounded input height above the 42px tools
-row, with one 6px history/input gap. Direct Block input and running/native
-passthrough keep the existing terminal owner; a second editor is not created.
+native pane. Chat reserves the actual input height above the tools row,
+with an 8px gap between the history and input.
 Before reserving input height, the shared Block/Chat dock checks that the
 resulting PTY still has enough rows for the prompt projection. Oversized prompts
 stay in the native terminal until they fit, so resize feedback cannot repeatedly

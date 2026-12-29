@@ -1485,10 +1485,8 @@ mod tests {
             bounded.sidebar_width,
             Some(crate::glass_layout::MIN_SIDEBAR_WIDTH)
         );
-        assert_eq!(
-            bounded.inspector_width,
-            Some(crate::glass_layout::MAX_INSPECTOR_WIDTH)
-        );
+        // The window clamps the actual allocation without rewriting the preference.
+        assert_eq!(bounded.inspector_width, Some(99999.0));
         let invalid =
             super::Config::from_toml("sidebar_width = nan\ninspector_width = inf").unwrap();
         assert_eq!(invalid.sidebar_width, None);

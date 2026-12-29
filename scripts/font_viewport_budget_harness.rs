@@ -199,7 +199,7 @@ mod font_viewport_budget {
                                 let native_top=layout.header.y+layout.header.height+crate::glass_shell_tokens::TERMINAL_TOP_GAP+bar+banner;
                                 let expected=(layout.composer.y-crate::glass_shell_tokens::TERMINAL_FOOTER_GAP-native_top).max(0.0);
                                 close(a.term_height(),expected);
-                                close(a.term_width(),(layout.center.width-crate::glass_shell_tokens::TERMINAL_INSET_LEFT-crate::glass_shell_tokens::TERMINAL_INSET_RIGHT).max(0.0));
+                                close(a.term_width(),(layout.center.width-crate::glass_shell_tokens::TERMINAL_INSET_LEFT-layout.terminal_right_inset()).max(0.0));
                                 assert!(a.term_height()>=0.0);
                             }
                         }

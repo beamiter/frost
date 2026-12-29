@@ -261,6 +261,44 @@ impl Session {
             && term.preedit_text.is_empty()
     }
 
+    pub(super) fn preview_hints(&self) -> Vec<crate::codex_hints::Hint> {
+        // Mirror preview_screen's admission rules, but only read the few
+        // projected rows needed for the footer. Never synthesize an input.
+        let term = &self.terminal;
+        if !self.preview_context()
+            || term.vt.sync_output.active
+            || term.is_cursor_visible()
+            || term.has_text_selection()
+            || self.presentation_held()
+            || !self.view_attachment.attached()
+        {
+            return Vec::new();
+        }
+        let grid = self.projection.row_view();
+        if !grid
+            .first()
+            .is_some_and(|row| row.iter().any(|cell| cell.character == '×'))
+        {
+            return Vec::new();
+        }
+        let hints = crate::codex_hints::hints(grid[0].len(), grid.len(), |row| {
+            grid[row]
+                .iter()
+                .map(|cell| {
+                    if cell.flags.concealed() || cell.flags.wide_continuation() {
+                        '�'
+                    } else {
+                        cell.character
+                    }
+                })
+                .collect()
+        });
+        if !hints.is_empty() && codex_preview::foreground_codex(self.child_pid).is_none() {
+            return Vec::new();
+        }
+        hints
+    }
+
     fn preview_screen(&self) -> Option<String> {
         let term = &self.terminal;
         // During synchronized output the cursor can be briefly visible.

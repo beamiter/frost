@@ -1297,6 +1297,7 @@ pub struct TermWidget<'a, Message> {
     canvas: crate::transcript_canvas::CanvasGeometry,
     canvas_position: Option<f64>,
     codex_wheel: Option<&'a crate::codex_wheel::Motion>,
+    preview_hints: Vec<crate::codex_hints::Hint>,
     sandbox_child: Option<i32>,
     sandbox_projection: Option<&'a crate::terminal::ProjectedViewport>,
     canvas_animating: bool,
@@ -1454,6 +1455,7 @@ impl<'a, Message> TermWidget<'a, Message> {
             canvas: crate::transcript_canvas::CanvasGeometry::default(),
             canvas_position: None,
             codex_wheel: None,
+            preview_hints: Vec::new(),
             sandbox_child: None,
             sandbox_projection: None,
             canvas_animating: false,
@@ -2375,6 +2377,11 @@ impl<'a, Message> TermWidget<'a, Message> {
             self.on_canvas_scroll = Some(Box::new(scroll));
             self.on_canvas_pause = Some(Box::new(pause));
         }
+        self
+    }
+
+    pub(crate) fn preview_hints(mut self, hints: Vec<crate::codex_hints::Hint>) -> Self {
+        self.preview_hints = hints;
         self
     }
 
@@ -7817,6 +7824,38 @@ where
                         });
                     }
                 });
+            }
+        }
+        // Paint just once, outside scrolling snapshots. Position each glyph
+        // by grid column even when the fallback font has a different advance.
+        if !self.preview_hints.is_empty() {
+            let ink = self
+                .dynamic_fg
+                .map(|(r, g, b)| Color::from_rgb8(r, g, b))
+                .unwrap_or_else(|| self.theme.terminal_foreground());
+            let origin = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
+            for hint in &self.preview_hints {
+                let y = self.row_y(bounds, hint.row);
+                for (offset, ch) in hint.text.chars().enumerate() {
+                    if ch == ' ' {
+                        continue;
+                    }
+                    let area = Rectangle {
+                        x: origin + (hint.col + offset) as f32 * self.metrics.cell_w,
+                        y,
+                        width: self.metrics.cell_w,
+                        height: self.metrics.cell_h,
+                    };
+                    chrome_text(
+                        renderer,
+                        ch.encode_utf8(&mut [0; 4]),
+                        area,
+                        self.mono,
+                        self.metrics.font_size,
+                        ink,
+                        clip,
+                    );
+                }
             }
         }
         renderer.with_layer(surface_clip, |renderer| {

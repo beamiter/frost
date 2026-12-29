@@ -2847,7 +2847,12 @@ impl Frost {
         .spacing(6)
         .align_y(iced::Alignment::Center);
 
-        let mut body = column![header].spacing(6).padding(10);
+        let mut body = column![header].spacing(6).padding(iced::Padding {
+            left: 2.0,
+            right: 10.0,
+            top: 10.0,
+            bottom: 10.0,
+        });
         if matches!(page.phase, Phase::Confirm) {
             let exact = page.target.base.join(&page.target.relative);
             let mut disclosure = column![

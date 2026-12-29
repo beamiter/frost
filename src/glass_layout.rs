@@ -5,10 +5,10 @@ use crate::glass_shell_tokens as token;
 pub const INPUT_STRIP_HEIGHT: f32 = 44.0;
 pub const MAX_INPUT_HEIGHT: f32 = 180.0;
 pub const MIN_CENTER_WIDTH: f32 = 300.0;
+pub const MIN_DOCKED_CENTER_WIDTH: f32 = 128.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 240.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 360.0;
-pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
-pub const MAX_INSPECTOR_WIDTH: f32 = 520.0;
+pub const MIN_INSPECTOR_WIDTH: f32 = 96.0;
 
 pub fn sidebar_width(value: f32) -> Option<f32> {
     value
@@ -17,9 +17,7 @@ pub fn sidebar_width(value: f32) -> Option<f32> {
 }
 
 pub fn inspector_width(value: f32) -> Option<f32> {
-    value
-        .is_finite()
-        .then(|| value.clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH))
+    value.is_finite().then(|| value.max(MIN_INSPECTOR_WIDTH))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -120,7 +118,7 @@ impl Layout {
         let inspector_visible = inspector_open
             && width >= token::INSPECTOR_DRAWER_BREAKPOINT
             && available
-                >= MIN_CENTER_WIDTH
+                >= MIN_DOCKED_CENTER_WIDTH
                     + token::INSPECTOR_GAP
                     + MIN_INSPECTOR_WIDTH
                     + if navigation_visible {
@@ -162,7 +160,7 @@ impl Layout {
                 .and_then(inspector_width)
                 .unwrap_or(token::INSPECTOR_WIDTH)
                 .min(
-                    (available - MIN_CENTER_WIDTH - navigation_width - inspector_gap)
+                    (available - MIN_DOCKED_CENTER_WIDTH - navigation_width - inspector_gap)
                         .max(inspector_min),
                 )
         } else {
@@ -307,6 +305,14 @@ impl Layout {
         self
     }
 
+    pub fn terminal_right_inset(&self) -> f32 {
+        if self.inspector.is_some() {
+            token::DOCKED_TERMINAL_INSET_RIGHT
+        } else {
+            token::TERMINAL_INSET_RIGHT
+        }
+    }
+
     /// The existing native editor is attached above the fixed tools row only
     /// in Chat. Direct Block input stays inside the real terminal pane.
     fn raw_rect(self, reading_bar: f32, recovery: f32, chat: bool) -> Rect {
@@ -316,7 +322,9 @@ impl Layout {
                 .raw;
         }
         let left = token::TERMINAL_INSET_LEFT.min(self.center.width);
-        let right = token::TERMINAL_INSET_RIGHT.min((self.center.width - left).max(0.0));
+        let right = self
+            .terminal_right_inset()
+            .min((self.center.width - left).max(0.0));
         let y = self.center.y
             + self.header.height
             + token::TERMINAL_TOP_GAP
@@ -402,6 +410,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspector_width_follows_window_budget_beyond_the_previous_cap() {
+        for requested in [96.0, 180.0, 900.0, 1600.0] {
+            let wide = Layout::with_panels(2400.0, 850.0, None, Some(requested), true, true);
+            assert_eq!(wide.inspector.unwrap().width, requested);
+            let narrow = Layout::with_panels(1180.0, 850.0, None, Some(requested), true, true);
+            assert!(narrow.center.width >= MIN_DOCKED_CENTER_WIDTH);
+            assert!(narrow.inspector.unwrap().width <= requested);
+            assert_eq!(
+                Layout::with_panels(2400.0, 850.0, None, Some(requested), true, true)
+                    .inspector
+                    .unwrap()
+                    .width,
+                requested
+            );
+        }
+    }
+
+    #[test]
     fn narrow_alternate_screen_recovers_navigation_width_and_restores_the_dock() {
         let layout = |width, alternate, requested| {
             Layout::with_panels(
@@ -478,7 +504,7 @@ mod tests {
             (1800.0, true, false),
         ] {
             let current = Layout::with_panels(width, 976.0, requested.0, requested.1, left, right);
-            assert!(current.center.width >= MIN_CENTER_WIDTH);
+            assert!(current.center.width >= MIN_DOCKED_CENTER_WIDTH);
             if let Some(navigation) = current.navigation {
                 assert_eq!(navigation.x, current.rail.right());
                 assert_eq!(current.center.x, navigation.right());
@@ -495,15 +521,21 @@ mod tests {
             assert_eq!(native.raw.x, current.center.x + token::TERMINAL_INSET_LEFT);
             assert_eq!(
                 native.raw.width,
-                current.center.width - token::TERMINAL_INSET_LEFT - token::TERMINAL_INSET_RIGHT
+                current.center.width
+                    - token::TERMINAL_INSET_LEFT
+                    - if current.inspector.is_some() {
+                        token::DOCKED_TERMINAL_INSET_RIGHT
+                    } else {
+                        token::TERMINAL_INSET_RIGHT
+                    }
             );
             assert_eq!(
                 Layout::with_panels(1800.0, 976.0, requested.0, requested.1, true, true),
                 wide
             );
         }
-        let bounded = Layout::with_panels(1180.0, 704.0, Some(480.0), Some(520.0), true, true);
-        assert!((bounded.center.width - MIN_CENTER_WIDTH).abs() < 0.01);
+        let bounded = Layout::with_panels(1180.0, 704.0, Some(480.0), Some(900.0), true, true);
+        assert!((bounded.center.width - MIN_DOCKED_CENTER_WIDTH).abs() < 0.01);
         assert!(bounded.navigation.unwrap().width >= MIN_SIDEBAR_WIDTH);
         assert!(bounded.inspector.unwrap().width >= MIN_INSPECTOR_WIDTH);
     }
@@ -575,7 +607,7 @@ mod tests {
             Rect {
                 x: 338.0,
                 y: 101.0,
-                width: 974.0,
+                width: 982.0,
                 height: 821.0
             }
         );

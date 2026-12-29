@@ -3099,7 +3099,7 @@ impl Frost {
         let pane = container(terminal)
             .padding(iced::Padding {
                 top: glass::TERMINAL_TOP_GAP,
-                right: glass::TERMINAL_INSET_RIGHT,
+                right: layout.terminal_right_inset(),
                 bottom: if budget.editor.is_some() {
                     0.0
                 } else {

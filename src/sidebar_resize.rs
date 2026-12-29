@@ -51,7 +51,7 @@ impl Drag {
             ),
             Side::Inspector => (
                 crate::glass_layout::MIN_INSPECTOR_WIDTH,
-                crate::glass_layout::MAX_INSPECTOR_WIDTH,
+                available,
                 self.start_x - pointer.x,
             ),
         };
@@ -105,6 +105,14 @@ pub(crate) fn capture<'a, Message: 'a, Renderer: renderer::Renderer + 'a>(
         border: iced::Color::TRANSPARENT,
         on_action: Box::new(on_action),
     })
+}
+
+// Grow into the inspector padding, keeping the terminal side selectable.
+fn grip_hit_bounds(bounds: Rectangle) -> Rectangle {
+    Rectangle {
+        width: bounds.width.max(8.0),
+        ..bounds
+    }
 }
 
 impl<Message, Renderer: renderer::Renderer> Widget<Message, iced::Theme, Renderer>
@@ -178,7 +186,8 @@ impl<Message, Renderer: renderer::Renderer> Widget<Message, iced::Theme, Rendere
         _: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        let hovered = cursor.is_over(layout.bounds());
+        let hit_bounds = grip_hit_bounds(layout.bounds());
+        let hovered = cursor.is_over(hit_bounds);
         if hovered != state.hovered {
             state.hovered = hovered;
             shell.request_redraw();
@@ -191,7 +200,7 @@ impl<Message, Renderer: renderer::Renderer> Widget<Message, iced::Theme, Rendere
                 cursor.position().map(Action::Start)
             }
             Event::Touch(iced::touch::Event::FingerPressed { position, .. })
-                if !capturing && layout.bounds().contains(*position) =>
+                if !capturing && hit_bounds.contains(*position) =>
             {
                 Some(Action::Start(*position))
             }
@@ -227,7 +236,8 @@ impl<Message, Renderer: renderer::Renderer> Widget<Message, iced::Theme, Rendere
         _: &Rectangle,
         _: &Renderer,
     ) -> mouse::Interaction {
-        if self.active || cursor.is_over(layout.bounds()) {
+        let hit_bounds = grip_hit_bounds(layout.bounds());
+        if self.active || cursor.is_over(hit_bounds) {
             mouse::Interaction::ResizingHorizontally
         } else {
             mouse::Interaction::default()
@@ -270,6 +280,27 @@ mod tests {
         );
         let captured = shell.is_event_captured();
         (messages, captured)
+    }
+
+    #[test]
+    fn thin_grip_retains_an_eight_pixel_pointer_target() {
+        let mut grip: Element<'_, Action, iced::Theme, HeadlessRenderer> = grip(
+            2.0,
+            false,
+            iced::Color::WHITE,
+            iced::Color::BLACK,
+            |action| action,
+        );
+        let mut tree = Tree::new(grip.as_widget());
+        let point = Point::new(107.0, 100.0);
+        let (messages, captured) = send(
+            &mut grip,
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            point,
+        );
+        assert_eq!(messages, vec![Action::Start(point)]);
+        assert!(captured);
     }
 
     #[test]
@@ -339,12 +370,12 @@ mod tests {
     #[test]
     fn constrained_pair_drag_tracks_pointer_and_reverses_without_rebalancing_the_other_preference()
     {
-        use crate::glass_layout::{Layout, MIN_CENTER_WIDTH};
-        let inspector_preference = Some(520.0);
+        use crate::glass_layout::{Layout, MIN_DOCKED_CENTER_WIDTH};
+        let inspector_preference = Some(900.0);
         let original =
             Layout::with_panels(1180.0, 704.0, Some(480.0), inspector_preference, true, true);
         let navigation = original.navigation.unwrap();
-        assert!((original.center.width - MIN_CENTER_WIDTH).abs() < 0.01);
+        assert!((original.center.width - MIN_DOCKED_CENTER_WIDTH).abs() < 0.01);
         let start = Point::new(navigation.right() - 1.0, 200.0);
         let mut drag = Drag::new(Side::Navigation, start, navigation.width).unwrap();
         // No free center width: pushing right must stay put, never shrink.
@@ -362,14 +393,14 @@ mod tests {
         let shrunk =
             Layout::with_panels(1180.0, 704.0, Some(width), inspector_preference, true, true);
         assert_eq!(shrunk.navigation.unwrap().width, navigation.width - 50.0);
-        assert!(shrunk.center.width >= MIN_CENTER_WIDTH);
+        assert!(shrunk.center.width >= MIN_DOCKED_CENTER_WIDTH);
         let width = drag
             .width_at(start, shrunk.navigation.unwrap().width)
             .unwrap();
         let restored =
             Layout::with_panels(1180.0, 704.0, Some(width), inspector_preference, true, true);
         assert_eq!(restored, original);
-        assert_eq!(inspector_preference, Some(520.0));
+        assert_eq!(inspector_preference, Some(900.0));
         // Right edge has the inverse delta and cannot consume the center's
         // protected width or change the navigation request.
         let right = original.inspector.unwrap();
@@ -411,7 +442,7 @@ mod tests {
         let mut right = Drag::new(Side::Inspector, Point::new(900.0, 100.0), 350.0).unwrap();
         assert_eq!(right.width_at(Point::new(850.0, 100.0), 600.0), Some(400.0));
         assert_eq!(
-            right.width_at(Point::new(1000.0, 100.0), 600.0),
+            right.width_at(Point::new(1400.0, 100.0), 600.0),
             Some(crate::glass_layout::MIN_INSPECTOR_WIDTH)
         );
         assert_eq!(right.width_at(Point::new(f32::NAN, 0.0), 600.0), None);
