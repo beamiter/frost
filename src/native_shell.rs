@@ -407,14 +407,14 @@ fn label(
 // Only measure a bounded, public editor title. Use the same font, shaping
 // and fallback as the actual Iced text, including for wide CJK glyphs.
 pub(crate) fn editor_heading(
-    name: &str,
+    heading: crate::jvide_heading::Heading<'_>,
     prefix: &str,
     width: f32,
     size: f32,
     font: iced::Font,
-) -> Option<String> {
+) -> String {
     use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
-    crate::jvide_heading::compact(name, |candidate| {
+    heading.compact(|candidate| {
         let with_prefix;
         let content = if prefix.is_empty() {
             candidate
@@ -1323,13 +1323,38 @@ impl Frost {
         } else {
             for (index, tab) in self.tabs.iter().enumerate() {
                 let active = index == self.active_tab;
+                let title = self.tab_label(index);
+                let editor = crate::jvide_heading::Heading::new(
+                    &title,
+                    tab.title.is_none() && !tab.private_title,
+                );
+                let caption = editor.map(|h| {
+                    // Row padding, terminal icon and gap.
+                    let width = self.reference_navigation_width()
+                        - 2.0 * shell::NAVIGATION_PADDING
+                        - 16.0
+                        - 14.0
+                        - 7.0;
+                    editor_heading(
+                        h,
+                        "",
+                        width,
+                        ui_typography::reference_role_size(10.0, self.chrome_font_size()),
+                        iced::Font::with_name(shell::FONT_SANS),
+                    )
+                });
                 let item = container(
                     row![
                         vector_icon(Icon::Terminal, rgb(color::CHROME_MUTED), 14.0),
                         container(
-                            self.chrome_label(self.tab_label(index), 10.0, false, false)
-                                .width(Length::Fill)
-                                .wrapping(text::Wrapping::None)
+                            self.chrome_label(
+                                caption.as_deref().unwrap_or(&title),
+                                10.0,
+                                false,
+                                false
+                            )
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None)
                         )
                         .width(Length::Fill)
                         .clip(true)
@@ -1357,7 +1382,12 @@ impl Frost {
                         .on_press(Message::TabDragStart(tab.id))
                         .on_release(Message::TabDragEnd(tab.id))
                         .on_right_press(Message::TabMenuOpen(tab.id, iced::Point::ORIGIN)),
-                    self.chrome_label(self.tab_label(index), 11.0, false, false),
+                    self.chrome_label(
+                        editor.map_or(title.clone(), |h| h.tooltip()),
+                        11.0,
+                        false,
+                        false,
+                    ),
                     tooltip::Position::Right,
                 ));
             }
@@ -1630,18 +1660,26 @@ impl Frost {
             - 4.0
             - if show_tile { 0.0 } else { 6.0 }
             - if reading.is_some() { 6.0 } else { 0.0 };
+        let editor = crate::jvide_heading::Heading::new(
+            &name,
+            self.tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.title.is_none() && !t.private_title),
+        );
         let heading = self
             .chrome_label(
-                editor_heading(&name, "", title_width, title_size, font).unwrap_or_else(|| {
-                    short(
-                        if layout.header.width < 600.0 {
-                            &name
-                        } else {
-                            &full_title
-                        },
-                        title_chars.saturating_sub(1),
-                    )
-                }),
+                editor
+                    .map(|h| editor_heading(h, "", title_width, title_size, font))
+                    .unwrap_or_else(|| {
+                        short(
+                            if layout.header.width < 600.0 {
+                                &name
+                            } else {
+                                &full_title
+                            },
+                            title_chars.saturating_sub(1),
+                        )
+                    }),
                 14.0,
                 false,
                 true,
@@ -1659,7 +1697,11 @@ impl Frost {
                 .width(Length::Fill)
                 .clip(true),
             self.chrome_label(
-                format!("{full_title}\n{}", self.reference_cwd()),
+                format!(
+                    "{}\n{}",
+                    editor.map_or(full_title, |h| format!("Workspace / {}", h.tooltip())),
+                    self.reference_cwd()
+                ),
                 11.0,
                 false,
                 true,

@@ -2318,23 +2318,29 @@ impl super::Frost {
                     (String::new(), title.clone())
                 };
                 let width = label_width - if !split && terminal_dock { 24.0 } else { 0.0 };
-                let caption = crate::native_shell::editor_heading(
+                let editor = crate::jvide_heading::Heading::new(
                     &name,
-                    &prefix,
-                    width,
-                    size,
-                    iced::Font::default(),
+                    !tab.private_title && (split || tab.title.is_none()),
                 );
-                let row_title: iced::Element<'_, M> = match caption {
-                    Some(short) if short != name => tooltip(
-                        text(format!("{prefix}{short}"))
-                            .size(size)
-                            .wrapping(text::Wrapping::None),
-                        text(format!("{prefix}{name}")).size(size),
-                        tooltip::Position::Right,
-                    )
-                    .style(self.popup_style())
-                    .into(),
+                let row_title: iced::Element<'_, M> = match editor {
+                    Some(heading) => {
+                        let short = crate::native_shell::editor_heading(
+                            heading,
+                            &prefix,
+                            width,
+                            size,
+                            iced::Font::default(),
+                        );
+                        tooltip(
+                            text(format!("{prefix}{short}"))
+                                .size(size)
+                                .wrapping(text::Wrapping::None),
+                            text(format!("{prefix}{}", heading.tooltip())).size(size),
+                            tooltip::Position::Right,
+                        )
+                        .style(self.popup_style())
+                        .into()
+                    }
                     _ => text(format!("{prefix}{name}")).size(size).into(),
                 };
                 let mut label = column![row_title].spacing(2);
