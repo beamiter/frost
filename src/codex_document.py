@@ -1007,6 +1007,72 @@ def office(file_type=ext):
         emit(f"{file_type.upper()} · sheet {index + 1}/{len(parts)}" + span,
              body, pages)
 
+    tags = {"p"} if ext == "pptx" else {"p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+
+    def section_text(root):
+        # Nested blocks can repeat a descendant's text. Keep the formatted
+        # section bounded too, before joining the extracted paragraphs.
+        paragraphs = []
+        remaining = 8 * MIB
+        for p in root.iter():
+            if tag(p) not in tags:
+                continue
+            line = text(p) if ext == "pptx" else "".join(p.itertext())
+            remaining -= len(line) + 1
+            if remaining < 0:
+                raise ValueError("oversized chapter or slide")
+            paragraphs.append(line)
+        return "\n".join(paragraphs)
+
+    def sections(parts):
+        import lzma
+        import zlib
+
+        if not 1 <= len(parts) <= 10000:
+            raise ValueError("invalid section count")
+        label = file_type.upper() + (" · slide text" if ext == "pptx" else " · text")
+        # ODP pages already share one bounded XML tree. If scanning all
+        # distinct members would exceed the budget, retain one page per
+        # chapter/slide. An unvalidated package cannot signal a stale page.
+        if ext != "odp" and sum(z.getinfo(p).file_size for p in set(parts)) > 32 * MIB:
+            if not 0 <= page < len(parts):
+                raise ValueError("unverified page outside document")
+            value = section_text(xml(parts[page]))
+            # Only the first page and its line-break lookahead are needed.
+            body, count = text_page(value[:2 * TEXT_BYTES + 1], 0)
+            return emit(label + (" · partial" if count > 1 else ""), body, len(parts))
+        unit = "chapter" if ext == "epub" else "slide"
+        lengths = {}
+        damaged = False
+        pages = 0
+        body = ""
+        for index, part in enumerate(parts, 1):
+            offset = page - pages
+            if part in lengths and not 0 <= offset < lengths[part]:
+                pages += lengths[part]
+                continue
+            try:
+                value = section_text(part if ext == "odp" else xml(part))
+            except (ET.ParseError, ValueError, zipfile.BadZipFile, RuntimeError,
+                    EOFError, OSError, zlib.error, lzma.LZMAError):
+                # Keep other chapters accessible. A broken member occupies
+                # one slot and must not trigger a missing-page retry.
+                if offset == 0:
+                    raise
+                damaged = True
+                count = 1
+            else:
+                chunk, count = text_page(value, offset)
+                if 0 <= offset < count:
+                    body = chunk
+                    if count > 1:
+                        label += f" · {unit} {index}/{len(parts)} · part {offset + 1}/{count}"
+            lengths[part] = count
+            pages += count
+        if damaged and page >= pages:
+            raise ValueError("incomplete document")
+        emit(label, body, pages)
+
     with zipfile.ZipFile(source) as z:
         if ext in ("pptx", "xlsx"):
             stem = "ppt/slides/slide" if ext == "pptx" else "xl/worksheets/sheet"
@@ -1018,31 +1084,18 @@ def office(file_type=ext):
                 if "xl/sharedStrings.xml" in z.namelist():
                     shared = [text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
                 return spreadsheet(parts)
-            check_page(len(parts))
-            root = xml(parts[page])
-            return emit(file_type.upper() + " · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
+            return sections(parts)
         if ext == "docx":
             root = xml("word/document.xml")
             return paged_text(file_type.upper() + " · text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"))
         if ext == "epub":
             parts = [s for s in z.namelist() if s.lower().endswith((".xhtml", ".html", ".htm"))]
-            parts = ordered_parts(parts)
-            check_page(len(parts))
-            root = xml(parts[page])
-        else:
-            root = xml("content.xml")
-            parts = [root]
-            if ext in ("ods", "odp"):
-                parts = [el for el in root.iter() if tag(el) == ("table" if ext == "ods" else "page")]
-                if ext == "ods":
-                    return spreadsheet(parts)
-                check_page(len(parts))
-                root = parts[page]
-        tags = {"p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
-        lines = ["".join(p.itertext()) for p in root.iter() if tag(p) in tags]
-        if ext == "odt":
-            return paged_text(ext.upper() + " · text", "\n".join(lines))
-        emit(ext.upper() + " · text", "\n".join(lines), len(parts))
+            return sections(ordered_parts(parts))
+        root = xml("content.xml")
+        if ext in ("ods", "odp"):
+            parts = [el for el in root.iter() if tag(el) == ("table" if ext == "ods" else "page")]
+            return spreadsheet(parts) if ext == "ods" else sections(parts)
+        paged_text(ext.upper() + " · text", section_text(root))
 
 
 def geography():
@@ -1394,33 +1447,45 @@ def organizer():
             value = " · ".join(filter(None, re.split(r"(?<!\\);", value)))
         return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m[1] in "nN" else m[1], value)
 
-    # Only collect allowlisted fields from the requested component. Never
-    # include nested alarms, photos, attachments, external links or scripts.
+    # Keep only allowlisted fields from one component at a time. Nested
+    # alarms, photos, attachments and external links never enter the text.
     stack, fields = [], {}
     parent = [] if cards else ["VCALENDAR"]
-    count = 0
+    count = pages = 0
+    selected = None
     for key, params, value in properties():
         if key == "BEGIN":
-            if stack == parent and value in kinds:
-                if count == page:
-                    title = kinds[value]
-                count += 1
             if len(stack) >= 16:
                 raise ValueError("nesting too deep")
             stack.append(value)
         elif key == "END":
             if not stack or stack.pop() != value:
                 raise ValueError("mismatched component")
-        elif count == page + 1 and stack and stack[:-1] == parent and stack[-1] in kinds:
+            if stack == parent and value in kinds:
+                count += 1
+                title = kinds[value]
+                rows = (f"{label}: {text}" for key, label in labels.items()
+                         if key != "N" or not fields.get("FN")
+                         for text in fields.get(key, ()) if text)
+                part = page - pages
+                chunk, pieces = text_page("\n".join(rows) or title, part)
+                if 0 <= part < pieces:
+                    selected = count, title, part + 1, pieces, chunk
+                fields.clear()
+                pages += pieces
+                if pages > 10000:
+                    raise ValueError("too many pages")
+        elif stack and stack[:-1] == parent and stack[-1] in kinds:
             fields.setdefault(key, []).append(display(key, params, value))
+
+    # Validate the tail before returning either a page or a stale-page signal.
     if stack or not count:
         raise ValueError("missing or incomplete component")
-    check_page(count)
-    body = [f"{label}: {text}" for key, label in labels.items()
-            if key != "N" or not fields.get("FN")
-            for text in fields.get(key, ()) if text]
+    check_page(pages)
+    index, title, part, pieces, body = selected
     family = "vCard" if cards else "iCalendar"
-    emit(f"{family} · {title}", "\n".join(body) or title, count)
+    span = f" {index}/{count} · part {part}/{pieces}" if pieces > 1 else ""
+    emit(f"{family} · {title}" + span, body, pages)
 
 
 def model():

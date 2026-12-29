@@ -246,6 +246,64 @@ class Documents(unittest.TestCase):
                 self.assertNotIn(part, text)
             self.assertEqual(decode("organizer", ext, raw, 1)[2], "Name: 林海")
 
+    def test_long_calendar_entries_keep_component_order_and_hide_nested_fields(self):
+        notes = "清点站号，记录气温和水位" + "\\n"
+        for ext, kind, title in (("ics", "VEVENT", "Event"), ("ifb", "VFREEBUSY", "Availability")):
+            raw = ("BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nEND:VJOURNAL\r\n"
+                   f"BEGIN:{kind}\r\nSUMMARY:巡查\r\nDESCRIPTION:{notes * 6000}交班\r\n"
+                   "ATTACH:https://example.org/private\r\nBEGIN:VALARM\r\n"
+                   "DESCRIPTION:secret\r\nEND:VALARM\r\n"
+                   f"END:{kind}\r\nBEGIN:VTODO\r\nSUMMARY:返程\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").encode()
+            # Unfold before decoding, even when a fold splits a scalar.
+            raw = raw.replace("站".encode(), b"\xe7\xab\r\n \x99")
+            self.assertEqual(decode("organizer", ext, raw), (4, "iCalendar · Journal", "Journal"))
+            pieces = []
+            for page in (1, 2):
+                count, label, body = decode("organizer", ext, raw, page)
+                self.assertEqual(count, 4)
+                self.assertEqual(label, f"iCalendar · {title} 2/3 · part {page}/2")
+                self.assertLessEqual(len(body.encode()), 180 * 1024)
+                pieces.append(body)
+            self.assertTrue(pieces[0].endswith("\n"))
+            self.assertEqual("".join(pieces), "Summary: 巡查\nDescription: " +
+                             notes.replace("\\n", "\n") * 6000 + "交班")
+            self.assertEqual(decode("organizer", ext, raw, 3),
+                             (4, "iCalendar · Task", "Summary: 返程"))
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("organizer", ext, raw, 4)
+            self.assertEqual(failure.exception.returncode, 42)
+            for page in (1, 4):
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    decode("organizer", ext, raw[:-15], page)
+                self.assertNotEqual(failure.exception.returncode, 42)
+                self.assertEqual(failure.exception.stdout, b"")
+
+    def test_long_contact_notes_keep_soft_breaks_and_skip_private_fields(self):
+        import quopri
+        notes = "测点📌" * 30000
+        raw = (b"BEGIN:VCARD\nN:duplicate\nFN:Team\nPHOTO;ENCODING=b:secret\n hidden\n"
+               b"NOTE;ENCODING=BASE64:ignored\nNOTE;ENCODING=QUOTED-PRINTABLE:" +
+               quopri.encodestring(notes.encode()) +
+               b"\nURL:https://example.org/private\nEND:VCARD\nBEGIN:VCARD\nEND:VCARD\n")
+        for ext in ("vcf", "vcard"):
+            pieces = []
+            for page in (0, 1):
+                total, label, body = decode("organizer", ext, raw, page)
+                self.assertEqual(total, 3)
+                self.assertEqual(label, f"vCard · Contact 1/2 · part {page + 1}/2")
+                self.assertLessEqual(len(body.encode()), 180 * 1024)
+                pieces.append(body)
+            self.assertEqual("".join(pieces), f"Name: Team\nNotes: {notes}")
+            self.assertEqual(decode("organizer", ext, raw, 2), (3, "vCard · Contact", "Contact"))
+
+    def test_organizer_continuations_count_toward_the_page_limit(self):
+        raw = b"BEGIN:VCARD\nNOTE:" + b"x" * (180 * 1024) + b"\nEND:VCARD\n"
+        raw += b"BEGIN:VCARD\nEND:VCARD\n" * 9998
+        self.assertEqual(decode("organizer", "vcf", raw, 9999), (10000, "vCard · Contact", "Contact"))
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            decode("organizer", "vcf", raw + b"BEGIN:VCARD\nEND:VCARD\n", 10001)
+        self.assertNotEqual(failure.exception.returncode, 42)
+
     def test_organizer_distinguishes_incomplete_and_out_of_range(self):
         raw = b"BEGIN:VCALENDAR\nBEGIN:VFREEBUSY\nFREEBUSY:20270501T090000Z/PT1H\nEND:VFREEBUSY\nEND:VCALENDAR\n"
         self.assertIn("20270501T090000Z/PT1H", decode("organizer", "ifb", raw)[2])
@@ -1181,6 +1239,105 @@ class Documents(unittest.TestCase):
         self.assertEqual(decode("office", "odt", odt)[2], "Hello world")
         odp = archive(**{"content.xml": "<doc><page><p>a</p></page><page><p>b</p></page></doc>"})
         self.assertEqual(decode("office", "odp", odp, 1)[2], "b")
+
+    def test_epub_continuations_follow_spine_order_and_keep_empty_chapters(self):
+        line = "春水" * 21000
+        book = archive(**{
+            "META-INF/container.xml": '<container><rootfile full-path="OPS/book.opf"/></container>',
+            "OPS/book.opf": '<package><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/>'
+                            '<item id="c" href="c.xhtml"/><itemref idref="b"/><itemref idref="a"/>'
+                            '<itemref idref="c"/></package>',
+            "OPS/a.xhtml": "<html/>", "OPS/unused.xhtml": "<p>skip</p>",
+            "OPS/b.xhtml": f"<html><h1>序</h1><p>{line}</p><p>{line}</p></html>",
+            "OPS/c.xhtml": "<p>终</p>"})
+        first, second, blank, last = (decode("office", "epub", book, i) for i in range(4))
+        self.assertEqual(first, (4, "EPUB · text · chapter 1/3 · part 1/2", "序\n" + line + "\n"))
+        self.assertEqual(second, (4, "EPUB · text · chapter 1/3 · part 2/2", line))
+        self.assertEqual(blank, (4, "EPUB · text", ""))
+        self.assertEqual(last, (4, "EPUB · text", "终"))
+        with self.assertRaises(subprocess.CalledProcessError) as missing:
+            decode("office", "epub", book, 4)
+        self.assertEqual(missing.exception.returncode, 42)
+
+    def test_slide_continuations_preserve_order_and_multibyte_text(self):
+        line = "x" * (180 * 1024 - 1) + "🌅日出"
+        slides = archive(**{
+            "ppt/presentation.xml": '<doc xmlns:r="rels"><sldId r:id="b"/><sldId r:id="a"/></doc>',
+            "ppt/_rels/presentation.xml.rels":
+                '<rels><rel Id="a" Target="slides/slide1.xml"/><rel Id="b" Target="slides/slide2.xml"/></rels>',
+            "ppt/slides/slide1.xml": "<p><t>last</t></p>", "ppt/slides/slide2.xml": f"<p><t>{line}</t></p>"})
+        odp = archive(**{"content.xml": f"<doc><page><p>{line}</p></page><page><p>last</p></page></doc>"})
+        for ext in ("pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "odp"):
+            with self.subTest(ext=ext):
+                data = odp if ext == "odp" else slides
+                label = ext.upper() + (" · text" if ext == "odp" else " · slide text")
+                for i, expected in enumerate((line[:-3], line[-3:])):
+                    self.assertEqual(decode("office", ext, data, i),
+                                     (3, f"{label} · slide 1/2 · part {i + 1}/2", expected))
+                self.assertEqual(decode("office", ext, data, 2), (3, label, "last"))
+
+    def test_repeated_chapter_references_reuse_lengths_under_the_package_limit(self):
+        # All 200 references fit because they point to the same ZIP member.
+        refs = '<itemref idref="a"/>' * 200
+        book = archive(**{
+            "META-INF/container.xml": '<rootfile full-path="book.opf"/>',
+            "book.opf": f'<package><item id="a" href="a.xhtml"/>{refs}</package>',
+            "a.xhtml": "<p>" + "a" * (180 * 1024) + "尾</p>"})
+        self.assertEqual(decode("office", "epub", book, 399),
+                         (400, "EPUB · text · chapter 200/200 · part 2/2", "尾"))
+        chapter = "<p>" + "a" * (7 * 1024 * 1024) + "</p>"
+        over = archive(**{f"{i}.xhtml": chapter for i in range(5)})
+        self.assertEqual(decode("office", "epub", over, 4),
+                         (5, "EPUB · text · partial", "a" * (180 * 1024)))
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            decode("office", "epub", over, 401)
+        self.assertNotEqual(failure.exception.returncode, 42)
+
+    def test_large_presentations_preview_the_requested_slide_only(self):
+        # Combined XML exceeds 32 MiB, including a slide over the 8 MiB
+        # member limit. The other slides must remain individually readable.
+        limit = 180 * 1024
+        short = "<p><t>short</t></p>"
+        long = "<p><t>" + "a" * (limit - 1) + "尾</t></p>"
+        filler = "<p><t>" + "a" * (6 * 1024 * 1024) + "</t></p>"
+        too_big = "a" * (8 * 1024 * 1024 + 1)
+        slides = [short, long, too_big] + [filler] * 4
+        data = archive(**{f"ppt/slides/slide{i}.xml": slide for i, slide in enumerate(slides, 1)})
+        self.assertEqual(decode("office", "pptm", data, 0), (7, "PPTM · slide text", "short"))
+        self.assertEqual(decode("office", "pptm", data, 1),
+                         (7, "PPTM · slide text · partial", "a" * (limit - 1)))
+        for target in (2, 7):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("office", "pptm", data, target)
+            self.assertNotEqual(failure.exception.returncode, 42)
+
+    def test_unreadable_compressed_chapter_does_not_hide_other_pages(self):
+        data = archive(**{"a.xhtml": "<p>unreadable</p>", "b.xhtml": "<p>readable</p>"})
+        encrypted = bytearray(data)
+        # Mark the first entry encrypted in the local and central headers.
+        encrypted[6] |= 1
+        encrypted[data.index(b"PK\x01\x02") + 8] |= 1
+        damaged = bytearray(data)
+        damaged[30 + len("a.xhtml")] |= 6  # Reserved Deflate block type.
+        for book in (encrypted, damaged):
+            self.assertEqual(decode("office", "epub", book, 1), (2, "EPUB · text", "readable"))
+            for target in (0, 2):
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    decode("office", "epub", book, target)
+                self.assertNotEqual(failure.exception.returncode, 42)
+
+    def test_office_continuations_distinguish_missing_from_invalid(self):
+        # A broken member still owns its position; other chapters stay readable.
+        broken = archive(**{"a.xhtml": "<p>start</p>", "b.xhtml": "<p>", "c.xhtml": "<p>end</p>"})
+        self.assertEqual(decode("office", "epub", broken, 0), (3, "EPUB · text", "start"))
+        self.assertEqual(decode("office", "epub", broken, 2), (3, "EPUB · text", "end"))
+        # A single continuation puts a 10,000-slide document over the page cap.
+        slides = "<page><p>" + "x" * (180 * 1024 + 1) + "</p></page>" + "<page/>" * 9999
+        over = archive(**{"content.xml": f"<doc>{slides}</doc>"})
+        for ext, data, target in (("epub", broken, 1), ("epub", broken, 3), ("odp", over, 0)):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("office", ext, data, target)
+            self.assertNotEqual(failure.exception.returncode, 42)
 
     def test_package_order_uses_links_not_file_numbers(self):
         book = archive(**{
