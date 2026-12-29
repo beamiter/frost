@@ -2318,6 +2318,8 @@ transcripts.
 
 详见[支持的格式、依赖和预览限制](docs/codex-native-preview.md)。
 
+XLSX、ODS 和 SQLite 支持在同一张表内翻页。每页最多显示 200 条记录并重复表头，翻过最后一页进入下一张表。按 `Ctrl+J` 可直接跳到指定页。
+
 侧栏还可以用翻页键切换 OBJ、STL 和 ASCII PLY 的四个视角，或在 GPX、KML 和 GeoJSON 的离线图形与原文之间切换。NPY、NPZ 可查看数组形状、类型和数值样本，ICS、IFB 与 vCard 文件按日程或联系人翻页。
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起缩放菜单、查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。

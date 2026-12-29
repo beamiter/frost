@@ -13605,6 +13605,7 @@ impl Frost {
             .iter()
             .filter_map(Session::presentation_deadline)
             .chain(self.window_resize_due)
+            .chain(self.preview_input.native_open_deadline())
             .min()
     }
 

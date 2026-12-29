@@ -46,6 +46,10 @@ impl Press {
 }
 
 impl Input {
+    pub(super) fn native_open_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref()?.native_open_due
+    }
+
     pub(super) fn claim_key(&mut self, ticket: TerminalAttachment, key: Physical) {
         if let Some((owner, keys)) = &mut self.held {
             if *owner == ticket {
@@ -80,10 +84,26 @@ struct Pending {
     preview: Preview,
     // Both the editor and desktop targets may originate from the open
     // gesture. The path alone cannot distinguish it from edit or folder.
-    native_open: bool,
+    native_open_due: Option<Instant>,
     queue: Queue,
     stage: Stage,
     recheck: PathCheck,
+}
+
+// This wake is only a backstop for a silent PTY. Preview remains the
+// authority for the lifetime of the request, including before this wake.
+fn native_open_due(action: Action, now: Instant) -> Option<Instant> {
+    crate::codex_document::native_open(action).then(|| now + Duration::from_secs(2))
+}
+
+fn timeout_owner(
+    ticket: &TerminalAttachment,
+    group: i32,
+    current: Option<&TerminalAttachment>,
+    foreground: Option<i32>,
+    tty_group: Option<i32>,
+) -> bool {
+    current == Some(ticket) && foreground == Some(group) && tty_group == Some(group)
 }
 
 // A completed local command can be followed by Clear during the next
@@ -399,7 +419,7 @@ impl Frost {
                         ticket: prior.ticket,
                         group: prior.group,
                         preview: prior.panel,
-                        native_open: false,
+                        native_open_due: None,
                         queue: Queue::default(),
                         stage: Stage::Clearing,
                         recheck: PathCheck::default(),
@@ -429,7 +449,7 @@ impl Frost {
                     ticket,
                     group,
                     preview,
-                    native_open: crate::codex_document::native_open(action),
+                    native_open_due: native_open_due(action, Instant::now()),
                     queue: Queue::default(),
                     stage: Stage::ReadingPath,
                     recheck: PathCheck::default(),
@@ -638,6 +658,7 @@ impl Frost {
     }
 
     pub(super) fn clear_stale_preview(&mut self) {
+        self.expire_native_open();
         if self.preview_input.recent.as_ref().is_some_and(|recent| {
             !self.focused
                 || !self.terminal_input_active()
@@ -686,6 +707,41 @@ impl Frost {
                 }))
         {
             self.preview_input = Input::default();
+        }
+    }
+
+    // No PTY input is sent on expiry. In particular, a late path page is
+    // not proof that it is still safe to toggle it or launch a viewer.
+    fn expire_native_open(&mut self) {
+        let Some(pending) = self.preview_input.pending.as_ref() else {
+            return;
+        };
+        if pending.native_open_due.is_none() || !pending.preview.expired() {
+            return;
+        }
+        let owner = self
+            .sessions
+            .get(self.active)
+            .filter(|session| {
+                self.focused
+                    && self.terminal_input_active()
+                    && session.preview_context()
+                    && timeout_owner(
+                        &pending.ticket,
+                        pending.group,
+                        session.view_attachment.input_ticket().as_ref(),
+                        codex_preview::foreground_codex(session.child_pid),
+                        jterm_core::process::tty_foreground_pgid(session.master_fd),
+                    )
+            })
+            .map(|session| session.id);
+        self.preview_input.pending = None;
+        if let Some(id) = owner {
+            self.push_toast_for(
+                "Codex preview timed out. If the path is visible, press Esc. Focus the file and press o to retry.",
+                ToastKind::CodexPreview(id),
+                Duration::from_secs(6),
+            );
         }
     }
 
@@ -740,6 +796,7 @@ impl Frost {
     // A synchronized-output watchdog can publish without a final PTY
     // chunk. Both paths must verify the complete frame and live attachment.
     pub(super) fn preview_output(&mut self) -> Option<Task<Message>> {
+        self.expire_native_open();
         let pending = self.preview_input.pending.as_ref()?;
         let session = self.sessions.get(self.active)?;
         if session.presentation_held() || pending.recheck.wake.is_some() {
@@ -836,7 +893,7 @@ impl Frost {
         let collected = matches!(target, Some(Target::Collect(_)));
         match target {
             Some(Target::System(path) | Target::Vim(path, _))
-                if pending.native_open && !crate::codex_document::is_html(&path) =>
+                if pending.native_open_due.is_some() && !crate::codex_document::is_html(&path) =>
             {
                 return Some(self.preview_codex_document(id, &path));
             }
@@ -875,7 +932,7 @@ impl Frost {
                 }
             }
             None => self.push_toast(
-                "Could not read the full Codex file path",
+                "Could not read the full Codex file path. Widen the file pane and try again.",
                 ToastKind::Warning,
             ),
         }
@@ -908,6 +965,40 @@ impl Frost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_open_timeout_cannot_follow_focus_detach_or_new_job() {
+        let view = |generation| TerminalAttachment {
+            session: "codex".into(),
+            epoch: 7,
+            generation,
+        };
+        let current = view(1);
+        let replaced = view(2);
+        let allowed = |ticket, fg, tty| timeout_owner(&current, 42, ticket, fg, tty);
+        assert!(allowed(Some(&current), Some(42), Some(42)));
+        assert!(!allowed(None, Some(42), Some(42)));
+        assert!(!allowed(Some(&replaced), Some(42), Some(42)));
+        assert!(!allowed(Some(&current), Some(43), Some(42)));
+        assert!(!allowed(Some(&current), Some(42), None));
+    }
+
+    #[test]
+    fn timeout_wake_is_only_for_native_file_open_intent() {
+        let now = Instant::now();
+        let due = Some(now + Duration::from_secs(2));
+        assert_eq!(native_open_due(Action::Open, now), due);
+        let title = Action::Click {
+            row: 0,
+            col: 3,
+            double: true,
+        };
+        assert_eq!(native_open_due(title, now), due);
+        for action in [Action::Add, Action::Clear, Action::Edit, Action::Folder] {
+            assert_eq!(native_open_due(action, now), None);
+        }
+        assert!(Input::default().native_open_deadline().is_none());
+    }
 
     #[test]
     fn click_release_requires_the_same_attachment_job_cell_and_short_delay() {

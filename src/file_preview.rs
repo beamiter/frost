@@ -40,6 +40,7 @@ pub(crate) struct Preview {
     pub location: Option<(usize, Option<usize>)>,
     lines: Vec<usize>,
     document: Option<DocumentPage>,
+    cjk_table: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +58,22 @@ impl Preview {
         document: Option<DocumentPage>,
     ) -> Self {
         let mut lines = Vec::new();
+        let mut cjk_table = false;
         if let Content::Text(value) = &content {
+            // Discover this once per decoded page, not on every paint. A
+            // generic monospace face can trigger a font database search for
+            // each CJK break opportunity in every visible cell.
+            cjk_table = matches!(
+                document
+                    .as_ref()
+                    .and_then(|d| d.label.split_whitespace().next()),
+                Some("CSV" | "TSV" | "XLSX" | "XLSM" | "XLTX" | "XLTM" | "ODS" | "SQLite")
+            ) && value.chars().any(|c| {
+                matches!(c as u32,
+                    0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
+                    0xf900..=0xfaff | 0x20000..=0x2fa1f
+                )
+            });
             lines.push(0);
             lines.extend(value.match_indices('\n').map(|(offset, _)| offset + 1));
         }
@@ -67,7 +83,26 @@ impl Preview {
             location,
             lines,
             document,
+            cjk_table,
         }
+    }
+
+    // Keep advanced shaping and its missing-glyph fallback. Use the same
+    // primary font for the gutter, cells, highlight runs and jump metrics.
+    fn source_font(&self, cjk_mono: Option<iced::Font>) -> iced::Font {
+        if !self.cjk_table {
+            return iced::Font::MONOSPACE;
+        }
+        // Fontconfig can time out while building a cold desktop cache.
+        // Share the editor's cached coverage check before falling back.
+        cjk_mono.unwrap_or_else(|| {
+            crate::terminal_view::native_editor_glyph_font(
+                iced::Font::MONOSPACE,
+                "中",
+                false,
+                false,
+            )
+        })
     }
 
     fn document(path: PathBuf, index: usize) -> Result<Self, String> {
@@ -2678,6 +2713,7 @@ impl Frost {
         let Phase::Ready(preview) = &page.phase else {
             return Task::none();
         };
+        let font = preview.source_font(self.cjk_mono);
         let count = preview.lines.len();
         let Some(selection) = page.selection.filter(|s| s.fits(count)) else {
             return Task::none();
@@ -2705,12 +2741,12 @@ impl Frost {
             )
         } else {
             page.scroll_x = page.reveal_text().map_or(0.0, |(prefix, _)| {
-                source_reveal_x(&prefix, font_size, page.viewport_width)
+                source_reveal_x(&prefix, font_size, page.viewport_width, font)
             });
             (
                 (selection.first() - 1) as f32 * stride,
                 selection.last() as f32 * stride,
-                count as f32 * stride,
+                count as f32 * stride + SOURCE_BOTTOM_INSET,
             )
         };
         // Center a short selection. For a range taller than the viewport,
@@ -2731,6 +2767,7 @@ impl Frost {
                     prefix,
                     suffix: suffix.to_owned(),
                     font_size,
+                    font,
                     viewport: None,
                     row: None,
                 };
@@ -3822,6 +3859,7 @@ impl Frost {
     ) -> Element<'a, Message> {
         let row_height = self.preview_line_height();
         let font_size = self.chrome_font_size().max(12.0);
+        let font = preview.source_font(self.cjk_mono);
         let digits = preview.lines.len().to_string().len().max(2);
         let (start, count, pad_top, pad_bottom) = if page.wrap_enabled {
             wrapped_tree_window(
@@ -3884,9 +3922,9 @@ impl Frost {
                 active,
                 selected_col,
             );
-            let label = rich_text::<(), Message, _, _>(spans)
+            let label = rich_text::<(), Message, _, _>(table_spans(spans, font, font_size))
                 .size(font_size)
-                .font(iced::Font::MONOSPACE)
+                .font(font)
                 .wrapping(wrapping);
             let mut row_box = container(label)
                 .padding(SOURCE_LINE_PADDING)
@@ -3911,6 +3949,11 @@ impl Frost {
                     .on_press(Message::FilePreviewAction(token, Action::SelectLine(row))),
             );
         }
+        let pad_bottom = if page.wrap_enabled {
+            pad_bottom
+        } else {
+            pad_bottom + SOURCE_BOTTOM_INSET
+        };
         let scroll = scrollable(lines.push(Space::new().height(pad_bottom)))
             .id(source_scroll_id(page.view_token))
             .direction(if page.wrap_enabled {
@@ -4510,6 +4553,9 @@ impl canvas::Program<Message> for CheckerboardCanvas {
 }
 
 const WRAPPED_TARGET_ID: &str = "file-preview-wrapped-target";
+// In two-axis mode Iced overlays its 10px horizontal scrollbar. Reserve
+// clearance in both the virtual content and the last-line jump offset.
+const SOURCE_BOTTOM_INSET: f32 = 14.0;
 const SOURCE_LINE_PADDING: iced::Padding = iced::Padding {
     left: 4.0,
     right: 18.0,
@@ -4525,6 +4571,7 @@ struct WrappedColumnReveal {
     prefix: String,
     suffix: String,
     font_size: f32,
+    font: iced::Font,
     viewport: Option<iced::Rectangle>,
     row: Option<iced::Rectangle>,
 }
@@ -4558,7 +4605,8 @@ impl Operation<Message> for WrappedColumnReveal {
             return operation::Outcome::None;
         };
         let width = (row.width - SOURCE_LINE_PADDING.x()).max(1.0);
-        let Some(center) = wrapped_column_center(&self.prefix, &self.suffix, width, self.font_size)
+        let Some(center) =
+            wrapped_column_center(&self.prefix, &self.suffix, width, self.font_size, self.font)
         else {
             return operation::Outcome::None;
         };
@@ -4573,32 +4621,74 @@ impl Operation<Message> for WrappedColumnReveal {
     }
 }
 
-fn wrapped_column_center(prefix: &str, suffix: &str, width: f32, font_size: f32) -> Option<f32> {
+// Noto CJK gives the table ruler and the decoder's truncation mark two
+// Latin cells. Narrow just those runs. Keep the text, byte offsets, span
+// colors and selection backgrounds intact for find, copy and navigation.
+fn table_spans<'a>(
+    spans: Vec<iced::widget::text::Span<'a>>,
+    font: iced::Font,
+    size: f32,
+) -> Vec<iced::widget::text::Span<'a>> {
+    if !matches!(font.family, iced::font::Family::Name(name) if name.starts_with("Noto Sans Mono CJK"))
+    {
+        return spans;
+    }
+    let mut output = Vec::with_capacity(spans.len());
+    for run in spans {
+        let std::borrow::Cow::Borrowed(mut text) = run.text else {
+            output.push(run);
+            continue;
+        };
+        while !text.is_empty() {
+            let mark = text.starts_with(['─', '…']);
+            let rest = text.trim_start_matches(|ch| matches!(ch, '─' | '…') == mark);
+            let mut part = run.clone();
+            part.text = text[..text.len() - rest.len()].into();
+            output.push(if mark { part.size(size * 0.5) } else { part });
+            text = rest;
+        }
+    }
+    output
+}
+
+fn wrapped_column_center(
+    prefix: &str,
+    suffix: &str,
+    width: f32,
+    font_size: f32,
+    font: iced::Font,
+) -> Option<f32> {
     use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
     let (glyph, tail) = suffix.split_at(suffix.chars().next()?.len_utf8());
-    let spans = [span::<(), _>(prefix), span(glyph), span(tail)];
+    let mut spans = table_spans(vec![span(prefix)], font, font_size);
+    let target = spans.len();
+    spans.extend(table_spans(vec![span(glyph), span(tail)], font, font_size));
     let paragraph = <iced::Renderer as Renderer>::Paragraph::with_spans(Text {
         content: &spans,
         bounds: iced::Size::new(width, f32::INFINITY),
         size: iced::Pixels(font_size),
         line_height: Default::default(),
-        font: iced::Font::MONOSPACE,
+        font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Shaping::Advanced,
         wrapping: Wrapping::WordOrGlyph,
     });
-    paragraph.span_bounds(1).first().map(|rect| rect.center_y())
+    paragraph
+        .span_bounds(target)
+        .first()
+        .map(|rect| rect.center_y())
 }
 
-fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32) -> f32 {
+fn source_reveal_x(value: &str, font_size: f32, viewport_width: f32, font: iced::Font) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer, Shaping, Text, Wrapping};
-    let width = <iced::Renderer as Renderer>::Paragraph::with_text(Text {
-        content: value,
+    let spans = table_spans(vec![span(value)], font, font_size);
+    let width = <iced::Renderer as Renderer>::Paragraph::with_spans(Text {
+        content: &spans,
         bounds: iced::Size::INFINITE,
         size: iced::Pixels(font_size),
         line_height: Default::default(),
-        font: iced::Font::MONOSPACE,
+        font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: Shaping::Advanced,
@@ -4849,22 +4939,85 @@ mod tests {
     }
 
     #[test]
+    fn table_width_adjustment_preserves_text_and_highlights() {
+        let font = iced::Font::with_name("Noto Sans Mono CJK SC");
+        let line = "末列… │ ───┼─";
+        let runs = table_spans(vec![span(line).color(Color::WHITE)], font, 14.);
+        assert_eq!(
+            runs.iter().map(|s| s.text.as_ref()).collect::<String>(),
+            line
+        );
+        assert!(runs.iter().all(|s| s.color == Some(Color::WHITE)));
+        assert!(runs
+            .iter()
+            .any(|s| s.text == "───" && s.size == Some(iced::Pixels(7.))));
+        assert_eq!(
+            table_spans(vec![span(line)], iced::Font::MONOSPACE, 14.).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cjk_tables_share_a_primary_font_for_cells_and_column_navigation() {
+        let preview = |label: &str, value: &str| {
+            Preview::new(
+                PathBuf::from("data.csv"),
+                Content::Text(value.into()),
+                None,
+                Some(DocumentPage {
+                    label: label.into(),
+                    index: 0,
+                    pages: 1,
+                }),
+            )
+        };
+        let named = iced::Font::with_name("Noto Sans Mono CJK SC");
+        for label in [
+            "CSV · 1–200",
+            "TSV",
+            "XLSX · sheet",
+            "ODS · sheet",
+            "SQLite · table",
+        ] {
+            let table = preview(label, "ID │ City\n01 │ 杭州");
+            assert_eq!(table.source_font(Some(named)), named);
+            assert_eq!(
+                table.source_font(None),
+                crate::terminal_view::native_editor_glyph_font(
+                    iced::Font::MONOSPACE,
+                    "中",
+                    false,
+                    false
+                )
+            );
+        }
+        for (label, text) in [("Source", "杭州"), ("CSV", "ID │ City"), ("JSON", "杭州")] {
+            assert_eq!(
+                preview(label, text).source_font(Some(named)),
+                iced::Font::MONOSPACE
+            );
+        }
+    }
+
+    #[test]
     fn horizontal_reveal_keeps_nearby_line_numbers_and_reaches_distant_columns() {
-        assert_eq!(source_reveal_x(" 4 │ ab中", 14.0, 260.0), 0.0);
+        let font = iced::Font::MONOSPACE;
+        assert_eq!(source_reveal_x(" 4 │ ab中", 14.0, 260.0, font), 0.0);
         let long = "12 │ ".to_owned() + &"a".repeat(1500);
-        let narrow = source_reveal_x(&long, 14.0, 160.0);
-        let wide = source_reveal_x(&long, 14.0, 460.0);
+        let narrow = source_reveal_x(&long, 14.0, 160.0, font);
+        let wide = source_reveal_x(&long, 14.0, 460.0, font);
         assert!(narrow > wide && wide > 1000.0);
     }
 
     #[test]
     fn wrapped_column_uses_visual_rows_and_actual_width() {
+        let font = iced::Font::MONOSPACE;
         let prefix = "word ".repeat(100);
-        let first = wrapped_column_center(" 1 │ ", &prefix, 140.0, 14.0).unwrap();
-        let last = wrapped_column_center(&prefix, "雪 trailing text", 140.0, 14.0).unwrap();
-        let wider = wrapped_column_center(&prefix, "雪 trailing text", 280.0, 14.0).unwrap();
+        let first = wrapped_column_center(" 1 │ ", &prefix, 140.0, 14.0, font).unwrap();
+        let last = wrapped_column_center(&prefix, "雪 trailing text", 140.0, 14.0, font).unwrap();
+        let wider = wrapped_column_center(&prefix, "雪 trailing text", 280.0, 14.0, font).unwrap();
         assert!(last > wider && wider > first);
-        assert!(wrapped_column_center(&prefix, "", 140.0, 14.0).is_none());
+        assert!(wrapped_column_center(&prefix, "", 140.0, 14.0, font).is_none());
     }
 
     #[test]
