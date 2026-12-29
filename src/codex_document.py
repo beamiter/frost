@@ -63,8 +63,35 @@ def text_capacity(chunk):
     # The wire limit is in UTF-8 bytes. The native viewer has a separate
     # 192 KiB limit *after* escaping invisible characters. Reserve space for
     # those escapes without rewriting the text or duplicating its policy.
-    if chunk.isascii() and not re.search(r"[\x00-\x08\x0b-\x1f\x7f]", chunk):
+    if len(chunk) * 10 <= 192 * 1024:
         return len(chunk)
+    if chunk.isascii():
+        # CRLF and ANSI logs are common. Count just the controls in C
+        # before falling back to a scalar scan for a partial page.
+        plain = b"\t\n" + bytes(range(32, 127))
+        data = chunk.encode()
+        if len(data) + 9 * len(data.translate(None, plain)) <= 192 * 1024:
+            return len(chunk)
+        visible = 0
+        for i, byte in enumerate(data):
+            visible += 1 if byte in plain else 10
+            if visible > 192 * 1024:
+                return i
+    # A sparse non-ASCII marker should not force a Python loop over an
+    # entire log. Ordinary ASCII and CJK glyphs need no escapes. Charge
+    # every other scalar (including CR) up to nine extra bytes and stop
+    # counting as soon as the reserved space is exhausted.
+    extra = (192 * 1024 - TEXT_BYTES) // 9
+    other = re.finditer(r"[^\t\n -~\u3001\u3002\u4e00-\u9fff\uff01-\uff5e]", chunk)
+    if next(itertools.islice(other, extra, None), None) is None:
+        try:
+            data = chunk.encode("utf-8")
+        except UnicodeEncodeError:
+            pass  # Unpaired JSON surrogates need backslashreplace below.
+        else:
+            if len(data) <= TEXT_BYTES:
+                return len(chunk)
+            return len(data[:TEXT_BYTES].decode("utf-8", "ignore"))
     import unicodedata
     size = visible = 0
     for i, ch in enumerate(chunk):
@@ -80,7 +107,7 @@ def text_capacity(chunk):
     return len(chunk)
 
 
-def paged_text(label, text):
+def text_page(text, requested):
     # Continuous text has no intrinsic pages. Keep newlines with their line
     # so concatenating pages recovers the complete formatted document.
     start = pages = 0
@@ -99,14 +126,19 @@ def paged_text(label, text):
                     end = newline + 1
             if text[end - 1:end + 1] == "\r\n":
                 end -= 1
-        if page == pages:
+        if requested == pages:
             # JSON can contain an escaped, unpaired UTF-16 surrogate.
             body = text[start:end].encode("utf-8", "backslashreplace").decode()
         pages += 1
         if pages > 10000:
             raise ValueError("too many pages")
         start = end
-    emit(label, body, max(1, pages))
+    return body, max(1, pages)
+
+
+def paged_text(label, text):
+    body, pages = text_page(text, page)
+    emit(label, body, pages)
 
 
 def read_bounded(stream, limit):
@@ -268,6 +300,75 @@ def table(rows, limit=200):
     raise ValueError("oversized table page")
 
 
+def json_record_text(rows):
+    import json
+
+    # Limit the group passed to the parser. Formatting a deeply nested row
+    # can grow quadratically; stop before allocating its expansion.
+    size = sum(map(len, rows))
+    if size > 4 * MIB:
+        raise ValueError("large record group")
+    values = [json.loads(line) for line in rows]
+    if all(line.count("[") + line.count("{") <= 16 for line in rows):
+        return json.dumps(values, ensure_ascii=False, indent=2)
+    limit = max(TEXT_BYTES, min(4 * MIB, 8 * size))
+    output = io.StringIO()
+    for piece in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(values):
+        if output.tell() + len(piece) > limit:
+            raise ValueError("excessive indentation")
+        output.write(piece)
+    return output.getvalue()
+
+
+def record_pages(raw):
+    """Keep the original record groups, subdividing only oversized groups."""
+    json_lines = ext in ("jsonl", "ndjson")
+    limit = 100 if json_lines else 300
+    if json_lines:
+        lines = (line for line in io.StringIO(raw) if line.strip())
+    else:
+        if "\0" in raw:
+            raise ValueError("binary input")
+        lines = io.StringIO(raw, newline="")
+
+    count = pages = 0
+    while rows := list(itertools.islice(lines, limit)):
+        if pages >= 10000:
+            raise ValueError("too many pages")
+        first = count + 1
+        count += len(rows)
+        note = ""
+        if json_lines:
+            # A million small JSON records need not all be parsed for
+            # every page. For n input characters allow 2n for indentation
+            # and 16 for escapes, separators and layout per character.
+            if page != pages and sum(n * (2 * n + 16) for n in map(len, rows)) + 4 <= TEXT_BYTES:
+                pages += 1
+                continue
+            try:
+                text = json_record_text(rows)
+            except (ValueError, RecursionError):
+                note = " · unformatted"
+                text = "".join(rows)
+        else:
+            text = "".join(rows)
+        # A continuation advances the physical page number, not the record
+        # count. Keep the requested piece only, scanning through EOF for totals.
+        part = page - pages
+        body, pieces = text_page(text, part)
+        if 0 <= part < pieces:
+            if pieces > 1:
+                note += f" · part {part + 1}/{pieces}"
+            selected = first, count, note, body
+        pages += pieces
+    if not pages:
+        return emit(ext.upper(), "[]" if json_lines else "")
+    check_page(pages)
+    first, last, note, body = selected
+    span = f" · {first}–{last} / {count}" if pages > 1 else ""
+    emit(ext.upper() + span + note, body, pages)
+
+
 def data_file():
     import csv
     import json
@@ -329,20 +430,8 @@ def data_file():
 
         body = table(itertools.chain([project(header)], map(project, rows)), limit=201)
         return emit(ext.upper() + span, body, pages)
-    if ext in ("log", "srt", "vtt", "lrc"):
-        if "\0" in raw:
-            raise ValueError("binary input")
-        lines, pages, span = window(io.StringIO(raw, newline=""), 300)
-        return emit(ext.upper() + span, "".join(lines), pages)
-    if ext in ("jsonl", "ndjson"):
-        lines = (line for line in io.StringIO(raw) if line.strip())
-        rows, pages, span = window(lines, 100)
-        try:
-            value = [json.loads(line) for line in rows]
-            body = json.dumps(value, ensure_ascii=False, indent=2)
-        except (ValueError, RecursionError):
-            return emit(ext.upper() + span + " · unformatted", "".join(rows), pages)
-        return emit(ext.upper() + span, body, pages)
+    if ext in ("log", "srt", "vtt", "lrc", "jsonl", "ndjson"):
+        return record_pages(raw)
     if ext == "ipynb":
         # Validate every cell before declaring a page missing. Never fall
         # back to raw JSON, which would include outputs and attachments.
@@ -617,27 +706,70 @@ def archive_list(entries, offset=0):
     emit(ext.upper() + span + " · bytes / name", "\n".join(lines) or "(empty)", pages)
 
 
-def archive():
+def compressed_text(stream):
+    import codecs
+
+    limit = 4 * MIB
+    data = stream.read(limit + 1)
+    utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+    encoding = "utf-16" if utf16 else "utf-8-sig"
+    label = ext.upper() + (" · UTF-16" if utf16 else " · text")
+    text = None
+    if len(data) <= limit:
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    if text is not None:
+        if "\0" not in text:
+            return paged_text(label, text)
+    elif len(data) > 192 * 1024:
+        # Preserve the former prefix preview if the tail is outside the
+        # budget or undecodable. A partial final scalar is not an error.
+        try:
+            prefix = codecs.getincrementaldecoder(encoding)().decode(data[:192 * 1024], final=False)
+        except UnicodeDecodeError:
+            pass
+        else:
+            if "\0" not in prefix:
+                return emit(label + " · partial", prefix[:text_capacity(prefix[:TEXT_BYTES])])
+    emit(ext.upper() + " · binary", "No readable UTF-8 or BOM-marked UTF-16 text.")
+
+
+def tar_or_text(stream, *, compressed=False):
     import tarfile
+    try:
+        tar = tarfile.open(fileobj=stream, mode="r|" if compressed else "r|*")
+    except tarfile.ReadError:
+        if not compressed:
+            raise
+        stream.seek(0)
+        return compressed_text(stream)
+    with tar:
+        archive_list([(item.size, item.name) for item in itertools.islice(tar, 10001)])
+
+
+def archive():
     import zipfile
     if ext in ("zip", "jar", "whl", "apk", "cbz", "ipa", "aab", "vsix", "xpi", "nupkg", "war", "ear", "kmz"):
         with zipfile.ZipFile(source) as z:
             entries = [(item.file_size, item.filename) for item in z.infolist()[:10001]]
             if ext == "cbz":
                 return comic(z, entries)
-    else:
-        try:
-            with tarfile.open(fileobj=source, mode="r|*") as tar:
-                entries = [(item.size, item.name) for item in itertools.islice(tar, 10001)]
-        except tarfile.ReadError:
-            import bz2
-            import gzip
-            import lzma
-            source.seek(0)
-            opener = {"gz": gzip.GzipFile, "bz2": bz2.BZ2File, "xz": lzma.LZMAFile}[ext]
-            with (opener(fileobj=source) if ext == "gz" else opener(source)) as f:
-                return emit(ext.upper() + " · text", f.read(192 * 1024).decode("utf-8"))
-    archive_list(entries)
+        return archive_list(entries)
+    if ext in ("gz", "bz2", "xz"):
+        import bz2
+        import gzip
+        import lzma
+
+        # Have the codec bound its output even during the TAR probe.
+        # tarfile's own r|* decompressor can expand a whole block at once.
+        signature, opener = {"gz": (b"\x1f\x8b", gzip.open), "bz2": (b"BZh", bz2.open),
+                             "xz": (b"\xfd7zXZ\0", lzma.open)}[ext]
+        if source.peek(len(signature)).startswith(signature):
+            with opener(source, "rb") as stream:
+                return tar_or_text(stream, compressed=True)
+    tar_or_text(source)
 
 
 def office(file_type=ext):
@@ -1012,32 +1144,32 @@ def geography():
     emit(f"{ext.upper()} · {len(points)} {unit} · 2 = source", pic.tobytes(), 2, *pic.size)
 
 
-def array_preview():
-    import ast
-    import math
-    import struct
+def array_members():
     import zipfile
 
     limit = 32 * MIB
     raw = read_bounded(source, limit)
-    pages = 1
-    lines = []
-    if ext == "npz":
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            entries = z.infolist()
-            if len(entries) > 10000 or sum(item.file_size for item in entries) > limit:
-                raise ValueError("array archive too large")
-            arrays = [item for item in entries if item.filename.endswith(".npy")]
-            pages = len(arrays)
-            if not pages:
-                raise ValueError("empty array archive")
-            # Validate the first array before reporting that a stale page vanished.
-            item = arrays[page if 0 <= page < pages else 0]
+    if ext != "npz":
+        yield raw, None, 0
+        return
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        entries = z.infolist()
+        if len(entries) > 10000 or sum(item.file_size for item in entries) > limit:
+            raise ValueError("array archive too large")
+        arrays = [item for item in entries if item.filename.endswith(".npy")]
+        if not arrays:
+            raise ValueError("empty array archive")
+        for index, item in enumerate(arrays):
             if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError("unsupported array compression")
             with z.open(item) as stream:
-                raw = read_bounded(stream, limit)
-            lines.append(f"array: {item.filename[:-4][:160]!r}")
+                yield read_bounded(stream, limit), item.filename[:-4][:160], len(arrays) - index - 1
+
+
+def array_window(raw, member, local, budget):
+    import ast
+    import math
+    import struct
 
     if raw[:6] != b"\x93NUMPY" or raw[6:8] not in (b"\x01\0", b"\x02\0", b"\x03\0"):
         raise ValueError("invalid NumPy signature")
@@ -1056,11 +1188,11 @@ def array_preview():
             or any(type(n) is not int or not 0 <= n < 2 ** 63 for n in shape)):
         raise ValueError("invalid array dimensions")
     count = math.prod(shape)
-    label = "NumPy · " + ext.upper()
+    lines = [f"array: {member!r}"] if member is not None else []
     lines += [f"shape: {shape}", f"order: {'Fortran' if column_major else 'C'}"]
     if isinstance(dtype, list) or (isinstance(dtype, str) and re.fullmatch(r"[<>=|]?[OUSVMm].*", dtype)):
         lines += [f"dtype: {repr(dtype)[:128]}", "Metadata only · no values decoded"]
-        return emit(label, "\n".join(lines), pages)
+        return 1, lines if local == 0 else None
 
     formats = {"b1": "?", "i1": "b", "i2": "h", "i4": "i", "i8": "q",
                "u1": "B", "u2": "H", "u4": "I", "u8": "Q",
@@ -1070,6 +1202,31 @@ def array_preview():
     unpack = struct.Struct(("=" if dtype[0] == "|" else dtype[0]) + formats[dtype[1:]])
     if len(raw) - offset != count * unpack.size:
         raise ValueError("array size mismatch")
+
+    # Treat a vector as rows of eight. A matrix advances across a row
+    # block before moving down, independently of its physical layout.
+    matrix = count > 0 and len(shape) == 2
+    if matrix:
+        rows, cols = shape
+    elif len(shape) == 1:
+        rows, cols = (count + 7) // 8, 8
+    else:
+        # Scalar, empty, or higher-dimensional: one storage-order sample.
+        rows, cols = 1, 8
+    groups = (cols + 7) // 8
+    # Enlarge the block only when needed. Even 512 × 8 complex values
+    # formatted below fit the 180 KiB wire limit. Extremely wide arrays
+    # can still exceed the remaining page budget; preserve a sample.
+    for height in (8, 16, 32, 64, 128, 256, 512):
+        pages = max(1, (rows + height - 1) // height * groups)
+        if pages <= budget:
+            break
+    else:
+        pages, height = 1, 8
+        lines.append("Sample only · array exceeds preview page limit")
+    if not 0 <= local < pages:
+        return pages, None
+
     name = {"b": "bool", "i": "int", "u": "uint", "f": "float", "c": "complex"}[dtype[1]]
     bits = "" if name == "bool" else str(8 * unpack.size)
     lines.append(f"dtype: {name}{bits} ({dtype})")
@@ -1080,17 +1237,42 @@ def array_preview():
             return f"{complex(*fields):.8g}"
         return f"{fields[0]:.8g}" if name == "float" else str(fields[0])
 
-    if count and len(shape) == 2:
-        rows, cols = shape
-        lines.append(f"Top left: {min(rows, 8)} × {min(cols, 8)}")
-        for r in range(min(rows, 8)):
+    block, group = divmod(local, groups)
+    first_row, first_col = block * height, group * 8
+    if matrix:
+        end_row, end_col = min(rows, first_row + height), min(cols, first_col + 8)
+        if pages == 1:
+            lines.append(f"Top left: {end_row} × {end_col}")
+        else:
+            lines.append(f"Rows {first_row + 1}–{end_row} of {rows} · "
+                         f"cols {first_col + 1}–{end_col} of {cols}")
+        for r in range(first_row, end_row):
             lines.append("  ".join(value(c * rows + r if column_major else r * cols + c)
-                                   for c in range(min(cols, 8))))
+                                   for c in range(first_col, end_col)))
     else:
-        lines.append(f"First {min(count, 64)} of {count} values in storage order")
-        for start in range(0, min(count, 64), 8):
-            lines.append("  ".join(value(i) for i in range(start, min(count, start + 8))))
-    emit(label, "\n".join(lines), pages)
+        first, end = first_row * 8, min(count, (first_row + height) * 8)
+        if pages == 1:
+            lines.append(f"First {end} of {count} values in storage order")
+        else:
+            lines.append(f"Values {first + 1}–{end} of {count}")
+        for start in range(first, end, 8):
+            lines.append("  ".join(value(i) for i in range(start, min(end, start + 8))))
+    return pages, lines
+
+
+def array_preview():
+    pages = 0
+    selected = None
+    # Validate every member before classifying a stale page. Reserve one
+    # page for each remaining array and unpack only the requested window.
+    for raw, member, remaining in array_members():
+        local = page - pages
+        size, lines = array_window(raw, member, local, 10000 - pages - remaining)
+        if lines is not None:
+            selected = lines
+        pages += size
+    check_page(pages)
+    emit("NumPy · " + ext.upper(), "\n".join(selected), pages)
 
 
 def organizer():

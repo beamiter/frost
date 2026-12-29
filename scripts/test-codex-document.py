@@ -115,6 +115,60 @@ class Documents(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             decode("array", "npz", archive(**{"large.npy": b"\0" * (32 * 1024 * 1024 + 1)}))
 
+    def test_numpy_matrix_windows_cover_edges_in_both_storage_orders(self):
+        rows, cols = 10, 11
+        values = [[r * cols + c for c in range(cols)] for r in range(rows)]
+        for fortran in (False, True):
+            storage = zip(*values) if fortran else values
+            payload = bytes(x for line in storage for x in line)
+            data = self.npy("|u1", (rows, cols), payload, fortran)
+            for page, (r, c) in enumerate(((0, 0), (0, 8), (8, 0), (8, 8))):
+                with self.subTest(fortran=fortran, page=page):
+                    pages, _, body = decode("array", "npy", data, page)
+                    self.assertEqual(pages, 4)
+                    span = (f"Rows {r + 1}–{min(r + 8, rows)} of {rows} · "
+                            f"cols {c + 1}–{min(c + 8, cols)} of {cols}")
+                    self.assertIn(span, body)
+                    cells = body.split(span)[1].strip().splitlines()
+                    self.assertEqual([list(map(int, row.split())) for row in cells],
+                                     [row[c:c + 8] for row in values[r:r + 8]])
+
+    def test_numpy_archive_pages_continue_across_members_and_validate_before_retry(self):
+        vector = self.npy("|u1", (65,), bytes(range(65)))
+        matrix = self.npy("|u1", (1, 9), bytes(range(91, 100)))
+        obj = self.npy("|O", (1000000,), b"not decoded")
+        data = archive(**{"a.npy": vector, "notes.txt": b"ignored",
+                          "b.npy": obj, "c.npy": matrix})
+        for page, (name, expected) in enumerate((
+                ("a", "Values 1–64 of 65"), ("a", "Values 65–65 of 65\n64"),
+                ("b", "Metadata only"), ("c", "91  92  93  94  95  96  97  98"),
+                ("c", "cols 9–9 of 9\n99"))):
+            pages, label, body = decode("array", "npz", data, page)
+            self.assertEqual((pages, label), (5, "NumPy · NPZ"))
+            self.assertIn(f"array: '{name}'", body)
+            self.assertIn(expected, body)
+            self.assertNotIn("not decoded", body)
+        for last, stale in ((matrix, True), (matrix[:-1], False)):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("array", "npz", archive(**{"a.npy": vector, "b.npy": last}), 4)
+            self.assertEqual(failure.exception.returncode == 42, stale)
+
+    def test_numpy_page_budget_expands_rows_and_keeps_following_arrays_reachable(self):
+        vector = self.npy("|u1", (640001,), b"\0" * 640000 + b"\x07")
+        pages, _, body = decode("array", "npy", vector, 5000)
+        self.assertEqual(pages, 5001)
+        self.assertTrue(body.endswith("Values 640001–640001 of 640001\n7"))
+        wide = self.npy("|u1", (1, 80000), b"\0" * 79999 + b"\x09")
+        pages, _, body = decode("array", "npy", wide, 9999)
+        self.assertEqual(pages, 10000)
+        self.assertTrue(body.endswith("  9"))
+        tail = self.npy("|u1", (1,), b"\x0b")
+        data = archive(**{"wide.npy": wide, "tail.npy": tail})
+        pages, _, body = decode("array", "npz", data)
+        self.assertEqual(pages, 2)
+        self.assertIn("Sample only", body)
+        self.assertTrue(decode("array", "npz", data, 1)[2].endswith("\n11"))
+
     def test_calendar_pages_preserve_time_zones_folding_and_escaped_text(self):
         raw = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:研讨会\\,上\r\n 海\r\n"
                'DTSTART;TZID="Asia/Shanghai":20270915T090000\r\nDTEND:20270915T020000Z\r\n'
@@ -367,6 +421,80 @@ class Documents(unittest.TestCase):
             self.assertEqual(decode("records", ext, "字幕".encode("gb18030"))[2], "字幕")
         self.assertEqual(json.loads(decode("map", "geojson", b'{"type":"Point"}')[2])["type"], "Point")
 
+    def test_long_logs_and_subtitles_have_lossless_continuations(self):
+        # A CRLF straddles the byte limit. The rest of this 300-line group
+        # precedes line 301, which must remain on its own page.
+        first = "a" * (180 * 1024 - 1)
+        rest = "\r\n" + "字幕📦\r\n" * 299
+        for ext in ("log", "srt", "vtt", "lrc"):
+            data = (first + rest + "最后").encode("utf-16")
+            for i, (span, expected) in enumerate([
+                    ("1–300 / 301 · part 1/2", first),
+                    ("1–300 / 301 · part 2/2", rest),
+                    ("301–301 / 301", "最后")]):
+                self.assertEqual(decode("records", ext, data, i), (3, ext.upper() + " · " + span, expected))
+        exact = b"a" * (180 * 1024)
+        self.assertEqual(decode("records", "log", exact), (1, "LOG", exact.decode()))
+        for small, missing in [(exact, True), (exact + b"\0", False)]:
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                decode("records", "log", small, 1)
+            self.assertEqual(error.exception.returncode == 42, missing)
+
+    def test_mixed_log_pages_keep_utf8_boundaries_and_fit_the_worker_budget(self):
+        # Just over half a page per line: every page needs a line-fit probe.
+        line = "节点 🌲 " + "a" * 95000 + "\r\n"
+        data = line.encode() * 159 + ("末行 " + line).encode()
+        self.assertEqual(decode("records", "log", data, 159),
+                         (160, "LOG · 1–160 / 160 · part 160/160", "末行 " + line))
+        limit = 180 * 1024
+        prefix = "中" * (limit // 3 - 1)
+        for head, tail in ((prefix, "🌲\r\n"), (prefix + "ok", "\r\n"),
+                           (prefix + "ok\r", "!")):
+            data = (head + tail).encode()
+            self.assertEqual([decode("records", "log", data, p)[2] for p in (0, 1)],
+                             [head, tail])
+        # JSON's unpaired surrogate still needs the escaped-byte budget.
+        data = b'"' + b'a' * (limit - 4) + br'\ud800"'
+        parts = [decode("data", "json", data, p)[2] for p in (0, 1)]
+        self.assertEqual("".join(parts), data.decode())
+        self.assertEqual(parts[1], r'\ud800"')
+
+    def test_json_lines_keep_group_numbers_after_long_records(self):
+        items = [{"id": i} for i in range(101, 201)]
+        items[3]["name"] = "文📦" * 30000
+        group = "".join(json.dumps(item, ensure_ascii=False) + "\r\n" for item in items)
+        for ext, malformed in [("jsonl", False), ("ndjson", True)]:
+            raw = group.replace('{"id": 200}', '{broken') if malformed else group
+            data = ("1\n\n" * 100 + raw + "201").encode()
+            pages = [decode("records", ext, data, i) for i in range(4)]
+            self.assertTrue(all(n == 4 and len(s.encode()) <= 180 * 1024 for n, _, s in pages))
+            self.assertEqual(json.loads(pages[0][2]), [1] * 100)
+            self.assertEqual(json.loads(pages[3][2]), [201])
+            self.assertIn("201–201 / 201", pages[3][1])
+            for i in (1, 2):
+                self.assertIn("101–200 / 201", pages[i][1])
+                self.assertIn(f"part {i}/2", pages[i][1])
+                self.assertEqual("unformatted" in pages[i][1], malformed)
+            restored = pages[1][2] + pages[2][2]
+            self.assertEqual(restored, raw if malformed else json.dumps(items, ensure_ascii=False, indent=2))
+
+    def test_record_paging_bounds_expansion_and_total_pages(self):
+        nested = b"[" * 500 + b"0" + b"]" * 500
+        self.assertEqual(decode("records", "jsonl", nested),
+                         (1, "JSONL · unformatted", nested.decode()))
+        self.assertEqual(decode("records", "ndjson", b" \n"), (1, "NDJSON", "[]"))
+        self.assertEqual(decode("records", "log", b""), (1, "LOG", ""))
+        # Zero-width controls fit on the wire but grow when displayed.
+        text = "\u202e" * 20000
+        pages = [decode("records", "log", text.encode(), i) for i in (0, 1)]
+        self.assertEqual([p[0] for p in pages], [2, 2])
+        self.assertEqual(pages[0][2] + pages[1][2], text)
+        # 10,000 ordinary groups plus one continuation must fail closed.
+        raw = b"x" * (180 * 1024) + b"\n" * 3000000
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            decode("records", "log", raw, 1)
+        self.assertNotEqual(error.exception.returncode, 42)
+
     def test_archive_pages_reach_late_entries_without_extracting_them(self):
         import tarfile
         paths = [f"data/entry-{i:04d}" for i in range(1, 503)]
@@ -585,6 +713,50 @@ class Documents(unittest.TestCase):
         self.assertIn("../not-extracted", names)
         self.assertNotIn("hidden contents", names)
         self.assertEqual(decode("archive", "gz", gzip.compress(b"test logs"))[2], "test logs")
+
+    def test_compressed_text_pages_preserve_encoding_and_line_boundaries(self):
+        import bz2
+        import lzma
+        text = "测站🌲,2026-01-15,23.8\r\n" * 8300 + "末行"
+        for ext, pack, raw, label in (
+            ("gz", gzip.compress, text.encode("utf-8-sig"), "GZ · text"),
+            ("bz2", bz2.compress, b"\xff\xfe" + text.encode("utf-16-le"), "BZ2 · UTF-16"),
+            ("xz", lzma.compress, b"\xfe\xff" + text.encode("utf-16-be"), "XZ · UTF-16"),
+        ):
+            with self.subTest(ext=ext):
+                chunks = self.continuous_pages("archive", ext, pack(raw), label, text)
+                self.assertTrue(all(block.endswith("\r\n") for block in chunks[:-1]))
+                self.assertEqual(decode("archive", ext, pack(b""))[2], "")
+                for data, missing in ((pack(b"short"), True), (pack(raw)[:-4], False), (b"", False)):
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        decode("archive", ext, data, 1)
+                    self.assertEqual(failure.exception.returncode == 42, missing)
+
+    def test_compressed_text_limit_binary_and_partial_scalar(self):
+        exact = b"x" * (4 * 1024 * 1024 - 4) + "末!".encode()
+        pages, label, last = decode("archive", "gz", gzip.compress(exact), 22)
+        self.assertEqual((pages, label), (23, "GZ · text"))
+        self.assertTrue(last.endswith("末!"))
+        for raw in (exact + b"\n", b"x" * (192 * 1024 - 1) + b"\xe4\xb8"):
+            self.assertEqual(decode("archive", "gz", gzip.compress(raw)),
+                             (1, "GZ · text · partial", "x" * (180 * 1024)))
+        for raw in (b"secret\0payload", b"\x80secret"):
+            pages, label, summary = decode("archive", "gz", gzip.compress(raw))
+            self.assertEqual((pages, label), (1, "GZ · binary"))
+            self.assertNotIn("secret", summary)
+
+    def test_tar_with_single_compression_suffix_is_only_listed(self):
+        import tarfile
+        for ext in ("gz", "bz2", "xz"):
+            buf = io.BytesIO()
+            with tarfile.open(mode="w:" + ext, fileobj=buf) as tar:
+                info = tarfile.TarInfo("日志.txt")
+                info.size = 6
+                tar.addfile(info, io.BytesIO(b"secret"))
+            pages, label, text = decode("archive", ext, buf.getvalue())
+            self.assertEqual((pages, label), (1, ext.upper() + " · bytes / name"))
+            self.assertIn("日志.txt", text)
+            self.assertNotIn("secret", text)
 
     def test_slides_and_word(self):
         doc = archive(**{"word/document.xml": "<document><p><t>Hello</t><t> World</t></p></document>"})
