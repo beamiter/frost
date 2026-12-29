@@ -71,8 +71,8 @@ impl Preview {
     }
 
     fn document(path: PathBuf, index: usize) -> Result<Self, String> {
-        let raw = match codex_document::load(&path, index) {
-            Ok(raw) => raw,
+        let (index, raw) = match codex_document::load_current(&path, index) {
+            Ok(result) => result,
             // Keep the built-in, bounded PNG/JPEG decoder available when
             // optional desktop codecs are missing.
             Err(error) if index == 0 && preview_format(&path).0 => {
@@ -922,6 +922,7 @@ pub(crate) enum Action {
     Reload,
     OpenDefault,
     FocusDocument,
+    FocusPageNumber,
     DocumentPage(usize),
     EditDocumentPage(String),
     JumpDocumentPage,
@@ -1078,6 +1079,16 @@ impl Page {
         }
     }
 
+    fn current_page_number(&self) -> Option<usize> {
+        match &self.phase {
+            Phase::Ready(Preview {
+                document: Some(doc),
+                ..
+            }) if doc.pages > 1 => Some(doc.index + 1),
+            _ => None,
+        }
+    }
+
     fn can_turn_to(&self, index: usize) -> bool {
         matches!(&self.phase, Phase::Ready(Preview { document: Some(document), .. })
             if index < document.pages && index != document.index)
@@ -1115,6 +1126,13 @@ impl Page {
         };
         if *modifiers == Modifiers::CTRL {
             return match key {
+                Key::Character(ch)
+                    if ch.eq_ignore_ascii_case("j")
+                        && bindings.get_command("ctrl+j").is_none()
+                        && self.current_page_number().is_some() =>
+                {
+                    Some(Action::FocusPageNumber)
+                }
                 Key::Character(ch)
                     if ch.eq_ignore_ascii_case("o")
                         && bindings.get_command("ctrl+o").is_none()
@@ -1901,6 +1919,10 @@ fn find_input_id(token: u64) -> iced::widget::Id {
     iced::widget::Id::from(format!("local-file-preview-find-{token}"))
 }
 
+fn page_input_id(token: u64) -> iced::widget::Id {
+    iced::widget::Id::from(format!("local-preview-page-{token}"))
+}
+
 fn line_input_id(token: u64) -> iced::widget::Id {
     iced::widget::Id::from(format!("local-file-preview-line-{token}"))
 }
@@ -2331,10 +2353,14 @@ impl Frost {
     }
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
+        if matches!(action, Action::FocusPageNumber) && !self.file_preview.owns_keyboard() {
+            return Task::none();
+        }
         let document_gesture = matches!(
             action,
             Action::OpenDefault
                 | Action::FocusDocument
+                | Action::FocusPageNumber
                 | Action::Reload
                 | Action::DocumentPage(_)
                 | Action::EditDocumentPage(_)
@@ -2417,6 +2443,14 @@ impl Frost {
             }
             Action::DocumentPage(index) if !reading && page.can_turn_to(index) => {
                 return self.start_file_preview_read(Some(index));
+            }
+            Action::FocusPageNumber if !reading => {
+                if let Some(number) = page.current_page_number() {
+                    page.page_input = number.to_string();
+                    let input = page_input_id(page.view_token);
+                    return iced::widget::operation::focus(input.clone())
+                        .chain(iced::widget::operation::select_all(input));
+                }
             }
             Action::EditDocumentPage(input) if !reading => {
                 if input.len() <= 5 && input.bytes().all(|b| b.is_ascii_digit()) {
@@ -2907,6 +2941,9 @@ impl Frost {
                             .then(|| event(Action::DocumentPage(index)))
                     };
                     let mut hint = String::from("Type a page number and press Enter");
+                    if shortcut_available("ctrl+j") {
+                        hint.push_str("\nCtrl+J  ·  Select page number");
+                    }
                     if shortcut_available("alt+home") {
                         hint.push_str("\nAlt+Home  ·  First page");
                     }
@@ -2914,7 +2951,7 @@ impl Frost {
                         hint.push_str("\nAlt+End  ·  Last page");
                     }
                     let number = crate::find_focus::query_input(
-                        iced::widget::Id::from(format!("local-preview-page-{}", page.view_token)),
+                        page_input_id(page.view_token),
                         &page.page_input,
                         text_input(&(doc.index + 1).to_string(), &page.page_input)
                             .width(Length::Fixed(56.0))
@@ -5845,6 +5882,8 @@ mod tests {
         let mut page = Page::new(1, 2, ReadTarget::codex_document(path).unwrap(), false, 600.);
         let open = event(Key::Character("o".into()), Modifiers::CTRL);
         let reload = event(Key::Character("r".into()), Modifiers::CTRL);
+        let jump = event(Key::Character("j".into()), Modifiers::CTRL);
+        assert!(page.document_shortcut(&bindings, &jump).is_none());
         assert!(page.document_shortcut(&bindings, &open).is_none());
         assert!(text_page("unrelated")
             .document_shortcut(&bindings, &open)
@@ -5885,7 +5924,17 @@ mod tests {
                 .insert(chord.into(), "pane:focus_left".into());
             assert!(page.document_shortcut(&bindings, &press).is_none());
         }
-        for (chord, press) in [("ctrl+r", reload), ("ctrl+o", open)] {
+        assert_eq!(page.current_page_number(), Some(3));
+        assert!(matches!(
+            page.document_shortcut(&bindings, &jump),
+            Some(Action::FocusPageNumber)
+        ));
+        let shifted = event(
+            Key::Character("J".into()),
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert!(page.document_shortcut(&bindings, &shifted).is_none());
+        for (chord, press) in [("ctrl+r", reload), ("ctrl+o", open), ("ctrl+j", jump)] {
             bindings
                 .bindings
                 .insert(chord.into(), "pane:focus_left".into());
@@ -5900,6 +5949,27 @@ mod tests {
             assert!(page.page_number().is_err());
         }
         assert_eq!(page.target.document_page, Some(2));
+    }
+
+    #[test]
+    fn stale_page_reloads_first_page_and_disables_page_focus_when_shrunk() {
+        let f = Fixture::new();
+        let path = f.0.join("report.csv");
+        std::fs::write(&path, "Item,Sales\nNew,8\n").unwrap();
+        let mut target = ReadTarget::codex_document(&path).unwrap();
+        target.document_page = Some(3);
+        let mut page = Page::new(1, 2, target.clone(), false, 600.);
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        page.finish_read(target.load());
+        assert_eq!(page.current_page_number(), None);
+        assert_eq!(page.target.document_page, Some(0));
+        assert!(matches!(&page.phase, Phase::Ready(Preview {
+            content: Content::Text(text), document: Some(doc), ..
+        }) if text.contains("New") && doc.pages == 1 && doc.index == 0));
+        std::fs::remove_file(&path).unwrap();
+        assert!(page.target.clone().load().is_err());
     }
 
     #[test]
