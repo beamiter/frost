@@ -63,23 +63,26 @@ impl Preview {
             // Discover this once per decoded page, not on every paint. A
             // generic monospace face can trigger a font database search for
             // each CJK break opportunity in every visible cell.
-            cjk_table = matches!(
-                document
-                    .as_ref()
-                    .and_then(|d| d.label.split_whitespace().next()),
-                Some(
-                    "CSV"
-                        | "TSV"
-                        | "TAB"
-                        | "PSV"
-                        | "XLSX"
-                        | "XLSM"
-                        | "XLTX"
-                        | "XLTM"
-                        | "ODS"
-                        | "SQLite"
-                )
-            ) && value.chars().any(|c| {
+            // Archive tables share a suffix across ZIP, TAR, CBZ and
+            // other package types, including continuation pages.
+            cjk_table = document.as_ref().is_some_and(|doc| {
+                doc.label.ends_with(" · bytes / name")
+                    || matches!(
+                        doc.label.split_whitespace().next(),
+                        Some(
+                            "CSV"
+                                | "TSV"
+                                | "TAB"
+                                | "PSV"
+                                | "XLSX"
+                                | "XLSM"
+                                | "XLTX"
+                                | "XLTM"
+                                | "ODS"
+                                | "SQLite"
+                        )
+                    )
+            }) && value.chars().any(|c| {
                 matches!(c as u32,
                     0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
                     0xf900..=0xfaff | 0x20000..=0x2fa1f
@@ -197,7 +200,7 @@ fn page_jump_input(raw: &str) -> String {
     crate::review_text::visible_bounded_chars(raw, 64, 16)
         .chars()
         .map(|c| match c {
-            '０'..='９' | '＄' | '％' | '．' | '＋' | '－' => {
+            '０'..='９' | '＄' | '％' | '＃' | '．' | '＋' | '－' => {
                 char::from_u32(c as u32 - 0xfee0).unwrap()
             }
             _ => c,
@@ -1007,6 +1010,8 @@ pub(crate) enum Action {
     FocusDocument,
     FocusPageNumber,
     DocumentPage(PageStep),
+    TogglePageMark,
+    ChoosePageMark(usize),
     EditDocumentPage(String),
     JumpDocumentPage,
     CopyPath,
@@ -1055,29 +1060,74 @@ pub(crate) enum PageStep {
     Last,
     Back,
     Forward,
+    PreviousMark,
+    NextMark,
 }
 
 // A repeated visit to the same page may have a different reading position.
 // Only the active preview keeps this trail. It never holds decoded content.
 const MAX_PAGE_VISITS: usize = 64;
+const MAX_PAGE_MARKS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MarkChoice {
+    ordinal: usize,
+    index: usize,
+}
+
+impl std::fmt::Display for MarkChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{} · Page {}", self.ordinal, self.index + 1)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PageVisit {
     index: usize,
     x: f32,
     y: f32,
-    wrapped: bool,
+    layout: ReadingLayout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadingLayout {
+    Source { wrapped: bool },
+    Rendered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PageDestination {
     index: usize,
-    visit: Option<usize>,
+    route: PageRoute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRoute {
+    Direct,
+    History(usize),
+    Bookmark,
 }
 
 impl PageDestination {
     fn new(index: usize) -> Self {
-        Self { index, visit: None }
+        Self {
+            index,
+            route: PageRoute::Direct,
+        }
+    }
+
+    fn bookmark(index: usize) -> Self {
+        Self {
+            index,
+            route: PageRoute::Bookmark,
+        }
+    }
+
+    fn visit(self) -> Option<usize> {
+        match self.route {
+            PageRoute::History(visit) => Some(visit),
+            _ => None,
+        }
     }
 }
 
@@ -1108,6 +1158,7 @@ struct Page {
     open_error: Option<String>,
     pending_turn: Option<PendingTurn>,
     visits: Vec<PageVisit>,
+    marks: Vec<PageVisit>,
     visit: usize,
     page_input: String,
     line_input: String,
@@ -1164,6 +1215,7 @@ impl Page {
             open_error: None,
             pending_turn: None,
             visits: Vec::new(),
+            marks: Vec::new(),
             visit: 0,
             page_input: String::new(),
             line_input: String::new(),
@@ -1245,6 +1297,80 @@ impl Page {
             .is_some_and(|(current, pages)| index < pages && index != current)
     }
 
+    fn reading_layout(&self) -> ReadingLayout {
+        if self.markdown_rendered {
+            ReadingLayout::Rendered
+        } else {
+            ReadingLayout::Source {
+                wrapped: self.wrap_enabled,
+            }
+        }
+    }
+
+    fn set_rendered(&mut self, rendered: bool) {
+        if self.markdown_rendered != rendered {
+            self.markdown_rendered = rendered;
+            self.scroll_x = 0.;
+            self.scroll_y = 0.;
+        }
+    }
+
+    fn position(&self, index: usize) -> PageVisit {
+        PageVisit {
+            index,
+            x: self.scroll_x,
+            y: self.scroll_y,
+            layout: self.reading_layout(),
+        }
+    }
+
+    fn mark(&self, index: usize) -> Option<PageVisit> {
+        self.marks.iter().find(|m| m.index == index).copied()
+    }
+
+    // Keep the numbered list in page order and separate from the visit
+    // trail. A mark stays where it was set, even after another visit.
+    fn toggle_mark(&mut self) -> Result<(), &'static str> {
+        let Some((index, _)) = self.navigation().filter(|_| self.snapshot_current) else {
+            return Ok(());
+        };
+        match self.marks.binary_search_by_key(&index, |mark| mark.index) {
+            Ok(i) => {
+                self.marks.remove(i);
+            }
+            Err(_) if self.marks.len() >= MAX_PAGE_MARKS => {
+                return Err("All 64 bookmarks are in use. Remove one before adding another.");
+            }
+            Err(i) => self.marks.insert(i, self.position(index)),
+        }
+        // Never reinterpret a half-entered ordinal after a list edit.
+        if self.page_input.trim_start().starts_with('#') {
+            self.page_input.clear();
+        }
+        Ok(())
+    }
+
+    fn restore_position(&mut self, saved: PageVisit) {
+        if saved.layout == self.reading_layout() {
+            self.scroll_x = saved.x;
+            self.scroll_y = saved.y;
+        } else {
+            self.scroll_x = 0.;
+            self.scroll_y = 0.;
+        }
+    }
+
+    fn restore_bookmark(&mut self, destination: PageDestination) -> bool {
+        if destination.route != PageRoute::Bookmark {
+            return false;
+        }
+        let Some(saved) = self.mark(destination.index) else {
+            return false;
+        };
+        self.restore_position(saved);
+        true
+    }
+
     fn step_target(&self, step: PageStep) -> Option<PageDestination> {
         let (current, pages) = self.navigation()?;
         let index = match step {
@@ -1252,18 +1378,36 @@ impl Page {
             PageStep::Previous => current.checked_sub(1)?,
             PageStep::Next => current + 1,
             PageStep::Last => pages - 1,
+            PageStep::PreviousMark | PageStep::NextMark => {
+                let target = if step == PageStep::PreviousMark {
+                    self.marks
+                        .iter()
+                        .rev()
+                        .find(|m| m.index < current)
+                        .or_else(|| self.marks.last())
+                } else {
+                    self.marks
+                        .iter()
+                        .find(|m| m.index > current)
+                        .or_else(|| self.marks.first())
+                }?;
+                return (target.index != current).then(|| PageDestination::bookmark(target.index));
+            }
             PageStep::Back | PageStep::Forward => {
                 let back = matches!(step, PageStep::Back);
                 let visit = match self.pending_turn.map(|turn| turn.destination) {
                     // A new page still decoding is a provisional end of
                     // the trail. Back cancels it without losing our place.
-                    Some(PageDestination { index, visit: None })
-                        if Some(index) != self.target.document_page =>
+                    Some(dest)
+                        if dest.visit().is_none()
+                            && Some(dest.index) != self.target.document_page =>
                     {
                         back.then_some(self.visit)?
                     }
                     pending => {
-                        let cursor = pending.and_then(|dest| dest.visit).unwrap_or(self.visit);
+                        let cursor = pending
+                            .and_then(PageDestination::visit)
+                            .unwrap_or(self.visit);
                         if back {
                             cursor.checked_sub(1)?
                         } else {
@@ -1273,7 +1417,7 @@ impl Page {
                 };
                 return Some(PageDestination {
                     index: self.visits.get(visit)?.index,
-                    visit: Some(visit),
+                    route: PageRoute::History(visit),
                 });
             }
         };
@@ -1283,7 +1427,13 @@ impl Page {
     // Only the reader holding this view's token may start a follow-up read.
     // Keep a single destination, including when turning back to the visible page.
     fn request_page(&mut self, destination: PageDestination) -> Option<PageDestination> {
-        if !self.can_turn_to(destination.index) {
+        // A bookmark can replace a direct turn or reload already decoding
+        // that page. Only its reading position changes, no new read is needed.
+        let (current, pages) = self.navigation()?;
+        if destination.index >= pages
+            || (destination.index == current
+                && !(self.pending_turn.is_some() && destination.route == PageRoute::Bookmark))
+        {
             return None;
         }
         self.page_input.clear();
@@ -1329,62 +1479,94 @@ impl Page {
             if previous.document.as_ref().is_some_and(|old| old.pages == doc.pages));
         if !same_count || doc.pages <= 1 {
             self.visits.clear();
+            self.marks.clear();
             self.visit = 0;
         }
-        let restore = turn.and_then(|turn| turn.destination.visit).filter(|&v| {
+        let restore = turn.and_then(|turn| turn.destination.visit()).filter(|&v| {
             self.visits
                 .get(v)
                 .is_some_and(|saved| saved.index == doc.index)
         });
         let moved = self.target.document_page != Some(doc.index)
             || restore.is_some_and(|v| v != self.visit);
-        if let Some(current) = self.visits.get_mut(self.visit) {
-            if !moved {
-                return false;
-            }
-            current.x = self.scroll_x;
-            current.y = self.scroll_y;
-            current.wrapped = self.wrap_enabled;
-        }
         // Appending to a file may increase the page count without moving
         // the reader. Preserve its viewport even when rebuilding the trail.
         if moved {
+            let layout = self.reading_layout();
+            if let Some(current) = self.visits.get_mut(self.visit) {
+                current.x = self.scroll_x;
+                current.y = self.scroll_y;
+                current.layout = layout;
+            }
             self.scroll_x = 0.;
             self.scroll_y = 0.;
         }
-        if let Some(visit) = restore {
+        if let Some(visit) = restore.filter(|_| moved) {
             self.visit = visit;
-            let saved = self.visits[visit];
-            if saved.wrapped == self.wrap_enabled {
-                self.scroll_x = saved.x;
-                self.scroll_y = saved.y;
-            }
+            self.restore_position(self.visits[visit]);
         } else if doc.pages > 1 {
+            if let Some(turn) = turn.filter(|t| t.destination.index == doc.index) {
+                self.restore_bookmark(turn.destination);
+            }
+            if !moved && !self.visits.is_empty() {
+                return false;
+            }
             self.visits.truncate(self.visit + 1);
             if self.visits.len() == MAX_PAGE_VISITS {
                 self.visits.remove(0);
             }
             self.visit = self.visits.len();
-            self.visits.push(PageVisit {
-                index: doc.index,
-                x: self.scroll_x,
-                y: self.scroll_y,
-                wrapped: self.wrap_enabled,
-            });
+            self.visits.push(self.position(doc.index));
         }
         moved
     }
 
-    fn page_number(&self) -> Result<Option<usize>, String> {
+    fn page_number(&self) -> Result<Option<PageDestination>, String> {
         let Some((current, pages)) = self.navigation() else {
             return Ok(None);
         };
         if self.page_input.is_empty() {
             return Ok(None);
         }
-        let target = page_jump_target(self.page_input.trim(), current + 1, pages)
+        let input = self.page_input.trim();
+        if let Some(ordinal) = input.strip_prefix('#') {
+            if self.marks.is_empty() {
+                return Err("No bookmarks yet. Use Mark to save this page.".into());
+            }
+            let mark = positive_number(ordinal)
+                .and_then(|n| self.marks.get(n - 1))
+                .ok_or_else(|| format!("Choose a bookmark from #1 to #{}.", self.marks.len()))?;
+            return Ok(Some(PageDestination::bookmark(mark.index)));
+        }
+        let target = page_jump_target(input, current + 1, pages)
             .ok_or_else(|| format!("Pages 1–{pages}. Try .+2, .-2, 50% or $."))?;
-        Ok((target != current + 1).then_some(target - 1))
+        Ok((target != current + 1).then(|| PageDestination::new(target - 1)))
+    }
+
+    // A focused editor may otherwise insert a printable Alt chord before
+    // the application's workspace navigation handler gets the event.
+    fn document_input_shortcut(
+        &self,
+        bindings: &crate::keybindings::KeyBindings,
+        event: &keyboard::Event,
+    ) -> Option<Action> {
+        self.document_shortcut(bindings, event).or_else(|| {
+            self.navigation()?;
+            let keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            if !modifiers.alt() {
+                return None;
+            }
+            crate::search_workspace_navigation_command(bindings, key, *modifiers)
+                .map(Action::WorkspaceNavigation)
+        })
     }
 
     fn document_shortcut(
@@ -1393,7 +1575,13 @@ impl Page {
         event: &keyboard::Event,
     ) -> Option<Action> {
         use keyboard::{key::Named, Key, Modifiers};
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = event
+        else {
             return None;
         };
         if *modifiers == Modifiers::CTRL {
@@ -1423,7 +1611,20 @@ impl Page {
             };
         }
         self.navigation()?;
+        if *modifiers == Modifiers::ALT
+            && matches!(key, Key::Character(ch) if ch.eq_ignore_ascii_case("m"))
+            && !repeat
+            && bindings.get_command("alt+m").is_none()
+        {
+            return Some(Action::TogglePageMark);
+        }
         let (binding, step) = match (*modifiers, key) {
+            (mods, Key::Named(Named::PageUp)) if mods == (Modifiers::ALT | Modifiers::SHIFT) => {
+                ("shift+alt+pageup", PageStep::PreviousMark)
+            }
+            (mods, Key::Named(Named::PageDown)) if mods == (Modifiers::ALT | Modifiers::SHIFT) => {
+                ("shift+alt+pagedown", PageStep::NextMark)
+            }
             (Modifiers::ALT, Key::Named(Named::ArrowLeft)) => ("alt+left", PageStep::Back),
             (Modifiers::ALT, Key::Named(Named::ArrowRight)) => ("alt+right", PageStep::Forward),
             (Modifiers::ALT, Key::Named(Named::Home)) => ("alt+home", PageStep::First),
@@ -1910,6 +2111,7 @@ impl Page {
             self.target.document_page = Some(document.index);
         } else {
             self.visits.clear();
+            self.marks.clear();
             self.visit = 0;
         }
         if let Ok(relative) = preview.path.strip_prefix(&self.target.base) {
@@ -2177,6 +2379,20 @@ fn location_label(line: usize, column: Option<usize>) -> String {
     }
 }
 
+fn preview_scrolled(token: u64) -> impl Fn(scrollable::Viewport) -> Message {
+    move |viewport| {
+        Message::FilePreviewAction(
+            token,
+            Action::Scrolled {
+                x: viewport.absolute_offset().x,
+                y: viewport.absolute_offset().y,
+                viewport_width: viewport.bounds().width,
+                viewport_height: viewport.bounds().height,
+            },
+        )
+    }
+}
+
 fn source_scroll_id(token: u64) -> iced::widget::Id {
     iced::widget::Id::from(format!("local-file-preview-source-{token}"))
 }
@@ -2300,14 +2516,14 @@ impl Frost {
                     "f" if has_text => {
                         if let Some(page) = self.file_preview.page.as_mut() {
                             page.cancel_number();
-                            page.markdown_rendered = false;
+                            page.set_rendered(false);
                             page.set_find_open(true);
                         }
                         return Some(iced::widget::operation::focus(find_input_id(view_token)));
                     }
                     "g" if has_text => {
                         if let Some(page) = self.file_preview.page.as_mut() {
-                            page.markdown_rendered = false;
+                            page.set_rendered(false);
                         }
                         let input = line_input_id(view_token);
                         return Some(
@@ -2621,17 +2837,25 @@ impl Frost {
             // preserves its scroll, selection and search without rereading it.
             return if previous == Some(destination.index)
                 && destination
-                    .visit
+                    .visit()
                     .is_none_or(|visit| visit == previous_visit)
             {
-                Task::none()
+                if page.restore_bookmark(destination) {
+                    self.restore_file_preview_scroll()
+                } else {
+                    Task::none()
+                }
             } else {
                 self.start_file_preview_read(Some(destination))
             };
         }
+        let previous_scroll = (page.scroll_x, page.scroll_y);
         if page.finish_read(result) {
             self.reveal_file_preview_line()
-        } else if previous != page.target.document_page || previous_visit != page.visit {
+        } else if previous != page.target.document_page
+            || previous_visit != page.visit
+            || previous_scroll != (page.scroll_x, page.scroll_y)
+        {
             self.restore_file_preview_scroll()
         } else {
             Task::none()
@@ -2649,6 +2873,8 @@ impl Frost {
                 | Action::FocusPageNumber
                 | Action::Reload
                 | Action::DocumentPage(_)
+                | Action::TogglePageMark
+                | Action::ChoosePageMark(_)
                 | Action::EditDocumentPage(_)
                 | Action::JumpDocumentPage
                 | Action::SelectLine(_)
@@ -2680,9 +2906,8 @@ impl Frost {
         // Clicking the terminal releases the ticket. Only a fresh gesture
         // inside the same visible document can acquire it again, never a
         // scroll notification, timer or asynchronous completion.
-        let reclaim = document_gesture
-            && !self.file_preview.owns_keyboard()
-            && self.terminal_input_unblocked();
+        let owns_keyboard = self.file_preview.owns_keyboard();
+        let reclaim = document_gesture && !owns_keyboard && self.terminal_input_unblocked();
         let active = self.sessions.get(self.active);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
             page.action_token(&action) == token
@@ -2747,15 +2972,37 @@ impl Frost {
             Action::EditDocumentPage(input) if page.navigation().is_some() => {
                 page.page_input = page_jump_input(&input);
             }
-            Action::JumpDocumentPage => match page.page_number() {
-                Ok(Some(index)) => {
-                    if let Some(destination) = page.request_page(PageDestination::new(index)) {
-                        return self.start_file_preview_read(Some(destination));
-                    }
+            Action::TogglePageMark if !reading => {
+                if let Err(error) = page.toggle_mark() {
+                    self.push_toast(error, ToastKind::Warning);
                 }
-                Ok(None) => page.page_input.clear(),
-                Err(_) => {} // The page field displays its own validation error.
-            },
+            }
+            Action::ChoosePageMark(_) | Action::JumpDocumentPage => {
+                let destination = match action {
+                    Action::ChoosePageMark(index) if page.mark(index).is_some() => {
+                        PageDestination::bookmark(index)
+                    }
+                    Action::JumpDocumentPage => match page.page_number() {
+                        Ok(Some(dest)) => dest,
+                        Ok(None) => {
+                            page.page_input.clear();
+                            return Task::none();
+                        }
+                        Err(_) => return Task::none(), // Validation is in the field.
+                    },
+                    _ => return Task::none(),
+                };
+                if !reading
+                    && page.target.document_page == Some(destination.index)
+                    && page.restore_bookmark(destination)
+                {
+                    page.page_input.clear();
+                    return self.restore_file_preview_scroll();
+                }
+                if let Some(destination) = page.request_page(destination) {
+                    return self.start_file_preview_read(Some(destination));
+                }
+            }
             Action::OpenDefault if !reading => {
                 if let Some(path) = page.default_app_path() {
                     page.pending_open = None;
@@ -2865,7 +3112,7 @@ impl Frost {
             Action::JumpToLine(line) => {
                 if let Phase::Ready(preview) = &page.phase {
                     if (1..=preview.lines.len()).contains(&line) {
-                        page.markdown_rendered = false;
+                        page.set_rendered(false);
                         page.select_line(line);
                         page.matches.clear_active();
                         return self.reveal_file_preview_line();
@@ -2886,7 +3133,7 @@ impl Frost {
             }
             Action::ToggleMarkdown => {
                 page.location_identity = Arc::new(());
-                page.markdown_rendered = !page.markdown_rendered;
+                page.set_rendered(!page.markdown_rendered);
                 if page.markdown_rendered {
                     page.set_find_open(false);
                 }
@@ -2897,7 +3144,7 @@ impl Frost {
             Action::ToggleFind => {
                 page.set_find_open(!page.find_open);
                 if page.find_open {
-                    page.markdown_rendered = false;
+                    page.set_rendered(false);
                     return iced::widget::operation::focus(find_input_id(page.view_token));
                 }
             }
@@ -2921,7 +3168,9 @@ impl Frost {
                 page.set_find_selection(target);
                 return crate::find_focus::refocus(find_input_id(page.view_token));
             }
-            Action::WorkspaceNavigation(command) if page.find_open => {
+            Action::WorkspaceNavigation(command)
+                if page.find_open || (owns_keyboard && page.navigation().is_some()) =>
+            {
                 return self.dispatch_command(command).unwrap_or_else(Task::none);
             }
             Action::FindNavigate(movement) if page.find_open => {
@@ -3112,7 +3361,8 @@ impl Frost {
             if !self.file_preview.owns_keyboard() {
                 return None;
             }
-            page.document_shortcut(&self.keybindings, key).map(event)
+            page.document_input_shortcut(&self.keybindings, key)
+                .map(event)
         };
         let path = match &page.phase {
             Phase::Ready(preview) => preview.path.clone(),
@@ -3252,7 +3502,7 @@ impl Frost {
             {
                 if doc.pages > 1 {
                     let mut hint = String::from(
-                        "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, or $ for the last page",
+                        "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, $ for the last page, or #2 for bookmark 2",
                     );
                     if shortcut_available("ctrl+j") {
                         hint.push_str("\nCtrl+J  ·  Select page number");
@@ -3286,22 +3536,78 @@ impl Frost {
                         })),
                         !self.overlay_owns_escape(),
                     );
+                    let pager = row![
+                        shortcut_button("Prev", "Alt+PageUp", turn(PageStep::Previous)),
+                        iced::widget::tooltip(
+                            number,
+                            text(hint).size(chrome_size - 0.5),
+                            iced::widget::tooltip::Position::Bottom,
+                        )
+                        .style(preview_surface_style),
+                        text(format!("/ {}", doc.pages))
+                            .size(chrome_size - 1.0)
+                            .color(muted_fg),
+                        shortcut_button("Next", "Alt+PageDown", turn(PageStep::Next))
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center);
+                    let marked = page.mark(doc.index).is_some();
+                    let label = if marked { "Unmark" } else { "Mark" };
+                    let mut help = if marked {
+                        String::from("Remove this page bookmark")
+                    } else {
+                        String::from("Bookmark this page and reading position")
+                    };
+                    for (key, hint) in [
+                        ("alt+m", "Alt+M  ·  Toggle bookmark"),
+                        ("shift+alt+pageup", "Alt+Shift+PageUp  ·  Previous bookmark"),
+                        ("shift+alt+pagedown", "Alt+Shift+PageDown  ·  Next bookmark"),
+                    ] {
+                        if shortcut_available(key) {
+                            help.push('\n');
+                            help.push_str(hint);
+                        }
+                    }
+                    let mark = iced::widget::tooltip(
+                        control(label, marked).on_press_maybe(
+                            (!reading && page.snapshot_current)
+                                .then(|| event(Action::TogglePageMark)),
+                        ),
+                        text(help).size(chrome_size - 0.5),
+                        iced::widget::tooltip::Position::Bottom,
+                    )
+                    .style(preview_surface_style);
+                    let mut marks = row![mark].spacing(4).align_y(iced::Alignment::Center);
+                    if !page.marks.is_empty() {
+                        let choices = page
+                            .marks
+                            .iter()
+                            .enumerate()
+                            .map(|(i, saved)| MarkChoice {
+                                ordinal: i + 1,
+                                index: saved.index,
+                            })
+                            .collect::<Vec<_>>();
+                        marks = marks.push(
+                            pick_list(choices, None::<MarkChoice>, move |choice| {
+                                event(Action::ChoosePageMark(choice.index))
+                            })
+                            .placeholder(format!("Bookmarks ({})", page.marks.len()))
+                            .padding([4, 6])
+                            .text_size(chrome_size - 0.5),
+                        );
+                    }
+                    // A button held during a page turn must not toggle the
+                    // new page. Keep this reset separate from the jump field.
+                    let marks = crate::widget_identity_scope::scope_key(
+                        (page.token, reading, doc.index, marked),
+                        marks,
+                    );
                     actions = actions.push(
-                        row![
-                            shortcut_button("Prev", "Alt+PageUp", turn(PageStep::Previous)),
-                            iced::widget::tooltip(
-                                number,
-                                text(hint).size(chrome_size - 0.5),
-                                iced::widget::tooltip::Position::Bottom,
-                            )
-                            .style(preview_surface_style),
-                            text(format!("/ {}", doc.pages))
-                                .size(chrome_size - 1.0)
-                                .color(muted_fg),
-                            shortcut_button("Next", "Alt+PageDown", turn(PageStep::Next))
-                        ]
-                        .spacing(6)
-                        .align_y(iced::Alignment::Center),
+                        row![pager, marks]
+                            .spacing(6)
+                            .align_y(iced::Alignment::Center)
+                            .wrap(),
                     );
                     if let Err(error) = page.page_number() {
                         actions =
@@ -4113,11 +4419,16 @@ impl Frost {
                 }
             }
         }
-        container(scrollable(content).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(preview_surface_style)
-            .into()
+        container(
+            scrollable(content)
+                .id(source_scroll_id(page.view_token))
+                .on_scroll(preview_scrolled(token))
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(preview_surface_style)
+        .into()
     }
 
     fn file_preview_source<'a>(
@@ -4234,17 +4545,7 @@ impl Frost {
             })
             .width(Length::Fill)
             .height(Length::Fill)
-            .on_scroll(move |viewport| {
-                Message::FilePreviewAction(
-                    token,
-                    Action::Scrolled {
-                        x: viewport.absolute_offset().x,
-                        y: viewport.absolute_offset().y,
-                        viewport_width: viewport.bounds().width,
-                        viewport_height: viewport.bounds().height,
-                    },
-                )
-            });
+            .on_scroll(preview_scrolled(token));
         container(scroll)
             .padding(4)
             .width(Length::Fill)
@@ -5251,6 +5552,9 @@ mod tests {
             "XLSX · sheet",
             "ODS · sheet",
             "SQLite · table",
+            "ZIP · 1–200 / 281 · part 2/2 · bytes / name",
+            "CBZ · bytes / name",
+            "TGZ · bytes / name",
         ] {
             let table = preview(label, "ID │ City\n01 │ 杭州");
             assert_eq!(table.source_font(Some(named)), named);
@@ -5264,7 +5568,13 @@ mod tests {
                 )
             );
         }
-        for (label, text) in [("Source", "杭州"), ("CSV", "ID │ City"), ("JSON", "杭州")] {
+        for (label, text) in [
+            ("Source", "杭州"),
+            ("CSV", "ID │ City"),
+            ("JSON", "杭州"),
+            ("ZIP · bytes / name", "42 file.txt"),
+            ("CBZ · unavailable", "杭州"),
+        ] {
             assert_eq!(
                 preview(label, text).source_font(Some(named)),
                 iced::Font::MONOSPACE
@@ -6397,6 +6707,38 @@ mod tests {
                 .insert(chord.into(), "pane:focus_left".into());
             assert!(page.document_shortcut(&bindings, &press).is_none());
         }
+        let mut mark = event(Key::Character("m".into()), Modifiers::ALT);
+        assert!(matches!(
+            page.document_shortcut(&bindings, &mark),
+            Some(Action::TogglePageMark)
+        ));
+        if let Event::KeyPressed { repeat, .. } = &mut mark {
+            *repeat = true;
+        }
+        assert!(page.document_shortcut(&bindings, &mark).is_none());
+        bindings
+            .bindings
+            .insert("alt+m".into(), "pane:focus_left".into());
+        let mark = event(Key::Character("M".into()), Modifiers::ALT);
+        assert!(page.document_shortcut(&bindings, &mark).is_none());
+        assert!(matches!(
+            page.document_input_shortcut(&bindings, &mark),
+            Some(Action::WorkspaceNavigation(
+                crate::keybindings::Command::PaneFocusLeft
+            ))
+        ));
+        for (key, chord, step) in [
+            (Named::PageUp, "shift+alt+pageup", PageStep::PreviousMark),
+            (Named::PageDown, "shift+alt+pagedown", PageStep::NextMark),
+        ] {
+            let press = event(Key::Named(key), Modifiers::ALT | Modifiers::SHIFT);
+            assert!(matches!(page.document_shortcut(&bindings, &press),
+                Some(Action::DocumentPage(actual)) if actual == step));
+            bindings
+                .bindings
+                .insert(chord.into(), "pane:focus_left".into());
+            assert!(page.document_shortcut(&bindings, &press).is_none());
+        }
         for (key, chord, step) in [
             (Named::ArrowLeft, "alt+left", PageStep::Back),
             (Named::ArrowRight, "alt+right", PageStep::Forward),
@@ -6429,7 +6771,7 @@ mod tests {
         }
         for (input, index) in [("", None), ("1", Some(0)), ("3", None), ("5", Some(4))] {
             page.page_input = input.into();
-            assert_eq!(page.page_number(), Ok(index));
+            assert_eq!(page.page_number(), Ok(index.map(PageDestination::new)));
         }
         for input in ["0", "6", "-1", "99999"] {
             page.page_input = input.into();
@@ -6514,6 +6856,8 @@ mod tests {
             Action::FocusPageNumber,
             Action::EditDocumentPage("4".into()),
             Action::JumpDocumentPage,
+            Action::TogglePageMark,
+            Action::ChoosePageMark(0),
             Action::OpenDefault,
             Action::Reload,
             Action::CopyText,
@@ -6524,7 +6868,11 @@ mod tests {
             assert_ne!(token, replacement.action_token(&action));
             if matches!(
                 action,
-                Action::OpenDefault | Action::Reload | Action::CopyText
+                Action::OpenDefault
+                    | Action::Reload
+                    | Action::CopyText
+                    | Action::TogglePageMark
+                    | Action::ChoosePageMark(_)
             ) {
                 assert_ne!(token, page.action_token(&action));
                 continue;
@@ -6570,6 +6918,169 @@ mod tests {
         let result = Ok(trail_page(destination.index, pages));
         assert_eq!(reader.take_queued_page(&result), None);
         reader.finish_read(result);
+    }
+
+    #[test]
+    fn bookmarks_are_numbered_in_page_order_and_jump_in_both_directions() {
+        let mut page = trail_reader(8);
+        page.page_input = "#1".into();
+        assert!(page.page_number().is_err());
+        assert_eq!(page.step_target(PageStep::NextMark), None);
+        visit_step(&mut page, PageStep::Last);
+        page.toggle_mark().unwrap();
+        assert_eq!(page.step_target(PageStep::PreviousMark), None);
+        visit_step(&mut page, PageStep::First);
+        page.page_input = "#1".into();
+        page.toggle_mark().unwrap();
+        assert!(page.page_input.is_empty());
+        for (input, index) in [("#1", 0), ("＃２", 7)] {
+            page.page_input = page_jump_input(input);
+            assert_eq!(
+                page.page_number(),
+                Ok(Some(PageDestination::bookmark(index)))
+            );
+        }
+        for input in ["#", "#0", "#3", "#-1", "##1", "#1%", "#1x"] {
+            page.page_input = input.into();
+            assert!(page.page_number().is_err(), "{input}");
+        }
+        visit_step(&mut page, PageStep::PreviousMark);
+        assert_eq!(page.current_page_number(), Some(8));
+        visit_step(&mut page, PageStep::NextMark);
+        assert_eq!(page.current_page_number(), Some(1));
+        page.page_input = "3".into();
+        page.toggle_mark().unwrap();
+        assert_eq!(page.page_input, "3");
+        assert_eq!(page.marks.len(), 1);
+        assert_eq!(page.marks[0].index, 7);
+    }
+
+    #[test]
+    fn bookmarks_keep_the_original_viewport_independent_of_history() {
+        let mut page = trail_reader(8);
+        page.scroll_x = 18.;
+        page.scroll_y = 160.;
+        page.toggle_mark().unwrap();
+        page.scroll_y = 320.;
+        visit_step(&mut page, PageStep::Last);
+        visit_step(&mut page, PageStep::PreviousMark);
+        assert_eq!((page.scroll_x, page.scroll_y), (18., 160.));
+        visit_step(&mut page, PageStep::Back);
+        visit_step(&mut page, PageStep::Back);
+        assert_eq!(page.scroll_y, 320.);
+        visit_step(&mut page, PageStep::Last);
+        visit_step(&mut page, PageStep::First);
+        assert_eq!((page.scroll_x, page.scroll_y), (0., 0.));
+        visit_step(&mut page, PageStep::Last);
+        page.wrap_enabled = !page.wrap_enabled;
+        visit_step(&mut page, PageStep::NextMark);
+        assert_eq!((page.scroll_x, page.scroll_y), (0., 0.));
+        assert_eq!(page.mark(0).unwrap().y, 160.);
+    }
+
+    #[test]
+    fn bookmarks_survive_retry_but_expire_when_pagination_changes() {
+        let mut page = trail_reader(5);
+        page.toggle_mark().unwrap();
+        page.begin_read(Some(PageDestination::new(3)));
+        page.toggle_mark().unwrap();
+        let back = page.step_target(PageStep::NextMark).unwrap();
+        assert_eq!(back, PageDestination::bookmark(0));
+        assert_eq!(page.request_page(back), None);
+        assert_eq!(page.take_queued_page(&Ok(trail_page(3, 5))), Some(back));
+        assert!(page.snapshot_current);
+        assert_eq!(page.visits.len(), 1);
+        page.begin_read(None);
+        page.finish_read(Err("busy".into()));
+        page.toggle_mark().unwrap();
+        assert_eq!(page.marks.len(), 1);
+        page.begin_read(None);
+        page.finish_read(Ok(trail_page(0, 5)));
+        assert_eq!(page.marks.len(), 1);
+        page.begin_read(None);
+        page.finish_read(Ok(trail_page(0, 4)));
+        assert!(page.marks.is_empty());
+        page.toggle_mark().unwrap();
+        page.begin_read(None);
+        page.finish_read(Ok(trail_page(0, 1)));
+        page.toggle_mark().unwrap();
+        assert!(page.marks.is_empty());
+    }
+
+    #[test]
+    fn bookmark_can_replace_a_turn_or_reload_of_the_same_destination() {
+        let mut page = trail_reader(5);
+        visit_step(&mut page, PageStep::Next);
+        page.scroll_y = 160.;
+        page.toggle_mark().unwrap();
+        visit_step(&mut page, PageStep::First);
+        for requested in [Some(PageDestination::new(1)), None] {
+            let visits = page.visits.len();
+            page.scroll_y = 420.;
+            page.begin_read(requested);
+            page.page_input = "#1".into();
+            let bookmark = page.page_number().unwrap().unwrap();
+            assert_eq!(page.request_page(bookmark), None);
+            assert!(page.page_input.is_empty());
+            let result = Ok(trail_page(1, 5));
+            assert_eq!(page.take_queued_page(&result), None);
+            page.finish_read(result);
+            assert_eq!(page.scroll_y, 160.);
+            assert_eq!(page.visits.len(), visits + usize::from(requested.is_some()));
+        }
+        page.scroll_y = 330.;
+        assert!(page.restore_bookmark(PageDestination::bookmark(1)));
+        assert_eq!(page.scroll_y, 160.);
+    }
+
+    #[test]
+    fn returning_to_the_active_visit_during_reload_keeps_live_scroll() {
+        let mut page = trail_reader(5);
+        page.scroll_y = 180.;
+        page.begin_read(None);
+        for step in [PageStep::Next, PageStep::Back] {
+            let destination = page.step_target(step).unwrap();
+            assert_eq!(page.request_page(destination), None);
+        }
+        let result = Ok(trail_page(0, 5));
+        assert_eq!(page.take_queued_page(&result), None);
+        page.finish_read(result);
+        assert_eq!(page.scroll_y, 180.);
+        assert_eq!(page.visits.len(), 1);
+    }
+
+    #[test]
+    fn bookmarks_restore_rendered_markdown_only_in_the_same_layout() {
+        let mut page = trail_reader(5);
+        page.set_rendered(true);
+        page.scroll_y = 200.;
+        page.toggle_mark().unwrap();
+        visit_step(&mut page, PageStep::Next);
+        visit_step(&mut page, PageStep::PreviousMark);
+        assert_eq!(page.scroll_y, 200.);
+        page.set_rendered(false);
+        assert_eq!(page.scroll_y, 0.);
+        page.scroll_y = 99.;
+        assert!(page.restore_bookmark(PageDestination::bookmark(0)));
+        assert_eq!(page.scroll_y, 0.);
+    }
+
+    #[test]
+    fn bookmark_limit_never_evicts_a_saved_page() {
+        let mut page = trail_reader(MAX_PAGE_MARKS + 1);
+        for _ in 0..MAX_PAGE_MARKS {
+            page.toggle_mark().unwrap();
+            visit_step(&mut page, PageStep::Next);
+        }
+        assert!(page.toggle_mark().is_err());
+        assert_eq!(page.marks.len(), MAX_PAGE_MARKS);
+        assert!(page.mark(0).is_some());
+        visit_step(&mut page, PageStep::PreviousMark);
+        page.toggle_mark().unwrap();
+        visit_step(&mut page, PageStep::Last);
+        page.toggle_mark().unwrap();
+        assert_eq!(page.marks.len(), MAX_PAGE_MARKS);
+        assert!(page.mark(MAX_PAGE_MARKS).is_some());
     }
 
     #[test]
@@ -6619,7 +7130,7 @@ mod tests {
         page.begin_read(Some(first));
         let second = page.step_target(PageStep::Back).unwrap();
         assert_eq!(second.index, 0);
-        assert_eq!(second.visit, Some(0));
+        assert_eq!(second.visit(), Some(0));
         assert_eq!(page.request_page(second), None);
         assert_eq!(page.step_target(PageStep::Back), None);
         assert_eq!(page.take_queued_page(&Ok(trail_page(7, 8))), Some(second));
@@ -6746,7 +7257,7 @@ mod tests {
         page.begin_read(Some(PageDestination::new(1)));
         page.page_input = "7".into();
         assert_eq!(
-            page.request_page(PageDestination::new(page.page_number().unwrap().unwrap())),
+            page.request_page(page.page_number().unwrap().unwrap()),
             None
         );
         assert!(page.page_input.is_empty());
@@ -6756,9 +7267,9 @@ mod tests {
         page.page_input = ".+2".into();
         assert!(page.page_number().is_err());
         page.page_input = ".-5".into();
-        assert_eq!(page.page_number(), Ok(Some(1)));
+        assert_eq!(page.page_number(), Ok(Some(PageDestination::new(1))));
         assert_eq!(
-            page.request_page(PageDestination::new(page.page_number().unwrap().unwrap())),
+            page.request_page(page.page_number().unwrap().unwrap()),
             None
         );
         let second = pdf(1, 8);
