@@ -5178,7 +5178,13 @@ fn blend(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+// The terminal and the native editor must measure and paint the same
+// installed face. Keep the requested family in Config for future reloads.
 fn resolve_mono_font(family: &str) -> iced::Font {
+    terminal_view::resolve_grid_font(font_for_family(family))
+}
+
+fn font_for_family(family: &str) -> iced::Font {
     let f = family.trim();
     if f.is_empty() {
         iced::Font::MONOSPACE
@@ -5199,7 +5205,7 @@ fn resolve_mono_font(family: &str) -> iced::Font {
 }
 
 fn resolve_optional_font(family: Option<&str>) -> Option<iced::Font> {
-    family.map(resolve_mono_font)
+    family.map(font_for_family)
 }
 
 fn main() -> iced::Result {

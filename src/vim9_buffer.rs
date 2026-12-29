@@ -4151,7 +4151,7 @@ mod tests {
 
     #[test]
     fn measured_monospace_styles_batch_native_runs_without_changing_grid_positions() {
-        let font = crate::terminal_view::resolve_native_editor_font(Font::MONOSPACE);
+        let font = crate::terminal_view::resolve_grid_font(Font::MONOSPACE);
         let mut checked = 0;
         let mut styled_batches = 0;
         for size in [14.0, 18.9] {

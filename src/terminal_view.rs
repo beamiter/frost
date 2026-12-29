@@ -2493,7 +2493,7 @@ fn should_use_cjk_fallback_font(ch: char) -> bool {
 }
 
 thread_local! {
-    // Share the font database between metrics and native-editor fallback
+    // Share the font database between metrics and grid font fallback
     // resolution. Scanning it again during each zoom would stall input.
     static METRICS_FONT_SYSTEM: std::cell::RefCell<Option<cosmic_text::FontSystem>> =
         const { std::cell::RefCell::new(None) };
@@ -2510,7 +2510,7 @@ fn with_metrics_font_system<T>(read: impl FnOnce(&mut cosmic_text::FontSystem) -
 /// cosmic-text. Merely placing those glyphs at fixed columns still lets wide
 /// letters overlap. Resolve a real installed monospace family before both
 /// measuring and painting; keep an explicitly available family unchanged.
-pub(crate) fn resolve_native_editor_font(font: iced::Font) -> iced::Font {
+pub(crate) fn resolve_grid_font(font: iced::Font) -> iced::Font {
     with_metrics_font_system(|system| {
         let db = system.db();
         if let iced::font::Family::Name(requested) = font.family {
@@ -2521,7 +2521,7 @@ pub(crate) fn resolve_native_editor_font(font: iced::Font) -> iced::Font {
                 .find(|name| name.eq_ignore_ascii_case(requested))
             {
                 return iced::Font {
-                    family: crate::resolve_mono_font(name).family,
+                    family: crate::font_for_family(name).family,
                     ..font
                 };
             }
@@ -2551,7 +2551,7 @@ pub(crate) fn resolve_native_editor_font(font: iced::Font) -> iced::Font {
             .or_else(|| installed.first().copied());
         if let Some(family) = family {
             iced::Font {
-                family: crate::resolve_mono_font(family).family,
+                family: crate::font_for_family(family).family,
                 ..font
             }
         } else {
@@ -2620,7 +2620,7 @@ fn native_editor_cjk_font() -> Option<(iced::font::Family, iced::font::Style)> {
                         })
                     })
                     .unwrap_or(iced::font::Style::Normal);
-                return Some((crate::resolve_mono_font(name).family, slant));
+                return Some((crate::font_for_family(name).family, slant));
             }
             None
         })
@@ -3109,7 +3109,7 @@ mod tests {
 
     #[test]
     fn native_style_batching_requires_the_current_measured_grid() {
-        let font = super::resolve_native_editor_font(iced::Font::MONOSPACE);
+        let font = super::resolve_grid_font(iced::Font::MONOSPACE);
         for size in [12.0, 14.0, 18.9, 28.0] {
             let metrics = super::Metrics::with_font(font, size, 1.0, 0.0, false);
             for bold in [false, true] {
@@ -3151,9 +3151,40 @@ mod tests {
     }
 
     #[test]
+    fn configured_terminal_font_uses_the_installed_grid_face_only_for_primary_text() {
+        let missing = "Jterm missing terminal face 92ad7c00";
+        let font = crate::resolve_mono_font(missing);
+        // Missing CJK and icon families must not be silently mapped to a
+        // Latin-only face by the primary grid's fallback policy.
+        assert_eq!(
+            crate::resolve_optional_font(Some(missing)),
+            Some(iced::Font::with_name(missing))
+        );
+        assert_eq!(crate::resolve_optional_font(None), None);
+        let fallback = super::resolve_grid_font(iced::Font::MONOSPACE);
+        if fallback == iced::Font::MONOSPACE {
+            // No installed fixed-width family in this build environment.
+            return;
+        }
+        assert_eq!(font, fallback);
+        let iced::font::Family::Name(name) = font.family else {
+            panic!("expected an installed family");
+        };
+        assert_eq!(crate::resolve_mono_font(&name.to_ascii_lowercase()), font);
+        for size in [12.0, 14.0, 18.9] {
+            let grid = super::Metrics::with_font(font, size, 1.0, 2.0, false);
+            assert!(grid.mono_advance_exact);
+            assert_eq!(
+                Some(grid.cell_w),
+                super::measure_mono_ascii_advance(font, size)
+            );
+        }
+    }
+
+    #[test]
     fn missing_editor_font_resolves_a_real_monospace_family_before_bold_paint() {
         let missing = iced::Font::with_name("Jterm definitely unavailable font 7bd8ae21");
-        let font = super::resolve_native_editor_font(missing);
+        let font = super::resolve_grid_font(missing);
         // Font-less build images can still compile all pure geometry tests.
         // GUI acceptance explicitly installs DejaVu/Noto and tests real pixels.
         if font == missing {
@@ -3175,7 +3206,7 @@ mod tests {
             );
         }
         assert_eq!(
-            super::resolve_native_editor_font(font),
+            super::resolve_grid_font(font),
             font,
             "installed family choice must remain stable"
         );

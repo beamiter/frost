@@ -1330,7 +1330,11 @@ Block mode、提示符跳转、命令历史、长命令通知和失败块的 Age
 
 主配置位于 `$XDG_CONFIG_HOME/frost/config.toml`；未设置或设置为相对路径时，与运行时
 `dirs::config_dir` 一样回退到 `~/.config/frost/config.toml`。设置面板中的修改会自动保存，
-外部编辑也会热重载。示例：
+外部编辑也会热重载。
+
+如果系统缺少 `font_family` 指定的字体，Frost 会在启动和配置重载时选用已安装的
+等宽字体，例如 DejaVu Sans Mono。终端和 JVide 用同一字体测量和绘制字符，
+避免代码与光标错位。原配置保持不变，中文、数学符号和图标仍各自选择备用字体。
 
 ```toml
 font_family = "JetBrains Mono Nerd Font"
