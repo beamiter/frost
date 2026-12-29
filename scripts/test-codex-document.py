@@ -270,6 +270,68 @@ class Documents(unittest.TestCase):
                     decode("records", ext, incomplete.encode(), page)
                 self.assertNotEqual(failure.exception.returncode, 42)
 
+    def continuous_pages(self, kind, ext, data, label, expected):
+        count, first_label, first = decode(kind, ext, data)
+        self.assertEqual(first_label, label)
+        self.assertGreater(count, 1)
+        chunks = [first]
+        for index in range(1, count):
+            pages, page_label, body = decode(kind, ext, data, index)
+            self.assertEqual((pages, page_label), (count, label))
+            chunks.append(body)
+        for body in chunks:
+            self.assertTrue(body)
+            self.assertLessEqual(len(body.encode()), 180 * 1024)
+        self.assertEqual("".join(chunks), expected)
+        return chunks
+
+    def test_json_pages_respect_utf8_and_prefer_line_boundaries(self):
+        value = {"items": ["单元📦" * 100 + str(i) for i in range(401)]}
+        text = json.dumps(value, ensure_ascii=False, indent=2)
+        chunks = self.continuous_pages("data", "json", text.encode("utf-16"), "JSON", text)
+        self.assertTrue(all(chunk.endswith("\n") for chunk in chunks[:-1]))
+
+        value = {"type": "Topology", "title": "📍地" * 60000 + "end"}
+        text = json.dumps(value, ensure_ascii=False, indent=2)
+        chunks = self.continuous_pages("data", "topojson", text.encode(), "TOPOJSON", text)
+        self.assertGreater(len(chunks[0].encode()), 179 * 1024)
+        self.assertEqual(json.loads("".join(chunks)), value)
+
+    def test_json_page_size_and_stale_reload_after_shortening(self):
+        exact = b'"' + b'a' * (180 * 1024 - 2) + b'"'
+        self.assertEqual(decode("data", "json", exact), (1, "JSON", exact.decode()))
+        larger = exact[:-1] + b'b"'
+        self.assertEqual(decode("data", "json", larger, 1), (2, "JSON", '"'))
+        for data, missing in [(exact, True), (exact[:-1], False), (b"[" * 1100, False)]:
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("data", "json", data, 1)
+            self.assertEqual(failure.exception.returncode == 42, missing)
+        self.assertEqual(decode("data", "json", b'{"x":'), (1, "Source · unformatted", '{"x":'))
+        self.assertEqual(decode("data", "json", br'"\ud800"')[2], r'"\ud800"')
+
+    def test_json_pages_leave_room_for_native_unicode_escapes(self):
+        text = '"' + "\u202e\u034f\u3164\U000e0001" * 9000 + '"'
+        # This fits the wire budget but grows past the UI cap after escaping.
+        self.assertLess(len(text.encode()), 180 * 1024)
+        for chunk in self.continuous_pages("data", "json", text.encode(), "JSON", text):
+            visible = "".join(ch if ch == '"' else f"\\u{{{ord(ch):x}}}" for ch in chunk)
+            self.assertLessEqual(len(visible.encode()), 192 * 1024)
+
+    def test_continuous_document_pages_preserve_extracted_text_only(self):
+        import plistlib
+        body = "原文" * 40000
+        plist = plistlib.dumps({"text": body, "blob": b"private"}, fmt=plistlib.FMT_BINARY)
+        expected = json.dumps({"blob": "<7 bytes>", "text": body}, ensure_ascii=False, indent=2)
+        self.continuous_pages("data", "plist", plist, "PLIST", expected)
+        xml = f"<body><p><t>{body}</t></p><p><t>最后</t></p></body>"
+        for ext, path in (("dotm", "word/document.xml"), ("odt", "content.xml")):
+            data = archive(**{path: xml, "word/vbaProject.bin": "private"})
+            self.continuous_pages("office", ext, data, ext.upper() + " · text", body + "\n最后")
+        mail = b"Subject: Log\r\n\r\n" + b"log entry\r\n" * 18000
+        expected = "Subject: Log\n\n" + "log entry\r\n" * 18000
+        chunks = self.continuous_pages("message", "eml", mail, "EML · text", expected)
+        self.assertTrue(chunks[0].endswith("\r\n"))
+
     def test_json_lines_and_notebooks_page_without_running_cells(self):
         raw = b"".join(b'{"id":%d}\n\n' % i for i in range(1, 102))
         pages, label, last = decode("records", "ndjson", raw, 1)

@@ -2328,10 +2328,12 @@ transcripts.
 | --- | --- |
 | **Prev** / **Next** 或 `Alt+PageUp` / `Alt+PageDown` | 上一页或下一页，也可直接按 `PageUp` / `PageDown` |
 | `Alt+Home` / `Alt+End` | 第一页或最后一页 |
-| `Ctrl+J` 或点击页码框 | 多页文件可直接输入目标页码并按 `Enter` 跳转。`Ctrl+J` 会选中当前页码 |
+| `Ctrl+J` 或点击页码框 | 输入页码后按 `Enter` 跳转。`.+2` 向后翻两页，`.-2` 向前翻两页，`50%` 到中间页，`$` 到末页。支持全角输入 |
 | **Reload** 或 `Ctrl+R` | 重新读取当前页。文件缩短、原页码不存在时回到第一页。解码失败时保留上次成功的预览 |
 | **Open in default app** 或 `Ctrl+O` | 用系统默认应用打开原文件，即使预览解码失败也可使用。若系统报告打开失败，提示会显示在当前预览内 |
 | `Esc` 或 **Close** | 关闭预览，返回原会话。查找栏打开时，`Esc` 先关闭查找栏 |
+
+在 Codex 文件栏按 `o` 打开的源码和纯文本不超过 4 MiB 时，可以翻页读到末尾。格式化的 JSON、TopoJSON、PLIST，以及从 DOCX 系列、ODT 和 EML 中提取的长文本也支持翻页。
 
 详见[支持的格式、依赖和预览限制](docs/codex-native-preview.md)。
 

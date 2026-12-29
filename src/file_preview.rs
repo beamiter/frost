@@ -191,6 +191,43 @@ fn line_jump_input(raw: &str) -> String {
     crate::review_text::visible_bounded_chars(raw, 128, 32)
 }
 
+// Keep invalid edits visible. Dropping the last character of a paste
+// could otherwise navigate to a previously valid page on Enter.
+fn page_jump_input(raw: &str) -> String {
+    crate::review_text::visible_bounded_chars(raw, 64, 16)
+        .chars()
+        .map(|c| match c {
+            '０'..='９' | '＄' | '％' | '．' | '＋' | '－' => {
+                char::from_u32(c as u32 - 0xfee0).unwrap()
+            }
+            _ => c,
+        })
+        .collect()
+}
+
+// User-visible page numbers are one-based. Use the queued destination
+// as the origin for another relative turn while a page is decoding.
+fn page_jump_target(input: &str, current: usize, pages: usize) -> Option<usize> {
+    let number = |s: &str| {
+        (!s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<usize>().ok())
+            .flatten()
+    };
+    let target = if input == "$" {
+        pages
+    } else if let Some(offset) = input.strip_prefix(".+") {
+        current.checked_add(number(offset).filter(|&n| n > 0)?)?
+    } else if let Some(offset) = input.strip_prefix(".-") {
+        current.checked_sub(number(offset).filter(|&n| n > 0)?)?
+    } else if let Some(percent) = input.strip_suffix('%') {
+        let percent = number(percent).filter(|&n| n <= 100)?;
+        pages.checked_mul(percent)?.div_ceil(100).max(1)
+    } else {
+        number(input)?
+    };
+    (1..=pages).contains(&target).then_some(target)
+}
+
 fn strip_line_marker(input: &str) -> &str {
     input
         .strip_prefix("#L")
@@ -1232,24 +1269,15 @@ impl Page {
     }
 
     fn page_number(&self) -> Result<Option<usize>, String> {
-        let Phase::Ready(Preview {
-            document: Some(doc),
-            ..
-        }) = &self.phase
-        else {
+        let Some((current, pages)) = self.navigation() else {
             return Ok(None);
         };
         if self.page_input.is_empty() {
             return Ok(None);
         }
-        let index = self
-            .page_input
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .filter(|&index| index < doc.pages)
-            .ok_or_else(|| format!("Enter a page number from 1 to {}.", doc.pages))?;
-        Ok(self.can_turn_to(index).then_some(index))
+        let target = page_jump_target(self.page_input.trim(), current + 1, pages)
+            .ok_or_else(|| format!("Pages 1–{pages}. Try .+2, .-2, 50% or $."))?;
+        Ok((target != current + 1).then_some(target - 1))
     }
 
     fn document_shortcut(
@@ -2595,9 +2623,7 @@ impl Frost {
                 }
             }
             Action::EditDocumentPage(input) if page.navigation().is_some() => {
-                if input.len() <= 5 && input.bytes().all(|b| b.is_ascii_digit()) {
-                    page.page_input = input;
-                }
+                page.page_input = page_jump_input(&input);
             }
             Action::JumpDocumentPage => match page.page_number() {
                 Ok(Some(index)) => {
@@ -3093,7 +3119,9 @@ impl Frost {
                         page.step_target(step)
                             .map(|_| event(Action::DocumentPage(step)))
                     };
-                    let mut hint = String::from("Type a page number and press Enter");
+                    let mut hint = String::from(
+                        "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, or $ for the last page",
+                    );
                     if shortcut_available("ctrl+j") {
                         hint.push_str("\nCtrl+J  ·  Select page number");
                     }
@@ -6265,6 +6293,59 @@ mod tests {
     }
 
     #[test]
+    fn page_jumps_support_relative_steps_percentages_and_full_width_input() {
+        for (draft, wanted) in [
+            ("１", 1),
+            ("00009", 9),
+            ("＄", 9),
+            ("．＋２", 7),
+            (".-4", 1),
+            ("０％", 1),
+            ("1%", 1),
+            ("50%", 5),
+            ("90%", 9),
+            ("100％", 9),
+        ] {
+            assert_eq!(
+                page_jump_target(&page_jump_input(draft), 5, 9),
+                Some(wanted),
+                "{draft}"
+            );
+        }
+        assert_eq!(page_jump_target("50%", 1, 8), Some(4));
+        assert_eq!(page_jump_target("1%", 1, 10000), Some(100));
+        assert_eq!(page_jump_target(".+9999", 1, 10000), Some(10000));
+        for draft in [
+            "",
+            "0",
+            "000001",
+            "10",
+            ".+",
+            ".-",
+            ".-0",
+            ".+0",
+            ".-5",
+            ".+5",
+            "+1",
+            "-1",
+            "50%%",
+            "101%",
+            "2.5%",
+            "2\n3",
+            "2\u{202e}",
+            "2\0",
+            "3junk",
+            &format!("2{}8", " ".repeat(128)),
+        ] {
+            assert_eq!(
+                page_jump_target(page_jump_input(draft).trim(), 5, 9),
+                None,
+                "{draft:?}"
+            );
+        }
+    }
+
+    #[test]
     fn same_frame_page_controls_survive_a_new_read_but_expire_with_the_view() {
         let path = Path::new("/tmp/report.pdf");
         let target = ReadTarget::codex_document(path).unwrap();
@@ -6389,7 +6470,10 @@ mod tests {
         page.page_input = "9".into();
         assert!(page.page_number().is_err());
         assert_eq!(page.current_page_number(), Some(7));
-        page.page_input = "2".into();
+        page.page_input = ".+2".into();
+        assert!(page.page_number().is_err());
+        page.page_input = ".-5".into();
+        assert_eq!(page.page_number(), Ok(Some(1)));
         assert_eq!(
             page.request_page(page.page_number().unwrap().unwrap()),
             None

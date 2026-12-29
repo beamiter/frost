@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 MIB = 1024 * 1024
+TEXT_BYTES = 180 * 1024
 source = sys.stdin.buffer
 kind, ext, number = sys.argv[1:]
 page = int(number)
@@ -50,12 +51,62 @@ def emit(label, data, pages=1, width=0, height=0):
     check_page(pages)
     if isinstance(data, str):
         data = data.encode("utf-8", "replace")
-        if len(data) > 180 * 1024:
-            data = data[:180 * 1024].decode("utf-8", "ignore").encode() + b"\n... [preview truncated]"
+        if len(data) > TEXT_BYTES:
+            data = data[:TEXT_BYTES].decode("utf-8", "ignore").encode() + b"\n... [preview truncated]"
     elif len(data) != width * height * 4 or len(data) > 16 * MIB:
         raise ValueError("pixels")
     header = f"{pages} {width} {height} {label}\n"
     sys.stdout.buffer.write(header.encode() + data)
+
+
+def text_capacity(chunk):
+    # The wire limit is in UTF-8 bytes. The native viewer has a separate
+    # 192 KiB limit *after* escaping invisible characters. Reserve space for
+    # those escapes without rewriting the text or duplicating its policy.
+    if chunk.isascii() and not re.search(r"[\x00-\x08\x0b-\x1f\x7f]", chunk):
+        return len(chunk)
+    import unicodedata
+    size = visible = 0
+    for i, ch in enumerate(chunk):
+        n = len(ch.encode("utf-8", "backslashreplace"))
+        size += n
+        if ch not in " \n\t" and (unicodedata.category(ch)[0] in "CMZ"
+                                  or ch in "\u115f\u1160\u3164\uffa0"):
+            visible += 10  # at most \u{10ffff}, including Hangul fillers
+        else:
+            visible += n
+        if size > TEXT_BYTES or visible > 192 * 1024:
+            return i
+    return len(chunk)
+
+
+def paged_text(label, text):
+    # Continuous text has no intrinsic pages. Keep newlines with their line
+    # so concatenating pages recovers the complete formatted document.
+    start = pages = 0
+    body = ""
+    while start < len(text):
+        end = start + text_capacity(text[start:start + TEXT_BYTES])
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline >= start:
+                # Move a whole line to the next page only if it fits there.
+                # An oversized JSON string should not strand "{" on page 1.
+                next_break = text.find("\n", end, newline + 1 + TEXT_BYTES)
+                stop = next_break + 1 if next_break >= 0 else len(text)
+                length = stop - newline - 1
+                if length <= TEXT_BYTES and text_capacity(text[newline + 1:stop]) == length:
+                    end = newline + 1
+            if text[end - 1:end + 1] == "\r\n":
+                end -= 1
+        if page == pages:
+            # JSON can contain an escaped, unpaired UTF-16 surrogate.
+            body = text[start:end].encode("utf-8", "backslashreplace").decode()
+        pages += 1
+        if pages > 10000:
+            raise ValueError("too many pages")
+        start = end
+    emit(label, body, max(1, pages))
 
 
 def read_bounded(stream, limit):
@@ -230,7 +281,7 @@ def data_file():
             return str(value)
 
         value = plistlib.loads(data)
-        return emit("PLIST", json.dumps(value, ensure_ascii=False, indent=2, default=display))
+        return paged_text("PLIST", json.dumps(value, ensure_ascii=False, indent=2, default=display))
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         raw = data.decode("utf-16")
     else:
@@ -309,11 +360,12 @@ def data_file():
         return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
     try:
         value = json.loads(raw)
-        emit(ext.upper(), json.dumps(value, ensure_ascii=False, indent=2))
+        formatted = json.dumps(value, ensure_ascii=False, indent=2)
     except (ValueError, KeyError, TypeError, RecursionError):
         if page:
             raise
-        emit("Source · unformatted", raw)
+        return emit("Source · unformatted", raw)
+    paged_text(ext.upper(), formatted)
 
 
 def table_page(shapes):
@@ -439,7 +491,7 @@ def message():
             parser.close()
             text = "".join(parser.lines).strip()
         lines.extend(["", text])
-    emit("EML · text", "\n".join(lines))
+    paged_text("EML · text", "\n".join(lines))
 
 
 # Only read a saved composite or thumbnail. Never open the document itself
@@ -801,7 +853,7 @@ def office(file_type=ext):
             return emit(file_type.upper() + " · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
         if ext == "docx":
             root = xml("word/document.xml")
-            return emit(file_type.upper() + " · text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"))
+            return paged_text(file_type.upper() + " · text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"))
         if ext == "epub":
             parts = [s for s in z.namelist() if s.lower().endswith((".xhtml", ".html", ".htm"))]
             parts = ordered_parts(parts)
@@ -818,6 +870,8 @@ def office(file_type=ext):
                 root = parts[page]
         tags = {"p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
         lines = ["".join(p.itertext()) for p in root.iter() if tag(p) in tags]
+        if ext == "odt":
+            return paged_text(ext.upper() + " · text", "\n".join(lines))
         emit(ext.upper() + " · text", "\n".join(lines), len(parts))
 
 

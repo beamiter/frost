@@ -2,6 +2,7 @@
 //! verifies the gesture, foreground process, file and restored reader frame.
 //! Keep in sync across Anvil, Forge, Ember, Frost and Aether.
 use jterm_core::codex_preview::Action;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -11,6 +12,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 const TEXT_LIMIT: usize = 192 * 1024;
+// Native source previews scan at most this much input for page boundaries.
+// Decoder fallbacks and larger files retain the original prefix-only budget.
+const SOURCE_LIMIT: usize = 4 * 1024 * 1024;
 const PIXELS: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Document {
@@ -250,14 +254,23 @@ pub(crate) fn open_default(path: &Path) -> Result<OpenRequest, String> {
     OpenRequest::start(path, Command::new("/usr/bin/xdg-open"))
 }
 
+fn escape_for_display(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_control() && !matches!(c, '\n' | '\t');
+    }
+    c.is_control()
+        || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
+        || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn visible(text: &str) -> String {
+    visible_normalized(&text.replace("\r\n", "\n"))
+}
+
+fn visible_normalized(text: &str) -> String {
     let mut out = String::new();
-    for c in text.replace("\r\n", "\n").chars() {
-        if !matches!(c, '\n' | '\t')
-            && (c.is_control()
-                || jterm_core::review_input::is_terminal_visual_spoofing_character(c)
-                || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+    for c in text.chars() {
+        if escape_for_display(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -270,19 +283,63 @@ fn visible(text: &str) -> String {
     out
 }
 
+// Count the bytes as displayed, not the encoded file bytes. Keep only the
+// requested slice and the last complete line boundary, even for a long
+// sequence of controls that expands considerably when escaped.
+fn source_window(text: &str, page: usize, limit: usize) -> Option<(&str, usize)> {
+    // One Unicode scalar or its \u{10ffff} escape must always fit.
+    assert!(limit >= 10);
+    let (mut start, mut used, mut current) = (0, 0, 0);
+    let mut line_break: Option<(usize, usize)> = None;
+    let mut selected = None;
+    let displayed_bytes = |ch: char| {
+        if escape_for_display(ch) {
+            ch.escape_unicode().len()
+        } else {
+            ch.len_utf8()
+        }
+    };
+    for (index, ch) in text.char_indices() {
+        let width = displayed_bytes(ch);
+        if used + width > limit {
+            // Only move an entire line if it fits on the next page.
+            // Otherwise use the remaining space for its first fragment.
+            let (end, consumed) = line_break
+                .take()
+                .filter(|&(end, _)| {
+                    let line = text[end..].split_inclusive('\n').next().unwrap_or_default();
+                    line.len() <= limit && line.chars().map(displayed_bytes).sum::<usize>() <= limit
+                })
+                .unwrap_or((index, used));
+            if current == page {
+                selected = Some(&text[start..end]);
+            }
+            current += 1;
+            start = end;
+            used -= consumed;
+        }
+        used += width;
+        if ch == '\n' {
+            line_break = Some((index + ch.len_utf8(), used));
+        }
+    }
+    if current == page {
+        selected = Some(&text[start..]);
+    }
+    selected.map(|slice| (slice, current + 1))
+}
+
 fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
     let convert = match bytes.get(..2)? {
         [0xff, 0xfe] => u16::from_le_bytes,
         [0xfe, 0xff] => u16::from_be_bytes,
         _ => return None,
     };
-    if bytes.len() % 2 != 0 {
+    let (pairs, remainder) = bytes[2..].as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    let mut units: Vec<_> = bytes[2..]
-        .chunks_exact(2)
-        .map(|b| convert([b[0], b[1]]))
-        .collect();
+    let mut units: Vec<_> = pairs.iter().copied().map(convert).collect();
     if truncated && matches!(units.last(), Some(0xd800..=0xdbff)) {
         units.pop();
     }
@@ -291,42 +348,50 @@ fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
         .filter(|s| !s.contains('\0'))
 }
 
-fn source(file: File, size: u64) -> io::Result<Document> {
-    use std::fmt::Write;
-    let mut bytes = Vec::new();
-    file.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > TEXT_LIMIT;
-    bytes.truncate(TEXT_LIMIT);
-    if let Some(text) = utf16_source(&bytes, truncated) {
-        return Ok(Document {
-            label: if truncated {
-                "UTF-16 · partial"
-            } else {
-                "UTF-16"
-            }
-            .into(),
-            pages: 1,
-            content: Content::Text(visible(&text)),
-        });
+fn decode_source(bytes: &[u8], truncated: bool) -> Option<(&'static str, Cow<'_, str>)> {
+    if let Some(text) = utf16_source(bytes, truncated) {
+        return Some(("UTF-16", Cow::Owned(text)));
     }
-    let valid = match std::str::from_utf8(&bytes) {
-        Ok(text) => Some(text),
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
         Err(e) if truncated && e.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
         }
-        _ => None,
+        _ => return None,
     };
-    let (label, text) = if let Some(text) = valid.filter(|s| !s.contains('\0')) {
-        let display = visible(text);
-        let label = if truncated {
-            "Source · partial"
-        } else if display != text.replace("\r\n", "\n") {
-            "Source · escaped"
-        } else {
-            "Source"
-        };
-        (label, display)
+    (!text.contains('\0')).then_some(("Source", Cow::Borrowed(text)))
+}
+
+fn source(file: File, size: u64, requested: Option<usize>) -> Result<Document, String> {
+    use std::fmt::Write;
+    let limit = if requested.is_some() && size <= SOURCE_LIMIT as u64 {
+        SOURCE_LIMIT
     } else {
+        TEXT_LIMIT
+    };
+    let page = requested.unwrap_or_default();
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let mut truncated = bytes.len() > limit;
+    if truncated {
+        // The file may have grown past SOURCE_LIMIT after metadata().
+        bytes.truncate(TEXT_LIMIT);
+    }
+    let decoded = decode_source(&bytes, truncated).or_else(|| {
+        // An incomplete edit beyond the old prefix must not turn a
+        // previously readable file into a hex dump.
+        if bytes.len() <= TEXT_LIMIT {
+            return None;
+        }
+        truncated = true;
+        decode_source(&bytes[..TEXT_LIMIT], true)
+    });
+    let Some((encoding, text)) = decoded else {
+        if page != 0 {
+            return Err(PAGE_MISSING.into());
+        }
         let mut out = String::new();
         for (i, row) in bytes[..bytes.len().min(4096)].chunks(16).enumerate() {
             let _ = write!(out, "{:08x}   ", i * 16);
@@ -341,10 +406,29 @@ fn source(file: File, size: u64) -> io::Result<Document> {
             content: Content::Text(out),
         });
     };
+    let normalized = text.replace("\r\n", "\n");
+    let (slice, pages) = if requested.is_some() && !truncated {
+        source_window(&normalized, page, TEXT_LIMIT)
+    } else {
+        (page == 0).then_some((normalized.as_str(), 1))
+    }
+    .ok_or(PAGE_MISSING)?;
+    let display = visible_normalized(slice);
+    // Paged coordinates are local. Only unmodified, single-page UTF-8
+    // text may export a line number as an absolute source location.
+    let label = if truncated {
+        format!("{encoding} · partial")
+    } else if pages > 1 {
+        format!("{encoding} · paged")
+    } else if display != slice {
+        format!("{encoding} · escaped")
+    } else {
+        encoding.into()
+    };
     Ok(Document {
-        label: label.into(),
-        pages: 1,
-        content: Content::Text(text),
+        label,
+        pages,
+        content: Content::Text(display),
     })
 }
 
@@ -398,10 +482,7 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let ext = extension(path);
     let Some(kind) = kind(&ext) else {
-        if page != 0 {
-            return Err(PAGE_MISSING.into());
-        }
-        return source(file, size).map_err(|e| e.to_string());
+        return source(file, size, Some(page));
     };
     // Notebook source previews must never fall back to serialized outputs.
     if page == 0
@@ -414,7 +495,7 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
         let mut original = file.try_clone().map_err(|e| e.to_string())?;
         return render(file, size, kind, &ext, page).or_else(|_| {
             original.rewind().map_err(|e| e.to_string())?;
-            source(original, size).map_err(|e| e.to_string())
+            source(original, size, None)
         });
     }
     render(file, size, kind, &ext, page)
@@ -622,6 +703,75 @@ mod tests {
     }
 
     #[test]
+    fn source_pages_preserve_lines_and_bound_escaped_scalars() {
+        let text = format!("a\n{}\n尾\u{202e}中\u{e0100}🦀\nlast", "x".repeat(71));
+        assert_eq!(source_window(&text, 0, 10).unwrap().0, "a\nxxxxxxxx");
+        assert_eq!(source_window("a\n123456789", 0, 10).unwrap().0, "a\n");
+        for limit in 10..50 {
+            let (_, pages) = source_window(&text, 0, limit).unwrap();
+            let mut assembled = String::new();
+            for index in 0..pages {
+                let (slice, count) = source_window(&text, index, limit).unwrap();
+                assert_eq!(count, pages);
+                assert!(!slice.is_empty());
+                assert!(visible_normalized(slice).len() <= limit);
+                assembled.push_str(slice);
+            }
+            assert_eq!(assembled, text);
+            assert_eq!(source_window(&text, pages, limit), None);
+        }
+        assert_eq!(source_window("", 0, 10), Some(("", 1)));
+    }
+
+    #[test]
+    fn native_source_paging_survives_encoding_changes_and_shrinking_files() {
+        let dir = std::env::temp_dir().join(format!("frost-source-pages-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let text = format!("{}🦀", "a".repeat(TEXT_LIMIT - 3));
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        for (bytes, label) in [
+            (text.as_bytes(), "Source · paged"),
+            (utf16.as_slice(), "UTF-16 · paged"),
+        ] {
+            fs::write(&file, bytes).unwrap();
+            let mut assembled = String::new();
+            for index in 0..2 {
+                let doc = load(&file, index).unwrap();
+                assert_eq!(doc.pages, 2);
+                assert_eq!(doc.label, label);
+                let Content::Text(slice) = doc.content else {
+                    panic!("expected text")
+                };
+                assert!(slice.len() <= TEXT_LIMIT);
+                assembled.push_str(&slice);
+            }
+            assert_eq!(assembled, text);
+            assert!(matches!(load(&file, 2), Err(e) if e == PAGE_MISSING));
+        }
+        // Both encodings end mid-scalar while a writer appends data.
+        let incomplete = format!("{text}🦀");
+        for bytes in [
+            &incomplete.as_bytes()[..incomplete.len() - 1],
+            &utf16[..utf16.len() - 2],
+        ] {
+            fs::write(&file, bytes).unwrap();
+            let (index, doc) = load_current(&file, 1).unwrap();
+            assert_eq!(index, 0);
+            assert!(doc.label.ends_with(" · partial"));
+            assert!(matches!(doc.content, Content::Text(s) if s.starts_with("aaa")));
+        }
+        fs::write(&file, "short\r\r\nend").unwrap();
+        let (index, doc) = load_current(&file, 1).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(doc.pages, 1);
+        assert_eq!(doc.label, "Source · escaped");
+        assert!(matches!(doc.content, Content::Text(s) if s == "short\\u{d}\nend"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn protocol_rejects_partial_pixels_and_stale_pages() {
         assert!(decode(b"2 1 1 PDF\n1234", 1).is_some());
         for invalid in [
@@ -687,7 +837,7 @@ mod tests {
         let launcher = root.join("test.desktop");
         fs::write(&launcher, "").unwrap();
         assert!(open_default(&launcher).is_err());
-        fs::write(&file, vec![b'a'; TEXT_LIMIT + 1]).unwrap();
+        fs::write(&file, vec![b'a'; SOURCE_LIMIT + 1]).unwrap();
         let doc = load(&file, 0).unwrap();
         assert_eq!(doc.label, "Source · partial");
         fs::write(&file, [0, 1, 2]).unwrap();
