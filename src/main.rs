@@ -33735,7 +33735,7 @@ impl Frost {
                     badge,
                     bookmarked_unified,
                     inset + terminal_view::BLOCK_ACTION_CELLS,
-                    &fits,
+                    fits,
                 );
                 row.badge = Some((badge, color));
                 row.actions = true;
@@ -33744,7 +33744,7 @@ impl Frost {
                 .find(|badge| fits(badge.chars().count() + inset))
             {
                 let badge =
-                    Self::decorate_unified_bookmark_badge(badge, bookmarked_unified, inset, &fits);
+                    Self::decorate_unified_bookmark_badge(badge, bookmarked_unified, inset, fits);
                 row.badge = Some((badge, color));
             }
         }

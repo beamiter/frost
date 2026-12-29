@@ -21,6 +21,39 @@ def words(text):
 
 
 class EvidenceGuardTests(unittest.TestCase):
+    def test_foreground_sleep_is_the_shells_live_group_leader(self):
+        shell = dict(identity(31), foreground=41)
+        job = dict(identity(41), parent=31)
+        for owner, child, name, expected in [
+            (shell, job, 'sleep', job),
+            (None, job, 'sleep', None),
+            (dict(shell, foreground=-1), job, 'sleep', None),
+            (dict(shell, group=41), job, 'sleep', None),
+            (shell, None, 'sleep', None),
+            (shell, job, 'bash', None),
+            (shell, dict(job, parent=30), 'sleep', None),
+            (shell, dict(job, group=40), 'sleep', None),
+            (shell, dict(job, state='Z'), 'sleep', None),
+        ]:
+            with self.subTest(owner=owner, child=child, name=name):
+                states = {31: owner, 41: child}
+                with patch.object(fixture, 'process_state', side_effect=states.get), \
+                     patch.object(Path, 'read_text', return_value=name + '\n'):
+                    self.assertEqual(fixture.foreground_sleep(31), expected)
+
+    def test_close_button_antialiasing_keeps_the_letter_open(self):
+        # Samples from the red terminal action and the blue Eva panel.
+        # Grayscale alone darkens the red fringe; green alone darkens Eva's.
+        for pixel, expected in [((205, 49, 49), 255), ((217, 99, 99), 255),
+                                ((253, 249, 249), 0), ((114, 126, 144), 255),
+                                ((213, 222, 236), 0), ((28, 41, 58), 255)]:
+            with self.subTest(pixel=pixel):
+                image = fixture.Image.new('RGB', (3, 2), pixel)
+                mask = fixture.prepare_ocr(image)
+                self.assertEqual(mask.size, (6, 4))
+                self.assertEqual(mask.getextrema(), (expected, expected))
+        self.assertIsNone(fixture.button(words('Clese window'), 'Close window'))
+
     def test_original_live_identity(self):
         a = identity(3)
         self.assertTrue(fixture.same_live_process(a, a.copy()))

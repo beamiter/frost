@@ -15,7 +15,7 @@ import sys
 if sys.version_info < (3, 11):
     import tomli
     sys.modules["tomllib"] = tomli
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 
 def wait(check, label, seconds=25):
@@ -44,6 +44,26 @@ def process_state(pid):
         return None
 
 
+def foreground_sleep(shell):
+    # This fixture launches a single external command, so its process group
+    # leader is the job itself. The shell's tpgid also works on kernels that
+    # omit the optional /proc/<pid>/task/<pid>/children file.
+    owner = process_state(shell)
+    if not owner or owner['foreground'] <= 0 or owner['foreground'] == owner['group']:
+        return None
+    pid = owner['foreground']
+    try:
+        if Path(f'/proc/{pid}/comm').read_text().strip() != 'sleep':
+            return None
+    except FileNotFoundError:
+        return None
+    state = process_state(pid)
+    if (state and state['parent'] == shell and state['group'] == pid
+            and state['state'] not in ('Z', 'X')):
+        return state
+    return None
+
+
 def same_live_process(identity, current):
     return (current is not None and current['pid'] == identity['pid']
             and current['start_time'] == identity['start_time']
@@ -58,6 +78,16 @@ def assert_jobs_live(jobs):
             'Original foreground job exited or its PID was reused'
 
 
+def prepare_ocr(image):
+    # The red button bleeds into antialiased white glyphs in grayscale,
+    # filling the hole in the "o" in "Close". Cap the brightness at green
+    # to suppress red fringes while retaining grayscale on Eva's blue panel.
+    brightness = ImageChops.darker(ImageOps.grayscale(image), image.getchannel('G'))
+    inverted = ImageOps.invert(brightness)
+    mask = inverted.point(lambda value: 255 if value > 130 else 0)
+    return mask.resize((image.width * 2, image.height * 2))
+
+
 def ocr_words(tsv):
     # Tesseract emits literal quotes in its tab-separated text field.
     # Treating a leading quote as CSV syntax can swallow later button rows.
@@ -65,10 +95,15 @@ def ocr_words(tsv):
     return [row for row in rows if row['text'].strip()]
 
 
+def visible_control(words):
+    return next((phrase for phrase in ('Close window', 'Keep window open', 'Close anyway', 'Cancel')
+                 if button(words, phrase) is not None), None)
+
+
 def assert_dialog_absent(words):
     assert words and any(row.get('text', '').strip() for row in words), 'No OCR text to establish dialog dismissal'
-    for phrase in ('Close window', 'Keep window open', 'Close anyway', 'Cancel'):
-        assert button(words, phrase) is None, 'Close confirmation remained visible: ' + phrase
+    phrase = visible_control(words)
+    assert phrase is None, 'Close confirmation remained visible: ' + phrase
 
 
 def button(words, phrase):
@@ -121,9 +156,7 @@ def main():
         name = f'{observation:03}-{label}'
         smoke.screenshot(name)
         image = Image.open(out / (name + '.png')).convert('RGB')
-        # A fixed threshold preserves white text on Frost's red close button;
-        # retain the original screenshot as the native observation.
-        prepared = ImageOps.invert(ImageOps.grayscale(image)).point(lambda value: 255 if value > 130 else 0).resize((image.width*2, image.height*2))
+        prepared = prepare_ocr(image)
         prepared.save(out / (name + '-ocr.png'))
         env = dict(smoke.env, OMP_THREAD_LIMIT='1')
         text = subprocess.check_output(['tesseract', str(out / (name + '-ocr.png')), 'stdout', '--psm', '11', 'tsv'],
@@ -140,6 +173,20 @@ def main():
     def request_close():
         smoke.key('F4', ('alt',))
         return observe_button('terminal-confirmation', 'Close window')
+
+    def observe_dismissal(label):
+        # A software renderer can still present the previous frame after
+        # input. Wait for the controls to disappear without repeating input.
+        def dismissed():
+            sample = rows(label)
+            assert app.poll() is None
+            assert_jobs_live(jobs)
+            if visible_control(sample):
+                return False
+            assert_dialog_absent(sample)
+            return True
+
+        wait(dismissed, label)
 
     try:
         xvfb_log = (out / 'xvfb.log').open('w')
@@ -168,25 +215,7 @@ def main():
             shell = int(wait(lambda: marker.read_text().strip() if marker.exists() else None,
                              label + ' shell identity'))
             assert shell not in shells, 'New tab must own a different shell'
-            children_path = Path(f'/proc/{shell}/task/{shell}/children')
-
-            def find_job():
-                for pid in children_path.read_text().split():
-                    try:
-                        if Path(f'/proc/{pid}/comm').read_text().strip() != 'sleep':
-                            continue
-                    except FileNotFoundError:
-                        continue
-                    state = process_state(int(pid))
-                    owner = process_state(shell)
-                    if (state and owner and state['parent'] == shell
-                            and state['state'] not in ('Z', 'X')
-                            and state['group'] != owner['group']
-                            and owner['foreground'] == state['group']):
-                        return state
-                return None
-
-            job = wait(find_job, label + ' real foreground sleep')
+            job = wait(lambda: foreground_sleep(shell), label + ' real foreground sleep')
             shells.append(shell)
             jobs.append(job)
             result[label] = dict(shell_pid=shell, job_pid=job['pid'],
@@ -207,14 +236,14 @@ def main():
         time.sleep(.3)
         assert app.poll() is None
         assert_jobs_live(jobs)
-        assert_dialog_absent(rows('after-cancel'))
+        observe_dismissal('after-cancel')
         result['cancel_preserves_job'] = True
         request_close()
         smoke.key('Escape')
         time.sleep(.3)
         assert app.poll() is None
         assert_jobs_live(jobs)
-        assert_dialog_absent(rows('after-escape'))
+        observe_dismissal('after-escape')
         result['escape_preserves_job'] = True
         point = request_close()
         assert_jobs_live(jobs)
@@ -225,7 +254,7 @@ def main():
             time.sleep(.3)
             assert app.poll() is None
             assert_jobs_live(jobs)
-            assert_dialog_absent(rows('after-eva-cancel'))
+            observe_dismissal('after-eva-cancel')
             # Cancelling Eva withdrawal revokes the earlier terminal approval.
             point = request_close()
             assert_jobs_live(jobs)

@@ -707,9 +707,7 @@ fn unified_zone_frame_visual(
     let bottom_hairline = if segment.real_bottom {
         if segment.selection_active {
             Some(alpha(block_accent, 0.56))
-        } else if segment.selected {
-            Some(alpha(block_accent, 0.34))
-        } else if rail_hovered && segment.kind != BlockCardKind::Active {
+        } else if segment.selected || (rail_hovered && segment.kind != BlockCardKind::Active) {
             Some(alpha(block_accent, 0.34))
         } else if hovered && segment.kind != BlockCardKind::Active {
             Some(alpha(default_fg, 0.18))

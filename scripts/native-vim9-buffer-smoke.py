@@ -172,6 +172,18 @@ def main():
                            and len(regions["panes"]) == expected_panes
                            and all(count > 30 for count in regions["panes"].values())) else None
 
+    def painted_fallback(name, leftcol, reason):
+        # Entering an Ex command also temporarily hides native RGB. Require
+        # Vim and the bridge to agree on the requested normal-mode viewport
+        # before accepting the independently captured compatibility pixels.
+        sample = state()
+        frame = sample.get("render", {})
+        if (sample.get("mode") != "n" or frame.get("mode") != "n"
+                or sample.get("leftcol") != leftcol or frame.get("leftcol") != leftcol
+                or frame.get("supported") is not False or reason not in frame.get("reason", "")):
+            return None
+        return frame if color_count(name) == 0 else None
+
     def focused_form(name, unavailable=False):
         image = capture(name)
         # Iced applies the dark theme's primary-strong border only after
@@ -756,23 +768,25 @@ def main():
         # Assert its explicit compatibility reason and that the same windows
         # recover after real Vim input returns the viewport to column zero.
         command("normal! gg0zl")
-        clipped = wait_for(lambda: state().get("render")
-                           if not state().get("render", {}).get("supported", True)
-                           and "clipped or zero-width" in state().get("render", {}).get("reason", "")
-                           else None, "explicit clipped-CJK compatibility reason", app)
-        wait_for(lambda: color_count("clipped-cjk") == 0, "clipped CJK uses compatibility pixels", app)
-        report["clipped_cjk_fallback"] = clipped
+        report["clipped_cjk_fallback"] = wait_for(
+            lambda: painted_fallback("clipped-cjk", 1, "clipped or zero-width"),
+            "clipped CJK uses compatibility pixels", app)
         assert fresh_state("complete clipped-CJK state")["leftcol"] == 1
         command("normal! 0")
         report["clipped_cjk_recovery_rgb"] = wait_for(
             lambda: native_splits("clipped-cjk-recovered", 2, 2), "native RGB restored after CJK boundary scroll", app)
         assert fresh_state("complete recovered CJK state")["leftcol"] == 0
-        # A supported split layout must still fail closed for unsupported
-        # decorations in any participating window and recover afterwards.
-        command("setlocal list")
-        wait_for(lambda: color_count("compatible") == 0, "unsupported list view removed native RGB", app)
+        # Plain 'list' can render natively. Activate a real horizontal-edge
+        # marker in one split, scrolling two cells to avoid clipping a CJK
+        # glyph and accidentally repeating the preceding fallback.
+        command("setlocal list listchars=precedes:<")
+        command("normal! gg02zl")
+        report["listchars_fallback"] = wait_for(
+            lambda: painted_fallback("compatible", 2, "listchars horizontal-edge marker"),
+            "unsupported listchars edge removed native RGB", app)
         report["fallback_rgb_pixels"] = 0
-        command("setlocal nolist")
+        command("normal! 0")
+        command("setlocal nolist listchars<")
         report["restored_split_rgb"] = wait_for(
             lambda: native_splits("restored-splits", 2, 2), "native splits restored after fallback", app)
         command("only")

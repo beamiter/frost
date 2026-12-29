@@ -381,6 +381,31 @@ class BufferSmokeTests(unittest.TestCase):
         self.assertIs(probe("buffer-first"), visible)
         self.assertEqual(capture.call_count, 2)
 
+    def test_fallback_requires_matching_normal_frames_and_zero_native_pixels(self):
+        reason = "listchars horizontal-edge marker"
+        frame = dict(mode="n", supported=False, leftcol=2,
+                     reason=f"This active {reason} uses the compatibility view")
+        expected = dict(mode="n", leftcol=2, render=frame)
+        state = Mock()
+        pixels = Mock(side_effect=[1, 0])
+        probe = self.extracted("painted_fallback", {"state": state, "color_count": pixels})
+        stale_samples = (
+            {}, dict(expected, mode="c"), dict(expected, leftcol=1),
+            dict(expected, render=dict(frame, mode="c")),
+            dict(expected, render=dict(frame, leftcol=1)),
+            dict(expected, render=dict(frame, supported=True)),
+            dict(expected, render=dict(frame, reason="A clipped or zero-width Vim glyph")),
+        )
+        for stale in stale_samples:
+            state.return_value = stale
+            self.assertIsNone(probe("compatible", 2, reason))
+        pixels.assert_not_called()
+        state.return_value = expected
+        self.assertIsNone(probe("compatible", 2, reason))
+        self.assertIs(probe("compatible", 2, reason), frame)
+        self.assertEqual(state.call_count, len(stale_samples) + 2)
+        self.assertEqual(pixels.call_count, 2)
+
     def test_visible_wrong_geometry_is_returned_for_strict_assertion(self):
         wrong = {"pixels": 31, "x_regions": [[200, 400]], "y_regions": [[100, 120]]}
         capture = Mock(return_value=wrong)
