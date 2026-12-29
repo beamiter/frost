@@ -47,7 +47,17 @@ impl Press {
 
 impl Input {
     pub(super) fn native_open_deadline(&self) -> Option<Instant> {
-        self.pending.as_ref()?.native_open_due
+        self.pending
+            .as_ref()?
+            .native_open
+            .as_ref()
+            .map(NativeOpen::next_wake)
+    }
+
+    pub(super) fn native_open_tick(&mut self, due: Instant) {
+        if let Some(open) = self.pending.as_mut().and_then(|p| p.native_open.as_mut()) {
+            open.presentation_tick(due);
+        }
     }
 
     pub(super) fn claim_key(&mut self, ticket: TerminalAttachment, key: Physical) {
@@ -84,10 +94,41 @@ struct Pending {
     preview: Preview,
     // Both the editor and desktop targets may originate from the open
     // gesture. The path alone cannot distinguish it from edit or folder.
-    native_open_due: Option<Instant>,
+    native_open: Option<NativeOpen>,
     queue: Queue,
     stage: Stage,
     recheck: PathCheck,
+}
+
+// Only a matching presentation tick can consume the hint. An idle poll can
+// run after the deadline without requesting a redraw. Advancing there would
+// mark the queued tick stale and leave the hint invisible until timeout.
+struct NativeOpen {
+    hint_at: Option<Instant>,
+    timeout: Instant,
+}
+
+impl NativeOpen {
+    fn start(action: Action, now: Instant) -> Option<Self> {
+        Some(Self {
+            timeout: native_open_due(action, now)?,
+            hint_at: Some(now + Duration::from_millis(600)),
+        })
+    }
+
+    fn next_wake(&self) -> Instant {
+        self.hint_at.unwrap_or(self.timeout).min(self.timeout)
+    }
+
+    fn presentation_tick(&mut self, due: Instant) {
+        if self.hint_at == Some(due) {
+            self.hint_at = None;
+        }
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.hint_at.is_none() && now < self.timeout
+    }
 }
 
 // This wake is only a backstop for a silent PTY. Preview remains the
@@ -419,7 +460,7 @@ impl Frost {
                         ticket: prior.ticket,
                         group: prior.group,
                         preview: prior.panel,
-                        native_open_due: None,
+                        native_open: None,
                         queue: Queue::default(),
                         stage: Stage::Clearing,
                         recheck: PathCheck::default(),
@@ -449,7 +490,7 @@ impl Frost {
                     ticket,
                     group,
                     preview,
-                    native_open_due: native_open_due(action, Instant::now()),
+                    native_open: NativeOpen::start(action, Instant::now()),
                     queue: Queue::default(),
                     stage: Stage::ReadingPath,
                     recheck: PathCheck::default(),
@@ -710,17 +751,8 @@ impl Frost {
         }
     }
 
-    // No PTY input is sent on expiry. In particular, a late path page is
-    // not proof that it is still safe to toggle it or launch a viewer.
-    fn expire_native_open(&mut self) {
-        let Some(pending) = self.preview_input.pending.as_ref() else {
-            return;
-        };
-        if pending.native_open_due.is_none() || !pending.preview.expired() {
-            return;
-        }
-        let owner = self
-            .sessions
+    fn native_open_owner(&self, pending: &Pending) -> Option<usize> {
+        self.sessions
             .get(self.active)
             .filter(|session| {
                 self.focused
@@ -734,7 +766,30 @@ impl Frost {
                         jterm_core::process::tty_foreground_pgid(session.master_fd),
                     )
             })
-            .map(|session| session.id);
+            .map(|session| session.id)
+    }
+
+    pub(super) fn waiting_for_codex_path(&self) -> bool {
+        self.preview_input.pending.as_ref().is_some_and(|pending| {
+            pending
+                .native_open
+                .as_ref()
+                .is_some_and(|open| open.waiting(Instant::now()))
+                && !pending.preview.expired()
+                && self.native_open_owner(pending).is_some()
+        })
+    }
+
+    // No PTY input is sent on expiry. In particular, a late path page is
+    // not proof that it is still safe to toggle it or launch a viewer.
+    fn expire_native_open(&mut self) {
+        let Some(pending) = self.preview_input.pending.as_ref() else {
+            return;
+        };
+        if pending.native_open.is_none() || !pending.preview.expired() {
+            return;
+        }
+        let owner = self.native_open_owner(pending);
         self.preview_input.pending = None;
         if let Some(id) = owner {
             self.push_toast_for(
@@ -893,7 +948,7 @@ impl Frost {
         let collected = matches!(target, Some(Target::Collect(_)));
         match target {
             Some(Target::System(path) | Target::Vim(path, _))
-                if pending.native_open_due.is_some() && !crate::codex_document::is_html(&path) =>
+                if pending.native_open.is_some() && !crate::codex_document::is_html(&path) =>
             {
                 return Some(self.preview_codex_document(id, &path));
             }
@@ -981,6 +1036,57 @@ mod tests {
         assert!(!allowed(Some(&replaced), Some(42), Some(42)));
         assert!(!allowed(Some(&current), Some(43), Some(42)));
         assert!(!allowed(Some(&current), Some(42), None));
+    }
+
+    #[test]
+    fn native_open_hint_wakes_once_without_extending_the_timeout() {
+        let start = Instant::now();
+        let hint = start + Duration::from_millis(600);
+        let timeout = native_open_due(Action::Open, start).unwrap();
+        let mut open = NativeOpen::start(Action::Open, start).unwrap();
+        assert_eq!(open.next_wake(), hint);
+        open.presentation_tick(hint - Duration::from_millis(1));
+        assert!(!open.waiting(hint));
+        assert_eq!(open.next_wake(), hint);
+        open.presentation_tick(hint);
+        assert!(open.waiting(hint));
+        assert_eq!(open.next_wake(), timeout);
+        open.presentation_tick(hint + Duration::from_millis(40));
+        assert_eq!(open.next_wake(), timeout);
+        assert!(!open.waiting(timeout));
+    }
+
+    #[test]
+    fn native_open_hint_survives_idle_poll_after_deadline_until_matching_tick() {
+        let start = Instant::now();
+        let mut open = NativeOpen::start(Action::Open, start).unwrap();
+        let queued = open.next_wake();
+        let now = queued + Duration::from_millis(5);
+        // An idle poll or unrelated wake must leave the queued tick current.
+        assert!(!open.waiting(now));
+        open.presentation_tick(now);
+        assert_eq!(open.next_wake(), queued);
+        assert!(!open.waiting(now));
+        open.presentation_tick(queued);
+        assert!(open.waiting(now));
+        assert_eq!(open.next_wake(), open.timeout);
+    }
+
+    #[test]
+    fn native_open_hint_rejects_other_actions_and_expired_wakes() {
+        let start = Instant::now();
+        for action in [Action::Add, Action::Clear, Action::Edit, Action::Folder] {
+            assert!(NativeOpen::start(action, start).is_none());
+        }
+        let title = Action::Click {
+            row: 0,
+            col: 3,
+            double: true,
+        };
+        let mut open = NativeOpen::start(title, start).unwrap();
+        let late = open.timeout + Duration::from_millis(1);
+        open.presentation_tick(late);
+        assert!(!open.waiting(late));
     }
 
     #[test]

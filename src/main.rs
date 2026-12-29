@@ -26552,7 +26552,8 @@ impl Frost {
                 }
             }
             Message::SearchRefreshTick => self.refresh_search_matches(true),
-            Message::TerminalPresentationTick(_) => {
+            Message::TerminalPresentationTick(due) => {
+                self.preview_input.native_open_tick(due);
                 let now = std::time::Instant::now();
                 if self.window_resize_due.is_some_and(|due| now >= due) {
                     self.window_resize_due = None;
@@ -29112,12 +29113,25 @@ impl Frost {
         stack![Element::from(dismiss), Element::from(centered)].into()
     }
 
-    /// Bottom-right toast stack. Each toast is click-dismissable.
-    fn toast_overlay(&self) -> Element<'_, Message> {
+    /// Bottom-right toast stack. Only queued toasts are click-dismissable.
+    fn toast_overlay(&self, waiting_for_path: bool) -> Element<'_, Message> {
         let mut col = column![].spacing(6);
         let panel_bg = self.c_panel();
         let border_color = self.c_border();
         let text_color = self.c_text();
+        // Keep progress outside the bounded queue. It cannot evict a warning
+        // or change the indices of existing dismiss buttons.
+        if waiting_for_path {
+            col = col.push(
+                container(
+                    text("Waiting for Codex to confirm the file path…")
+                        .size(self.effective_font_size())
+                        .color(text_color),
+                )
+                .padding([7, 12])
+                .style(self.popup_style()),
+            );
+        }
         for (idx, t) in self.toasts.iter().enumerate() {
             let (glyph, accent) = match t.kind {
                 ToastKind::CodexPreview(id)
@@ -35756,12 +35770,15 @@ impl Frost {
         } else {
             root
         };
+        let waiting_for_path = self.waiting_for_codex_path();
         let root = crate::widget_identity_scope::transient_overlay(
             root,
-            self.toasts
-                .iter()
-                .any(|toast| !matches!(toast.kind, ToastKind::FindCopy { .. }))
-                .then(|| self.toast_overlay()),
+            (waiting_for_path
+                || self
+                    .toasts
+                    .iter()
+                    .any(|toast| !matches!(toast.kind, ToastKind::FindCopy { .. })))
+            .then(|| self.toast_overlay(waiting_for_path)),
         );
         // Resize grips sit above everything, including the overlays: the
         // window border has to stay grabbable whatever panel is open.
