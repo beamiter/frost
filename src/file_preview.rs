@@ -1729,6 +1729,9 @@ impl Page {
                 }
             }
             Content::Image { .. } => {
+                // An invisible Find bar must not consume Escape after leaving
+                // a comic's text index. Preserve the query for the next index.
+                self.find_open = false;
                 self.matches = SourceMatches::default();
                 self.find_selection = None;
                 self.line_states.clear();
@@ -5857,6 +5860,48 @@ mod tests {
         assert_eq!(page.selected_text(), None);
         page.select_line(2);
         assert_eq!(page.selected_text(), Some("changed"));
+    }
+
+    #[test]
+    fn comic_image_dismisses_find_but_keeps_the_query_for_the_index() {
+        let path = Path::new("/tmp/story.cbz");
+        let target = ReadTarget::codex_document(path).unwrap();
+        let mut page = Page::new(1, 2, target, false, 600.);
+        let snapshot = |index, content| {
+            Ok(Preview::new(
+                path.into(),
+                content,
+                None,
+                Some(DocumentPage {
+                    label: "CBZ".into(),
+                    index,
+                    pages: 2,
+                }),
+            ))
+        };
+        let listing = || snapshot(1, Content::Text("page1.png".into()));
+        page.finish_read(listing());
+        page.set_find_open(true);
+        page.edit_find("page");
+        page.finish_read(Err("unreadable".into()));
+        assert!(page.find_open);
+        page.finish_read(listing());
+        assert!(page.find_open);
+
+        page.finish_read(snapshot(
+            0,
+            Content::Image {
+                handle: iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
+                width: 1,
+                height: 1,
+            },
+        ));
+        assert!(!page.find_open);
+        assert!(page.matches.is_empty());
+        page.finish_read(listing());
+        assert!(!page.find_open);
+        assert_eq!(page.find_query, "page");
+        assert!(!page.matches.is_empty());
     }
 
     #[test]
