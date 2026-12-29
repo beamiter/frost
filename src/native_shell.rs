@@ -441,11 +441,42 @@ pub(crate) fn editor_sidebar_text<'a>(
     label: iced::widget::Text<'a>,
     editor: Option<crate::jvide_heading::Heading<'_>>,
 ) -> iced::widget::Text<'a> {
-    use crate::jvide_heading::Diagnostic;
-    match editor.and_then(|heading| heading.diagnostic()) {
-        Some(Diagnostic::Error) => label.style(text::danger),
-        Some(Diagnostic::Warning) => label.style(text::warning),
-        None => label,
+    // The selected row is the lightest of the glass navigation surfaces.
+    editor_text(label, editor, rgb(color::NAVIGATION_SELECTED))
+}
+
+fn editor_text<'a>(
+    label: iced::widget::Text<'a>,
+    editor: Option<crate::jvide_heading::Heading<'_>>,
+    surface: Color,
+) -> iced::widget::Text<'a> {
+    let Some(emphasis) = editor.and_then(|h| h.emphasis()) else {
+        return label;
+    };
+    label.style(move |theme| text::Style {
+        color: Some(editor_ink(emphasis, theme.palette(), surface)),
+    })
+}
+
+fn editor_ink(
+    emphasis: crate::jvide_heading::Emphasis,
+    palette: iced::theme::Palette,
+    surface: Color,
+) -> Color {
+    use crate::jvide_heading::Emphasis;
+    let ink = match emphasis {
+        Emphasis::Unsaved => palette.primary,
+        Emphasis::Shell => palette.text,
+        Emphasis::Error => palette.danger,
+        Emphasis::Warning => palette.warning,
+    };
+    let color = crate::theme::legible_accent(ink, surface, palette.text);
+    if color.relative_contrast(surface) >= 4.5 {
+        color
+    } else if Color::BLACK.relative_contrast(surface) >= 4.5 {
+        Color::BLACK
+    } else {
+        Color::WHITE
     }
 }
 
@@ -1702,6 +1733,7 @@ impl Frost {
             .width(Length::Fill)
             .wrapping(text::Wrapping::None)
             .font(font);
+        let heading = editor_text(heading, editor, rgb(color::CANVAS));
         let presentation = self.config.effective_terminal_mode().label();
         let subtitle = self.reference_session_location().map_or_else(
             || format!("{presentation} terminal"),
@@ -3481,6 +3513,28 @@ impl Frost {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+
+    #[test]
+    fn editor_ink_preserves_a_legible_accent_on_light_and_dark_surfaces() {
+        use crate::jvide_heading::Emphasis;
+        for theme in [iced::Theme::Light, iced::Theme::Dark] {
+            let mut palette = theme.palette();
+            let surface = palette.background;
+            let clean = editor_ink(Emphasis::Shell, palette, surface);
+            let dirty = editor_ink(Emphasis::Unsaved, palette, surface);
+            assert_eq!(clean, palette.text);
+            assert_ne!(dirty, clean);
+            assert!(dirty.relative_contrast(surface) >= 4.5);
+            palette.primary = surface;
+            let ink = editor_ink(Emphasis::Unsaved, palette, surface);
+            assert!(ink.relative_contrast(surface) >= 4.5);
+            palette.primary = palette.text;
+            assert_eq!(
+                editor_ink(Emphasis::Unsaved, palette, surface),
+                palette.text
+            );
+        }
+    }
 
     #[test]
     fn workspace_picker_keeps_all_tabs_scrollable_within_the_window() {
