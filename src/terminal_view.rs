@@ -613,6 +613,164 @@ fn block_action_button_visual(
     }
 }
 
+/// True when the pointer sits strictly inside the Unified left semantic rail
+/// strip (`[bounds.x, grid_left)`) of a finalized, selectable command row —
+/// strictly clear of column 0 text selection, collapsed summaries, alt screen,
+/// and application mouse reporting.
+#[allow(clippy::too_many_arguments)]
+fn unified_left_rail_hit(
+    mode: crate::config::TerminalMode,
+    pos: Point,
+    bounds: Rectangle,
+    grid_left: f32,
+    over_grid: bool,
+    finalized: bool,
+    collapsed_summary: bool,
+    app_mouse_active: bool,
+) -> bool {
+    mode == crate::config::TerminalMode::Unified
+        && over_grid
+        && finalized
+        && !collapsed_summary
+        && !app_mouse_active
+        && pos.x >= bounds.x
+        && pos.x < grid_left
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UnifiedZoneFrameVisual {
+    rail_color: Color,
+    rail_width: f32,
+    rail_alpha: f32,
+    top_hairline: Option<Color>,
+    bottom_hairline: Option<Color>,
+}
+
+/// Visual tokens for Unified mode's full-bleed left rail and subtle top/bottom
+/// accent hairlines on selected and hovered command zones.
+fn unified_zone_frame_visual(
+    segment: BlockCardSegment,
+    hovered: bool,
+    rail_hovered: bool,
+    default_fg: Color,
+    block_accent: Color,
+    stripe: Color,
+) -> UnifiedZoneFrameVisual {
+    let selected = segment.selection_active || segment.selected;
+    let rail_color = if selected || (rail_hovered && segment.kind != BlockCardKind::Failed) {
+        block_accent
+    } else {
+        stripe
+    };
+    let base_w: f32 = if segment.selection_active {
+        3.5
+    } else if segment.selected || segment.kind == BlockCardKind::Active {
+        3.0
+    } else {
+        2.5
+    };
+    let rail_width = if rail_hovered {
+        (base_w + 1.0).min(4.0)
+    } else {
+        base_w
+    };
+    let rail_alpha = if segment.selection_active || segment.kind == BlockCardKind::Active {
+        1.0
+    } else if rail_hovered {
+        0.96
+    } else if segment.selected || segment.kind == BlockCardKind::Failed {
+        0.9
+    } else if hovered {
+        0.84
+    } else {
+        0.66
+    };
+    let top_hairline = if segment.real_top {
+        if segment.selection_active {
+            Some(alpha(block_accent, 0.62))
+        } else if segment.selected {
+            Some(alpha(block_accent, 0.42))
+        } else if rail_hovered && segment.kind != BlockCardKind::Active {
+            Some(alpha(block_accent, 0.40))
+        } else if hovered && segment.kind != BlockCardKind::Active && segment.start_row > 0 {
+            Some(alpha(default_fg, 0.24))
+        } else if segment.start_row > 0 && segment.kind == BlockCardKind::Failed {
+            Some(alpha(stripe, 0.36))
+        } else if segment.start_row > 0 {
+            Some(alpha(default_fg, 0.14))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let bottom_hairline = if segment.real_bottom {
+        if segment.selection_active {
+            Some(alpha(block_accent, 0.56))
+        } else if segment.selected {
+            Some(alpha(block_accent, 0.34))
+        } else if rail_hovered && segment.kind != BlockCardKind::Active {
+            Some(alpha(block_accent, 0.34))
+        } else if hovered && segment.kind != BlockCardKind::Active {
+            Some(alpha(default_fg, 0.18))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    UnifiedZoneFrameVisual {
+        rail_color,
+        rail_width,
+        rail_alpha,
+        top_hairline,
+        bottom_hairline,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollbarMarkerRect {
+    bounds: Rectangle,
+    radius: f32,
+}
+
+/// Geometry for failed (red) and bookmarked (amber) ticks along the scrollbar.
+/// Standalone ticks span the inset track width with rounded caps so long
+/// sessions stay scannable; coincident failure + bookmark ticks split cleanly
+/// side-by-side (failure left, bookmark right) so neither conceals the other.
+fn scrollbar_marker_rect(
+    sb_x: f32,
+    track_top: f32,
+    track_h: f32,
+    fraction: f32,
+    is_bookmark: bool,
+    coincident: bool,
+) -> ScrollbarMarkerRect {
+    let height: f32 = if is_bookmark { 3.5 } else { 3.0 };
+    let span = (track_h - height).max(0.0);
+    let y = track_top + fraction.clamp(0.0, 1.0) * span;
+    let half = (SCROLLBAR_WIDTH * 0.5).max(2.0);
+    let (x, width) = if coincident {
+        if is_bookmark {
+            (sb_x + half, (SCROLLBAR_WIDTH - half).max(2.0))
+        } else {
+            (sb_x, half)
+        }
+    } else {
+        let inset = 1.0_f32.min((SCROLLBAR_WIDTH - 2.0).max(0.0) * 0.5);
+        (sb_x + inset, (SCROLLBAR_WIDTH - inset * 2.0).max(2.0))
+    };
+    ScrollbarMarkerRect {
+        bounds: Rectangle {
+            x,
+            y,
+            width,
+            height,
+        },
+        radius: (height * 0.5).min(1.5),
+    }
+}
+
 fn chat_card_mouse_action(button: MouseButton, completed: bool) -> Option<BlockMouseAction> {
     (completed && button == MouseButton::Right).then_some(BlockMouseAction::Menu)
 }
@@ -3017,12 +3175,13 @@ mod tests {
         block_card_stripe_bounds, block_card_visual, block_mouse_action,
         clipped_block_card_border_bounds, ctrl_link_eligible, glyph_joins_run, glyph_shaping,
         link_surface_eligible, measure_mono_ascii_advance, owns_mouse_release, run_layout_width,
-        should_use_cjk_fallback_font, should_use_math_symbol_fallback_font,
+        scrollbar_marker_rect, should_use_cjk_fallback_font, should_use_math_symbol_fallback_font,
         should_use_nerd_symbol_fallback_font, should_use_symbol_fallback_font,
-        stable_summary_activation, summary_label_clip, terminal_glyph_font, BlockCardKind,
-        BlockCardSegment, BlockMouseAction, BlockPaintRow, CollapsedSummaryPaint, Metrics,
-        MouseButton, SummaryPress, Theme, BLOCK_CARD_COMPACT_INSET, BLOCK_CARD_COMPACT_RADIUS,
-        BLOCK_CARD_INSET, BLOCK_CARD_RADIUS, BLOCK_GUTTER_WIDTH,
+        stable_summary_activation, summary_label_clip, terminal_glyph_font, unified_left_rail_hit,
+        unified_zone_frame_visual, BlockCardKind, BlockCardSegment, BlockMouseAction,
+        BlockPaintRow, CollapsedSummaryPaint, Metrics, MouseButton, SummaryPress, Theme,
+        BLOCK_CARD_COMPACT_INSET, BLOCK_CARD_COMPACT_RADIUS, BLOCK_CARD_INSET, BLOCK_CARD_RADIUS,
+        BLOCK_GUTTER_WIDTH, SCROLLBAR_WIDTH,
     };
     use crate::theme::ThemeExt;
     use iced::{Color, Point, Rectangle, Size};
@@ -4272,6 +4431,207 @@ mod tests {
     }
 
     #[test]
+    fn block_unified_left_rail_hit_is_strictly_left_of_col_zero_and_app_mouse_safe() {
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(640.0, 400.0));
+        let metrics = Metrics::new(14.0, 1.0, 6.0, false);
+        assert_eq!(metrics.block_gutter_width(), 0.0);
+        let grid_left = bounds.x + metrics.padding + metrics.block_gutter_width();
+
+        // Strictly inside left semantic rail strip -> selects Unified zone.
+        let rail_pt = Point::new(bounds.x + 2.5, bounds.y + 30.0);
+        assert!(unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            rail_pt,
+            bounds,
+            grid_left,
+            true,
+            true,
+            false,
+            false,
+        ));
+        assert_eq!(
+            block_mouse_action(MouseButton::Left, true, true, false, false, 1),
+            Some(BlockMouseAction::Replace)
+        );
+
+        // Column 0 and beyond remain strictly native text selection.
+        let col0_pt = Point::new(grid_left, bounds.y + 30.0);
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            col0_pt,
+            bounds,
+            grid_left,
+            true,
+            true,
+            false,
+            false,
+        ));
+
+        // Guarded against app mouse reporting, collapsed summaries, non-finalized
+        // (alt-screen/active) rows, non-Unified modes, and zero-padding edges.
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            rail_pt,
+            bounds,
+            grid_left,
+            true,
+            true,
+            false,
+            true,
+        ));
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            rail_pt,
+            bounds,
+            grid_left,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            rail_pt,
+            bounds,
+            grid_left,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Block,
+            rail_pt,
+            bounds,
+            grid_left,
+            true,
+            true,
+            false,
+            false,
+        ));
+        assert!(!unified_left_rail_hit(
+            crate::config::TerminalMode::Unified,
+            Point::new(bounds.x, bounds.y + 30.0),
+            bounds,
+            bounds.x,
+            true,
+            true,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn block_unified_zone_frame_visual_adds_symmetrical_selected_and_hover_hairlines() {
+        let fg = Color::from_rgb8(220, 226, 236);
+        let accent = Color::from_rgb8(88, 166, 255);
+        let stripe = Color::from_rgb8(88, 214, 152);
+
+        // Active selected zone at row 0 gets symmetrical top & bottom accent hairlines.
+        let selected_top = BlockCardSegment {
+            group: 1,
+            start_row: 0,
+            end_row: 2,
+            real_top: true,
+            real_bottom: true,
+            kind: BlockCardKind::Finished,
+            selected: true,
+            selection_active: true,
+            stripe: Some(stripe),
+            stripe_strong: true,
+        };
+        let sel_visual = unified_zone_frame_visual(selected_top, false, false, fg, accent, stripe);
+        let top = sel_visual
+            .top_hairline
+            .expect("selected top accent hairline");
+        let bottom = sel_visual
+            .bottom_hairline
+            .expect("selected bottom accent hairline");
+        assert_eq!((top.r, top.g, top.b), (accent.r, accent.g, accent.b));
+        assert_eq!(
+            (bottom.r, bottom.g, bottom.b),
+            (accent.r, accent.g, accent.b)
+        );
+        assert!(top.a >= 0.5 && bottom.a >= 0.5);
+
+        // Viewport-clipped selected zone omits false bottom edge when !real_bottom.
+        let clipped_selected = BlockCardSegment {
+            real_bottom: false,
+            ..selected_top
+        };
+        let clipped_visual =
+            unified_zone_frame_visual(clipped_selected, false, false, fg, accent, stripe);
+        assert!(clipped_visual.top_hairline.is_some());
+        assert!(clipped_visual.bottom_hairline.is_none());
+
+        // Hovering the left rail widens the rail and lights up accent hairlines.
+        let unselected = BlockCardSegment {
+            start_row: 3,
+            end_row: 5,
+            selected: false,
+            selection_active: false,
+            stripe_strong: false,
+            ..selected_top
+        };
+        let rest = unified_zone_frame_visual(unselected, false, false, fg, accent, stripe);
+        let body_hover = unified_zone_frame_visual(unselected, true, false, fg, accent, stripe);
+        let rail_hover = unified_zone_frame_visual(unselected, true, true, fg, accent, stripe);
+        assert!(rest.bottom_hairline.is_none());
+        assert!(body_hover.bottom_hairline.is_some());
+        assert!(rail_hover.rail_width > rest.rail_width);
+        assert!(rail_hover.rail_alpha > body_hover.rail_alpha);
+        let rail_top = rail_hover.top_hairline.expect("rail hover top accent");
+        assert_eq!(
+            (rail_top.r, rail_top.g, rail_top.b),
+            (accent.r, accent.g, accent.b)
+        );
+    }
+
+    #[test]
+    fn block_unified_scrollbar_markers_span_inset_track_and_split_coincident_failure_bookmark() {
+        let sb_x = 500.0;
+        let track_top = 12.0;
+        let track_h = 300.0;
+
+        let fail_solo = scrollbar_marker_rect(sb_x, track_top, track_h, 0.25, false, false);
+        let mark_solo = scrollbar_marker_rect(sb_x, track_top, track_h, 0.75, true, false);
+        assert!(fail_solo.bounds.x > sb_x);
+        assert!(fail_solo.bounds.width >= SCROLLBAR_WIDTH - 2.0);
+        assert!(mark_solo.bounds.x > sb_x);
+        assert!(mark_solo.bounds.width >= SCROLLBAR_WIDTH - 2.0);
+        assert!(mark_solo.bounds.height >= 3.0);
+        assert!(mark_solo.radius > 0.0);
+
+        // Coincident failure + bookmark split cleanly without overlapping each other.
+        let fail_co = scrollbar_marker_rect(sb_x, track_top, track_h, 0.5, false, true);
+        let mark_co = scrollbar_marker_rect(sb_x, track_top, track_h, 0.5, true, true);
+        assert_eq!(fail_co.bounds.x, sb_x);
+        assert!(mark_co.bounds.x >= fail_co.bounds.x + fail_co.bounds.width);
+        assert!(mark_co.bounds.x + mark_co.bounds.width <= sb_x + SCROLLBAR_WIDTH + 0.01);
+
+        // Clamped endpoints stay strictly inside the scrollbar track.
+        let end = scrollbar_marker_rect(sb_x, track_top, track_h, 1.5, true, false);
+        assert!(end.bounds.y + end.bounds.height <= track_top + track_h + 0.01);
+
+        // Both dark & light themes keep >= 4.5 contrast for red/amber scrollbar markers.
+        for name in ["dark", "light"] {
+            let theme = Theme::get_theme(name).unwrap_or_default();
+            let bg = theme.terminal_background();
+            let fg = theme.terminal_foreground();
+            let red = crate::theme::legible_accent(theme.ansi_color(1), bg, fg);
+            let amber = crate::theme::legible_accent(theme.ansi_color(3), bg, fg);
+            assert!(
+                red.relative_contrast(bg) >= 4.5,
+                "red scrollbar tick on {name}"
+            );
+            assert!(
+                amber.relative_contrast(bg) >= 4.5,
+                "amber scrollbar tick on {name}"
+            );
+        }
+    }
+
+    #[test]
     fn card_segments_batch_rows_and_preserve_real_viewport_edges() {
         let mut rows = vec![BlockPaintRow::default(); 6];
         for row in &mut rows[..3] {
@@ -5000,22 +5360,49 @@ impl<Message> TermWidget<'_, Message> {
             .into_iter()
             .filter(|segment| belongs(segment.start_row))
             .collect();
-        let hovered_card = cursor
+        let grid_top = bounds.y + pad;
+        let grid_bottom = grid_top
+            + self
+                .grid
+                .len()
+                .saturating_sub(usize::from(self.canvas.head)) as f32
+                * ch;
+        let hovered_rail_group = cursor
             .position_over(self.canvas_content_bounds(bounds))
             .and_then(|position| {
+                let over_grid = position.y >= grid_top && position.y < grid_bottom;
                 let row = self.cell_at(position, bounds).1;
-                let group = self
-                    .blocks
-                    .get(row)
-                    .filter(|row| row.selectable)?
-                    .card_group?;
-                let segment = card_segments
-                    .iter()
-                    .find(|segment| segment.group == group)?;
-                let geometry = self.card_geometry(bounds, *segment);
-                block_card_hover_contains(bounds, geometry.body, position.x, position.y)
-                    .then_some(group)
+                let block = self.blocks.get(row)?;
+                let hit = unified_left_rail_hit(
+                    self.terminal_mode,
+                    position,
+                    bounds,
+                    ox,
+                    over_grid,
+                    block.selectable,
+                    block.collapsed_summary.is_some(),
+                    self.app_wheel_reporting,
+                );
+                hit.then_some(block.card_group).flatten()
             });
+        let hovered_card = hovered_rail_group.or_else(|| {
+            cursor
+                .position_over(self.canvas_content_bounds(bounds))
+                .and_then(|position| {
+                    let row = self.cell_at(position, bounds).1;
+                    let group = self
+                        .blocks
+                        .get(row)
+                        .filter(|row| row.selectable)?
+                        .card_group?;
+                    let segment = card_segments
+                        .iter()
+                        .find(|segment| segment.group == group)?;
+                    let geometry = self.card_geometry(bounds, *segment);
+                    block_card_hover_contains(bounds, geometry.body, position.x, position.y)
+                        .then_some(group)
+                })
+        });
         let block_accent = Theme::rgb_to_color32(self.theme.tabbar.active_border);
 
         // Card backdrops sit below every terminal background, glyph and Kitty
@@ -5726,35 +6113,33 @@ impl<Message> TermWidget<'_, Message> {
                 }
                 let stripe = segment.stripe.unwrap_or(block_accent);
                 let hovered = hovered_card == Some(segment.group);
-                let rail_color = if segment.selection_active || segment.selected {
-                    block_accent
-                } else {
-                    stripe
-                };
-                let rail_w = if segment.selection_active {
-                    3.5
-                } else if segment.selected || segment.kind == BlockCardKind::Active {
-                    3.0
-                } else {
-                    2.5
-                };
-                let rail_alpha =
-                    if segment.selection_active || segment.kind == BlockCardKind::Active {
-                        1.0
-                    } else if segment.selected || segment.kind == BlockCardKind::Failed {
-                        0.9
-                    } else if hovered {
-                        0.82
-                    } else {
-                        0.66
-                    };
-                let rail_x = (ox - rail_w - 2.0).max(bounds.x + 1.0);
+                let rail_hovered = hovered_rail_group == Some(segment.group);
+                let frame = unified_zone_frame_visual(
+                    *segment,
+                    hovered,
+                    rail_hovered,
+                    default_fg,
+                    block_accent,
+                    stripe,
+                );
+                let rail_x = (ox - frame.rail_width - 2.0).max(bounds.x + 1.0);
                 let rail_rect = Rectangle {
                     x: rail_x,
                     y: top_y + 1.0,
-                    width: rail_w.min((ox - rail_x).max(0.0)),
+                    width: frame.rail_width.min((ox - rail_x).max(0.0)),
                     height: (row_h - 2.0).max(1.0),
                 };
+                if rail_hovered && ox > bounds.x {
+                    renderer.fill_quad(
+                        solid_quad(Rectangle {
+                            x: bounds.x,
+                            y: top_y,
+                            width: (ox - bounds.x).max(0.0),
+                            height: row_h,
+                        }),
+                        Background::Color(alpha(frame.rail_color, 0.16 * self.opacity)),
+                    );
+                }
                 if rail_rect.width > 0.0 {
                     renderer.fill_quad(
                         Quad {
@@ -5767,7 +6152,7 @@ impl<Message> TermWidget<'_, Message> {
                             shadow: Shadow::default(),
                             snap: true,
                         },
-                        Background::Color(alpha(rail_color, rail_alpha)),
+                        Background::Color(alpha(frame.rail_color, frame.rail_alpha)),
                     );
                 }
                 if segment.selection_active && segment.kind == BlockCardKind::Failed {
@@ -5784,16 +6169,7 @@ impl<Message> TermWidget<'_, Message> {
                         );
                     }
                 }
-                if segment.real_top && segment.start_row > 0 {
-                    let divider = if segment.selection_active {
-                        alpha(block_accent, 0.56)
-                    } else if segment.selected {
-                        alpha(block_accent, 0.38)
-                    } else if segment.kind == BlockCardKind::Failed {
-                        alpha(stripe, 0.36)
-                    } else {
-                        alpha(default_fg, 0.14)
-                    };
+                if let Some(top_color) = frame.top_hairline {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
                             x: ox,
@@ -5801,11 +6177,10 @@ impl<Message> TermWidget<'_, Message> {
                             width: row_w,
                             height: 1.0,
                         }),
-                        Background::Color(divider),
+                        Background::Color(top_color),
                     );
                 }
-                if segment.selection_active || segment.selected {
-                    let edge_alpha = if segment.selection_active { 0.48 } else { 0.28 };
+                if let Some(bottom_color) = frame.bottom_hairline {
                     renderer.fill_quad(
                         solid_quad(Rectangle {
                             x: ox,
@@ -5813,7 +6188,7 @@ impl<Message> TermWidget<'_, Message> {
                             width: row_w,
                             height: 1.0,
                         }),
-                        Background::Color(alpha(block_accent, edge_alpha)),
+                        Background::Color(bottom_color),
                     );
                 }
                 continue;
@@ -6679,42 +7054,62 @@ impl<Message> TermWidget<'_, Message> {
                 },
                 Background::Color(thumb),
             );
-            // Failed-block markers (block mode): a short stripe at each
-            // failed zone's exact position in the buffer, the same red as
-            // its gutter stripe. Painted after the thumb so a failure under
-            // the thumb stays visible.
+            // Failed-block (red) and bookmarked-block (amber) markers along the
+            // scrollbar track (Block & Unified modes). Painted after the thumb
+            // so markers under the thumb remain scannable, with contrast-safe
+            // dark/light ink and a side-by-side split when both coincide.
+            let default_bg = self
+                .dynamic_bg
+                .map(|(r, g, b)| Color::from_rgb8(r, g, b))
+                .unwrap_or_else(|| self.theme.terminal_background());
+            let near_fraction =
+                |a: f32, b: f32| ((a.clamp(0.0, 1.0) - b.clamp(0.0, 1.0)).abs() * track_h) < 3.5;
             if !self.block_markers.is_empty() {
-                const MARKER_HEIGHT: f32 = 3.0;
-                let red = self.theme.ansi_color(1);
-                // Family formula (ember): the fraction spans the track MINUS
-                // the marker height, so fraction 1.0 puts the marker's bottom
-                // edge exactly at the track's bottom instead of overshooting.
-                let span = (track_h - MARKER_HEIGHT).max(0.0);
+                let red = crate::theme::legible_accent(self.theme.ansi_color(1), default_bg, fg);
                 for &fraction in &self.block_markers {
+                    let coincident = self
+                        .block_bookmark_markers
+                        .iter()
+                        .any(|&other| near_fraction(fraction, other));
+                    let tick = scrollbar_marker_rect(
+                        sb_x, track_top, track_h, fraction, false, coincident,
+                    );
                     renderer.fill_quad(
-                        solid_quad(Rectangle {
-                            x: sb_x,
-                            y: track_top + fraction.clamp(0.0, 1.0) * span,
-                            width: SCROLLBAR_WIDTH,
-                            height: MARKER_HEIGHT,
-                        }),
-                        Background::Color(Color { a: 0.9, ..red }),
+                        Quad {
+                            bounds: tick.bounds,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: tick.radius.into(),
+                            },
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        Background::Color(Color { a: 0.92, ..red }),
                     );
                 }
             }
             if !self.block_bookmark_markers.is_empty() {
-                const MARKER_HEIGHT: f32 = 3.0;
-                let amber = self.theme.ansi_color(3);
-                let span = (track_h - MARKER_HEIGHT).max(0.0);
+                let amber = crate::theme::legible_accent(self.theme.ansi_color(3), default_bg, fg);
                 for &fraction in &self.block_bookmark_markers {
+                    let coincident = self
+                        .block_markers
+                        .iter()
+                        .any(|&other| near_fraction(fraction, other));
+                    let tick =
+                        scrollbar_marker_rect(sb_x, track_top, track_h, fraction, true, coincident);
                     renderer.fill_quad(
-                        solid_quad(Rectangle {
-                            x: sb_x + SCROLLBAR_WIDTH / 2.0,
-                            y: track_top + fraction.clamp(0.0, 1.0) * span,
-                            width: SCROLLBAR_WIDTH / 2.0,
-                            height: MARKER_HEIGHT,
-                        }),
-                        Background::Color(Color { a: 0.95, ..amber }),
+                        Quad {
+                            bounds: tick.bounds,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: tick.radius.into(),
+                            },
+                            shadow: Shadow::default(),
+                            snap: true,
+                        },
+                        Background::Color(Color { a: 0.96, ..amber }),
                     );
                 }
             }
@@ -7245,8 +7640,20 @@ where
                             None
                         }
                     });
+                let over_unified_rail = unified_left_rail_hit(
+                    self.terminal_mode,
+                    pos,
+                    bounds,
+                    grid_left,
+                    over_grid,
+                    finalized,
+                    collapsed_summary.is_some(),
+                    self.app_wheel_reporting || app_eligible,
+                );
                 // Chat bubbles keep their menu-only cards. Block cards select
-                // from their header row like the non-projected Block surface.
+                // from their header row like the non-projected Block surface;
+                // Unified zones also allow selecting from their left semantic
+                // rail strip strictly left of column 0.
                 let block = if action_hit.is_some() {
                     action_hit
                 } else if !self.chat_rows.is_empty()
@@ -7256,7 +7663,14 @@ where
                 } else if finalized && block_row.is_some_and(|row| row.native_header.is_some()) {
                     native_header_action(button, pos.x, bounds, self.metrics, shift, ctrl)
                 } else {
-                    block_mouse_action(button, finalized, row_is_header, shift, ctrl, count)
+                    block_mouse_action(
+                        button,
+                        finalized,
+                        row_is_header || over_unified_rail,
+                        shift,
+                        ctrl,
+                        count,
+                    )
                 };
                 let block_zone_id = block.and_then(|_| block_row.and_then(|row| row.zone_id));
                 let link_candidate = block.is_none()
@@ -7295,10 +7709,11 @@ where
                 };
                 // Clicking a completed command still selects its card. A drag
                 // from its real prompt text switches to native text selection;
-                // synthetic headers, buttons and modified card actions keep
-                // their exclusive control ownership.
+                // synthetic headers, left-rail clicks, buttons and modified
+                // card actions keep their exclusive control ownership.
                 if block == Some(BlockMouseAction::Replace)
                     && block_row.is_some_and(|row| row.native_header.is_none())
+                    && !over_unified_rail
                     && !shift
                     && !ctrl
                     && !alt
@@ -7919,14 +8334,23 @@ where
             {
                 return mouse::Interaction::Pointer;
             }
-            let (c, r) = self.cell_at(p, layout.bounds());
+            let bounds = layout.bounds();
+            let (c, r) = self.cell_at(p, bounds);
             let before_scrollbar = self
-                .scrollbar_geometry(layout.bounds())
+                .scrollbar_geometry(bounds)
                 .is_none_or(|(_, _, sb_x, _, _)| p.x < sb_x);
+            let grid_top = bounds.y + self.metrics.padding;
+            let grid_bottom = grid_top
+                + self
+                    .grid
+                    .len()
+                    .saturating_sub(usize::from(self.canvas.head)) as f32
+                    * self.metrics.cell_h;
+            let grid_left = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
+            let over_grid = p.y >= grid_top && p.y < grid_bottom;
             if before_scrollbar
                 && self.blocks.get(r).is_some_and(|block| {
                     let over_actions = block.actions && block.badge.is_some() && {
-                        let bounds = layout.bounds();
                         let card_inset = if self.block_compact {
                             BLOCK_CARD_COMPACT_INSET
                         } else {
@@ -7943,9 +8367,20 @@ where
                         );
                         copy.contains(p) || more.contains(p)
                     };
+                    let over_unified_rail = unified_left_rail_hit(
+                        self.terminal_mode,
+                        p,
+                        bounds,
+                        grid_left,
+                        over_grid,
+                        block.selectable,
+                        block.collapsed_summary.is_some(),
+                        self.app_wheel_reporting,
+                    );
                     block.collapsed_summary.is_some()
                         || over_actions
-                        || self.organism_toggle_at(p, layout.bounds(), viewport)
+                        || over_unified_rail
+                        || self.organism_toggle_at(p, bounds, viewport)
                         || (block.selectable && (c < block.header_end_col || self.shift))
                 })
             {

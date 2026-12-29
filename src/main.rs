@@ -891,6 +891,44 @@ fn active_bookmark_target(ids: &[u64], active: Option<u64>) -> Option<u64> {
     active.filter(|id| ids.contains(id))
 }
 
+/// Target zone for the 1-click Bookmark toggle button in `block_reading_header`:
+/// prefers the explicitly selected block, falls back to the top visible reading
+/// context block, and finally the newest completed command in the session.
+fn reading_header_bookmark_target(
+    live_ids: &[u64],
+    active_selected: Option<u64>,
+    reading_context: Option<u64>,
+) -> Option<u64> {
+    active_selected
+        .filter(|id| live_ids.contains(id))
+        .or_else(|| reading_context.filter(|id| live_ids.contains(id)))
+        .or_else(|| live_ids.last().copied())
+}
+
+fn reading_header_bookmark_tooltip(
+    bookmarked: bool,
+    has_selection: bool,
+    has_context: bool,
+    shortcut: Option<&str>,
+) -> String {
+    let target = if has_selection {
+        "selected block"
+    } else if has_context {
+        "visible block"
+    } else {
+        "latest block"
+    };
+    let verb = if bookmarked {
+        format!("Remove bookmark from {target}")
+    } else {
+        format!("Bookmark {target}")
+    };
+    match shortcut {
+        Some(key) if !key.is_empty() => format!("{verb} ({key})"),
+        _ => verb,
+    }
+}
+
 /// Finished history rows are local static cards. Application mouse reporting
 /// owns only active/live rows (or every row in alternate screen, where there
 /// are no finalized cards). Shift, links and Codex text selection stay local.
@@ -5998,6 +6036,7 @@ enum Message {
     BlockReadingNavigate(bool),
     ProjectedReadingContext(usize, ProjectionCallbackIdentity, u64),
     BlockGoLive,
+    BlockToggleBookmark(u64),
     BlockReadingMenuOpened(usize),
     ProjectedReadingMenu(usize, ProjectionCallbackIdentity, Option<&'static str>),
     BlockReadingMenuClosed,
@@ -21204,6 +21243,7 @@ impl Frost {
             | Message::BlockComparisonCopyChange(..)
             | Message::BlockComparisonToggle(..)
             | Message::BlockReadingNavigate(..)
+            | Message::BlockToggleBookmark(..)
             | Message::BlockGoLive => self.sessions.get(self.active).map(|s| s.id),
             _ => None,
         };
@@ -27598,6 +27638,9 @@ impl Frost {
                     }
                 }
             }
+            Message::BlockToggleBookmark(zone_id) => {
+                return self.block_toggle_bookmark(zone_id);
+            }
             Message::ProjectedReadingContext(owner, identity, zone_id) => {
                 let current = self.sessions.get(self.active).is_some_and(|session| {
                     session.id == owner
@@ -27660,6 +27703,40 @@ impl Frost {
                     && self.block_reading_menu_available(owner);
                 self.close_block_reading_menu();
                 if current {
+                    if matches!(action, "Bookmark block" | "Remove bookmark") {
+                        let target = self.sessions.get(self.active).and_then(|sess| {
+                            let live_ids: Vec<_> =
+                                sess.terminal.command_zones.iter().map(|z| z.id).collect();
+                            let reading = if sess.transcript_canvas.enabled() {
+                                !sess.transcript_canvas.following()
+                            } else {
+                                sess.projection.scroll_offset() > 0
+                            } || !sess.block_selection.is_empty();
+                            let context_id = reading
+                                .then(|| {
+                                    (usize::from(sess.projection.has_canvas_head())
+                                        ..sess.projection.row_kinds().len().min(3))
+                                        .find_map(|row| {
+                                            finalized_block_at_viewport_row(
+                                                true,
+                                                &sess.terminal,
+                                                &sess.projection,
+                                                row,
+                                            )
+                                        })
+                                })
+                                .flatten();
+                            reading_header_bookmark_target(
+                                &live_ids,
+                                sess.block_selection.active(),
+                                context_id,
+                            )
+                        });
+                        if let Some(zone_id) = target {
+                            return self.block_toggle_bookmark(zone_id);
+                        }
+                        return Task::none();
+                    }
                     return self.update(match action {
                         "Back" => Message::BlockReadingNavigate(true),
                         "Forward" => Message::BlockReadingNavigate(false),
@@ -31414,16 +31491,36 @@ impl Frost {
                 .style(move |_| popup)
                 .into()
             };
-        let dot_color = if reading {
-            native_shell::header_accent()
-        } else {
-            native_shell::header_live()
-        };
+        let bookmark_target = reading_header_bookmark_target(
+            &live_ids,
+            sess.block_selection.active(),
+            context.map(|(id, _)| id),
+        );
+        let bookmark_active = bookmark_target.is_some_and(|id| sess.block_bookmarks.contains(id));
+        let target_failed = bookmark_target
+            .and_then(|id| sess.terminal.zone_by_id(id))
+            .is_some_and(|zone| {
+                matches!(
+                    block_mode::classify(zone.command.as_deref(), zone.exit_code),
+                    block_mode::BlockOutcome::Failed(_)
+                )
+            });
+        let dot_tone = native_shell::reading_header_status_tone(
+            reading,
+            sess.terminal.is_command_running(),
+            target_failed,
+        );
+        let dot_color =
+            native_shell::reading_header_status_dot_color(dot_tone, self.c_panel(), self.c_text());
         let dot = container(Space::new().width(7).height(7)).style(move |_| container::Style {
             background: Some(dot_color.into()),
             border: iced::Border {
+                color: Color {
+                    a: 0.35,
+                    ..dot_color
+                },
+                width: 1.0,
                 radius: 3.5.into(),
-                ..Default::default()
             },
             ..Default::default()
         });
@@ -31450,17 +31547,31 @@ impl Frost {
         })
         .padding([4, 10])
         .style(native_shell::header_pill_style(reading));
+        let semantic_note = match dot_tone {
+            native_shell::ReadingHeaderStatusTone::Running => " · command running",
+            native_shell::ReadingHeaderStatusTone::Failed => {
+                if selected_count > 0 {
+                    " · selected block failed"
+                } else if reading {
+                    " · visible block failed"
+                } else {
+                    " · last command failed"
+                }
+            }
+            native_shell::ReadingHeaderStatusTone::Reading
+            | native_shell::ReadingHeaderStatusTone::LiveOk => "",
+        };
         let mut controls = row![help(
             pill.into(),
             if let Some((_, command)) = context {
                 format!(
-                    "{status} · {} · jump to command start",
+                    "{status}{semantic_note} · {} · jump to command start",
                     crate::review_text::bound_toast_text(command.to_owned())
                 )
             } else if reading {
-                format!("{status} · return to the live prompt")
+                format!("{status}{semantic_note} · return to the live prompt")
             } else {
-                format!("{status} · browse and search blocks")
+                format!("{status}{semantic_note} · browse and search blocks")
             },
         )]
         .spacing(4)
@@ -31469,6 +31580,7 @@ impl Frost {
         let forward = sess.block_reading.can_navigate(&live_ids, false);
         let has_blocks = !live_ids.is_empty();
         let has_selection = !sess.block_selection.is_empty();
+        let bookmark_shortcut = self.keybindings.shortcut_label("block:toggle_bookmark");
         if compact {
             let mut actions = Vec::new();
             if back {
@@ -31476,6 +31588,13 @@ impl Frost {
             }
             if forward {
                 actions.push("Forward");
+            }
+            if bookmark_target.is_some() {
+                actions.push(if bookmark_active {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark block"
+                });
             }
             if has_blocks {
                 actions.extend(["Browse", "Details"]);
@@ -31513,73 +31632,106 @@ impl Frost {
                     }),
                 ));
             }
-        } else if reading {
-            let control = |label: &'static str, pad_x: u16, tip: &'static str, message| {
+        } else {
+            let bookmark_button = bookmark_target.map(|target_id| {
+                let tip = reading_header_bookmark_tooltip(
+                    bookmark_active,
+                    sess.block_selection
+                        .active()
+                        .is_some_and(|id| id == target_id),
+                    context.is_some_and(|(id, _)| id == target_id),
+                    bookmark_shortcut.as_deref(),
+                );
                 help(
-                    button(text(label).size(font_size).wrapping(text::Wrapping::None))
-                        .on_press(message)
-                        .padding([4, pad_x])
-                        .style(native_shell::header_outlined_style())
-                        .into(),
-                    tip.into(),
-                )
-            };
-            if context.is_some() || unseen > 0 {
-                let has_unseen = unseen > 0;
-                let (live_text, live_tip) = if has_unseen {
-                    (
-                        format!("↓ {unseen} new"),
-                        format!("Go live ({unseen} new completions)"),
-                    )
-                } else {
-                    ("↓".to_owned(), "Go live".to_owned())
-                };
-                controls = controls.push(help(
                     button(
-                        text(live_text)
+                        text(if bookmark_active { "★" } else { "☆" })
                             .size(font_size)
                             .wrapping(text::Wrapping::None),
                     )
-                    .on_press(Message::BlockGoLive)
-                    .padding(if has_unseen { [4, 10] } else { [4, 7] })
-                    .style(move |t, s| {
-                        if has_unseen {
-                            native_shell::header_unread_pill_style()(t, s)
-                        } else {
-                            native_shell::header_outlined_style()(t, s)
-                        }
-                    })
+                    .on_press(Message::BlockToggleBookmark(target_id))
+                    .padding([4, 7])
+                    .style(native_shell::header_bookmark_style(bookmark_active))
                     .into(),
-                    live_tip,
-                ));
-            }
-            if back {
-                controls =
-                    controls.push(control("‹", 7, "Back", Message::BlockReadingNavigate(true)));
-            }
-            if forward {
-                controls = controls.push(control(
-                    "›",
-                    7,
-                    "Forward",
-                    Message::BlockReadingNavigate(false),
-                ));
-            }
-            if has_blocks {
-                controls = controls.push(control(
-                    "Details",
-                    8,
-                    "Review active block",
-                    Message::BlockReviewOpen,
-                ));
-            }
-            if has_selection {
-                controls = controls.push(control(
-                    "Review",
-                    8,
-                    "Review selected blocks",
-                    Message::BlockReviewSelected,
-                ));
+                    tip,
+                )
+            });
+            if reading {
+                let control = |label: &'static str, pad_x: u16, tip: &'static str, message| {
+                    help(
+                        button(text(label).size(font_size).wrapping(text::Wrapping::None))
+                            .on_press(message)
+                            .padding([4, pad_x])
+                            .style(native_shell::header_outlined_style())
+                            .into(),
+                        tip.into(),
+                    )
+                };
+                if context.is_some() || unseen > 0 {
+                    let has_unseen = unseen > 0;
+                    let (live_text, live_tip) = if has_unseen {
+                        (
+                            format!("↓ {unseen} new"),
+                            format!("Go live ({unseen} new completions)"),
+                        )
+                    } else {
+                        ("↓".to_owned(), "Return to live prompt".to_owned())
+                    };
+                    controls = controls.push(help(
+                        button(
+                            text(live_text)
+                                .size(font_size)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .on_press(Message::BlockGoLive)
+                        .padding(if has_unseen { [4, 10] } else { [4, 7] })
+                        .style(move |t, s| {
+                            if has_unseen {
+                                native_shell::header_unread_pill_style()(t, s)
+                            } else {
+                                native_shell::header_outlined_style()(t, s)
+                            }
+                        })
+                        .into(),
+                        live_tip,
+                    ));
+                }
+                if back {
+                    controls = controls.push(control(
+                        "‹",
+                        7,
+                        "Back in reading history",
+                        Message::BlockReadingNavigate(true),
+                    ));
+                }
+                if forward {
+                    controls = controls.push(control(
+                        "›",
+                        7,
+                        "Forward in reading history",
+                        Message::BlockReadingNavigate(false),
+                    ));
+                }
+                if let Some(btn) = bookmark_button {
+                    controls = controls.push(btn);
+                }
+                if has_blocks {
+                    controls = controls.push(control(
+                        "Details",
+                        8,
+                        "Open active block details",
+                        Message::BlockReviewOpen,
+                    ));
+                }
+                if has_selection {
+                    controls = controls.push(control(
+                        "Review",
+                        8,
+                        "Review selected blocks",
+                        Message::BlockReviewSelected,
+                    ));
+                }
+            } else if let Some(btn) = bookmark_button {
+                controls = controls.push(btn);
             }
         }
         let controls: Element<'_, Message> = controls.into();
@@ -59294,10 +59446,11 @@ expect(b'.')
         );
 
         // Even at the exact expanded threshold, fixed chrome + reading controls
-        // leave comfortable room for the workspace title.
+        // (including the 1-click Bookmark toggle) leave comfortable room for
+        // the workspace title.
         for font in [14.0_f32, 18.0, 22.0] {
             let scale = (font / 14.0).max(1.0);
-            let header_w = 760.0 * scale;
+            let header_w = 780.0 * scale;
             let reserved = native_shell::block_reading_header_reserved_width(
                 true, false, true, true, true, true, font,
             );
@@ -59306,6 +59459,80 @@ expect(b'.')
                 header_w - reserved - fixed_chrome >= 140.0,
                 "workspace title squeezed at font={font}: header={header_w}, reserved={reserved}"
             );
+        }
+    }
+
+    #[test]
+    fn unified_reading_header_bookmark_target_tooltips_and_semantic_status_dot_contrast() {
+        let live = [10u64, 20, 30];
+        // Priority: selected -> reading context -> newest completed command.
+        assert_eq!(
+            reading_header_bookmark_target(&live, Some(20), Some(10)),
+            Some(20)
+        );
+        assert_eq!(
+            reading_header_bookmark_target(&live, Some(99), Some(10)),
+            Some(10)
+        );
+        assert_eq!(
+            reading_header_bookmark_target(&live, None, Some(10)),
+            Some(10)
+        );
+        assert_eq!(reading_header_bookmark_target(&live, None, None), Some(30));
+        assert_eq!(
+            reading_header_bookmark_target(&[], Some(20), Some(10)),
+            None
+        );
+
+        assert_eq!(
+            reading_header_bookmark_tooltip(false, true, false, Some("Ctrl+Shift+B")),
+            "Bookmark selected block (Ctrl+Shift+B)"
+        );
+        assert_eq!(
+            reading_header_bookmark_tooltip(true, false, true, Some("Ctrl+Shift+B")),
+            "Remove bookmark from visible block (Ctrl+Shift+B)"
+        );
+        assert_eq!(
+            reading_header_bookmark_tooltip(false, false, false, None),
+            "Bookmark latest block"
+        );
+
+        use native_shell::{
+            reading_header_status_dot_color, reading_header_status_tone, ReadingHeaderStatusTone,
+        };
+        assert_eq!(
+            reading_header_status_tone(false, true, true),
+            ReadingHeaderStatusTone::Running
+        );
+        assert_eq!(
+            reading_header_status_tone(false, false, true),
+            ReadingHeaderStatusTone::Failed
+        );
+        assert_eq!(
+            reading_header_status_tone(true, false, false),
+            ReadingHeaderStatusTone::Reading
+        );
+        assert_eq!(
+            reading_header_status_tone(false, false, false),
+            ReadingHeaderStatusTone::LiveOk
+        );
+
+        for name in ["dark", "light"] {
+            let theme = Theme::get_theme(name).unwrap_or_default();
+            let panel = Theme::rgb_to_color32(theme.ui.panel_bg);
+            let text = Theme::rgb_to_color32(theme.ui.text);
+            for tone in [
+                ReadingHeaderStatusTone::LiveOk,
+                ReadingHeaderStatusTone::Running,
+                ReadingHeaderStatusTone::Failed,
+                ReadingHeaderStatusTone::Reading,
+            ] {
+                let dot = reading_header_status_dot_color(tone, panel, text);
+                assert!(
+                    dot.relative_contrast(panel) >= 4.5,
+                    "semantic status dot {tone:?} must keep >= 4.5 contrast on {name} panel"
+                );
+            }
         }
     }
 

@@ -78,6 +78,52 @@ pub(crate) fn header_live() -> Color {
 pub(crate) fn header_accent() -> Color {
     rgb(color::ACCENT)
 }
+pub(crate) fn header_danger() -> Color {
+    Color::from_rgb8(248, 113, 113)
+}
+pub(crate) fn header_warning() -> Color {
+    Color::from_rgb8(251, 191, 36)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadingHeaderStatusTone {
+    LiveOk,
+    Running,
+    Failed,
+    Reading,
+}
+
+/// Semantic tone for the status dot inside `block_reading_header`.
+pub(crate) fn reading_header_status_tone(
+    reading: bool,
+    running: bool,
+    target_failed: bool,
+) -> ReadingHeaderStatusTone {
+    if running {
+        ReadingHeaderStatusTone::Running
+    } else if target_failed {
+        ReadingHeaderStatusTone::Failed
+    } else if reading {
+        ReadingHeaderStatusTone::Reading
+    } else {
+        ReadingHeaderStatusTone::LiveOk
+    }
+}
+
+/// Theme-safe, >= 4.5 WCAG contrast status dot color for `block_reading_header`.
+pub(crate) fn reading_header_status_dot_color(
+    tone: ReadingHeaderStatusTone,
+    surface: Color,
+    text: Color,
+) -> Color {
+    let raw = match tone {
+        ReadingHeaderStatusTone::LiveOk => header_live(),
+        ReadingHeaderStatusTone::Running => header_warning(),
+        ReadingHeaderStatusTone::Failed => header_danger(),
+        ReadingHeaderStatusTone::Reading => header_accent(),
+    };
+    crate::theme::legible_accent(raw, surface, text)
+}
 
 /// Rounded status pill in the workspace header.
 pub(crate) fn header_pill_style(
@@ -152,12 +198,51 @@ pub(crate) fn header_unread_pill_style(
     }
 }
 
-/// Collapse the expanded reading controls (`↓ N new`, Back, Forward, Details,
-/// Review) into the compact Actions menu before narrow or zoomed-font headers
-/// can squeeze or clip the workspace title.
+/// 1-click Bookmark toggle (`☆` / `★`) style in `block_reading_header`.
+/// Bookmarked state uses crisp amber accent ink + border against the dark glass
+/// header; unbookmarked matches the standard outlined header controls.
+pub(crate) fn header_bookmark_style(
+    bookmarked: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'static {
+    move |theme, status| {
+        if !bookmarked {
+            return header_outlined_style()(theme, status);
+        }
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let amber = header_warning();
+        let fill_alpha = if pressed {
+            0.32
+        } else if hovered {
+            0.24
+        } else {
+            0.16
+        };
+        button::Style {
+            background: Some(amber.scale_alpha(fill_alpha).into()),
+            text_color: amber,
+            border: iced::Border {
+                color: amber.scale_alpha(if pressed {
+                    0.92
+                } else if hovered {
+                    0.82
+                } else {
+                    0.66
+                }),
+                width: 1.0,
+                radius: shell::CONTROL_RADIUS.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Collapse the expanded reading controls (`↓ N new`, Back, Forward, Bookmark,
+/// Details, Review) into the compact Actions menu before narrow or zoomed-font
+/// headers can squeeze or clip the workspace title.
 pub(crate) fn block_reading_header_compact(header_width: f32, chrome_font_size: f32) -> bool {
     let scale = (chrome_font_size / 14.0).max(1.0);
-    header_width < 760.0 * scale
+    header_width < 780.0 * scale
 }
 
 /// Font-scaled width reserved for the optional reading header controls when
@@ -180,12 +265,13 @@ pub(crate) fn block_reading_header_reserved_width(
         let actions = if has_compact_actions { 88.0 } else { 0.0 };
         (pill + actions) * scale
     } else if expanded {
-        let base = 264.0;
+        let base = 296.0;
         let unseen = if has_unseen { 78.0 } else { 0.0 };
         let review = if has_selection { 64.0 } else { 0.0 };
         (base + unseen + review) * scale
     } else {
-        148.0 * scale
+        let bookmark = if has_compact_actions { 32.0 } else { 0.0 };
+        (148.0 + bookmark) * scale
     }
 }
 
