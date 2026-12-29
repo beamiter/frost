@@ -222,10 +222,10 @@ fn line_jump_input(raw: &str) -> String {
 // Keep invalid edits visible. Dropping the last character of a paste
 // could otherwise navigate to a previously valid page on Enter.
 fn page_jump_input(raw: &str) -> String {
-    crate::review_text::visible_bounded_chars(raw, 64, 16)
+    crate::review_text::visible_bounded_chars(raw, 128, 32)
         .chars()
         .map(|c| match c {
-            '０'..='９' | '＄' | '％' | '＃' | '．' | '＋' | '－' => {
+            '０'..='９' | '＄' | '％' | '＃' | '．' | '＋' | '－' | '：' => {
                 char::from_u32(c as u32 - 0xfee0).unwrap()
             }
             _ => c,
@@ -362,6 +362,62 @@ fn line_jump_target(
         .map(LineSelection::single)
         .filter(|selection| selection.fits(count))
         .ok_or_else(invalid)
+}
+
+// A document jump is parsed before the target text is available. Validate
+// the coordinates against the decoded page before changing the visit trail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceJump {
+    Lines(LineSelection),
+    Column { row: usize, column: usize },
+    Last,
+}
+
+impl SourceJump {
+    fn parse(input: &str, selected: Option<usize>, count: usize) -> Result<Self, String> {
+        let input = input.trim();
+        if input == "$" {
+            return Ok(Self::Last);
+        }
+        if let Some((row, column)) = input.split_once(':') {
+            let invalid = || "Use line:column, e.g. 12:5.".to_string();
+            return Ok(Self::Column {
+                row: positive_number(strip_line_marker(row)).ok_or_else(invalid)?,
+                column: positive_number(column).ok_or_else(invalid)?,
+            });
+        }
+        line_jump_target(input, selected, count).map(Self::Lines)
+    }
+
+    fn validate(self, preview: &Preview) -> Result<LineSelection, String> {
+        let Content::Text(source) = &preview.content else {
+            return Err("This page is an image. Enter just its page number.".into());
+        };
+        let count = preview.lines.len();
+        let selection = match self {
+            Self::Lines(lines) => lines,
+            Self::Last => LineSelection::single(count),
+            Self::Column { row, .. } => LineSelection::single(row),
+        };
+        if !selection.fits(count) {
+            return Err(format!("Choose lines within 1 to {count}."));
+        }
+        if let Self::Column { row, column } = self {
+            let line = source_line(source, &preview.lines, row - 1);
+            if line.is_empty() {
+                return Err(format!(
+                    "Line {row} is empty. Enter {row} without a column."
+                ));
+            }
+            if source_column(line, column).is_none() {
+                return Err(format!(
+                    "Line {row} has columns 1 to {}.",
+                    line.chars().count()
+                ));
+            }
+        }
+        Ok(selection)
+    }
 }
 
 fn source_line<'a>(source: &'a str, offsets: &[usize], index: usize) -> &'a str {
@@ -1131,6 +1187,7 @@ enum PageRoute {
     Direct,
     History(usize),
     Bookmark,
+    Source(SourceJump),
 }
 
 impl PageDestination {
@@ -1449,15 +1506,25 @@ impl Page {
         self.can_turn_to(index).then(|| PageDestination::new(index))
     }
 
+    // A second address on the page being decoded replaces the first.
+    // Entering just its number explicitly cancels a pending line or mark.
+    fn replaces_pending_position(&self, route: PageRoute) -> bool {
+        self.pending_turn.is_some_and(|turn| match route {
+            PageRoute::Bookmark | PageRoute::Source(_) => true,
+            PageRoute::Direct => matches!(
+                turn.destination.route,
+                PageRoute::Bookmark | PageRoute::Source(_)
+            ),
+            PageRoute::History(_) => false,
+        })
+    }
+
     // Only the reader holding this view's token may start a follow-up read.
     // Keep a single destination, including when turning back to the visible page.
     fn request_page(&mut self, destination: PageDestination) -> Option<PageDestination> {
-        // A bookmark can replace a direct turn or reload already decoding
-        // that page. Only its reading position changes, no new read is needed.
         let (current, pages) = self.navigation()?;
         if destination.index >= pages
-            || (destination.index == current
-                && !(self.pending_turn.is_some() && destination.route == PageRoute::Bookmark))
+            || (destination.index == current && !self.replaces_pending_position(destination.route))
         {
             return None;
         }
@@ -1554,18 +1621,38 @@ impl Page {
             return Ok(None);
         }
         let input = self.page_input.trim();
-        if let Some(ordinal) = input.strip_prefix('#') {
-            if self.marks.is_empty() {
-                return Err("No bookmarks yet. Use Mark to save this page.".into());
-            }
+        let (address, line) = match input.split_once(':') {
+            Some((page, line)) => (page, Some(line)),
+            None => (input, None),
+        };
+        let destination = if let Some(ordinal) = address.strip_prefix('#') {
             let mark = positive_number(ordinal)
                 .and_then(|n| self.marks.get(n - 1))
-                .ok_or_else(|| format!("Choose a bookmark from #1 to #{}.", self.marks.len()))?;
-            return Ok(Some(PageDestination::bookmark(mark.index)));
+                .ok_or_else(|| match self.marks.len() {
+                    0 => "No bookmarks yet. Use Mark to save this page.".into(),
+                    1 => "Only bookmark #1 is available.".into(),
+                    n => format!("Choose a bookmark from #1 to #{n}."),
+                })?;
+            PageDestination::bookmark(mark.index)
+        } else {
+            let target = page_jump_target(address, current + 1, pages)
+                .ok_or_else(|| format!("Pages 1–{pages}. Try .+2, .-2, 50% or $."))?;
+            PageDestination::new(target - 1)
+        };
+        if let Some(line) = line {
+            // A bookmark supplies the page. Explicit lines take precedence
+            // over its saved scroll offset and never change the bookmark.
+            let jump = SourceJump::parse(line, None, usize::MAX)
+                .map_err(|_| "Use page:line, page:line:column or page:first-last.")?;
+            return Ok(Some(PageDestination {
+                index: destination.index,
+                route: PageRoute::Source(jump),
+            }));
         }
-        let target = page_jump_target(input, current + 1, pages)
-            .ok_or_else(|| format!("Pages 1–{pages}. Try .+2, .-2, 50% or $."))?;
-        Ok((target != current + 1).then(|| PageDestination::new(target - 1)))
+        Ok((destination.index != current
+            || destination.route == PageRoute::Bookmark
+            || self.replaces_pending_position(destination.route))
+        .then_some(destination))
     }
 
     // A focused editor may otherwise insert a printable Alt chord before
@@ -1984,15 +2071,16 @@ impl Page {
     }
 
     fn jump_to_input(&mut self) -> Result<(), String> {
-        let Phase::Ready(Preview {
-            content: Content::Text(source),
-            lines,
-            ..
-        }) = &self.phase
+        let Phase::Ready(
+            preview @ Preview {
+                content: Content::Text(_),
+                ..
+            },
+        ) = &self.phase
         else {
             return Err("No source lines to jump to.".into());
         };
-        let count = lines.len();
+        let count = preview.lines.len();
         let input = self.jump_input().trim();
         if let Some(number) = input.strip_prefix('@') {
             if !self.find_open || self.markdown_rendered || self.matches.is_empty() {
@@ -2012,38 +2100,40 @@ impl Page {
             self.select_line(hit.line);
             return Ok(());
         }
-        if let Some((row, column)) = input.split_once(':') {
-            // Only absolute, single-line addresses accept a column. Validate
-            // both coordinates before touching the selection or active hit.
-            let invalid = || format!("Use line:column, e.g. 12:5. Lines range from 1 to {count}.");
-            let row = positive_number(strip_line_marker(row))
-                .filter(|row| *row <= count)
-                .ok_or_else(invalid)?;
-            let column = positive_number(column).ok_or_else(invalid)?;
-            let line = source_line(source, lines, row - 1);
-            if line.is_empty() {
-                return Err(format!(
-                    "Line {row} is empty. Enter {row} without a column."
-                ));
-            }
-            if source_column(line, column).is_none() {
-                return Err(format!(
-                    "Line {row} has columns 1 to {}.",
-                    line.chars().count()
-                ));
-            }
-            self.select_line(row);
+        let anchor = self
+            .selection
+            .filter(|s| s.fits(count))
+            .map(LineSelection::first);
+        let jump = SourceJump::parse(input, anchor, count)?;
+        let selection = jump.validate(preview)?;
+        self.apply_source_jump(jump, selection);
+        Ok(())
+    }
+
+    fn apply_source_jump(&mut self, jump: SourceJump, selection: LineSelection) {
+        self.set_rendered(false);
+        self.select_lines(selection);
+        if let SourceJump::Column { row, column } = jump {
             self.column = Some(SelectedColumn::Entered(column));
             self.line_input = format!("{row}:{column}");
-        } else {
-            let anchor = self
-                .selection
-                .filter(|s| s.fits(count))
-                .map(LineSelection::first);
-            self.select_lines(line_jump_target(input, anchor, count)?);
         }
         self.matches.clear_active();
-        Ok(())
+    }
+
+    fn jump_on_visible_page(&mut self, jump: SourceJump) -> bool {
+        let Phase::Ready(preview) = &self.phase else {
+            return false;
+        };
+        match jump.validate(preview) {
+            Ok(selection) => {
+                self.apply_source_jump(jump, selection);
+                true
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                false
+            }
+        }
     }
 
     fn select_line(&mut self, line: usize) {
@@ -2095,6 +2185,30 @@ impl Page {
         // A failed reload can leave the previous snapshot visible for
         // navigation. Bulk copy only uses a successfully refreshed snapshot.
         let turn = self.pending_turn.take();
+        // Validate before replacing the snapshot, clearing Find, or
+        // truncating the forward history. A shortened document may have
+        // returned page one instead of the requested page.
+        let requested = turn.and_then(|turn| {
+            let PageRoute::Source(jump) = turn.destination.route else {
+                return None;
+            };
+            let preview = result.as_ref().ok()?;
+            let doc = preview.document.as_ref()?;
+            (doc.index == turn.destination.index && doc.pages == self.navigation()?.1)
+                .then_some((turn, preview, jump))
+        });
+        let position = if let Some((turn, preview, jump)) = requested {
+            match jump.validate(preview) {
+                Ok(selection) => Some((jump, selection)),
+                Err(error) => {
+                    self.snapshot_current = turn.snapshot_current;
+                    self.notice = Some(format!("Page {}. {error}", turn.destination.index + 1));
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         self.snapshot_current = result.is_ok();
         self.reset_find_identity();
         let preview = match result {
@@ -2182,7 +2296,10 @@ impl Page {
                 self.outline_open = false;
             }
         }
-        let reveal = preview.location.is_some();
+        if let Some((jump, selection)) = position {
+            self.apply_source_jump(jump, selection);
+        }
+        let reveal = preview.location.is_some() || position.is_some();
         self.phase = Phase::Ready(preview);
         self.index_source();
         reveal
@@ -2865,11 +2982,7 @@ impl Frost {
                     .visit()
                     .is_none_or(|visit| visit == previous_visit)
             {
-                if page.restore_bookmark(destination) {
-                    self.restore_file_preview_scroll()
-                } else {
-                    Task::none()
-                }
+                self.reveal_document_destination(destination)
             } else {
                 self.start_file_preview_read(Some(destination))
             };
@@ -2885,6 +2998,21 @@ impl Frost {
         } else {
             Task::none()
         }
+    }
+
+    // Same-page jumps and a queued reversal both use the visible snapshot.
+    fn reveal_document_destination(&mut self, destination: PageDestination) -> Task<Message> {
+        let Some(page) = self.file_preview.page.as_mut() else {
+            return Task::none();
+        };
+        if let PageRoute::Source(jump) = destination.route {
+            if page.jump_on_visible_page(jump) {
+                return self.reveal_file_preview_line();
+            }
+        } else if page.restore_bookmark(destination) {
+            return self.restore_file_preview_scroll();
+        }
+        Task::none()
     }
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
@@ -3017,12 +3145,11 @@ impl Frost {
                     },
                     _ => return Task::none(),
                 };
-                if !reading
-                    && page.target.document_page == Some(destination.index)
-                    && page.restore_bookmark(destination)
-                {
+                if !reading && page.target.document_page == Some(destination.index) {
+                    // Clear at submission only. A queued return to this page
+                    // can complete after the user has started another draft.
                     page.page_input.clear();
-                    return self.restore_file_preview_scroll();
+                    return self.reveal_document_destination(destination);
                 }
                 if let Some(destination) = page.request_page(destination) {
                     return self.start_file_preview_read(Some(destination));
@@ -3527,7 +3654,7 @@ impl Frost {
             {
                 if doc.pages > 1 {
                     let mut hint = String::from(
-                        "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, $ for the last page, or #2 for bookmark 2",
+                        "Enter a page, .+2 or .-2 to move by two,\n50% for halfway, $ for the last page, or #2 for bookmark 2\n3:12 for page 3 line 12, 3:12:5 for column 5, 3:12-16 for a range",
                     );
                     if shortcut_available("ctrl+j") {
                         hint.push_str("\nCtrl+J  ·  Select page number");
@@ -3548,7 +3675,7 @@ impl Frost {
                         page_input_id(page.view_token),
                         &page.page_input,
                         text_input(&placeholder, &page.page_input)
-                            .width(Length::Fixed(56.0))
+                            .width(Length::Fixed(86.0))
                             .padding([4, 6])
                             .size(chrome_size - 0.5)
                             .on_input(move |s| event(Action::EditDocumentPage(s))),
@@ -6989,6 +7116,222 @@ mod tests {
         let result = Ok(trail_page(destination.index, pages));
         assert_eq!(reader.take_queued_page(&result), None);
         reader.finish_read(result);
+    }
+
+    fn address_page(index: usize, pages: usize, text: &str) -> Preview {
+        let sample = trail_page(index, pages);
+        Preview::new(
+            sample.path,
+            Content::Text(text.to_owned()),
+            None,
+            sample.document,
+        )
+    }
+
+    fn address(page: &mut Page, input: &str) -> PageDestination {
+        page.page_input = page_jump_input(input);
+        page.page_number().unwrap().unwrap()
+    }
+
+    #[test]
+    fn page_addresses_accept_bookmarks_relative_pages_and_unicode_coordinates() {
+        let mut page = trail_reader(8);
+        page.toggle_mark().unwrap();
+        for (input, index) in [
+            ("＃１：２：３", 0),
+            ("４：２：３", 3),
+            ("５０％：２：３", 3),
+            ("．＋２：２：３", 2),
+            ("＄：２：３", 7),
+        ] {
+            let target = address(&mut page, input);
+            assert_eq!(target.index, index);
+            assert_eq!(
+                target.route,
+                PageRoute::Source(SourceJump::Column { row: 2, column: 3 })
+            );
+        }
+        for input in [
+            "0:2",
+            "9:2",
+            ":2",
+            "1:",
+            "1:0",
+            "1:1:0",
+            "1:1:1:1",
+            "1:1:2-3",
+            "1:3-1",
+            "1:1-2:3",
+            "2:.-1",
+            "1:@1",
+            "1:1\n2",
+            "1:1\u{202e}",
+            "#2:1",
+            "1:99999999999999999999999999999",
+            "1:000000000000000000000000000000001",
+        ] {
+            page.page_input = page_jump_input(input);
+            assert!(page.page_number().is_err(), "{input:?}");
+        }
+        assert_eq!(page.current_page_number(), Some(1));
+        assert_eq!(page.visits.len(), 1);
+    }
+
+    #[test]
+    fn page_address_selects_a_range_or_scalar_column_without_rewriting_a_bookmark() {
+        let mut page = trail_reader(6);
+        page.scroll_y = 97.;
+        page.toggle_mark().unwrap();
+        let target = address(&mut page, "3:2:3");
+        let read = page.request_page(target);
+        page.begin_read(read);
+        let result = Ok(address_page(2, 6, "first\r\na雪🗂z\r\nlast"));
+        assert_eq!(page.take_queued_page(&result), None);
+        assert!(page.finish_read(result));
+        assert_eq!(page.selected_text(), Some("a雪🗂z"));
+        assert_eq!(page.column, Some(SelectedColumn::Entered(3)));
+        assert_eq!(page.column_range(2, "a雪🗂z"), Some(4..8));
+        assert_eq!(page.line_input, "2:3");
+        page.scroll_y = 19.;
+        page.toggle_mark().unwrap();
+        page.set_rendered(true);
+        for (input, text) in [
+            ("#2:#L1-L2", "first\r\na雪🗂z"),
+            ("３：２－３", "a雪🗂z\r\nlast"),
+            ("3:$", "last"),
+        ] {
+            let PageRoute::Source(jump) = address(&mut page, input).route else {
+                panic!()
+            };
+            assert!(page.jump_on_visible_page(jump));
+            assert!(!page.markdown_rendered);
+            assert_eq!(page.selected_text(), Some(text));
+            assert_eq!(page.column, None);
+        }
+        assert_eq!(page.visits.len(), 2);
+        assert_eq!(page.mark(2).unwrap().y, 19.);
+        visit_step(&mut page, PageStep::Back);
+        assert_eq!(page.scroll_y, 97.);
+    }
+
+    #[test]
+    fn invalid_document_addresses_keep_selection_matches_scroll_and_forward_history() {
+        let mut page = trail_reader(4);
+        visit_step(&mut page, PageStep::Last);
+        visit_step(&mut page, PageStep::Back);
+        page.scroll_y = 60.;
+        page.find_open = true;
+        page.find_query = "page".into();
+        page.update_matches();
+        let hit = page.matches.navigate(FindMove::Next, None).unwrap();
+        page.select_line(1);
+        let identity = page.location_identity.clone();
+        let PageRoute::Source(bad) = address(&mut page, "1:2").route else {
+            panic!()
+        };
+        assert!(!page.jump_on_visible_page(bad));
+        assert_eq!(page.page_input, "1:2");
+        for input in ["2:2:1", "2:1:4", "2:3-4", "2:4"] {
+            let target = address(&mut page, input);
+            let read = page.request_page(target);
+            page.begin_read(read);
+            let result = Ok(address_page(1, 4, "雪\n\nlast"));
+            assert_eq!(page.take_queued_page(&result), None);
+            assert!(!page.finish_read(result));
+            assert!(page.notice.as_ref().unwrap().contains("Page 2"));
+            assert!(page.snapshot_current);
+            assert_eq!(page.current_page_number(), Some(1));
+            assert_eq!(page.scroll_y, 60.);
+            assert_eq!(page.selected_text(), Some("page 0"));
+            assert_eq!(page.matches.active(), Some(hit));
+            assert!(Arc::ptr_eq(&identity, &page.location_identity));
+            assert_eq!(page.step_target(PageStep::Forward).unwrap().index, 3);
+        }
+    }
+
+    #[test]
+    fn entering_only_the_pending_page_number_cancels_a_line_or_bookmark() {
+        let mut page = trail_reader(4);
+        visit_step(&mut page, PageStep::Next);
+        page.scroll_y = 120.;
+        page.toggle_mark().unwrap();
+        for input in ["2:999", "#1"] {
+            visit_step(&mut page, PageStep::First);
+            let target = address(&mut page, input);
+            page.begin_read(Some(target));
+            let plain = address(&mut page, "2");
+            assert_eq!(plain, PageDestination::new(1));
+            assert_eq!(page.request_page(plain), None);
+            assert!(page.page_input.is_empty());
+            let result = Ok(trail_page(1, 4));
+            assert_eq!(page.take_queued_page(&result), None);
+            assert!(!page.finish_read(result));
+            assert_eq!(page.current_page_number(), Some(2));
+            assert_eq!(page.scroll_y, 0.);
+            assert_eq!(page.selection, None);
+            assert!(page.notice.is_none());
+            assert_eq!(page.mark(1).unwrap().y, 120.);
+            page.page_input = "2".into();
+            assert_eq!(page.page_number(), Ok(None));
+        }
+    }
+
+    #[test]
+    fn queued_return_to_a_line_keeps_the_next_unsubmitted_page_draft() {
+        let mut page = trail_reader(4);
+        page.begin_read(Some(PageDestination::new(2)));
+        let target = address(&mut page, "1: $");
+        assert_eq!(target.route, PageRoute::Source(SourceJump::Last));
+        assert_eq!(page.request_page(target), None);
+        assert!(page.page_input.is_empty());
+        page.page_input = "3:".into();
+        let queued = page.take_queued_page(&Ok(trail_page(2, 4))).unwrap();
+        let PageRoute::Source(jump) = queued.route else {
+            panic!()
+        };
+        assert!(page.jump_on_visible_page(jump));
+        assert_eq!(page.selected_text(), Some("page 0"));
+        assert_eq!(page.page_input, "3:");
+        assert_eq!(page.visits.len(), 1);
+        assert!(page.snapshot_current);
+    }
+
+    #[test]
+    fn pending_page_address_only_applies_to_its_final_matching_snapshot() {
+        let mut page = trail_reader(4);
+        page.begin_read(Some(PageDestination::new(1)));
+        let target = address(&mut page, "2:1:2");
+        assert_eq!(page.request_page(target), None);
+        let target = address(&mut page, ".+1:2-3");
+        assert_eq!(page.request_page(target), None);
+        assert_eq!(page.take_queued_page(&Ok(trail_page(1, 4))), Some(target));
+        page.begin_read(Some(target));
+        let result = Ok(address_page(2, 4, "one\ntwo\nthree"));
+        assert_eq!(page.take_queued_page(&result), None);
+        assert!(page.finish_read(result));
+        assert_eq!(page.selected_text(), Some("two\nthree"));
+        assert_eq!(page.visits.len(), 2);
+        page.begin_read(Some(PageDestination::new(3)));
+        let target = address(&mut page, "4:1");
+        assert_eq!(page.request_page(target), None);
+        let fallback = Ok(address_page(0, 2, "replacement"));
+        assert_eq!(page.take_queued_page(&fallback), None);
+        assert!(!page.finish_read(fallback));
+        assert_eq!(page.current_page_number(), Some(1));
+        assert_eq!(page.selection, None);
+        assert_eq!(page.visits.len(), 1);
+        let target = address(&mut page, "2:1");
+        page.begin_read(Some(target));
+        let mut pic = trail_page(1, 2);
+        pic.content = Content::Image {
+            width: 1,
+            height: 1,
+            handle: iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]),
+        };
+        assert!(!page.finish_read(Ok(pic)));
+        assert_eq!(page.current_page_number(), Some(1));
+        assert!(page.notice.as_ref().unwrap().contains("image"));
+        assert!(page.snapshot_current);
     }
 
     #[test]
