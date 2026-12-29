@@ -624,6 +624,20 @@ class Documents(unittest.TestCase):
                 decode("archive", ext, data, 3)
             self.assertEqual(caught.exception.returncode, 42)
 
+    def test_archive_pages_reserve_space_for_escaped_marks(self):
+        # Fits in 180 KiB on the wire, but the native viewer may need
+        # up to ten bytes per combining mark and Hangul filler.
+        names = [f"{i:03}-" + "\u0301\u3164" * 70 for i in range(200)]
+        data = archive(**dict.fromkeys(names, b""))
+        text = ""
+        for page in range(2):
+            pages, label, body = decode("archive", "zip", data, page)
+            self.assertEqual(pages, 2)
+            self.assertIn(f"part {page + 1}/2", label)
+            self.assertLessEqual(sum(1 if c.isascii() else 10 for c in body), 192 * 1024)
+            text += body
+        self.assertEqual(text.splitlines(), [f"{0:>12,}  {name!r}" for name in names])
+
     def test_comic_page_counts_include_long_index_continuations(self):
         prefix = ("目录" * 32 + "/") * 6
         names = {f"{prefix}{i:03}.txt": b"" for i in range(192)}

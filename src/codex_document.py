@@ -11,6 +11,7 @@ import resource
 import signal
 import subprocess
 import sys
+import unicodedata
 
 MIB = 1024 * 1024
 TEXT_BYTES = 180 * 1024
@@ -41,6 +42,13 @@ def emit(label, data, pages=1, width=0, height=0):
         raise ValueError("pixels")
     header = f"{pages} {width} {height} {label}\n"
     sys.stdout.buffer.write(header.encode() + data)
+
+
+def display_bytes(ch, n):
+    if ch not in " \n\t" and (unicodedata.category(ch)[0] in "CMZ"
+                              or ch in "\u115f\u1160\u3164\uffa0"):
+        return 10  # at most \u{10ffff}, including Hangul fillers
+    return n
 
 
 def text_capacity(chunk):
@@ -76,16 +84,11 @@ def text_capacity(chunk):
             if len(data) <= TEXT_BYTES:
                 return len(chunk)
             return len(data[:TEXT_BYTES].decode("utf-8", "ignore"))
-    import unicodedata
     size = visible = 0
     for i, ch in enumerate(chunk):
         n = len(ch.encode("utf-8", "backslashreplace"))
         size += n
-        if ch not in " \n\t" and (unicodedata.category(ch)[0] in "CMZ"
-                                  or ch in "\u115f\u1160\u3164\uffa0"):
-            visible += 10  # at most \u{10ffff}, including Hangul fillers
-        else:
-            visible += n
+        visible += display_bytes(ch, n)
         if size > TEXT_BYTES or visible > 192 * 1024:
             return i
     return len(chunk)
@@ -255,7 +258,6 @@ def font():
 
 
 def table(rows, limit=200):
-    import unicodedata
 
     def width(s):
         return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
@@ -684,32 +686,63 @@ def comic(z, items, pages):
     emit(f"{label} · {size} · {name}", pic.tobytes(), pages, *pic.size)
 
 
+def archive_parts(lines):
+    # Names are bounded and repr escapes line breaks. Charge each whole
+    # record once, including its separator. Repeated non-ASCII characters in
+    # a path only need a single category lookup per distinct character.
+    from collections import Counter
+
+    parts = []
+    current = []
+    size = visible = 0
+    for i, line in enumerate(lines):
+        if i + 1 < len(lines):
+            line += "\n"
+        wire = len(line.encode())
+        rendered = wire if line.isascii() else sum(
+            count * display_bytes(ch, len(ch.encode())) for ch, count in Counter(line).items())
+        if size + wire > TEXT_BYTES or visible + rendered > 192 * 1024:
+            parts.append("".join(current))
+            current = []
+            size = visible = 0
+        current.append(line)
+        size += wire
+        visible += rendered
+    parts.append("".join(current) or "(empty)")
+    return parts
+
+
 def archive_list(entries, comic_book=None):
-    # CBZ keeps the complete archive index after the pictures. Count every
-    # continuation even on picture pages so the last page stays reachable.
     items = comic_pages(comic_book) if comic_book is not None else []
     count = min(10000, len(entries))
-    pages = len(items)
-    span = body = ""
+    # A CBZ exceeding the page limit falls back to the index alone. Keep
+    # both candidate pages until the final count is known, without scanning
+    # the archive again or storing all the formatted names.
+    candidates = {}
+    pages = 0
     for start in range(0, max(1, count), 200):
         end = min(count, start + 200)
         lines = [f"{size:>12,}  {name[:512]!r}" for size, name in entries[start:end]]
         if len(entries) > 10000:
             lines.append("… [first 10,000 entries]")
-        part = page - pages
-        chunk, pieces = text_page("\n".join(lines) or "(empty)", part)
-        if 0 <= part < pieces:
-            body = chunk
-            if count > 200 or pieces > 1:
-                span = f" · {start + 1}–{end} / {count}"
-            if pieces > 1:
-                span += f" · part {part + 1}/{pieces}"
-        pages += pieces
-        if items and pages > 10000:
-            return archive_list(entries)
+        parts = archive_parts(lines)
+        for index in {page, page - len(items)}:
+            part = index - pages
+            if 0 <= part < len(parts):
+                span = ""
+                if count > 200 or len(parts) > 1:
+                    span = f" · {start + 1}–{end} / {count}"
+                if len(parts) > 1:
+                    span += f" · part {part + 1}/{len(parts)}"
+                candidates[index] = (span, parts[part])
+        pages += len(parts)
+    if len(items) + pages > 10000:
+        items = []
+    pages += len(items)
     check_page(pages)
     if page < len(items):
         return comic(comic_book, items, pages)
+    span, body = candidates[page - len(items)]
     emit(ext.upper() + span + " · bytes / name", body, pages)
 
 
