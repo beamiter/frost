@@ -49,6 +49,9 @@ pub enum PaletteAction {
     ToggleSidebar,
     CopyDirectory,
     WallpaperToggle,
+    WallpaperShow,
+    WallpaperHide,
+    WallpaperSet(crate::welcome_scene::WelcomeTheme),
     WallpaperMotion,
     WallpaperNext,
     WallpaperPrevious,
@@ -139,6 +142,9 @@ impl PaletteAction {
                     | Self::QuickTabSwitch
                     | Self::QuickPaneSwitch
                     | Self::WallpaperToggle
+                    | Self::WallpaperShow
+                    | Self::WallpaperHide
+                    | Self::WallpaperSet(_)
                     | Self::WallpaperMotion
                     | Self::WallpaperNext
                     | Self::WallpaperPrevious
@@ -357,6 +363,13 @@ impl Default for PaletteState {
 // Only complete phrases promote an existing command. Name the visible
 // split layout, since toolkit axis names differ across the terminal family.
 fn chinese_terminal_action(query: &str) -> Option<PaletteAction> {
+    if let Some(show) = crate::welcome_scene::WelcomeTheme::visibility_query(query) {
+        return Some(if show {
+            PaletteAction::WallpaperShow
+        } else {
+            PaletteAction::WallpaperHide
+        });
+    }
     if query.is_ascii() {
         return None;
     }
@@ -495,6 +508,7 @@ fn terminal_query(query: &str, items: &[PaletteItem]) -> String {
     if query.len() <= MAX_PALETTE_QUERY_BYTES && query.contains('　') {
         let normalized = query.replace('　', " ");
         if chinese_terminal_action(&normalized).is_some()
+            || crate::welcome_scene::WelcomeTheme::palette_query(&normalized).is_some()
             || has_shortcut_field(&normalized)
             || binding_query(&normalized).is_some_and(|(namespace, _)| {
                 items.iter().any(|item| {
@@ -571,7 +585,7 @@ impl PaletteState {
     }
 
     pub(crate) fn with_bindings(bindings: &KeyBindings) -> Self {
-        let all = vec![
+        let mut all = vec![
             PaletteItem {
                 name: "New Tab",
                 description: "Open a new terminal tab",
@@ -781,6 +795,20 @@ impl PaletteState {
                 binding: Some("wallpaper:toggle"),
                 shortcut: "",
                 action: PaletteAction::WallpaperToggle,
+            },
+            PaletteItem {
+                name: "Show wallpaper",
+                description: "Show the workspace wallpaper without changing the scene or motion preference · 显示壁纸",
+                binding: Some("wallpaper:show"),
+                shortcut: "",
+                action: PaletteAction::WallpaperShow,
+            },
+            PaletteItem {
+                name: "Hide wallpaper",
+                description: "Hide the workspace wallpaper without changing the scene or motion preference · 隐藏壁纸",
+                binding: Some("wallpaper:hide"),
+                shortcut: "",
+                action: PaletteAction::WallpaperHide,
             },
             PaletteItem {
                 name: "Toggle wallpaper animation",
@@ -1276,6 +1304,15 @@ impl PaletteState {
                 action: PaletteAction::EvaPauseCloud,
             },
         ];
+        for theme in crate::welcome_scene::WelcomeTheme::ALL {
+            all.push(PaletteItem {
+                name: theme.command_label(),
+                description: "Choose this scene and show the workspace wallpaper; retain the animation preference",
+                binding: Some(theme.command_id()),
+                shortcut: "",
+                action: PaletteAction::WallpaperSet(theme),
+            });
+        }
         let row_identities = all.iter().map(|_| std::sync::Arc::new(())).collect();
         let search = all
             .iter()
@@ -1620,6 +1657,22 @@ impl PaletteState {
 
     fn filter_commands(&mut self, terms: Option<&str>) {
         let text = terms.unwrap_or(&self.query);
+        if let Some(needle) = crate::welcome_scene::WelcomeTheme::palette_query(text) {
+            self.filtered_indices.clear();
+            self.filtered_indices
+                .extend(
+                    self.all
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, item)| match item.action {
+                            PaletteAction::WallpaperSet(theme) if theme.matches_query(needle) => {
+                                Some(i)
+                            }
+                            _ => None,
+                        }),
+                );
+            return;
+        }
         if text.is_empty() {
             // MRU first (preserving recency order), then everything else in
             // declaration order so the list is stable and complete.
@@ -1857,7 +1910,12 @@ impl PaletteState {
             let query = terminal_query(&raw, &self.all);
             if contains_spoofing_or_replacement(&query)
                 || ((raw.len() > MAX_PALETTE_QUERY_BYTES || raw.contains(char::is_control))
-                    && (has_shortcut_field(&query) || has_shortcut_field(&raw)))
+                    && (has_shortcut_field(&query)
+                        || has_shortcut_field(&raw)
+                        || crate::welcome_scene::WelcomeTheme::palette_query(&query).is_some()
+                        || crate::welcome_scene::WelcomeTheme::palette_query(&raw).is_some()
+                        || crate::welcome_scene::WelcomeTheme::visibility_query(&query).is_some()
+                        || crate::welcome_scene::WelcomeTheme::visibility_query(&raw).is_some()))
             {
                 self.reject_command_input();
                 return false;
@@ -1901,6 +1959,93 @@ impl PaletteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_visibility_queries_have_explicit_show_and_hide_actions() {
+        let mut p = PaletteState::new();
+        p.open();
+        for (query, expected) in [
+            ("显示壁纸", PaletteAction::WallpaperShow),
+            ("Show wallpaper", PaletteAction::WallpaperShow),
+            ("wallpaper:show", PaletteAction::WallpaperShow),
+            ("隐藏壁纸", PaletteAction::WallpaperHide),
+            ("Hide wallpaper", PaletteAction::WallpaperHide),
+            ("wallpaper:hide", PaletteAction::WallpaperHide),
+        ] {
+            p.set_query(query);
+            assert_eq!(p.selected_action(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn wallpaper_scene_queries_are_a_separate_exact_catalog_scope() {
+        use crate::welcome_scene::WelcomeTheme;
+        let mut p = PaletteState::new();
+        p.open();
+        for prefix in ["wallpaper:", "壁纸："] {
+            p.set_query(prefix);
+            assert_eq!(p.result_count(), 12);
+            assert!(p
+                .filtered_rows()
+                .all(|(_, item)| matches!(item.action, PaletteAction::WallpaperSet(_))));
+        }
+        for theme in WelcomeTheme::ALL {
+            for query in [
+                theme.command_id().to_owned(),
+                format!("壁纸：{}", theme.chinese_name()),
+                theme.as_str().to_owned(),
+                theme.chinese_name().to_owned(),
+            ] {
+                p.set_query(&query);
+                assert_eq!(p.result_count(), 1, "{query}");
+                assert_eq!(
+                    p.selected_action(),
+                    Some(PaletteAction::WallpaperSet(theme)),
+                    "{query}"
+                );
+                assert!(PaletteAction::WallpaperSet(theme).accepts_source(Some(3), Some(4)));
+            }
+        }
+        for invalid in [
+            "wallpaper:unknown",
+            "壁纸：不存在",
+            "wallpaper:aurora extra",
+        ] {
+            p.set_query(invalid);
+            assert_eq!(p.selected_action(), None, "{invalid}");
+        }
+        for oversized in [
+            format!(
+                "wallpaper:aurora{}suffix",
+                " ".repeat(MAX_PALETTE_QUERY_BYTES)
+            ),
+            format!("Aurora{}", " ".repeat(MAX_PALETTE_QUERY_BYTES)),
+        ] {
+            p.set_query(oversized);
+            assert_eq!(p.selected_action(), None);
+        }
+        for (query, action) in [
+            ("wallpaper:toggle", PaletteAction::WallpaperToggle),
+            ("wallpaper:motion", PaletteAction::WallpaperMotion),
+            ("wallpaper:next", PaletteAction::WallpaperNext),
+            ("wallpaper:previous", PaletteAction::WallpaperPrevious),
+            ("Show wallpaper", PaletteAction::WallpaperShow),
+            ("显示壁纸", PaletteAction::WallpaperShow),
+            ("Hide wallpaper", PaletteAction::WallpaperHide),
+            ("隐藏壁纸", PaletteAction::WallpaperHide),
+        ] {
+            p.set_query(query);
+            assert_eq!(p.selected_action(), Some(action), "{query}");
+        }
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./wallpaper:aurora.rs");
+        p.set_quick_select(picker);
+        p.set_query("wallpaper:aurora");
+        assert_eq!(
+            p.quick_select.as_ref().unwrap().copy_all().as_deref(),
+            Some("./wallpaper:aurora.rs")
+        );
+    }
 
     #[test]
     fn workspace_productivity_search_preserves_pane_copy_ownership() {

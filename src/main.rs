@@ -14302,10 +14302,22 @@ impl Frost {
                     Task::none()
                 }
             }
-            C::WallpaperToggle | C::WallpaperMotion | C::WallpaperNext | C::WallpaperPrevious => {
+            C::WallpaperToggle
+            | C::WallpaperShow
+            | C::WallpaperHide
+            | C::WallpaperSet(_)
+            | C::WallpaperMotion
+            | C::WallpaperNext
+            | C::WallpaperPrevious => {
                 match cmd {
                     C::WallpaperToggle => {
                         self.config.workspace_wallpaper = !self.config.workspace_wallpaper
+                    }
+                    C::WallpaperShow => self.config.workspace_wallpaper = true,
+                    C::WallpaperHide => self.config.workspace_wallpaper = false,
+                    C::WallpaperSet(theme) => {
+                        self.set_welcome_theme(theme);
+                        self.config.workspace_wallpaper = true;
                     }
                     C::WallpaperMotion => {
                         self.config.wallpaper_animation = !self.config.wallpaper_animation;
@@ -14324,8 +14336,9 @@ impl Frost {
                 self.welcome_picker = None;
                 self.push_toast(
                     format!(
-                        "{} wallpaper {} · animation {}",
+                        "{} · {} wallpaper {} · animation {}",
                         self.config.welcome_theme.label(),
+                        self.config.welcome_theme.chinese_name(),
                         if self.config.workspace_wallpaper {
                             "enabled"
                         } else {
@@ -18884,6 +18897,15 @@ impl Frost {
                 .unwrap_or_else(Task::none),
             PaletteAction::WallpaperToggle => self
                 .dispatch_command(keybindings::Command::WallpaperToggle)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperShow => self
+                .dispatch_command(keybindings::Command::WallpaperShow)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperHide => self
+                .dispatch_command(keybindings::Command::WallpaperHide)
+                .unwrap_or_else(Task::none),
+            PaletteAction::WallpaperSet(theme) => self
+                .dispatch_command(keybindings::Command::WallpaperSet(theme))
                 .unwrap_or_else(Task::none),
             PaletteAction::WallpaperMotion => self
                 .dispatch_command(keybindings::Command::WallpaperMotion)
@@ -36089,7 +36111,12 @@ impl Frost {
             for (pos, (idx, item)) in self.palette.filtered_rows().enumerate() {
                 let selected = pos == self.palette.selected;
                 let mut labels = column![self
-                    .popup_text(item.name)
+                    .popup_text(match item.action {
+                        command_palette::PaletteAction::WallpaperSet(theme)
+                            if theme == self.config.welcome_theme =>
+                            format!("{} · Current / 当前", item.name),
+                        _ => item.name.to_owned(),
+                    })
                     .wrapping(text::Wrapping::WordOrGlyph)]
                 .spacing(1)
                 .width(Length::Fill);
