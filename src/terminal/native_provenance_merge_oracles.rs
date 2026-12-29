@@ -44,6 +44,7 @@ fn identity_merge_keeps_second_source_row_original_cluster() {
     println!("FROST_NATIVE_MERGE source_ids={first:?},{second:?} row_sources={:?} spans={:?} frozen_cluster={:?}",view.provenance.row_sources,view.provenance.origin_spans,view.native_cluster_text(row,col));
     assert_eq!(view.native_cluster_text(row, col), Some("👩\u{200d}💻"));
     let selected = InlineTextSelection {
+        highlight_revision: Some(view.view_revision()),
         viewport: view.as_ref().clone(),
         range: Selection {
             anchor: (row, col),
@@ -137,6 +138,7 @@ fn runtime_unset_scalar_reflow_keeps_legacy_nfc_and_no_annotation() {
         .position(|cells| cells[0].character == 'A')
         .unwrap();
     let selected = InlineTextSelection {
+        highlight_revision: Some(view.view_revision()),
         viewport: view.as_ref().clone(),
         range: Selection {
             anchor: (row, 0),

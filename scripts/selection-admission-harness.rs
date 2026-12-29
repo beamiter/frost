@@ -108,4 +108,72 @@ fn main() {
         );
     }
     println!("PASS: real parser, Block/Chat layouts, command/output/draft drag/word/line selection and stale-source rejection");
+
+    let mut terminal = TerminalState::new(40, 8);
+    terminal.process_batch("\x1b[?1049h\x1b[?1002;1006h界A\r\n界B".as_bytes());
+    let published = terminal.get_projected_viewport(true);
+    assert!(terminal.application_owns_pointer());
+    assert!(terminal.start_cli_text_selection(&published, (0, 1), SelectionMode::Block));
+    terminal.process_batch(b"\x1b[?2026h\x1b[2J\x1b[Hreplacement");
+    terminal.update_inline_text_selection((1, 2));
+    assert_eq!(
+        terminal.row_selection_cols_in_projection(&published, 0),
+        Some((0, 2))
+    );
+    terminal.finish_inline_text_selection(true);
+    terminal.process_batch(b"\x1b[?2026l");
+    assert_eq!(terminal.copy_selection().as_deref(), Some("界A\n界B"));
+    let changed = terminal.get_projected_viewport(true);
+    assert_eq!(terminal.row_selection_cols_in_projection(&changed, 0), None);
+    assert!(terminal.start_cli_text_selection(&changed, (0, 0), SelectionMode::Normal));
+    terminal.update_inline_text_selection((0, 4));
+    terminal.finish_inline_text_selection(true);
+    terminal.process_batch(b"\x1b[?2026h\x1b[6;1Hstatus update\x1b[?2026l");
+    let repainted = terminal.get_projected_viewport(true);
+    assert_ne!(changed.view_revision(), repainted.view_revision());
+    assert_eq!(
+        terminal.row_selection_cols_in_projection(&repainted, 0),
+        Some((0, 4))
+    );
+    terminal.process_batch(b"\x1b[?2026h\x1b[?1002l\x1b[1;1H\x1b[31mrepla\x1b[0m\x1b[1;30H*");
+    assert!(!terminal.projection_interaction_allowed(&repainted));
+    assert_eq!(
+        terminal.row_selection_cols_in_projection(&repainted, 0),
+        Some((0, 4))
+    );
+    terminal.process_batch(b"\x1b[?1002h\x1b[?2026l");
+    let styled = terminal.get_projected_viewport(true);
+    assert!(
+        !styled.same_alternate_row(&repainted, 0),
+        "click must still be revalidated"
+    );
+    assert_eq!(
+        terminal.row_selection_cols_in_projection(&styled, 0),
+        Some((0, 4))
+    );
+    for text in [b"other", b"repla"] {
+        terminal.process_batch(b"\x1b[1;1H");
+        terminal.process_batch(text);
+        let frame = terminal.get_projected_viewport(true);
+        assert_eq!(terminal.row_selection_cols_in_projection(&frame, 0), None);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("repla"));
+    }
+    let frame = terminal.get_projected_viewport(true);
+    terminal.select_word_in_projection(&frame, 0, 2);
+    let word = terminal
+        .row_selection_cols_in_projection(&frame, 0)
+        .unwrap();
+    terminal.process_batch(b"\x1b[?2026h\x1b[6;1Hnext update");
+    assert!(!terminal.projection_interaction_allowed(&frame));
+    assert_eq!(
+        terminal.row_selection_cols_in_projection(&frame, 0),
+        Some(word)
+    );
+    terminal.process_batch(b"\x1b[?2026l");
+    terminal.process_batch(b"\x1b[?1049l");
+    assert!(terminal.copy_selection().is_none());
+    assert!(!terminal.start_cli_text_selection(&published, (0, 0), SelectionMode::Normal));
+    println!(
+        "PASS: fullscreen CLI retains wide-cell selections across redraws and retires them on exit"
+    );
 }

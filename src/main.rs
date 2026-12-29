@@ -893,14 +893,14 @@ fn active_bookmark_target(ids: &[u64], active: Option<u64>) -> Option<u64> {
 
 /// Finished history rows are local static cards. Application mouse reporting
 /// owns only active/live rows (or every row in alternate screen, where there
-/// are no finalized cards); Shift and link activation remain local overrides.
+/// are no finalized cards). Shift, links and Codex text selection stay local.
 fn app_owns_terminal_mouse(
     mouse_enabled: bool,
     shift: bool,
     app_eligible: bool,
-    link_override: bool,
+    local_override: bool,
 ) -> bool {
-    mouse_enabled && !shift && app_eligible && !link_override
+    mouse_enabled && !shift && app_eligible && !local_override
 }
 
 fn app_owns_terminal_wheel(mouse_enabled: bool, shift: bool, app_eligible: bool) -> bool {
@@ -1196,6 +1196,8 @@ fn projected_live_grid_cell(
 struct TerminalClickTracker {
     tracker: click_cursor::ClickTracker,
     pending: Option<(usize, terminal::ProjectionKey)>,
+    /// A plain Codex click is reported as a pair only after ruling out a drag.
+    codex_group: Option<i32>,
     selection_press: Option<click_cursor::Cell>,
     cancelled: bool,
 }
@@ -1209,6 +1211,7 @@ impl TerminalClickTracker {
     fn invalidate_caret(&mut self) {
         self.tracker.cancel();
         self.pending = None;
+        self.codex_group = None;
         self.cancelled = true;
     }
 
@@ -1257,6 +1260,7 @@ impl TerminalClickTracker {
                 let cell = click_cursor::Cell::new(row as i64, col as i64);
                 self.tracker.press(cell, plain);
                 self.pending = plain.then_some((session_id, projection));
+                self.codex_group = None;
                 self.selection_press = plain.then_some(cell);
                 self.cancelled = false;
                 None
@@ -1269,6 +1273,7 @@ impl TerminalClickTracker {
                     // changed before its first motion event. Only the caret
                     // click is invalidated by that change.
                     self.pending = None;
+                    self.codex_group = None;
                     self.selection_press = None;
                     self.cancelled = false;
                 }
@@ -1613,6 +1618,7 @@ enum RedrawMouse {
     Reject,
     IgnoreWheel,
     Forward,
+    CodexPress,
 }
 
 // Once redraw_mouse_cell verifies an app-owned press, changing modifiers
@@ -5651,6 +5657,7 @@ enum Message {
         pixel_mouse::CallbackIdentity,
         MouseInput,
         pixel_mouse::ReportCoordinates,
+        Option<Arc<ProjectedViewport>>,
     ),
     ProjectedAction(usize, ProjectionCallbackIdentity, Box<Message>),
     ProjectedTranscriptScroll(
@@ -7241,6 +7248,33 @@ impl Session {
             && self.projection.chat_rows().is_empty()
     }
 
+    fn fullscreen_codex_mouse(&self) -> Option<i32> {
+        if self.managed_remote
+            || self.transcript_read_only()
+            || !self.view_attachment.attached()
+            || !self.terminal.is_alt_buffer_active()
+            || !self.terminal.application_owns_pointer()
+            || self.terminal.pixel_mouse_mode()
+        {
+            return None;
+        }
+        codex_preview::foreground_codex(self.child_pid)
+    }
+
+    // During a drag the PTY may already be painting the next frame. Keep
+    // using the displayed cells, never a partial synchronized update.
+    fn retained_text_surface(&self) -> bool {
+        if !self.terminal.is_alt_buffer_active() {
+            return self.inline_text_surface();
+        }
+        let key = self.projection.key();
+        key.source.alternate_screen
+            && self.projection.unavailable().is_none()
+            && self.terminal.projection_unavailable().is_none()
+            && self.terminal.get_dimensions() == (key.cols, key.rows)
+            && (self.terminal.inline_text_dragging() || self.fullscreen_codex_mouse().is_some())
+    }
+
     fn note_pty_output(&mut self, now: std::time::Instant) {
         if let Some(repaint) = &mut self.resize_repaint {
             repaint.note_output(now);
@@ -7274,7 +7308,7 @@ impl Session {
 
     fn refresh(&mut self) {
         if self.terminal.inline_text_dragging() {
-            if self.inline_text_surface() {
+            if self.retained_text_surface() {
                 return;
             }
             self.terminal.finish_inline_text_selection(false);
@@ -8435,17 +8469,21 @@ fn cancel_terminal_mouse_callback(
     clicks: &mut TerminalClickTracker,
     session_id: usize,
     identity: pixel_mouse::CallbackIdentity,
-) {
+) -> Option<TerminalMouseGesture> {
+    let mut local = None;
     for slot in gestures {
-        if slot.is_some_and(|gesture| {
+        if let Some(gesture) = slot.take_if(|gesture| {
             gesture.session_id == session_id && gesture.callback_identity == Some(identity)
         }) {
-            if slot.is_some_and(|gesture| gesture.button == MouseButton::Left) {
+            if gesture.button == MouseButton::Left {
                 clicks.cancel();
+                if !gesture.report_to_app {
+                    local = Some(gesture);
+                }
             }
-            *slot = None;
         }
     }
+    local
 }
 
 fn change_terminal_interaction_mode(
@@ -17136,6 +17174,52 @@ impl Frost {
             .is_some_and(|report| session.write_pty(&report))
     }
 
+    // A redraw on a different row need not swallow a click. Release the
+    // frozen selection first, then recheck the job, geometry and clicked row
+    // before sending both halves of the click in a single PTY write.
+    fn finish_codex_click(
+        &mut self,
+        index: usize,
+        group: i32,
+        gesture: Option<TerminalMouseGesture>,
+        row: usize,
+        col: usize,
+    ) {
+        let session = &mut self.sessions[index];
+        let pressed = Arc::clone(&session.projection);
+        session.terminal.clear_text_selection();
+        session.refresh();
+        let Some(identity) = gesture.and_then(|held| held.callback_identity) else {
+            return;
+        };
+        if !self.focused
+            || index != self.active
+            || !identity.is_current(
+                session.terminal.native_wheel_generation(),
+                session.measured_pty_size,
+            )
+            || session.presentation_held()
+            || !session.paste_order.is_empty()
+            || session.fullscreen_codex_mouse() != Some(group)
+            || !pressed.same_alternate_row(&session.projection, row)
+        {
+            return;
+        }
+        let Some((x, y)) =
+            projected_live_grid_cell(&session.terminal, &session.projection, row, col)
+        else {
+            return;
+        };
+        if let Some(mut report) = session.terminal.get_mouse_report(0, x, y) {
+            if let Some(release) = session.terminal.get_mouse_release_report(0, x, y) {
+                report.extend(release);
+            }
+            if session.write_pty(&report) {
+                session.last_app_motion = None;
+            }
+        }
+    }
+
     fn handle_retained_inline_mouse(&mut self, index: usize, input: MouseInput) -> Task<Message> {
         let id = self.sessions[index].id;
         let slot = MouseButton::Left.slot();
@@ -17185,8 +17269,8 @@ impl Frost {
                 } else {
                     terminal::SelectionMode::Normal
                 };
-                if session.inline_text_surface()
-                    && session.terminal.start_inline_text_selection(
+                if session.retained_text_surface()
+                    && session.terminal.start_cli_text_selection(
                         &session.projection,
                         (row, col),
                         mode,
@@ -17210,6 +17294,8 @@ impl Frost {
                 }
             }
             MouseInput::Drag { row, col, .. } if owns_drag => {
+                self.click_tracker
+                    .update(input, id, self.sessions[index].projection.key(), false);
                 self.sessions[index]
                     .terminal
                     .update_inline_text_selection((row, col));
@@ -17219,7 +17305,17 @@ impl Frost {
                 col,
                 button: MouseButton::Left,
             } if owns_drag => {
-                self.terminal_mouse_gestures[slot] = None;
+                let gesture = self.terminal_mouse_gestures[slot].take();
+                let click = self.click_tracker.update(
+                    input,
+                    id,
+                    self.sessions[index].projection.key(),
+                    false,
+                );
+                if let (Some(_), Some(group)) = (click, self.click_tracker.codex_group.take()) {
+                    self.finish_codex_click(index, group, gesture, row, col);
+                    return Task::none();
+                }
                 self.click_tracker.cancel();
                 let session = &mut self.sessions[index];
                 session.terminal.update_inline_text_selection((row, col));
@@ -17265,6 +17361,7 @@ impl Frost {
         captured: &ProjectionCallbackIdentity,
         identity: pixel_mouse::CallbackIdentity,
         input: MouseInput,
+        pressed: Option<&ProjectedViewport>,
     ) -> RedrawMouse {
         let session = &self.sessions[index];
         let Some(owner) = captured.alternate_mouse.as_ref() else {
@@ -17290,6 +17387,23 @@ impl Frost {
         let eligible = redraw_mouse_cell(input, paired_left);
         let (row, col) = match (eligible, input) {
             (Some(cell), _) => cell,
+            // Shift and Alt select locally even if the status line repainted.
+            (
+                None,
+                MouseInput::Press {
+                    row,
+                    col,
+                    button: MouseButton::Left,
+                    count: 1,
+                    ctrl: false,
+                    app_eligible: true,
+                    finalized: false,
+                    link: false,
+                    block: None,
+                    block_zone_id: None,
+                    ..
+                },
+            ) => (row, col),
             (None, MouseInput::Wheel { row, col, .. }) if paired_left => (row, col),
             _ => return RedrawMouse::Reject,
         };
@@ -17328,6 +17442,15 @@ impl Frost {
             && codex_preview::foreground_codex(session.child_pid).is_some()
         {
             return RedrawMouse::Forward;
+        }
+        if matches!(input, MouseInput::Press { count: 1, .. })
+            && !self.modifiers.control()
+            && !self.modifiers.logo()
+            && owner.foreground.is_some()
+            && owner.foreground == session.fullscreen_codex_mouse()
+            && pressed.is_some_and(|view| view.same_alternate_row(&session.projection, row))
+        {
+            return RedrawMouse::CodexPress;
         }
         if session.terminal.pixel_mouse_mode()
             || identity
@@ -17638,6 +17761,10 @@ impl Frost {
 
         let artifact = self.sandbox_mouse(source_session_id, input);
 
+        // Codex enables tracking for links and per-pane scrolling. Keep left
+        // drags local without sending a mouse-down that could open a link.
+        let mut codex_group = None;
+
         // Resolve each event to the stable pane chosen at press time. Focus may
         // move (or an overlay may open) while buttons are held; neither may
         // redirect the trailing event to the newly active PTY.
@@ -17645,17 +17772,21 @@ impl Frost {
             MouseInput::Press {
                 button,
                 shift,
+                ctrl,
                 app_eligible,
                 ..
             } => {
                 let Some(source) = self.session_index_by_id(source_session_id) else {
                     return Task::none();
                 };
+                if button == MouseButton::Left && app_eligible && !ctrl {
+                    codex_group = self.sessions[source].fullscreen_codex_mouse();
+                }
                 let report_to_app = app_owns_terminal_mouse(
                     self.sessions[source].terminal.application_owns_pointer(),
                     shift,
                     app_eligible,
-                    false,
+                    codex_group.is_some(),
                 );
                 let gesture = TerminalMouseGesture {
                     session_id: source_session_id,
@@ -17734,6 +17865,9 @@ impl Frost {
             self.sessions[target].projection.key(),
             report_to_app,
         );
+        if codex_group.is_some() && self.click_tracker.pending.is_some() {
+            self.click_tracker.codex_group = codex_group;
+        }
 
         let cancelled_click = self.click_tracker.cancelled;
         let Some(sess) = self.sessions.get_mut(target) else {
@@ -17810,8 +17944,8 @@ impl Frost {
                                 terminal::SelectionMode::Normal
                             };
                             if ctrl
-                                || !sess.inline_text_surface()
-                                || !sess.terminal.start_inline_text_selection(
+                                || (codex_group.is_none() && !sess.inline_text_surface())
+                                || !sess.terminal.start_cli_text_selection(
                                     &sess.projection,
                                     (row, col),
                                     mode,
@@ -17936,6 +18070,12 @@ impl Frost {
                     return Task::none();
                 }
                 if button == MouseButton::Left {
+                    if let (Some(_), Some(group)) =
+                        (clicked_cell, self.click_tracker.codex_group.take())
+                    {
+                        self.finish_codex_click(target, group, gesture, row, col);
+                        return Task::none();
+                    }
                     if sess.terminal.inline_text_dragging() {
                         sess.terminal.update_inline_text_selection((row, col));
                         sess.terminal
@@ -20814,7 +20954,7 @@ impl Frost {
                     | Message::TranscriptScroll(..)
                     | Message::ProjectedTranscriptScroll(..)
                     | Message::MousePane(_, MouseInput::Wheel { .. }, _)
-                    | Message::ProjectedMousePane(_, _, _, MouseInput::Wheel { .. }, _)
+                    | Message::ProjectedMousePane(_, _, _, MouseInput::Wheel { .. }, ..)
             )
         {
             self.wallpaper_clock.busy();
@@ -20823,7 +20963,7 @@ impl Frost {
             && matches!(
                 &message,
                 Message::MousePane(_, MouseInput::Press { .. }, _)
-                    | Message::ProjectedMousePane(_, _, _, MouseInput::Press { .. }, _)
+                    | Message::ProjectedMousePane(_, _, _, MouseInput::Press { .. }, ..)
                     | Message::Pasted(..)
             )
         {
@@ -24953,7 +25093,14 @@ impl Frost {
                 }
                 return self.update_message(*action);
             }
-            Message::ProjectedMousePane(session_id, key, mouse_identity, input, coordinates) => {
+            Message::ProjectedMousePane(
+                session_id,
+                key,
+                mouse_identity,
+                mut input,
+                coordinates,
+                pressed,
+            ) => {
                 let Some(index) = self.session_index_by_id(session_id) else {
                     return Task::none();
                 };
@@ -24962,12 +25109,14 @@ impl Frost {
                     session.terminal.native_wheel_generation(),
                     session.measured_pty_size,
                 ) {
-                    cancel_terminal_mouse_callback(
+                    if let Some(local) = cancel_terminal_mouse_callback(
                         &mut self.terminal_mouse_gestures,
                         &mut self.click_tracker,
                         session_id,
                         mouse_identity,
-                    );
+                    ) {
+                        self.finish_cancelled_terminal_mouse_gesture(local);
+                    }
                     return Task::none();
                 }
                 let route =
@@ -24975,12 +25124,18 @@ impl Frost {
                     {
                         RedrawMouse::Forward
                     } else {
-                        self.redrawn_mouse(index, &key, mouse_identity, input)
+                        self.redrawn_mouse(index, &key, mouse_identity, input, pressed.as_deref())
                     };
                 if route == RedrawMouse::IgnoreWheel {
                     return Task::none();
                 }
-                if route == RedrawMouse::Forward {
+                if route == RedrawMouse::CodexPress {
+                    // Chat mode validates the cell against the admitted frame.
+                    if let MouseInput::Press { link_revision, .. } = &mut input {
+                        *link_revision = session.projection.view_revision();
+                    }
+                }
+                if matches!(route, RedrawMouse::Forward | RedrawMouse::CodexPress) {
                     if let MouseInput::Press {
                         button: MouseButton::Left,
                         ..
@@ -24995,8 +25150,9 @@ impl Frost {
                     return Task::none();
                 }
                 if (session.presentation_held() || session.terminal.inline_text_dragging())
-                    && session.inline_text_surface()
-                    && key == ProjectionCallbackIdentity::capture(&session.projection)
+                    && session.retained_text_surface()
+                    && key.key == session.projection.key()
+                    && key.view_revision == session.projection.view_revision()
                 {
                     return self.handle_retained_inline_mouse(index, input);
                 }
@@ -33750,7 +33906,7 @@ impl Frost {
                 .projection_interaction_allowed(&sess.projection);
         let paint_retained_projection = sess.paints_retained_projection();
         let retained_inline_text =
-            !projection_available && paint_retained_projection && sess.inline_text_surface();
+            !projection_available && paint_retained_projection && sess.retained_text_surface();
         if !projection_available && !paint_retained_projection {
             let input_surface: Element<'_, Message> = TermWidget::new(
                 sess.projection.row_view(),
@@ -33789,20 +33945,22 @@ impl Frost {
         // An open overlay input owns the keyboard and IME, so the terminal pane
         // renders unfocused (no blinking cursor, no competing IME request).
         let focused = self.focused && is_active && self.terminal_input_active();
-        // Only walk the grid to build per-row selection spans when a selection
-        // actually exists; otherwise hand the widget an empty Vec (no highlight).
-        let selection: Vec<Option<(usize, usize)>> =
-            if (projection_available || retained_inline_text) && sess.terminal.has_text_selection()
-            {
-                (0..sess.projection.row_view().len())
-                    .map(|r| {
-                        sess.terminal
-                            .row_selection_cols_in_projection(&sess.projection, r)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        // Mouse reporting may turn off halfway through a synchronized frame.
+        // A retained highlight belongs to the displayed frame, independently
+        // of whether the application can accept another mouse press.
+        let selection: Vec<Option<(usize, usize)>> = if (projection_available
+            || paint_retained_projection)
+            && sess.terminal.has_text_selection()
+        {
+            (0..sess.projection.row_view().len())
+                .map(|r| {
+                    sess.terminal
+                        .row_selection_cols_in_projection(&sess.projection, r)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Only paint match highlights while the search bar is open; otherwise
         // stale matches (whose line indices drift as the grid scrolls) linger.
         let (search_matches, current) = if projection_available
@@ -33887,7 +34045,7 @@ impl Frost {
                 foreground: (focused
                     && sess.terminal.application_owns_pointer()
                     && !sess.terminal.pixel_mouse_mode())
-                .then(|| jterm_core::process::foreground_pgid(sess.master_fd, sess.child_pid))
+                .then(|| jterm_core::process::tty_foreground_pgid(sess.master_fd))
                 .flatten(),
             });
         }
@@ -34050,6 +34208,15 @@ impl Frost {
                     mouse_identity,
                     input,
                     coordinates,
+                    (mouse_projection_key.alternate_mouse.is_some()
+                        && matches!(
+                            input,
+                            MouseInput::Press {
+                                button: MouseButton::Left,
+                                ..
+                            }
+                        ))
+                    .then(|| Arc::clone(&sess.projection)),
                 )
             },
         )
@@ -45724,7 +45891,7 @@ mod tests {
             frame.revision
         );
 
-        assert!(session.terminal.start_inline_text_selection(
+        assert!(session.terminal.start_cli_text_selection(
             &session.projection,
             (2, 1),
             super::terminal::SelectionMode::Normal,
@@ -46357,7 +46524,7 @@ mod tests {
                 session.refresh();
             }
             assert!(session.inline_text_surface());
-            assert!(session.terminal.start_inline_text_selection(
+            assert!(session.terminal.start_cli_text_selection(
                 &session.projection,
                 (row, 6),
                 super::terminal::SelectionMode::Block,
@@ -51601,11 +51768,11 @@ expect(b'.')
         let newer = press(MouseButton::Left, new);
         let mut gestures = [Some(newer), Some(press(MouseButton::Middle, old)), None];
         let mut clicks = TerminalClickTracker::default();
-        cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, old);
+        assert!(cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, old).is_none());
         assert_eq!(gestures[MouseButton::Left.slot()], Some(newer));
         assert!(gestures[MouseButton::Middle.slot()].is_none());
         assert!(!clicks.cancelled);
-        cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, new);
+        assert!(cancel_terminal_mouse_callback(&mut gestures, &mut clicks, 7, new).is_none());
         assert!(gestures.iter().all(Option::is_none));
         assert!(clicks.cancelled);
     }

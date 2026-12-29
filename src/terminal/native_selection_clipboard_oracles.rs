@@ -69,6 +69,7 @@ fn frozen_inline_annotation_survives_overwrite_without_blessing_new_source() {
     let view = t.get_projected_viewport(true);
     t.selection = None;
     t.inline_text_selection = Some(InlineTextSelection {
+        highlight_revision: Some(view.view_revision()),
         viewport: view.as_ref().clone(),
         range: Selection {
             anchor: (0, 0),

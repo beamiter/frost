@@ -1746,6 +1746,23 @@ impl ProjectedViewport {
         self.native_clusters.get(&(row, column)).map(AsRef::as_ref)
     }
 
+    // Replaying a click requires the entire painted row, including style
+    // and link identity. The text selection has its own narrower check.
+    pub(crate) fn same_alternate_row(&self, other: &Self, row: usize) -> bool {
+        let Some(cells) = self.row_view().get(row) else {
+            return false;
+        };
+        self.source_revision.alternate_screen
+            && other.source_revision.alternate_screen
+            && self.row_view().len() == other.row_view().len()
+            && self.row_wrapped().get(row) == other.row_wrapped().get(row)
+            && other.row_view().get(row) == Some(cells)
+            && (!(self.has_native_clusters() || other.has_native_clusters())
+                || (0..cells.len()).all(|col| {
+                    self.native_cluster_text(row, col) == other.native_cluster_text(row, col)
+                }))
+    }
+
     pub fn row_wrapped(&self) -> &[bool] {
         self.row_wrapped.as_ref()
     }
@@ -2543,6 +2560,9 @@ struct InlineTextSelection {
     viewport: ProjectedViewport,
     range: Selection,
     dragging: bool,
+    // Only this published frame can paint the range. Once the selected
+    // text changes, keep the copy snapshot but never revive its highlight.
+    highlight_revision: Option<u64>,
 }
 
 impl InlineTextSelection {
@@ -2593,6 +2613,64 @@ impl InlineTextSelection {
             end_col += 1;
         }
         Some((start_col, end_col))
+    }
+
+    fn update_highlight(&mut self, frame: &ProjectedViewport) {
+        if self.dragging
+            || self.highlight_revision.is_none()
+            || self.highlight_revision == Some(frame.view_revision())
+            || !self.viewport.source_revision.alternate_screen
+        {
+            return;
+        }
+        self.highlight_revision = self.matches_text(frame).then_some(frame.view_revision());
+    }
+
+    // Compare all selected cells as a unit. Style changes and unrelated
+    // columns (e.g. a spinner in the next pane) do not move the selection.
+    fn matches_text(&self, frame: &ProjectedViewport) -> bool {
+        let old = &self.viewport;
+        if !frame.source_revision.alternate_screen
+            || frame.view_revision() == 0
+            || frame.row_view().len() != old.row_view().len()
+            || frame.has_canvas_head() != old.has_canvas_head()
+        {
+            return false;
+        }
+        let Selection {
+            anchor,
+            active,
+            mode,
+        } = self.range;
+        let last = anchor.0.max(active.0);
+        for row in anchor.0.min(active.0)..=last {
+            let Some((left, right)) = self.columns(row) else {
+                return false;
+            };
+            let before = &old.row_view()[row];
+            let after = &frame.row_view()[row];
+            if before.len() != after.len()
+                || (mode == SelectionMode::Normal
+                    && row < last
+                    && (old.row_wrapped().get(row) != frame.row_wrapped().get(row)
+                        || old.wrap_margins().get(row) != frame.wrap_margins().get(row)))
+            {
+                return false;
+            }
+            for col in left..=right {
+                let a = &before[col];
+                let b = &after[col];
+                if a.character != b.character
+                    || a.flags.wide() != b.flags.wide()
+                    || a.flags.wide_continuation() != b.flags.wide_continuation()
+                    || a.flags.concealed() != b.flags.concealed()
+                    || old.native_cluster_text(row, col) != frame.native_cluster_text(row, col)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[cfg(test)]
@@ -9551,7 +9629,9 @@ impl TerminalState {
         };
         if let Some((cached_key, viewport)) = &self.projected_viewport_cache {
             if *cached_key == key {
-                return std::sync::Arc::clone(viewport);
+                let viewport = std::sync::Arc::clone(viewport);
+                self.update_alternate_highlight(&viewport);
+                return viewport;
             }
         }
 
@@ -9642,7 +9722,16 @@ impl TerminalState {
         if view_revision != 0 {
             self.projected_viewport_cache = Some((key, std::sync::Arc::clone(&viewport)));
         }
+        self.update_alternate_highlight(&viewport);
         viewport
+    }
+
+    fn update_alternate_highlight(&mut self, viewport: &ProjectedViewport) {
+        if self.vt.screen.use_alt_buffer && !self.vt.sync_output.active {
+            if let Some(selection) = &mut self.inline_text_selection {
+                selection.update_highlight(viewport);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -10966,21 +11055,26 @@ impl TerminalState {
     }
 
     pub(crate) fn has_inline_text_selection(&self) -> bool {
-        !self.is_alt_buffer_active()
-            && self.projection_unavailable().is_none()
+        self.projection_unavailable().is_none()
             && self
                 .inline_text_selection
                 .as_ref()
-                .is_some_and(|selection| selection.range.anchor != selection.range.active)
+                .is_some_and(|selection| {
+                    selection.viewport.source_revision.alternate_screen
+                        == self.is_alt_buffer_active()
+                        && selection.range.anchor != selection.range.active
+                })
     }
 
-    pub(crate) fn start_inline_text_selection(
+    pub(crate) fn start_cli_text_selection(
         &mut self,
         viewport: &ProjectedViewport,
         point: (usize, usize),
         mode: SelectionMode,
     ) -> bool {
-        self.inline_text_scope().is_some()
+        // Fullscreen selection is admitted by the session after verifying the
+        // foreground Codex job. Both paths retain exactly the published rows.
+        (self.inline_text_scope().is_some() || self.is_alt_buffer_active())
             && self.start_snapshot_text_selection(viewport, point, mode)
     }
 
@@ -10992,7 +11086,7 @@ impl TerminalState {
     ) -> bool {
         if self.projection_unavailable().is_some()
             || viewport.unavailable().is_some()
-            || viewport.key().source.alternate_screen
+            || viewport.source_revision.alternate_screen != self.is_alt_buffer_active()
             || !viewport.chat_rows().is_empty()
         {
             return false;
@@ -11009,6 +11103,7 @@ impl TerminalState {
                 mode,
             },
             dragging: true,
+            highlight_revision: Some(viewport.view_revision()),
         });
         true
     }
@@ -12133,9 +12228,10 @@ impl TerminalState {
             return None;
         }
         if let Some(selection) = &self.inline_text_selection {
-            return (!self.is_alt_buffer_active())
-                .then(|| selection.copy_counted(ledger, self.native_wrap_growth_enabled))
-                .flatten();
+            return (selection.viewport.source_revision.alternate_screen
+                == self.is_alt_buffer_active())
+            .then(|| selection.copy_counted(ledger, self.native_wrap_growth_enabled))
+            .flatten();
         }
         if self.projected_selection.is_some() {
             return self.copy_projected_selection_counted(ledger);
@@ -12612,12 +12708,30 @@ impl TerminalState {
     ) -> Option<(usize, usize)> {
         if let Some(selection) = &self.inline_text_selection {
             return (projection.unavailable().is_none()
-                && projection.view_revision() == selection.viewport.view_revision()
-                && projection.has_canvas_head() == selection.viewport.has_canvas_head())
+                && projection.has_canvas_head() == selection.viewport.has_canvas_head()
+                && selection.highlight_revision == Some(projection.view_revision()))
             .then(|| selection.columns(viewport_row))
             .flatten();
         }
-        if !self.projection_interaction_allowed(projection) {
+        // A word or line selected by multiple clicks uses raw coordinates.
+        // Keep painting it on the last published alternate frame during a
+        // synchronized update. This grants no input or clipboard access.
+        let retained = self.vt.sync_output.active
+            && self.is_alt_buffer_active()
+            && projection.source_revision.alternate_screen
+            && projection.mode() == ProjectionMode::Bypass
+            && self.projection_unavailable().is_none()
+            && projection.unavailable().is_none()
+            && self.get_dimensions()
+                == (
+                    projection.row_view().first()?.len(),
+                    projection.row_view().len(),
+                )
+            && self
+                .projected_viewport_cache
+                .as_ref()
+                .is_some_and(|(_, shown)| shown.view_revision() == projection.view_revision());
+        if !retained && !self.projection_interaction_allowed(projection) {
             return None;
         }
 
@@ -12682,7 +12796,11 @@ impl TerminalState {
             }
             return (left <= right).then_some((left, right));
         }
-        let abs_row = self.projected_row_to_absolute(projection, viewport_row);
+        let abs_row = if retained {
+            self.scrollback.len().checked_add(viewport_row)?
+        } else {
+            self.projected_row_to_absolute(projection, viewport_row)
+        };
         let (left, right) = self.selection_cols_at_absolute_row(abs_row)?;
         if self
             .selection

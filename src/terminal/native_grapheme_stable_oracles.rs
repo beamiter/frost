@@ -215,6 +215,7 @@ fn actual_ui_copy_live_rectangle_and_frozen_inline_annotation() {
         assert_eq!(t.copy_selection().as_deref(), Some(text));
         let viewport = t.get_projected_viewport(true);
         let frozen = InlineTextSelection {
+            highlight_revision: Some(viewport.view_revision()),
             viewport: viewport.as_ref().clone(),
             range: Selection {
                 anchor: (0, 0),

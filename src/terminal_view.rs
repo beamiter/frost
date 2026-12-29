@@ -1096,7 +1096,7 @@ struct State {
     /// deltas accumulate into whole-line scrolls instead of being lost.
     scroll_accum: f32,
     alternate_generation: Option<u64>,
-    wheel_modifiers: Option<iced::keyboard::Modifiers>,
+    pointer_modifiers: Option<iced::keyboard::Modifiers>,
     wheel_alt: Option<bool>,
     summary_press: Option<SummaryPress>,
     header_drag_press: Option<(MouseInput, ProjectionKey)>,
@@ -1152,7 +1152,7 @@ impl Default for State {
             click_count: 0,
             scroll_accum: 0.0,
             alternate_generation: None,
-            wheel_modifiers: None,
+            pointer_modifiers: None,
             wheel_alt: None,
             summary_press: None,
             header_drag_press: None,
@@ -2289,6 +2289,16 @@ impl<'a, Message> TermWidget<'a, Message> {
         crate::pixel_mouse::CellOffset::from_logical(x, y, cell_width, cell_height, scale)
     }
 
+    // ModifiersChanged and the mouse press may be in the same input batch,
+    // before a new widget has been built with the updated modifiers.
+    fn mouse_modifiers(&self, state: &State) -> (bool, bool, bool) {
+        state
+            .pointer_modifiers
+            .map_or((self.shift, self.ctrl, self.alt), |mods| {
+                (mods.shift(), mods.control(), mods.alt())
+            })
+    }
+
     fn retained_text_input(
         &self,
         state: &mut State,
@@ -2298,8 +2308,9 @@ impl<'a, Message> TermWidget<'a, Message> {
         viewport: &Rectangle,
     ) -> Option<MouseInput> {
         let left = MouseButton::Left.slot();
+        let (shift, ctrl, alt) = self.mouse_modifiers(state);
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !self.ctrl => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !ctrl => {
                 let pos = cursor.position_over(bounds.intersection(viewport)?)?;
                 let grid_left = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
                 let grid_top = bounds.y + self.metrics.padding;
@@ -2325,8 +2336,8 @@ impl<'a, Message> TermWidget<'a, Message> {
                     col,
                     row,
                     button: MouseButton::Left,
-                    shift: self.shift,
-                    alt: self.alt,
+                    shift,
+                    alt,
                     ctrl: false,
                     count: 1,
                     finalized: false,
@@ -6744,7 +6755,7 @@ where
         }
         if let Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) = event {
             let state = tree.state.downcast_mut::<State>();
-            state.wheel_modifiers = Some(*modifiers);
+            state.pointer_modifiers = Some(*modifiers);
             state.sync_app_wheel_alt(
                 (self.app_wheel_reporting && !modifiers.shift() && !modifiers.control())
                     .then_some(modifiers.alt()),
@@ -6781,6 +6792,7 @@ where
             *state = State {
                 terminal_mode: state.terminal_mode,
                 mode_epoch: state.mode_epoch,
+                pointer_modifiers: state.pointer_modifiers,
                 dragging,
                 ..State::default()
             };
@@ -7024,7 +7036,7 @@ where
                     // gesture, even if the release was lost outside the pane.
                     state.summary_press = None;
                 }
-                let (shift, alt, ctrl) = (self.shift, self.alt, self.ctrl);
+                let (shift, ctrl, alt) = self.mouse_modifiers(state);
                 // Grabbing the scrollbar gutter starts a scroll drag, not a
                 // text selection.
                 if button == MouseButton::Left {
@@ -7535,13 +7547,7 @@ where
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 state.image_press = None;
-                let (shift, ctrl, alt) = tree
-                    .state
-                    .downcast_ref::<State>()
-                    .wheel_modifiers
-                    .map_or((self.shift, self.ctrl, self.alt), |mods| {
-                        (mods.shift(), mods.control(), mods.alt())
-                    });
+                let (shift, ctrl, alt) = self.mouse_modifiers(state);
                 let Some(pos) = cursor.position_over(bounds) else {
                     return;
                 };
@@ -8009,7 +8015,7 @@ mod focus_state_tests {
             click_count: 3,
             scroll_accum: 0.75,
             alternate_generation: Some(1),
-            wheel_modifiers: Some(iced::keyboard::Modifiers::ALT),
+            pointer_modifiers: Some(iced::keyboard::Modifiers::ALT),
             wheel_alt: Some(true),
             summary_press: None,
             header_drag_press: None,
@@ -8028,7 +8034,7 @@ mod focus_state_tests {
         assert!(state.last_click.is_none());
         assert_eq!(state.click_count, 0);
         assert_eq!(state.scroll_accum, 0.0);
-        assert!(state.wheel_modifiers.is_none() && state.wheel_alt.is_none());
+        assert!(state.pointer_modifiers.is_none() && state.wheel_alt.is_none());
         assert!(state.summary_press.is_none());
         assert!(state.reset_on_unfocused(&Event::Window(iced::window::Event::Unfocused)));
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
