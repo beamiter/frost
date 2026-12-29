@@ -43090,35 +43090,7 @@ impl Frost {
                     }
                     iced::Event::InputMethod(_) if status == iced::event::Status::Captured => None,
                     iced::Event::InputMethod(ime) => Some(Message::Ime(ime)),
-                    iced::Event::Window(iced::window::Event::Resized(size)) => {
-                        Some(Message::Resized(size))
-                    }
-                    iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
-                        Some(Message::WindowRescaled(scale))
-                    }
-                    // Drop routing lives in the handler: listen_with takes a plain fn
-                    // pointer, so no state can be captured here.
-                    iced::Event::Window(iced::window::Event::FileDropped(path)) => {
-                        Some(Message::FileDropped(path))
-                    }
-                    // Hovered files drive the import hint; the position the drop lands
-                    // at comes from the row-hover tracking, these events carry none.
-                    iced::Event::Window(iced::window::Event::FileHovered(_)) => {
-                        Some(Message::SidebarDropHover(true))
-                    }
-                    iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
-                        Some(Message::SidebarDropHover(false))
-                    }
-                    iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
-                    iced::Event::Window(iced::window::Event::Unfocused) => {
-                        Some(Message::Focus(false))
-                    }
-                    iced::Event::Window(iced::window::Event::CloseRequested) => {
-                        Some(Message::WindowClose)
-                    }
-                    iced::Event::Window(iced::window::Event::Closed) => {
-                        Some(Message::NativeWindowClosed)
-                    }
+                    iced::Event::Window(event) => native_window_message(event),
                     // Catch every left-button release so a tab drag that ends outside
                     // any tab still clears `dragging_tab`. When the release lands on a
                     // tab, mouse_area's on_release fires Message::TabDragEnd first
@@ -44669,6 +44641,25 @@ fn encode_key(
         enh,
         keypad_position(key, location, None, None),
     )
+}
+
+fn native_window_message(event: iced::window::Event) -> Option<Message> {
+    use iced::window::Event;
+    match event {
+        // A window opened at the requested size may never emit Resized.
+        // Arm grid reflow before a TUI hides the navigation panel.
+        Event::Opened { size, .. } | Event::Resized(size) => Some(Message::Resized(size)),
+        Event::Rescaled(scale) => Some(Message::WindowRescaled(scale)),
+        // The reducer tracks the hovered row since file events carry no position.
+        Event::FileDropped(path) => Some(Message::FileDropped(path)),
+        Event::FileHovered(_) => Some(Message::SidebarDropHover(true)),
+        Event::FilesHoveredLeft => Some(Message::SidebarDropHover(false)),
+        Event::Focused => Some(Message::Focus(true)),
+        Event::Unfocused => Some(Message::Focus(false)),
+        Event::CloseRequested => Some(Message::WindowClose),
+        Event::Closed => Some(Message::NativeWindowClosed),
+        _ => None,
+    }
 }
 
 /// Iced's base key can still be Home when XKB selected a keypad digit.
@@ -54846,6 +54837,21 @@ expect(b'.')
             encode(&terminal, named(Named::Clear), Code::Numpad5),
             b"\x1b[E"
         );
+    }
+
+    #[test]
+    fn first_window_allocation_arms_tui_reflow_without_a_manual_resize() {
+        use iced::window::Event;
+
+        let size = Size::new(900.0, 510.0);
+        let opened = Event::Opened {
+            position: None,
+            size,
+        };
+        for event in [opened, Event::Resized(size)] {
+            assert!(matches!(native_window_message(event), Some(Message::Resized(s)) if s == size));
+        }
+        assert!(native_window_message(Event::RedrawRequested(std::time::Instant::now())).is_none());
     }
 
     #[test]
