@@ -5327,6 +5327,7 @@ enum Message {
     ReferenceInspectorToggle,
     FilePreviewLoaded(usize, u64, Result<file_preview::Preview, String>),
     FilePreviewAction(u64, file_preview::Action),
+    FilePreviewOpenTick,
     Codex(codex_workspace::Action),
     #[cfg(target_os = "linux")]
     NotebookLoaded(notebook::PageId, Result<notebook::Snapshot, String>),
@@ -20698,6 +20699,7 @@ impl Frost {
 
         // A wake queued just before another resize can survive cancellation.
         let stale_timer = match &message {
+            Message::FilePreviewOpenTick => !self.file_preview.poll_default_app(),
             Message::HistoryReflowTick(due) => self.history_reflow_due != Some(*due),
             Message::InlineMediaTick(due) => !take_media_tick(&mut self.media_due, *due),
             Message::TerminalPresentationTick(due) => {
@@ -21344,6 +21346,7 @@ impl Frost {
             Message::FilePreviewAction(token, action) => {
                 return self.update_file_preview(token, action);
             }
+            Message::FilePreviewOpenTick => {}
             Message::FilePreviewLoaded(session_id, token, result) => {
                 return self.file_preview_loaded(session_id, token, result);
             }
@@ -42658,6 +42661,12 @@ impl Frost {
             .collect();
         #[cfg(target_os = "linux")]
         subs.push(Subscription::run(phone_requests));
+        if self.file_preview.opening_file() {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(300))
+                    .map(|_| Message::FilePreviewOpenTick),
+            );
+        }
         #[cfg(target_os = "linux")]
         if self.file_preview.notebook.has_jobs() {
             subs.push(

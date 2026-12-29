@@ -921,7 +921,10 @@ pub(crate) enum Action {
     Close,
     Reload,
     OpenDefault,
+    FocusDocument,
     DocumentPage(usize),
+    EditDocumentPage(String),
+    JumpDocumentPage,
     CopyPath,
     CopyText,
     CopyLine(LineSelection),
@@ -973,6 +976,11 @@ struct Page {
     target: ReadTarget,
     phase: Phase,
     notice: Option<String>,
+    // Keep the latest opening attempt with its original view, across page
+    // turns. Dropping this page cannot deliver a late error to another file.
+    pending_open: Option<codex_document::OpenRequest>,
+    open_error: Option<String>,
+    page_input: String,
     line_input: String,
     // Reuse Go to line for @N without losing an unsubmitted line or range.
     match_draft: Option<String>,
@@ -1023,6 +1031,9 @@ impl Page {
                 Phase::Failed(None)
             },
             notice: None,
+            pending_open: None,
+            open_error: None,
+            page_input: String::new(),
             line_input: String::new(),
             match_draft: None,
             selection: None,
@@ -1070,6 +1081,86 @@ impl Page {
     fn can_turn_to(&self, index: usize) -> bool {
         matches!(&self.phase, Phase::Ready(Preview { document: Some(document), .. })
             if index < document.pages && index != document.index)
+    }
+
+    fn page_number(&self) -> Result<Option<usize>, String> {
+        let Phase::Ready(Preview {
+            document: Some(doc),
+            ..
+        }) = &self.phase
+        else {
+            return Ok(None);
+        };
+        if self.page_input.is_empty() {
+            return Ok(None);
+        }
+        let index = self
+            .page_input
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&index| index < doc.pages)
+            .ok_or_else(|| format!("Enter a page number from 1 to {}.", doc.pages))?;
+        Ok((index != doc.index).then_some(index))
+    }
+
+    fn document_shortcut(
+        &self,
+        bindings: &crate::keybindings::KeyBindings,
+        event: &keyboard::Event,
+    ) -> Option<Action> {
+        use keyboard::{key::Named, Key, Modifiers};
+        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+            return None;
+        };
+        if *modifiers == Modifiers::CTRL {
+            return match key {
+                Key::Character(ch)
+                    if ch.eq_ignore_ascii_case("o")
+                        && bindings.get_command("ctrl+o").is_none()
+                        && self.default_app_path().is_some() =>
+                {
+                    Some(Action::OpenDefault)
+                }
+                Key::Character(ch)
+                    if ch.eq_ignore_ascii_case("r")
+                        && bindings.get_command("ctrl+r").is_none()
+                        && matches!(self.phase, Phase::Ready(_) | Phase::Failed(_)) =>
+                {
+                    Some(Action::Reload)
+                }
+                _ => None,
+            };
+        }
+        let Phase::Ready(Preview {
+            document: Some(doc),
+            ..
+        }) = &self.phase
+        else {
+            return None;
+        };
+        if doc.pages <= 1 {
+            return None;
+        }
+        let (binding, index) = match (*modifiers, key) {
+            (Modifiers::ALT, Key::Named(Named::Home)) => ("alt+home", 0),
+            (Modifiers::ALT, Key::Named(Named::End)) => ("alt+end", doc.pages - 1),
+            (Modifiers::ALT, Key::Named(Named::PageUp)) => {
+                ("alt+pageup", doc.index.saturating_sub(1))
+            }
+            (Modifiers::ALT, Key::Named(Named::PageDown)) => {
+                ("alt+pagedown", (doc.index + 1).min(doc.pages - 1))
+            }
+            (Modifiers::NONE, Key::Named(Named::PageUp)) => ("pageup", doc.index.saturating_sub(1)),
+            (Modifiers::NONE, Key::Named(Named::PageDown)) => {
+                ("pagedown", (doc.index + 1).min(doc.pages - 1))
+            }
+            _ => return None,
+        };
+        bindings
+            .get_command(binding)
+            .is_none()
+            .then_some(Action::DocumentPage(index))
     }
 
     fn selected_text(&self) -> Option<&str> {
@@ -1596,6 +1687,21 @@ struct KeyboardOwner {
     suspended: bool,
 }
 
+impl KeyboardOwner {
+    fn capture(
+        window: Option<iced::window::Id>,
+        session: Option<&crate::Session>,
+        view_token: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            window: window?,
+            attachment: session?.view_attachment.input_ticket()?,
+            view_token,
+            suspended: false,
+        })
+    }
+}
+
 struct HeldEscape {
     physical_key: keyboard::key::Physical,
     dismiss_on_release: bool,
@@ -1620,6 +1726,28 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn opening_file(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.pending_open.is_some())
+    }
+
+    pub(crate) fn poll_default_app(&mut self) -> bool {
+        let Some(page) = &mut self.page else {
+            return false;
+        };
+        let Some(result) = page
+            .pending_open
+            .as_ref()
+            .and_then(|request| request.poll())
+        else {
+            return false;
+        };
+        page.pending_open = None;
+        page.open_error = result.err();
+        true
+    }
+
     pub(crate) fn owns_keyboard(&self) -> bool {
         self.keyboard_owner
             .as_ref()
@@ -1849,8 +1977,11 @@ impl Frost {
         else {
             return None;
         };
-        let (token, view_token, has_text, has_image, find_open, can_reload) = {
+        let (token, view_token, has_text, has_image, find_open) = {
             let page = self.file_preview.page.as_ref()?;
+            if let Some(action) = page.document_shortcut(&self.keybindings, event) {
+                return Some(self.update_file_preview(page.token, action));
+            }
             let (has_text, has_image) = match &page.phase {
                 Phase::Ready(Preview {
                     content: Content::Text(t),
@@ -1862,41 +1993,14 @@ impl Frost {
                 }) => (false, true),
                 _ => (false, false),
             };
-            let can_reload = matches!(page.phase, Phase::Ready(_) | Phase::Failed(_));
             (
                 page.token,
                 page.view_token,
                 has_text,
                 has_image,
                 page.find_open,
-                can_reload,
             )
         };
-        if modifiers.is_empty() {
-            use keyboard::{key::Named, Key};
-            if let Phase::Ready(Preview {
-                document: Some(doc),
-                ..
-            }) = &self.file_preview.page.as_ref()?.phase
-            {
-                let index = match key {
-                    Key::Named(Named::PageDown)
-                        if self.keybindings.get_command("pagedown").is_none() =>
-                    {
-                        doc.index.checked_add(1)
-                    }
-                    Key::Named(Named::PageUp)
-                        if self.keybindings.get_command("pageup").is_none() =>
-                    {
-                        doc.index.checked_sub(1)
-                    }
-                    _ => None,
-                };
-                if let Some(index) = index.filter(|&index| index < doc.pages) {
-                    return Some(self.update_file_preview(token, Action::DocumentPage(index)));
-                }
-            }
-        }
         let ctrl = (modifiers.control() || modifiers.command()) && !modifiers.alt();
         if ctrl && !modifiers.shift() {
             if let keyboard::Key::Character(ch) = key {
@@ -1918,9 +2022,6 @@ impl Frost {
                             iced::widget::operation::focus(input.clone())
                                 .chain(iced::widget::operation::select_all(input)),
                         );
-                    }
-                    "r" if can_reload => {
-                        return Some(self.update_file_preview(token, Action::Reload));
                     }
                     _ => {}
                 }
@@ -2134,19 +2235,8 @@ impl Frost {
         self.file_preview.page = Some(page);
         self.show_file_inspector();
         if claim_keyboard {
-            self.file_preview.keyboard_owner = self
-                .owner_window
-                .zip(
-                    self.sessions
-                        .get(self.active)
-                        .and_then(|session| session.view_attachment.input_ticket()),
-                )
-                .map(|(window, attachment)| KeyboardOwner {
-                    window,
-                    attachment,
-                    view_token: token,
-                    suspended: false,
-                });
+            self.file_preview.keyboard_owner =
+                KeyboardOwner::capture(self.owner_window, self.sessions.get(self.active), token);
             self.sync_file_preview_keyboard_owner();
         }
         let mut task = Task::none();
@@ -2196,6 +2286,8 @@ impl Frost {
         }
         page.token = token;
         page.snapshot_current = false;
+        page.page_input.clear();
+        page.open_error = None;
         if !matches!(page.phase, Phase::Ready(_)) {
             page.phase = Phase::Reading;
         }
@@ -2239,25 +2331,46 @@ impl Frost {
     }
 
     pub(crate) fn update_file_preview(&mut self, token: u64, action: Action) -> Task<Message> {
-        if matches!(
+        let document_gesture = matches!(
             action,
             Action::OpenDefault
+                | Action::FocusDocument
+                | Action::Reload
                 | Action::DocumentPage(_)
-                | Action::CopyMatchingLines(_)
-                | Action::CopyHits(_, _)
-                | Action::CopyLocation(_)
-                | Action::BeginNumber(..)
-                | Action::Jump(_)
-                | Action::FindNavigate(_)
-                | Action::WorkspaceNavigation(_)
-        ) && (!self.focused
-            || self.overlay_owns_escape()
-            || !self.reference_inspector_visible()
-            || self.reference_inspector_tab != InspectorTab::Files
-            || self.native_enter_ownership.lock().ime_composing())
+                | Action::EditDocumentPage(_)
+                | Action::JumpDocumentPage
+                | Action::SelectLine(_)
+                | Action::SetZoom(_)
+                | Action::ToggleFitActual
+                | Action::ToggleCheckerboard
+                | Action::ZoomIn
+                | Action::ZoomOut
+        );
+        if (document_gesture
+            || matches!(
+                action,
+                Action::CopyMatchingLines(_)
+                    | Action::CopyHits(_, _)
+                    | Action::CopyLocation(_)
+                    | Action::BeginNumber(..)
+                    | Action::Jump(_)
+                    | Action::FindNavigate(_)
+                    | Action::WorkspaceNavigation(_)
+            ))
+            && (!self.focused
+                || self.overlay_owns_escape()
+                || !self.reference_inspector_visible()
+                || self.reference_inspector_tab != InspectorTab::Files
+                || self.native_enter_ownership.lock().ime_composing())
         {
             return Task::none();
         }
+        // Clicking the terminal releases the ticket. Only a fresh gesture
+        // inside the same visible document can acquire it again, never a
+        // scroll notification, timer or asynchronous completion.
+        let reclaim = document_gesture
+            && !self.file_preview.owns_keyboard()
+            && self.terminal_input_unblocked();
         let active = self.sessions.get(self.active);
         let reading = self.file_preview.reader.is_some_and(|(_, id)| id == token);
         let Some(page) = self.file_preview.page.as_mut().filter(|page| {
@@ -2269,7 +2382,12 @@ impl Frost {
         }) else {
             return Task::none();
         };
+        if reclaim && page.target.document_page.is_some() {
+            self.file_preview.keyboard_owner =
+                KeyboardOwner::capture(self.owner_window, active, page.view_token);
+        }
         match action {
+            Action::FocusDocument => return Self::focus_terminal_input_widget(),
             Action::Confirm if matches!(page.phase, Phase::Confirm) => {
                 let still_local = active.is_some_and(|session| {
                     !session.managed_remote
@@ -2292,22 +2410,39 @@ impl Frost {
                 }
                 return self.start_file_preview_read(None);
             }
-            Action::Reload if matches!(page.phase, Phase::Ready(_) | Phase::Failed(_)) => {
+            Action::Reload
+                if !reading && matches!(page.phase, Phase::Ready(_) | Phase::Failed(_)) =>
+            {
                 return self.start_file_preview_read(None);
             }
             Action::DocumentPage(index) if !reading && page.can_turn_to(index) => {
                 return self.start_file_preview_read(Some(index));
             }
+            Action::EditDocumentPage(input) if !reading => {
+                if input.len() <= 5 && input.bytes().all(|b| b.is_ascii_digit()) {
+                    page.page_input = input;
+                }
+            }
+            Action::JumpDocumentPage if !reading => match page.page_number() {
+                Ok(Some(index)) => return self.start_file_preview_read(Some(index)),
+                Ok(None) => page.page_input.clear(),
+                Err(_) => {} // The page field displays its own validation error.
+            },
             Action::OpenDefault if !reading => {
                 if let Some(path) = page.default_app_path() {
+                    page.pending_open = None;
+                    page.open_error = None;
                     if active.is_none_or(|session| {
                         session.managed_remote
                             || session.transcript_read_only()
                             || session.observed_ssh_command().is_some()
                     }) {
-                        page.notice = Some("Local session changed. Reopen the preview.".into());
-                    } else if let Err(error) = codex_document::open_default(&path) {
-                        page.notice = Some(error);
+                        page.open_error = Some("Local session changed. Reopen the preview.".into());
+                    } else {
+                        match codex_document::open_default(&path) {
+                            Ok(request) => page.pending_open = Some(request),
+                            Err(error) => page.open_error = Some(error),
+                        }
                     }
                 }
             }
@@ -2626,6 +2761,29 @@ impl Frost {
                 .padding([4, 8])
                 .style(preview_button_style(toggled))
         };
+        let shortcut_available = |chord: &str| {
+            self.file_preview.owns_keyboard() && self.keybindings.get_command(chord).is_none()
+        };
+        let shortcut_button = |label: &'static str, chord: &'static str, message| {
+            let hint = if shortcut_available(chord) {
+                format!("{label}  ·  {chord}")
+            } else {
+                label.to_owned()
+            };
+            iced::widget::tooltip(
+                control(label, false).on_press_maybe(message),
+                text(hint).size(chrome_size - 0.5),
+                iced::widget::tooltip::Position::Bottom,
+            )
+            .style(preview_surface_style)
+        };
+        // Focused native text fields may capture keys before WindowKey.
+        let document_shortcut = move |key: &keyboard::Event| {
+            if !self.file_preview.owns_keyboard() {
+                return None;
+            }
+            page.document_shortcut(&self.keybindings, key).map(event)
+        };
         let path = match &page.phase {
             Phase::Ready(preview) => preview.path.clone(),
             _ => page.target.base.join(&page.target.relative),
@@ -2727,10 +2885,16 @@ impl Frost {
         if let Some(notice) = &page.notice {
             details = details.push(preview_banner(notice, true, light, chrome_size - 1.0));
         }
+        if let Some(error) = &page.open_error {
+            details = details.push(preview_banner(error, true, light, chrome_size - 1.0));
+        }
         body = body.push(details);
         if page.default_app_path().is_some() {
-            let mut actions = column![control("Open in default app", false)
-                .on_press_maybe((!reading).then(|| event(Action::OpenDefault)))]
+            let mut actions = column![shortcut_button(
+                "Open in default app",
+                "Ctrl+O",
+                (!reading).then(|| event(Action::OpenDefault))
+            )]
             .spacing(4);
             if let Phase::Ready(Preview {
                 document: Some(doc),
@@ -2742,18 +2906,57 @@ impl Frost {
                         (!reading && page.can_turn_to(index))
                             .then(|| event(Action::DocumentPage(index)))
                     };
+                    let mut hint = String::from("Type a page number and press Enter");
+                    if shortcut_available("alt+home") {
+                        hint.push_str("\nAlt+Home  ·  First page");
+                    }
+                    if shortcut_available("alt+end") {
+                        hint.push_str("\nAlt+End  ·  Last page");
+                    }
+                    let number = crate::find_focus::query_input(
+                        iced::widget::Id::from(format!("local-preview-page-{}", page.view_token)),
+                        &page.page_input,
+                        text_input(&(doc.index + 1).to_string(), &page.page_input)
+                            .width(Length::Fixed(56.0))
+                            .padding([4, 6])
+                            .size(chrome_size - 0.5)
+                            .on_input_maybe(
+                                (!reading).then_some(move |s| event(Action::EditDocumentPage(s))),
+                            ),
+                        Some(Box::new(move |key| {
+                            if preview_enter(key) {
+                                Some(event(Action::JumpDocumentPage))
+                            } else {
+                                document_shortcut(key)
+                            }
+                        })),
+                        !self.overlay_owns_escape() && !reading,
+                    );
                     actions = actions.push(
                         row![
-                            control("Prev", false)
-                                .on_press_maybe(doc.index.checked_sub(1).and_then(turn)),
-                            text(format!("{} / {}", doc.index + 1, doc.pages))
+                            shortcut_button(
+                                "Prev",
+                                "Alt+PageUp",
+                                doc.index.checked_sub(1).and_then(turn)
+                            ),
+                            iced::widget::tooltip(
+                                number,
+                                text(hint).size(chrome_size - 0.5),
+                                iced::widget::tooltip::Position::Bottom,
+                            )
+                            .style(preview_surface_style),
+                            text(format!("/ {}", doc.pages))
                                 .size(chrome_size - 1.0)
                                 .color(muted_fg),
-                            control("Next", false).on_press_maybe(turn(doc.index + 1))
+                            shortcut_button("Next", "Alt+PageDown", turn(doc.index + 1))
                         ]
-                        .spacing(8)
+                        .spacing(6)
                         .align_y(iced::Alignment::Center),
                     );
+                    if let Err(error) = page.page_number() {
+                        actions =
+                            actions.push(preview_banner(&error, true, light, chrome_size - 1.0));
+                    }
                 }
             }
             body = body.push(crate::widget_identity_scope::scope_key(
@@ -2767,7 +2970,11 @@ impl Frost {
                 .push(preview_banner("Reading file…", false, light, chrome_size))
                 .into(),
             Phase::Failed(error) => {
-                let body = body.push(control("Retry", false).on_press(event(Action::Reload)));
+                let body = body.push(shortcut_button(
+                    "Retry",
+                    "Ctrl+R",
+                    Some(event(Action::Reload)),
+                ));
                 if let Some(error) = error {
                     body.push(preview_banner(error, true, light, chrome_size - 0.5))
                         .into()
@@ -2778,8 +2985,11 @@ impl Frost {
             Phase::Ready(preview) => {
                 let lang = preview.language();
                 let mut tools = row![
-                    control("Reload", false)
-                        .on_press_maybe((!reading).then(|| event(Action::Reload))),
+                    shortcut_button(
+                        "Reload",
+                        "Ctrl+R",
+                        (!reading).then(|| event(Action::Reload))
+                    ),
                     control("Copy path", false).on_press(event(Action::CopyPath)),
                 ]
                 .spacing(4);
@@ -2933,7 +3143,7 @@ impl Frost {
                                     // query_input captures repeats without publishing.
                                     Some(jump())
                                 } else {
-                                    location_shortcut(key)
+                                    location_shortcut(key).or_else(|| document_shortcut(key))
                                 }
                             })),
                             !self.overlay_owns_escape(),
@@ -3025,7 +3235,8 @@ impl Frost {
                                         })
                                         .or_else(|| preview_find_motion(&self.keybindings, key))
                                         .map(event)
-                                        .or_else(|| location_shortcut(key)),
+                                        .or_else(|| location_shortcut(key))
+                                        .or_else(|| document_shortcut(key)),
                                 })),
                                 !self.overlay_owns_escape(),
                             );
@@ -3300,6 +3511,13 @@ impl Frost {
                             .width(Length::Fill)
                             .height(Length::Fill)
                             .style(preview_surface_style);
+                        let framed: Element<'_, Message> = if page.target.document_page.is_some() {
+                            mouse_area(framed)
+                                .on_press(event(Action::FocusDocument))
+                                .into()
+                        } else {
+                            framed.into()
+                        };
                         body.push(meta)
                             .push(tools.wrap())
                             .push(zoom_controls)
@@ -5604,6 +5822,117 @@ mod tests {
                 modifiers: Modifiers::NONE,
             },
         )
+    }
+
+    #[test]
+    fn document_shortcuts_respect_existing_bindings_and_one_based_input() {
+        use crate::keybindings::KeyBindings;
+        use keyboard::{
+            key::{Code, Named, Physical},
+            Event, Key, Location, Modifiers,
+        };
+        let event = |key: Key, modifiers| Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(Code::Home),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+        let mut bindings = KeyBindings::default_bindings();
+        let path = Path::new("/tmp/report.pdf");
+        let mut page = Page::new(1, 2, ReadTarget::codex_document(path).unwrap(), false, 600.);
+        let open = event(Key::Character("o".into()), Modifiers::CTRL);
+        let reload = event(Key::Character("r".into()), Modifiers::CTRL);
+        assert!(page.document_shortcut(&bindings, &open).is_none());
+        assert!(text_page("unrelated")
+            .document_shortcut(&bindings, &open)
+            .is_none());
+        page.finish_read(Err("decoder missing".into()));
+        assert!(matches!(
+            page.document_shortcut(&bindings, &open),
+            Some(Action::OpenDefault)
+        ));
+        assert!(matches!(
+            page.document_shortcut(&bindings, &reload),
+            Some(Action::Reload)
+        ));
+        page.finish_read(Ok(Preview::new(
+            path.into(),
+            Content::Text("third".into()),
+            None,
+            Some(DocumentPage {
+                label: "Test".into(),
+                index: 2,
+                pages: 5,
+            }),
+        )));
+        for (key, modifiers, chord, expected) in [
+            (Named::PageUp, Modifiers::NONE, "pageup", 1),
+            (Named::PageDown, Modifiers::NONE, "pagedown", 3),
+            (Named::PageUp, Modifiers::ALT, "alt+pageup", 1),
+            (Named::PageDown, Modifiers::ALT, "alt+pagedown", 3),
+            (Named::Home, Modifiers::ALT, "alt+home", 0),
+            (Named::End, Modifiers::ALT, "alt+end", 4),
+        ] {
+            let press = event(Key::Named(key), modifiers);
+            assert!(
+                matches!(page.document_shortcut(&bindings, &press), Some(Action::DocumentPage(i)) if i == expected)
+            );
+            bindings
+                .bindings
+                .insert(chord.into(), "pane:focus_left".into());
+            assert!(page.document_shortcut(&bindings, &press).is_none());
+        }
+        for (chord, press) in [("ctrl+r", reload), ("ctrl+o", open)] {
+            bindings
+                .bindings
+                .insert(chord.into(), "pane:focus_left".into());
+            assert!(page.document_shortcut(&bindings, &press).is_none());
+        }
+        for (input, index) in [("", None), ("1", Some(0)), ("3", None), ("5", Some(4))] {
+            page.page_input = input.into();
+            assert_eq!(page.page_number(), Ok(index));
+        }
+        for input in ["0", "6", "-1", "99999"] {
+            page.page_input = input.into();
+            assert!(page.page_number().is_err());
+        }
+        assert_eq!(page.target.document_page, Some(2));
+    }
+
+    #[test]
+    fn desktop_failure_stays_with_the_initiating_preview() {
+        let fixture = Fixture::new();
+        // A missing file fails in the worker before xdg-open can run.
+        let path = fixture.0.join("missing.pdf");
+        let mut page = Page::new(
+            1,
+            2,
+            ReadTarget::codex_document(&path).unwrap(),
+            false,
+            600.,
+        );
+        page.pending_open = Some(codex_document::open_default(&path).unwrap());
+        let mut panel = Panel {
+            page: Some(page),
+            ..Panel::default()
+        };
+        assert!(panel.opening_file());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !panel.poll_default_app() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!panel.opening_file());
+        assert!(panel.page.as_ref().unwrap().open_error.is_some());
+        panel.page.as_mut().unwrap().pending_open =
+            Some(codex_document::open_default(&path).unwrap());
+        panel.close();
+        panel.page = Some(text_page("replacement"));
+        assert!(!panel.poll_default_app());
+        assert!(panel.page.as_ref().unwrap().open_error.is_none());
     }
 
     #[test]
