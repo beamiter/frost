@@ -8204,14 +8204,7 @@ where
         if let Some((travel, remaining)) = travel {
             // Anchor the clip to the same physical grid as the text painter.
             // Its neighbor and the separator stay on the live surface.
-            let x = bounds.x + self.metrics.padding + self.metrics.block_gutter_width();
-            let band = Rectangle {
-                x: x + travel.columns.start as f32 * self.metrics.cell_w,
-                width: travel.columns.len() as f32 * self.metrics.cell_w,
-                y: self.row_y(bounds, travel.band.start),
-                height: travel.band.len() as f32 * self.metrics.cell_h,
-            };
-            if let Some(band) = band.intersection(&clip) {
+            if let Some(band) = moving {
                 let scale = self.pixel_scale.unwrap_or(1.) as f32;
                 let scale = if scale.is_finite() && scale > 0. {
                     scale
@@ -8221,11 +8214,9 @@ where
                 let delta = (travel.rows as f32 * self.metrics.cell_h * scale).round() / scale;
                 let tail = (delta * remaining * scale).round() / scale;
                 renderer.with_layer(band, |renderer| {
-                    let bg = self
-                        .dynamic_bg
-                        .map(|(r, g, b)| Color::from_rgb8(r, g, b))
-                        .unwrap_or_else(|| self.theme.terminal_background());
-                    renderer.fill_quad(solid_quad(band), Background::Color(bg));
+                    // The pane already owns the background. Only move cell
+                    // content and explicit colors so default cells continue
+                    // to reveal the same wallpaper or translucent surface.
                     let exposed = if tail > 0. {
                         Rectangle {
                             y: band.y + band.height - tail,
@@ -9087,6 +9078,65 @@ mod mode_gesture_tests {
                 let p = Point::new(60.0, widget.row_y(bounds, row) + 1.0);
                 assert!(clip.contains(p));
                 assert_eq!(widget.cell_at(p, bounds).1, row);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_wheel_keeps_the_pane_background_through_both_moving_slices() {
+        use iced_tiny_skia::core::renderer::Headless as _;
+
+        let frame = |first: usize| {
+            let mut terminal = crate::terminal::TerminalState::new(24, 8);
+            terminal.process_batch(b"\x1b[?1049hheader\r\n");
+            for n in first..first + 6 {
+                terminal
+                    .process_batch(format!("\x1b[48;2;40;80;120m  \x1b[0mline {n}\r\n").as_bytes());
+            }
+            terminal.process_batch(b"prompt");
+            terminal.get_projected_viewport(true)
+        };
+        let (a, b) = (frame(1), frame(0));
+        let theme = Theme::default();
+        let size = Size::new(180, 104);
+        let bounds = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+        let node = layout::Node::new(bounds.size());
+        for (old, new, direction) in [(&a, &b, 1), (&b, &a, -1)] {
+            for (wallpaper, opacity, background) in [
+                (true, 1., None),
+                (false, 0.5, Some((12, 24, 36))),
+                (false, 1., None),
+            ] {
+                let mut motion = crate::codex_wheel::Motion::default();
+                motion.arm(old, direction);
+                motion.output(new);
+                assert_eq!(motion.transition.as_ref().unwrap().band, 1..7);
+                let widget = fixture(new, &theme, TerminalMode::Block, 0)
+                    .shared_shell()
+                    .wallpaper(wallpaper)
+                    .opacity(opacity)
+                    .dynamic_defaults(None, background, None)
+                    .codex_wheel(Some(&motion));
+                let mut renderer = software_renderer();
+                widget.draw(
+                    &tree(&widget),
+                    &mut renderer,
+                    &iced::Theme::Dark,
+                    &renderer::Style::default(),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &bounds,
+                );
+                let pixels = renderer.screenshot(size, 1., Color::TRANSPARENT);
+                let pixel = |x: usize, y: usize| &pixels[(size.width as usize * y + x) * 4..][..4];
+                // Compare every scanline, including the old/new seam, with
+                // the stationary header. Explicit RGB cells remain opaque.
+                let paper = pixel(120, 8);
+                assert_eq!(paper[3] == 0, wallpaper);
+                for y in widget.row_y(bounds, 1) as usize..widget.row_y(bounds, 7) as usize {
+                    assert_eq!(pixel(120, y), paper, "direction={direction}, y={y}");
+                    assert_eq!(pixel(16, y), &[40, 80, 120, 255]);
+                }
             }
         }
     }
