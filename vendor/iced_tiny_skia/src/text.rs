@@ -1,3 +1,5 @@
+mod glyph_blit;
+
 use crate::engine::ClipMask;
 use crate::core::alignment;
 use crate::core::text::{Alignment, Shaping};
@@ -243,6 +245,11 @@ fn draw(
                     continue;
                 }
 
+                if opacity == 1.0 && ink.is_within(&clip)
+                    && glyph_blit::blit(pixels, pixmap, x, y)
+                {
+                    continue;
+                }
                 pixels.draw_pixmap(
                     x,
                     y,
