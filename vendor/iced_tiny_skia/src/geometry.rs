@@ -334,6 +334,13 @@ fn transform_rectangle(
     rectangle: Rectangle,
     transform: tiny_skia::Transform,
 ) -> (Rectangle, Radians) {
+    // Reconstructing an unchanged rectangle from three vertices can put
+    // an integer origin just below the pixel boundary. The raster painter
+    // truncates that value and would shift the whole image by one pixel.
+    if transform.is_identity() {
+        return (rectangle, Radians(0.0));
+    }
+
     let mut top_left = tiny_skia::Point {
         x: rectangle.x,
         y: rectangle.y,

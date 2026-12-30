@@ -1416,6 +1416,88 @@ mod tests {
     }
 
     #[test]
+    fn winter_workspace_submits_an_opaque_native_size_software_raster() {
+        use iced::advanced::{layout, renderer, widget::Tree, Layout};
+        use iced::mouse::Cursor;
+        use iced_tiny_skia::core::{renderer::Headless as _, Renderer as _};
+        use iced_tiny_skia::graphics::Image;
+
+        let wallpaper = workspace(
+            WelcomeTheme::Winter,
+            [12, 22, 36],
+            1.0,
+            WallpaperClock::default().playback(true, true),
+            None,
+            None,
+        );
+        let widget = wallpaper.as_widget();
+        let tree = Tree::new(widget);
+        let pane = Rectangle {
+            x: 24.,
+            y: 80.,
+            width: 752.,
+            height: 605.,
+        };
+        let node = layout::Node::new(pane.size()).move_to(pane.position());
+        let viewport = Rectangle::with_size(iced::Size::new(1100., 760.));
+        let mut renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        for _ in 0..2 {
+            renderer.reset(viewport);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Dark,
+                &renderer::Style::default(),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                &viewport,
+            );
+        }
+        assert!(tree.state.downcast_ref::<WallpaperState>().flattened.get());
+        let Renderer::Secondary(software) = &mut renderer else {
+            unreachable!()
+        };
+        let sky = software
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.images)
+            .find_map(|item| {
+                let Image::Raster { image, bounds, .. } = item else {
+                    return None;
+                };
+                (*bounds == pane).then_some(image)
+            })
+            .expect("flattened Winter sky at its translated pane bounds");
+        assert_eq!(sky.opacity, 1.);
+        assert_eq!(f32::from(sky.rotation), 0.);
+        let Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = &sky.handle
+        else {
+            panic!("expected cached RGBA wallpaper");
+        };
+        assert_eq!((*width, *height), (752, 605));
+        assert_eq!(pixels.len(), 752 * 605 * 4);
+        assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+
+        // Check the physical edges as well as the submitted geometry: a
+        // one-pixel shift leaves a transparent seam along the pane.
+        let frame = renderer.screenshot(iced::Size::new(1100, 760), 1., Color::TRANSPARENT);
+        let alpha = |x: usize, y: usize| frame[(y * 1100 + x) * 4 + 3];
+        for y in 80..685 {
+            assert_eq!((alpha(23, y), alpha(24, y)), (0, 255));
+            assert_eq!((alpha(775, y), alpha(776, y)), (255, 0));
+        }
+        for x in 24..776 {
+            assert_eq!((alpha(x, 79), alpha(x, 80)), (0, 255));
+            assert_eq!((alpha(x, 684), alpha(x, 685)), (255, 0));
+        }
+    }
+
+    #[test]
     fn cached_landscape_is_bounded_and_keeps_straight_alpha() {
         use iced::advanced::image::Handle;
         for size in [iced::Size::new(4096., 2048.), iced::Size::new(0., 15.)] {
