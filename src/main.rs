@@ -10178,8 +10178,9 @@ impl Frost {
                 iced_winit::ime_control::reset(window);
             }
             for session in &mut self.sessions {
-                session.terminal.clear_preedit();
-                session.refresh();
+                if session.terminal.clear_preedit() {
+                    session.refresh();
+                }
             }
         }
     }
@@ -25008,8 +25009,11 @@ impl Frost {
                         {
                             self.organism.accepted_input();
                         }
-                        sess.terminal.set_preedit(content, selection);
-                        sess.refresh();
+                        // Admission and local activity must still see every
+                        // event. Only the transcript refresh is redundant.
+                        if sess.terminal.set_preedit(content, selection) {
+                            sess.refresh();
+                        }
                     }
                     Ime::Commit(text) => {
                         sess.terminal.clear_preedit();

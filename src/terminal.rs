@@ -12856,19 +12856,47 @@ impl TerminalState {
     }
 
     // IME support methods
-    pub fn set_preedit(&mut self, text: String, selection: Option<std::ops::Range<usize>>) {
+    /// Return whether the displayed draft or its candidate selection changed.
+    /// IME ownership and Commit delivery are independent of this result.
+    pub fn set_preedit(&mut self, text: String, selection: Option<std::ops::Range<usize>>) -> bool {
+        if self.preedit_text == text && self.preedit_selection == selection {
+            return false;
+        }
         self.preedit_text = text;
         self.preedit_selection = selection;
+        true
     }
 
-    pub fn clear_preedit(&mut self) {
+    pub fn clear_preedit(&mut self) -> bool {
+        if self.preedit_text.is_empty() && self.preedit_selection.is_none() {
+            return false;
+        }
         self.preedit_text.clear();
         self.preedit_selection = None;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_preedit_is_quiet_but_caret_motion_and_clear_are_visible() {
+        let mut terminal = super::TerminalState::new(10, 3);
+        assert!(!terminal.clear_preedit());
+        assert!(terminal.set_preedit("nihao".into(), Some(5..5)));
+        assert!(!terminal.set_preedit("nihao".into(), Some(5..5)));
+        assert!(terminal.set_preedit("nihao".into(), Some(2..2)));
+        assert_eq!(terminal.preedit_selection, Some(2..2));
+        assert!(terminal.set_preedit("你好".into(), None));
+        assert!(!terminal.set_preedit("你好".into(), None));
+        assert!(terminal.clear_preedit());
+        assert!(!terminal.clear_preedit());
+        assert!(terminal.set_preedit(String::new(), Some(0..0)));
+        assert!(terminal.clear_preedit());
+        assert_eq!(terminal.preedit_selection, None);
+        assert!(terminal.preedit_text.is_empty());
+    }
+
     #[test]
     fn color_spec_utf8_is_rejected_without_changing_ascii_semantics() {
         for invalid in [
