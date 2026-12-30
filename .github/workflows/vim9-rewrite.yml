@@ -57,7 +57,9 @@ jobs:
       - name: Check native X11 capture pixel contracts
         run: /usr/bin/python3 scripts/test-native-x11-capture.py
       - name: Check independent Vim fixture sampling contracts
-        run: /usr/bin/python3 scripts/test-native-vim-snapshot.py
+        run: |
+          /usr/bin/python3 scripts/test-native-vim-snapshot.py
+          /usr/bin/python3 scripts/test_native_window_readiness.py
       - name: Native XTest window acceptance
         env:
           WGPU_BACKEND: gl

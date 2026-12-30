@@ -11,12 +11,15 @@ physical-GPU/IME certification.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes as C
 import ctypes.util
+import errno
 import json
 import os
 import re
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -42,6 +45,36 @@ def read(path: Path) -> str:
         return path.read_text()
     except FileNotFoundError:
         return ""
+
+
+@contextmanager
+def watch_search_exit(pid: int):
+    """Track the exact job across the Stop click, independently of Vim's waitpid."""
+    require(pid > 0, 'Invalid slow search PID')
+    if hasattr(os, 'pidfd_open'):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError as error:
+            if error.errno not in (errno.ENOSYS, errno.EPERM):
+                raise
+        else:
+            # A pidfd becomes readable on exit, even while the process is still
+            # a zombie. kill(pid, 0) also succeeds for zombies and reused PIDs.
+            try:
+                yield lambda: bool(select.select([fd], [], [], 0)[0])
+            finally:
+                os.close(fd)
+            return
+
+    # Preserve the original probe on platforms without Linux pidfds.
+    def pid_gone():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    yield pid_gone
 
 
 def snapshot(path: Path) -> dict[str, bytes]:
@@ -136,6 +169,15 @@ def preserve_failure(root: Path, window: int | None, error: BaseException, elaps
                                       ('ready', 'mode', 'current', 'position', 'modified', 'windows', 'buffers')},
               'vim_state': read(root / 'diagnostic-state.json'),
               'quickfix_raw': read(root / 'quickfix.json')}
+    pid = read(root / 'slow-search.pid').strip()
+    if pid.isdecimal():
+        report['slow_search_pid'] = int(pid)
+        try:
+            status = read(Path('/proc') / pid / 'status')
+            report['slow_search_status'] = [line for line in status.splitlines()
+                                            if line.startswith(('State:', 'PPid:', 'Sig', 'ShdPnd:'))]
+        except OSError as capture_error:
+            report['slow_search_error'] = repr(capture_error)
     try:
         report['x11'] = x11_input_state()
     except Exception as capture_error:
@@ -549,20 +591,14 @@ def main() -> None:
                 xdo('key', '--clearmodifiers', 'ctrl+a')
                 xdo('type', '--clearmodifiers', '--delay', '10', 'JTERM_SLOW_NATIVE')
                 xdo('key', '--clearmodifiers', 'Return')
-                wait(lambda: read(slow_search), 'starting the deliberately slow cancellable search')
-                slow_pid = int(read(slow_search))
-                xdo('key', '--clearmodifiers', 'ctrl+shift+f')
-                time.sleep(0.25)
-                search_control(-58, 137)  # Stop search, without closing the form
-
-                def slow_search_stopped():
-                    try:
-                        os.kill(slow_pid, 0)
-                    except ProcessLookupError:
-                        return True
-                    return False
-
-                wait(slow_search_stopped, 'cancelling the real search job through the native Stop search button', 5)
+                slow_pid = int(wait(lambda: read(slow_search), 'starting the deliberately slow cancellable search'))
+                with watch_search_exit(slow_pid) as stopped:
+                    xdo('key', '--clearmodifiers', 'ctrl+shift+f')
+                    time.sleep(0.25)
+                    require(not stopped(), 'Slow search exited before the Stop search click')
+                    trace('slow_search_running', pid=slow_pid)
+                    search_control(-58, 137)  # Stop search, without closing the form
+                    wait(stopped, 'cancelling the real search job through the native Stop search button', 5)
                 # Acquire fresh, complete data, then compare once. Retrying a
                 # complete-but-different list could conceal a real regression.
                 cancelled_quickfix = quickfix_reader.fresh(
