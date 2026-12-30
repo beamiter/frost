@@ -6245,26 +6245,6 @@ struct KeyPaintFrame {
     cursor_visible: bool,
 }
 
-/// This only qualifies a paint comparison. The normal key route still owns
-/// the release and must confirm it did not produce a keyboard report.
-fn plain_character_release(message: &Message) -> bool {
-    let (event, metadata) = match message {
-        Message::WindowKey(_, event, Some(metadata)) | Message::Key(event, Some(metadata)) => {
-            (event, metadata)
-        }
-        _ => return false,
-    };
-    matches!(event, keyboard::Event::KeyReleased {
-        key: keyboard::Key::Character(key),
-        modified_key: keyboard::Key::Character(modified),
-        physical_key: keyboard::key::Physical::Code(_),
-        location: keyboard::Location::Standard,
-        modifiers,
-    } if modifiers.is_empty() && metadata.modifiers.is_empty()
-        && !metadata.composed && !metadata.keypad_press
-        && key == modified && matches!(key.as_bytes(), [byte] if byte.is_ascii_graphic()))
-}
-
 #[derive(PartialEq)]
 struct ConfigTickPane {
     id: usize,
@@ -7634,14 +7614,6 @@ impl Session {
     /// The PTY supplies the visible text. A scoped CLI can share this path
     /// only while its published canvas is stationary at the live edge.
     fn key_paint_frame(&self, mode: config::TerminalMode) -> Option<KeyPaintFrame> {
-        self.key_paint_frame_for(mode, false)
-    }
-
-    fn key_paint_frame_for(
-        &self,
-        mode: config::TerminalMode,
-        plain_release: bool,
-    ) -> Option<KeyPaintFrame> {
         let alternate = self.terminal.is_alt_buffer_active();
         let inline_scope = self.terminal.inline_text_scope();
         if !alternate {
@@ -7650,17 +7622,6 @@ impl Session {
             // Unified prompt or to a stale mode during a tab transition.
             let live_surface = match mode {
                 config::TerminalMode::Shell => !self.projection_block_mode,
-                // A raw Block grid has no local key-up decoration. Do not
-                // suppress a press, a docked prompt or any command chrome.
-                config::TerminalMode::Block if plain_release => {
-                    self.projection_block_mode
-                        && self.projection_policy.is_chat()
-                        && inline_scope.is_none()
-                        && !self.reading_agent()
-                        && self.terminal.command_zones.is_empty()
-                        && !self.terminal.chat_session_state().shell_integration
-                        && self.terminal.keyboard_report_state().0 == 0
-                }
                 config::TerminalMode::Unified => {
                     self.projection_block_mode
                         && !self.projection_policy.is_chat()
@@ -20890,11 +20851,11 @@ impl Frost {
 
     /// Require the same pane owner, published viewport and cursor before and
     /// after a key. Shell panes must also be free of gestures and reflow.
-    fn key_paint_frame(&self, plain_release: bool) -> Option<(u64, KeyPaintFrame)> {
+    fn key_paint_frame(&self) -> Option<(u64, KeyPaintFrame)> {
         let frame = self
             .sessions
             .get(self.active)?
-            .key_paint_frame_for(self.config.effective_terminal_mode(), plain_release)?;
+            .key_paint_frame(self.config.effective_terminal_mode())?;
         if !self.focused
             || !self.terminal_input_active()
             || !self.observers.is_empty()
@@ -20903,8 +20864,6 @@ impl Frost {
             || self.sessions.iter().any(|s| s.codex_wheel.has_deadline())
             || (!frame.alternate
                 && (self.is_split()
-                    || (frame.mode == config::TerminalMode::Block
-                        && self.native_enter_ownership.lock().ime_composing())
                     || self.active_history_reflow_pending()
                     || self.terminal_mouse_gestures.iter().any(Option::is_some)
                     || self.dragging_tab.is_some()
@@ -21052,14 +21011,8 @@ impl Frost {
         };
         // The key reducer can also publish a media frame and retire its
         // timer without changing the terminal's cells or cursor.
-        let frame_before = key_paint.then(|| {
-            let release = plain_character_release(&message);
-            (
-                self.key_paint_frame(release),
-                release,
-                self.kitty_image_budget.admissions(),
-            )
-        });
+        let frame_before =
+            key_paint.then(|| (self.key_paint_frame(), self.kitty_image_budget.admissions()));
         // Observe the existing owner route. The canvas never subscribes to or
         // captures terminal keys, preedit, scroll gestures or PTY output.
         if visible_pty_output
@@ -21242,7 +21195,7 @@ impl Frost {
         {
             iced_winit::redraw_control::terminal_output();
         }
-        if let Some((frame_before, release, image_admissions)) = frame_before {
+        if let Some((frame_before, image_admissions)) = frame_before {
             iced_winit::redraw_control::apply_echo_paint(
                 image_admissions == self.kitty_image_budget.admissions()
                     && !eva_needs_redraw
@@ -21250,7 +21203,7 @@ impl Frost {
                     && !motion_changed
                     && self.input_dock_hold == previous_input_dock
                     && task.units() == 0,
-                frame_before.is_some_and(|before| self.key_paint_frame(release) == Some(before)),
+                frame_before.is_some_and(|before| self.key_paint_frame() == Some(before)),
             );
         }
         // The outer WindowKey owns this decision even after nested Key dispatch.
@@ -46164,84 +46117,6 @@ mod tests {
         session.refresh();
         assert!(!session.terminal.inline_cli_owner_active());
         assert!(session.key_paint_frame(Unified).is_none(), "back at shell");
-    }
-
-    #[test]
-    fn plain_release_requires_a_single_unmodified_native_character() {
-        use super::{plain_character_release, KeyboardMetadata, Message};
-        use iced::keyboard::{key::Code, key::Physical, Event, Key, Location, Modifiers};
-
-        let release = |text: &str, modifiers| Event::KeyReleased {
-            key: Key::Character(text.into()),
-            modified_key: Key::Character(text.into()),
-            physical_key: Physical::Code(Code::KeyX),
-            location: Location::Standard,
-            modifiers,
-        };
-        let mut metadata = KeyboardMetadata {
-            modifiers: Modifiers::NONE,
-            caps_lock: None,
-            num_lock: None,
-            composed: false,
-            keypad_press: false,
-        };
-        let key = release("x", Modifiers::NONE);
-        assert!(plain_character_release(&Message::Key(
-            key.clone(),
-            Some(metadata)
-        )));
-        assert!(!plain_character_release(&Message::Key(key.clone(), None)));
-        for event in [
-            release("x", Modifiers::CTRL),
-            release("xy", Modifiers::NONE),
-            release("界", Modifiers::NONE),
-            Event::ModifiersChanged(Modifiers::NONE),
-        ] {
-            assert!(!plain_character_release(&Message::Key(
-                event,
-                Some(metadata)
-            )));
-        }
-        metadata.composed = true;
-        assert!(!plain_character_release(&Message::Key(key, Some(metadata))));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn raw_block_release_requires_a_stable_grid_without_protocol_or_prompt() {
-        use super::config::TerminalMode::{Block, Chat, Unified};
-        let config = super::Config {
-            shell: Some("/bin/sh".into()),
-            ..Default::default()
-        };
-        let mut session =
-            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
-        session.set_presentation(Block);
-        session.terminal.process_batch(b"ready");
-        session.refresh();
-        let before = session.key_paint_frame_for(Block, true).unwrap();
-        assert!(
-            session.key_paint_frame(Block).is_none(),
-            "press still paints"
-        );
-        for mode in [Chat, Unified] {
-            assert!(session.key_paint_frame_for(mode, true).is_none());
-        }
-        session.terminal.process_batch(b"x");
-        assert!(session.key_paint_frame_for(Block, true).is_none());
-        session.refresh();
-        assert_ne!(session.key_paint_frame_for(Block, true).unwrap(), before);
-        session.terminal.set_preedit("ni".into(), None);
-        assert!(session.key_paint_frame_for(Block, true).is_none());
-        session.terminal.clear_preedit();
-        session.terminal.process_batch(b"\x1b[=3u");
-        session.refresh();
-        assert!(session.key_paint_frame_for(Block, true).is_none());
-        session
-            .terminal
-            .process_batch(b"\x1b[=0u\x1b]133;A\x07$ \x1b]133;B\x07");
-        session.refresh();
-        assert!(session.key_paint_frame_for(Block, true).is_none());
     }
 
     #[cfg(target_os = "linux")]
