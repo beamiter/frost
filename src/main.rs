@@ -7209,9 +7209,8 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
-    fn service_phone(&mut self) {
+    fn service_phone(&mut self, job: terminal_remote::Job) {
         use terminal_remote::Reply;
-        let Some(job) = self.phone.take() else { return };
         let writable = self.view_attachment.attached() && !self.transcript_read_only();
         job.answer(
             self.view_attachment.ticket().generation,
@@ -20910,6 +20909,20 @@ impl Frost {
             };
         }
 
+        // Reading the existing grid changes no desktop state. Keep polling
+        // off the layout and redraw path, especially on software renderers.
+        // Writes still run through the regular owner synchronization below.
+        #[cfg(target_os = "linux")]
+        if matches!(&message, Message::PhoneRequest) {
+            for session in &mut self.sessions {
+                if let Some(job) = session.phone.take_read() {
+                    session.service_phone(job);
+                    iced_winit::redraw_control::unchanged();
+                    return Task::none();
+                }
+            }
+        }
+
         // A wake queued just before another resize can survive cancellation.
         let stale_timer = match &message {
             Message::FilePreviewOpenTick => !self.file_preview.poll_default_app(),
@@ -21790,7 +21803,9 @@ impl Frost {
             #[cfg(target_os = "linux")]
             Message::PhoneRequest => {
                 for session in &mut self.sessions {
-                    session.service_phone();
+                    if let Some(job) = session.phone.take() {
+                        session.service_phone(job);
+                    }
                 }
             }
             Message::PtyOutput(id, fd, data, watch_stamp) => {
