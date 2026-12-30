@@ -5405,7 +5405,7 @@ enum Message {
     TerminalEntry(usize, terminal_entry::Action),
     TranscriptPause(usize, u64),
     TranscriptScroll(usize, u64, f64, bool),
-    TranscriptFrame(usize, u64),
+    TranscriptFrame(usize, u64, std::time::Instant),
     ShellVimReady,
     EmbeddedVim(usize, Box<vim9_ide::Message>),
     OpenVim9Ide,
@@ -25131,7 +25131,7 @@ impl Frost {
                 self.click_tracker.cancel();
                 self.organism.retreat();
             }
-            Message::TranscriptFrame(session_id, epoch) => {
+            Message::TranscriptFrame(session_id, epoch, started) => {
                 if epoch != self.terminal_interaction_epoch {
                     return Task::none();
                 }
@@ -25146,10 +25146,13 @@ impl Frost {
                 let reduced = self.organism_motion_control.system_reduced();
                 let session = &mut self.sessions[index];
                 let snapped = session.transcript_canvas.set_reduced_motion(reduced);
-                // A software-rendered frame can spend time in the event queue.
-                // Integrate when this paint update actually runs, so queued
-                // timestamps never replay old motion or delay settling.
-                if session.transcript_canvas.advance(std::time::Instant::now()) || snapped {
+                // Use the redraw timestamp only to distinguish a slow paint
+                // from suspension. Motion still advances at delivery time.
+                if session
+                    .transcript_canvas
+                    .advance_redraw(started, std::time::Instant::now())
+                    || snapped
+                {
                     session.refresh();
                 }
             }
@@ -43316,18 +43319,17 @@ impl Frost {
                 && session.transcript_canvas.animating()
             {
                 subs.push(
-                    iced::event::listen_raw(|event, _status, window| {
-                        matches!(
-                            event,
-                            iced::Event::Window(iced::window::Event::RedrawRequested(_))
-                        )
-                        .then_some(window)
+                    iced::event::listen_raw(|event, _status, window| match event {
+                        iced::Event::Window(iced::window::Event::RedrawRequested(at)) => {
+                            Some((window, at))
+                        }
+                        _ => None,
                     })
                     .with((session.id, self.terminal_interaction_epoch))
-                    .map(|((id, epoch), window)| {
+                    .map(|((id, epoch), (window, started))| {
                         Message::NativeWindowEvent(
                             window,
-                            Box::new(Message::TranscriptFrame(id, epoch)),
+                            Box::new(Message::TranscriptFrame(id, epoch, started)),
                         )
                     }),
                 );

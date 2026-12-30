@@ -210,6 +210,13 @@ impl TranscriptCanvas {
     }
 
     pub fn advance(&mut self, now: Instant) -> bool {
+        self.advance_redraw(now, now)
+    }
+
+    /// Measure suspension to the start of a redraw. Its notification can
+    /// spend seconds in a software paint and the event queue. Integrate at
+    /// delivery time so an old notification never rewinds the motion clock.
+    pub fn advance_redraw(&mut self, started: Instant, now: Instant) -> bool {
         if !self.animating() {
             self.frame = None;
             return false;
@@ -225,6 +232,10 @@ impl TranscriptCanvas {
         if now <= previous {
             return false;
         }
+        if self.wheel_preview.is_some_and(|input| started < input) {
+            // This redraw predates the notch and cannot have drawn its preview.
+            return false;
+        }
         let elapsed = now.duration_since(previous).as_secs_f64();
         // A busy software renderer can take longer than the shared spring's
         // suspension timeout to paint one frame. Pace the main part of a
@@ -232,10 +243,10 @@ impl TranscriptCanvas {
         // final third can settle normally, regardless of wheel sensitivity.
         // Consume the full interval so no time debt leaks into the next key.
         // A delayed first paint can leave just the preview visible. Give it
-        // one paced step, bounded by two seconds from input, without turning
+        // one paced step if painting began within two seconds, without turning
         // later stalls, reversals or a hidden pane's resume into slow motion.
         let first_paint = self.wheel_preview.take().is_some_and(|input| {
-            now.saturating_duration_since(input) < std::time::Duration::from_secs(2)
+            started.saturating_duration_since(input) < std::time::Duration::from_secs(2)
         });
         let remaining = (self.motion.target() - self.motion.position()).abs();
         let dt = if (elapsed < 1.0 || first_paint)
@@ -694,6 +705,41 @@ mod tests {
                 canvas.advance(next + Duration::from_millis(1_120));
                 assert!(!canvas.animating());
                 assert_eq!(progress(&canvas), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_redraw_is_distinct_from_a_window_that_was_not_painting() {
+        for delayed_start in [false, true] {
+            let mut canvas = TranscriptCanvas::default();
+            canvas.reconcile(20, 1_000, 25, 80);
+            canvas.applied(20);
+            let now = Instant::now();
+            canvas.scroll(3.0, false, now);
+            canvas.present_wheel_start(now);
+            let preview = canvas.position_rows();
+            let delivered = now + Duration::from_millis(2_535);
+            let started = if delayed_start {
+                delivered
+            } else {
+                now + Duration::from_millis(30)
+            };
+            canvas.advance_redraw(started, delivered);
+            if delayed_start {
+                assert_eq!(canvas.position_rows(), 23.0);
+                assert!(!canvas.animating());
+            } else {
+                let middle = canvas.position_rows();
+                assert!(middle > preview && middle - preview <= 1.5);
+                assert!(canvas.animating());
+                // No catch-up debt from the time the renderer spent painting.
+                canvas.advance_redraw(delivered, delivered + Duration::from_millis(16));
+                assert!((middle..23.0).contains(&canvas.position_rows()));
+                // A second long stall still settles the animation.
+                canvas.advance_redraw(delivered, delivered + Duration::from_millis(1_200));
+                assert_eq!(canvas.position_rows(), 23.0);
+                assert!(!canvas.animating());
             }
         }
     }
