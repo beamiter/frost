@@ -9295,12 +9295,14 @@ mod mode_gesture_tests {
                 assert!(retained.state.downcast_ref::<State>().scrollbar_dragging);
 
                 let bottom = Point::new(grab.x, bounds.height + 30.0);
-                for cursor in [
-                    mouse::Cursor::Levitating(bottom),
-                    mouse::Cursor::Unavailable,
+                for (position, cursor) in [
+                    // A batch can end over the dock while the first delivered
+                    // motion still carries an intermediate track position.
+                    (grab, mouse::Cursor::Levitating(bottom)),
+                    (bottom, mouse::Cursor::Unavailable),
                 ] {
                     let events =
-                        send_with_cursor(&mut widget, &mut retained, moved(bottom), cursor).0;
+                        send_with_cursor(&mut widget, &mut retained, moved(position), cursor).0;
                     assert!(
                         matches!(
                             events.as_slice(),

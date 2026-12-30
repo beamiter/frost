@@ -93,6 +93,19 @@ struct State {
     gesture: Option<bool>,
 }
 
+fn clipped_cursor(cursor: mouse::Cursor, clip: Rectangle, history_motion: bool) -> mouse::Cursor {
+    if cursor.is_over(clip) {
+        cursor
+    } else if history_motion {
+        // Keep the batch endpoint for the captured thumb even over the dock.
+        // Only the captured scrollbar calls land(). Ordinary hit tests must
+        // still see no cursor outside this clip.
+        cursor.levitate()
+    } else {
+        mouse::Cursor::Unavailable
+    }
+}
+
 pub(crate) fn surface<'a, Message: 'a>(
     terminal: Element<'a, Message>,
     history: Option<Element<'a, Message>>,
@@ -396,11 +409,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Messa
         } else {
             history_clip
         };
-        let cursor = if let Some(position) = cursor.position().filter(|p| clip.contains(*p)) {
-            mouse::Cursor::Available(position)
-        } else {
-            mouse::Cursor::Unavailable
-        };
+        let history_motion = self.history.is_none()
+            && state.gesture == Some(false)
+            && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }));
+        let cursor = clipped_cursor(cursor, clip, history_motion);
         if let (false, Some(history)) = (input, self.history.as_mut()) {
             history.as_widget_mut().update(
                 &mut tree.children[1],
@@ -419,7 +431,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Surface<'_, Messa
             self.terminal.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
-                layout.child(if input { 1 } else { 0 }),
+                // A masked drag in the scrollbar gutter belongs to the
+                // original track, not the translated composer.
+                layout.child(usize::from(
+                    input && !(history_motion && cursor.is_levitating()),
+                )),
                 cursor,
                 renderer,
                 clipboard,
@@ -515,6 +531,29 @@ mod tests {
     use super::{clips, dock_metrics, surface, Dock, State};
     use iced::advanced::{layout, mouse, renderer, widget::Tree, Layout, Widget};
     use iced::{Element, Length, Rectangle, Size};
+
+    #[test]
+    fn clipped_history_drag_retains_only_the_batch_endpoint_for_capture() {
+        let clip = Rectangle::with_size(Size::new(1100.0, 708.0));
+        let end = iced::Point::new(1082.0, 758.0);
+        let cursor = mouse::Cursor::Available(end);
+        let masked = super::clipped_cursor(cursor, clip, true);
+        assert_eq!(masked.position(), None);
+        assert_eq!(masked.land().position(), Some(end));
+        assert_eq!(
+            super::clipped_cursor(cursor, clip, false).land().position(),
+            None
+        );
+        assert_eq!(
+            super::clipped_cursor(mouse::Cursor::Unavailable, clip, true)
+                .land()
+                .position(),
+            None
+        );
+        let inside = mouse::Cursor::Available(iced::Point::new(end.x, 630.0));
+        assert_eq!(super::clipped_cursor(inside, clip, true), inside);
+        assert_eq!(super::clipped_cursor(inside, clip, false), inside);
+    }
 
     /// A retained native child must keep its state when a proven prompt comes
     /// and goes. Real key/PTY dispatch is checked separately in native QA.
