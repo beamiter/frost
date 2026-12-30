@@ -61,7 +61,7 @@ uuid = { version = "1.23", features = ["v4", "serde"] }
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 # Share the desktop portal transport with iced_winit, including its standalone runtime.
-zbus = { version = "=6.9.0", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "=6.10.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [profile.dev]
 incremental = true

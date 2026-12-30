@@ -104,7 +104,7 @@ features = [
 ]
 
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "=6.9.0"
+version = "=6.10.0"
 features = ["default-rt", "proxy"]
 optional = true
 default-features = false
