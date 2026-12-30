@@ -23,6 +23,9 @@ pub struct TranscriptCanvas {
     text_selection_active: bool,
     frame: Option<Instant>,
     last_scroll: Option<Instant>,
+    // Only an idle-to-moving wheel submits an 8 ms preview. Its very next
+    // visible paint may be delayed independently of the rest of the gesture.
+    wheel_preview: Option<Instant>,
     // Distance from the visible position to the last discrete input target.
     // Live output and explicit follow-live use the unmodified wall clock.
     discrete_travel: Option<f64>,
@@ -64,6 +67,7 @@ impl TranscriptCanvas {
             self.motion.cancel();
         }
         self.frame = None;
+        self.wheel_preview = None;
     }
 
     pub fn disable(&mut self) {
@@ -100,6 +104,7 @@ impl TranscriptCanvas {
         self.motion
             .set_bounds(0.0, extent.max(self.extent) as f64 * ROW);
         if reset {
+            self.wheel_preview = None;
             self.discrete_travel = None;
             // Resize and parked prompt transitions retain the reader's exact
             // sub-row anchor. A zero whole-row anchor is not proof that the
@@ -159,6 +164,7 @@ impl TranscriptCanvas {
             return false;
         }
         let before = self.row();
+        self.wheel_preview = None;
         let position = self.motion.position();
         if precise {
             self.motion
@@ -198,7 +204,9 @@ impl TranscriptCanvas {
     /// clock includes this interval, so later frames never apply it twice.
     /// Invoke once per idle-to-moving discrete gesture, never for raw pixels.
     pub fn present_wheel_start(&mut self, now: Instant) -> bool {
-        self.advance(now + std::time::Duration::from_micros(8_333))
+        let changed = self.advance(now + std::time::Duration::from_micros(8_333));
+        self.wheel_preview = self.discrete_travel.is_some().then_some(now);
+        changed
     }
 
     pub fn advance(&mut self, now: Instant) -> bool {
@@ -223,9 +231,16 @@ impl TranscriptCanvas {
         // discrete gesture at no more than one 24 Hz step per update. The
         // final third can settle normally, regardless of wheel sensitivity.
         // Consume the full interval so no time debt leaks into the next key.
-        // A full second without progress still counts as a suspension.
+        // A delayed first paint can leave just the preview visible. Give it
+        // one paced step, bounded by two seconds from input, without turning
+        // later stalls, reversals or a hidden pane's resume into slow motion.
+        let first_paint = self.wheel_preview.take().is_some_and(|input| {
+            now.saturating_duration_since(input) < std::time::Duration::from_secs(2)
+        });
         let remaining = (self.motion.target() - self.motion.position()).abs();
-        let dt = if elapsed < 1.0 && self.discrete_travel.is_some_and(|d| remaining > d / 3.0) {
+        let dt = if (elapsed < 1.0 || first_paint)
+            && self.discrete_travel.is_some_and(|d| remaining > d / 3.0)
+        {
             elapsed.min(MAX_DISCRETE_STEP)
         } else {
             elapsed
@@ -646,6 +661,61 @@ mod tests {
                 assert!(!canvas.animating());
                 assert_eq!(canvas.frame, None);
             }
+        }
+    }
+
+    #[test]
+    fn a_visible_wheel_keeps_one_intermediate_step_after_a_stalled_initial_paint() {
+        // The first submitted frame can arrive over a second after the notch.
+        // Do not jump directly from its two-pixel preview to the destination.
+        for origin in [3, 20] {
+            let delta = if origin == 3 { -3.0 } else { 3.0 };
+            for delay in [1_009, 1_181, 1_731, 1_999] {
+                let start = Instant::now();
+                let mut canvas = TranscriptCanvas::default();
+                canvas.reconcile(origin, 1_000, 25, 80);
+                canvas.applied(origin);
+                canvas.scroll(delta, false, start);
+                canvas.present_wheel_start(start);
+                let progress =
+                    |view: &TranscriptCanvas| (view.position_rows() - origin as f64) / delta;
+                let preview = progress(&canvas);
+                let next = start + Duration::from_millis(delay);
+                canvas.advance(next);
+                let middle = progress(&canvas);
+                assert!(
+                    middle > preview && middle - preview <= 0.5,
+                    "{delay}: {preview} -> {middle}"
+                );
+                assert!(canvas.animating());
+                canvas.advance(next + Duration::from_millis(16));
+                assert!(progress(&canvas) > middle && progress(&canvas) < 1.0);
+                // A second long pause must still catch up to the destination.
+                canvas.advance(next + Duration::from_millis(1_120));
+                assert!(!canvas.animating());
+                assert_eq!(progress(&canvas), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_or_suspended_wheels_never_replay_the_preview() {
+        for hidden in [true, false] {
+            let mut canvas = TranscriptCanvas::default();
+            canvas.reconcile(20, 1_000, 25, 80);
+            let now = Instant::now();
+            canvas.scroll(3.0, false, now);
+            canvas.present_wheel_start(now);
+            let preview = canvas.position_rows();
+            if hidden {
+                canvas.resume_visible();
+                canvas.advance(now + Duration::from_millis(1_200));
+                assert_eq!(canvas.position_rows(), preview);
+            } else {
+                canvas.advance(now + Duration::from_millis(2_010));
+                assert_eq!(canvas.position_rows(), 23.0);
+            }
+            assert!(!canvas.animating());
         }
     }
 
