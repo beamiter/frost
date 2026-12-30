@@ -278,6 +278,12 @@ pub(crate) struct LineSelection {
     extent: usize,
 }
 
+// A position in extracted text must never be mistaken for a source path.
+enum LocationTarget<'a> {
+    File(&'a str, LineSelection),
+    Document(usize, Option<LineSelection>),
+}
+
 impl LineSelection {
     fn single(line: usize) -> Self {
         Self {
@@ -1725,6 +1731,13 @@ impl Page {
             };
         }
         self.navigation()?;
+        if *modifiers == (Modifiers::CTRL | Modifiers::ALT)
+            && crate::find_focus::is_copy_key(key)
+            && !repeat
+            && bindings.get_command("ctrl+alt+y").is_none()
+        {
+            return Some(Action::CopyLocation(self.location_identity.clone()));
+        }
         if *modifiers == Modifiers::ALT
             && matches!(key, Key::Character(ch) if ch.eq_ignore_ascii_case("m"))
             && !repeat
@@ -1767,47 +1780,62 @@ impl Page {
         self.selection?.text(text, lines)
     }
 
-    fn location_target(&self) -> Option<(&str, LineSelection)> {
-        let Phase::Ready(Preview {
-            content: Content::Text(text),
-            path,
-            lines,
-            ..
-        }) = &self.phase
-        else {
+    fn location_target(&self) -> Option<LocationTarget<'_>> {
+        let Phase::Ready(preview) = &self.phase else {
             return None;
         };
-        let selection = self.selection.filter(|s| s.fits(lines.len()))?;
-        // Rows in a table or extracted document are not source locations.
-        if !self.snapshot_current
-            || matches!(&self.phase, Phase::Ready(preview) if preview.extracted())
-            || self.markdown_rendered
-            || text.is_empty()
-            || !path.is_absolute()
-        {
+        if !self.snapshot_current || self.pending_turn.is_some() {
             return None;
         }
-        // Never export a display-escaped path or silently shorten an invalid
-        // column to a line reference after the file changes.
-        let path = path.to_str()?;
+        // The page field can contain a draft or a queued destination. Export
+        // only the committed page, with no hidden selection in rendered mode.
+        let document = preview.document.as_ref().filter(|doc| doc.pages > 1);
+        if let Some(doc) = document {
+            if self.selection.is_none() || self.markdown_rendered {
+                return Some(LocationTarget::Document(doc.index + 1, None));
+            }
+        }
+        let selection = self.selection?;
+        let text = self.selected_text()?;
+        if self.column.is_some() {
+            self.column_range(selection.first(), text)?;
+        }
+        if let Some(doc) = document {
+            return Some(LocationTarget::Document(doc.index + 1, Some(selection)));
+        }
+        // A single extracted page has neither a page field nor source rows.
+        if preview.extracted() || self.markdown_rendered || !preview.path.is_absolute() {
+            return None;
+        }
+        let path = preview.path.to_str()?;
         if crate::review_text::line_is_unsafe(path) {
             return None;
         }
-        if self.column.is_some() {
-            self.column_range(selection.first(), self.selected_text()?)?;
-        }
-        Some((path, selection))
+        Some(LocationTarget::File(path, selection))
     }
 
     fn location_text(&self, identity: &Arc<()>) -> Option<String> {
         if !Arc::ptr_eq(identity, &self.location_identity) {
             return None;
         }
-        let (path, selection) = self.location_target()?;
+        let number;
+        let (prefix, selection) = match self.location_target()? {
+            LocationTarget::Document(page, None) => return Some(page.to_string()),
+            LocationTarget::Document(page, Some(lines)) => {
+                if lines.multiple() {
+                    return Some(format!("{page}:{}-{}", lines.first(), lines.last()));
+                }
+                number = page.to_string();
+                (number.as_str(), lines)
+            }
+            LocationTarget::File(path, lines) => {
+                if lines.multiple() {
+                    return Some(format!("{path}#L{}-L{}", lines.first(), lines.last()));
+                }
+                (path, lines)
+            }
+        };
         let row = selection.first();
-        if selection.multiple() {
-            return Some(format!("{path}#L{row}-L{}", selection.last()));
-        }
         let column = match self.column {
             Some(SelectedColumn::Entered(n) | SelectedColumn::Reported(n)) => Some(n),
             None => match self
@@ -1822,8 +1850,8 @@ impl Page {
             },
         };
         Some(match column {
-            Some(column) => format!("{path}:{row}:{column}"),
-            None => format!("{path}:{row}"),
+            Some(column) => format!("{prefix}:{row}:{column}"),
+            None => format!("{prefix}:{row}"),
         })
     }
 
@@ -2242,7 +2270,10 @@ impl Page {
             }
             // Commit navigation only after loading the requested page. Retry
             // and reload keep the last successful page on a decoding error.
-            if self.record_visit(document, turn) {
+            // A reload can replace a comic's text index with an image at the
+            // same page number. No text coordinates survive that change.
+            if self.record_visit(document, turn) || matches!(preview.content, Content::Image { .. })
+            {
                 self.selection = None;
                 self.column = None;
                 self.line_input.clear();
@@ -3230,7 +3261,12 @@ impl Frost {
             }
             Action::CopyLocation(identity) if !reading => {
                 if let Some(location) = page.location_text(&identity) {
-                    self.push_toast("Copied file location", ToastKind::Info);
+                    let message = if page.navigation().is_some() {
+                        "Copied document position"
+                    } else {
+                        "Copied file location"
+                    };
+                    self.push_toast(message, ToastKind::Info);
                     return iced::clipboard::write(location);
                 }
             }
@@ -3768,8 +3804,18 @@ impl Frost {
                         (page.token, reading, doc.index, marked),
                         marks,
                     );
+                    let position = crate::widget_identity_scope::scope(
+                        page.location_identity.clone(),
+                        shortcut_button(
+                            "Copy position",
+                            "Ctrl+Alt+Y",
+                            (!reading && page.location_target().is_some()).then(|| {
+                                event(Action::CopyLocation(page.location_identity.clone()))
+                            }),
+                        ),
+                    );
                     actions = actions.push(
-                        row![pager, marks]
+                        row![pager, marks, position]
                             .spacing(6)
                             .align_y(iced::Alignment::Center)
                             .wrap(),
@@ -3875,7 +3921,8 @@ impl Frost {
                         let copy_selection = page.selection.filter(|s| {
                             !reading && !value.is_empty() && s.fits(preview.lines.len())
                         });
-                        let location_key = self.keybindings.get_command("ctrl+alt+y").is_none();
+                        let location_key = page.navigation().is_none()
+                            && self.keybindings.get_command("ctrl+alt+y").is_none();
                         let copy_location =
                             move || event(Action::CopyLocation(page.location_identity.clone()));
                         let location_shortcut = move |key: &keyboard::Event| {
@@ -3896,7 +3943,10 @@ impl Frost {
                             .push(control(copy_label, false).on_press_maybe(
                                 copy_selection.map(|s| event(Action::CopyLine(s))),
                             ));
-                        if !page.markdown_rendered && !preview.extracted() {
+                        if page.navigation().is_none()
+                            && !page.markdown_rendered
+                            && !preview.extracted()
+                        {
                             let ready = !reading && page.location_target().is_some();
                             let hint = if !ready {
                                 "Select a valid location in the current file."
@@ -6708,9 +6758,14 @@ mod tests {
         assert!(!page.can_turn_to(2));
         page.select_line(2);
         assert_eq!(page.selected_text(), Some("item,price"));
-        assert!(
-            page.location_target().is_none(),
-            "extracted sheets are not source lines"
+        assert!(matches!(
+            page.location_target(),
+            Some(LocationTarget::Document(1, Some(lines))) if lines == LineSelection::single(2)
+        ));
+        assert_eq!(
+            page.location_text(&page.location_identity).as_deref(),
+            Some("1:2"),
+            "extracted sheets have page coordinates, never file paths"
         );
         page.scroll_y = 300.;
         page.finish_read(Err("broken sheet".into()));
@@ -6976,6 +7031,24 @@ mod tests {
             Modifiers::CTRL | Modifiers::SHIFT,
         );
         assert!(page.document_shortcut(&bindings, &shifted).is_none());
+        let copy = event(Key::Character("Y".into()), Modifiers::CTRL | Modifiers::ALT);
+        assert!(matches!(
+            page.document_input_shortcut(&bindings, &copy),
+            Some(Action::CopyLocation(id)) if Arc::ptr_eq(&id, &page.location_identity)
+        ));
+        assert!(text_page("single")
+            .document_shortcut(&bindings, &copy)
+            .is_none());
+        bindings
+            .bindings
+            .insert("ctrl+alt+y".into(), "pane:focus_left".into());
+        assert!(page.document_shortcut(&bindings, &copy).is_none());
+        assert!(matches!(
+            page.document_input_shortcut(&bindings, &copy),
+            Some(Action::WorkspaceNavigation(
+                crate::keybindings::Command::PaneFocusLeft
+            ))
+        ));
         for (chord, press) in [("ctrl+r", reload), ("ctrl+o", open), ("ctrl+j", jump)] {
             bindings
                 .bindings
@@ -7147,6 +7220,87 @@ mod tests {
     fn address(page: &mut Page, input: &str) -> PageDestination {
         page.page_input = page_jump_input(input);
         page.page_number().unwrap().unwrap()
+    }
+
+    #[test]
+    fn copied_positions_round_trip_through_the_page_field_without_paths_or_drafts() {
+        let mut page = trail_reader(5);
+        page.finish_read(Ok(address_page(2, 5, "first\r\na雪🌱雪\r\nlast")));
+        let copy = |p: &Page| p.location_text(&p.location_identity).unwrap();
+        page.page_input = "5:15".into();
+        assert_eq!(copy(&page), "3");
+        page.click_line(3, false);
+        assert_eq!(copy(&page), "3:3");
+        page.click_line(2, true);
+        let range = copy(&page);
+        assert_eq!(range, "3:2-3");
+        assert_eq!(page.page_input, "5:15");
+        let target = address(&mut page, &range);
+        assert_eq!(target.index, 2);
+        let PageRoute::Source(jump) = target.route else {
+            panic!()
+        };
+        assert!(page.jump_on_visible_page(jump));
+        assert_eq!(page.selected_text(), Some("a雪🌱雪\r\nlast"));
+
+        page.set_find_open(true);
+        page.edit_find("雪");
+        assert!(page.navigate_find(FindMove::First));
+        let first = page.location_identity.clone();
+        assert_eq!(copy(&page), "3:2:2");
+        assert!(page.navigate_find(FindMove::Next));
+        assert!(page.location_text(&first).is_none());
+        let hit = copy(&page);
+        assert_eq!(hit, "3:2:4");
+        page.set_find_open(false);
+        let PageRoute::Source(jump) = address(&mut page, &hit).route else {
+            panic!()
+        };
+        assert!(page.jump_on_visible_page(jump));
+        assert_eq!(page.column_range(2, "a雪🌱雪"), Some(8..11));
+        assert_eq!(copy(&page), hit);
+        page.set_rendered(true);
+        assert_eq!(copy(&page), "3");
+    }
+
+    #[test]
+    fn copy_position_excludes_pending_pages_failed_reloads_and_invalid_selections() {
+        let mut page = trail_reader(3);
+        let copy = |p: &Page| p.location_text(&p.location_identity);
+        let previous = page.location_identity.clone();
+        page.begin_read(Some(PageDestination::new(1)));
+        assert_eq!(page.current_page_number(), Some(2));
+        assert_eq!(copy(&page), None);
+        let mut image = trail_page(1, 3);
+        image.content = Content::Image {
+            width: 1,
+            height: 1,
+            handle: iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]),
+        };
+        page.finish_read(Ok(image.clone()));
+        assert_eq!(page.location_text(&previous), None);
+        assert_eq!(copy(&page).as_deref(), Some("2"));
+        page.finish_read(Ok(trail_page(1, 3)));
+        page.click_line(1, false);
+        assert_eq!(copy(&page).as_deref(), Some("2:1"));
+        page.finish_read(Ok(image));
+        assert_eq!(page.selection, None);
+        assert_eq!(copy(&page).as_deref(), Some("2"));
+        page.finish_read(Err("unreadable".into()));
+        assert_eq!(copy(&page), None);
+
+        page.finish_read(Ok(address_page(0, 3, "xy")));
+        page.click_line(1, false);
+        page.column = Some(SelectedColumn::Entered(3));
+        assert_eq!(copy(&page), None);
+        page.select_lines(LineSelection {
+            anchor: 1,
+            extent: 2,
+        });
+        assert_eq!(copy(&page), None);
+        page.finish_read(Ok(trail_page(0, 1)));
+        page.click_line(1, false);
+        assert_eq!(copy(&page), None);
     }
 
     #[test]
