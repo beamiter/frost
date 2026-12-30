@@ -163,18 +163,26 @@ fn rich_reset_scope_bounded_copy_and_width_refusal_are_explicit() {
             .unwrap(),
         " "
     );
-    // Snapshot archives are a separate legacy/lossy route, not certified by
-    // this real-scroll transfer slice. Never count them as original UTF8 pass.
+    // The visible row archived by clear_screen owns the original cluster,
+    // independently of the empty row in the new scope.
     assert_eq!(
         jterm_engine::native_rich_text::NativeRichRow::retained_cluster(&t.scrollback[0], 0),
-        None
+        Some("e\u{301}")
     );
+    assert_eq!(
+        t.native_grapheme_copy_columns(0, 0..1, 3).unwrap(),
+        "e\u{301}"
+    );
+    assert!(t.native_grapheme_copy_columns(0, 0..1, 2).is_err());
     t.process_input("e\u{301}X\r\n\r\n".as_bytes());
     assert_eq!(
         t.native_grapheme_copy_columns(reset_history, 0..2, 64)
             .unwrap(),
         "e\u{301}X"
     );
+    t.process_input(b"\x1b[3J");
+    assert!(t.scrollback.is_empty());
+    assert_eq!(t.native_grapheme_copy_columns(0, 0..1, 3).unwrap(), " ");
     let mut unplaced = TerminalState::new(8, 2);
     assert!(unplaced.enable_native_grapheme_model());
     unplaced.process_input("🇨🇳".as_bytes());
