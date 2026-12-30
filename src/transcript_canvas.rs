@@ -8,6 +8,7 @@ use std::time::Instant;
 
 // A stable logical-pixel scale keeps motion tolerance independent of font zoom.
 const ROW: f64 = 24.0;
+const MAX_DISCRETE_STEP: f64 = 1.0 / 24.0;
 
 #[derive(Debug, Default)]
 pub struct TranscriptCanvas {
@@ -21,6 +22,9 @@ pub struct TranscriptCanvas {
     columns: usize,
     text_selection_active: bool,
     frame: Option<Instant>,
+    // Distance from the visible position to the last discrete input target.
+    // Live output and explicit follow-live use the unmodified wall clock.
+    discrete_travel: Option<f64>,
 }
 
 impl TranscriptCanvas {
@@ -89,6 +93,7 @@ impl TranscriptCanvas {
         self.motion
             .set_bounds(0.0, extent.max(self.extent) as f64 * ROW);
         if reset {
+            self.discrete_travel = None;
             // Resize and parked prompt transitions retain the reader's exact
             // sub-row anchor. A zero whole-row anchor is not proof that the
             // reader wants to follow: they may be only a fraction above live.
@@ -110,6 +115,9 @@ impl TranscriptCanvas {
             }
         } else if self.following {
             let growth = extent as f64 - self.extent as f64;
+            if growth != 0.0 {
+                self.discrete_travel = None;
+            }
             // A burst of thousands of lines must not replay hidden output.
             // Two visible screens are sufficient to retain a spatial origin.
             self.motion.shift(growth * ROW);
@@ -151,10 +159,22 @@ impl TranscriptCanvas {
             // Retarget at the input event's time, not the preceding paint.
             // Resetting the clock on each notch without integrating loses
             // all time between frequent wheel events and starves motion.
-            self.advance(now);
+            // On a stalled frame a reversal must cancel at the position
+            // actually seen, before advancing any more of the old notch.
+            let reversing = (self.motion.target() - self.motion.position()) * delta_rows < 0.0;
+            let delayed_reversal = reversing
+                && self.discrete_travel.is_some()
+                && self.frame.is_some_and(|previous| {
+                    now.saturating_duration_since(previous).as_secs_f64() > MAX_DISCRETE_STEP
+                });
+            if !delayed_reversal {
+                self.advance(now);
+            }
             self.motion.scroll_by(delta_rows * ROW);
         }
         self.following = self.motion.target() <= 0.0;
+        self.discrete_travel = (!precise && self.motion.is_animating())
+            .then(|| (self.motion.target() - self.motion.position()).abs());
         if self.frame.is_none_or(|previous| now > previous) {
             self.frame = Some(now);
         }
@@ -186,10 +206,23 @@ impl TranscriptCanvas {
         if now <= previous {
             return false;
         }
-        let dt = now.duration_since(previous).as_secs_f64();
+        let elapsed = now.duration_since(previous).as_secs_f64();
+        // A busy software renderer can take longer than the shared spring's
+        // suspension timeout to paint one frame. Pace the main part of a
+        // discrete gesture at no more than one 24 Hz step per update. The
+        // final third can settle normally, regardless of wheel sensitivity.
+        // Consume the full interval so no time debt leaks into the next key.
+        // A full second without progress still counts as a suspension.
+        let remaining = (self.motion.target() - self.motion.position()).abs();
+        let dt = if elapsed < 1.0 && self.discrete_travel.is_some_and(|d| remaining > d / 3.0) {
+            elapsed.min(MAX_DISCRETE_STEP)
+        } else {
+            elapsed
+        };
         self.frame = Some(now);
         self.motion.advance(dt);
         if !self.motion.is_animating() {
+            self.discrete_travel = None;
             self.frame = None;
         }
         before != self.row()
@@ -223,6 +256,7 @@ impl TranscriptCanvas {
 
     pub fn follow_live(&mut self, now: Instant) {
         self.following = true;
+        self.discrete_travel = None;
         self.motion.set_target(0.0);
         self.frame = self.motion.is_animating().then_some(now);
     }
@@ -538,6 +572,86 @@ mod tests {
         first.present_wheel_start(now);
         assert_eq!(first.position_rows(), 12.0);
         assert!(!first.animating());
+    }
+
+    #[test]
+    fn slow_wheel_frames_preserve_intermediate_travel_and_exact_destination() {
+        // A software paint can take 400–500 ms even with a visible window.
+        // Include a downward notch that ends exactly on the live edge.
+        for (origin, delta) in [(20, 1.0), (20, 3.0), (3, -3.0), (20, 10.0)] {
+            for interval in [75, 150, 435, 506] {
+                let mut canvas = TranscriptCanvas::default();
+                canvas.reconcile(origin, 1_000, 25, 80);
+                canvas.applied(origin);
+                let start = Instant::now();
+                canvas.scroll(delta, false, start);
+                canvas.present_wheel_start(start);
+                let progress =
+                    |canvas: &TranscriptCanvas| (canvas.position_rows() - origin as f64) / delta;
+                let mut previous = progress(&canvas);
+                assert!(previous > 0.0 && previous < 0.1);
+                for frame in 1..=12 {
+                    if canvas.advance(start + Duration::from_millis(interval * frame)) {
+                        canvas.reconcile(canvas.applied_row, 1_000, 25, 80);
+                        canvas.applied(canvas.row());
+                    }
+                    let current = progress(&canvas);
+                    assert!((previous..=1.0).contains(&current));
+                    assert!(
+                        current - previous <= 0.5,
+                        "{interval} ms: {previous} -> {current}"
+                    );
+                    if frame <= 2 {
+                        assert!(current > previous && current < 1.0);
+                    }
+                    previous = current;
+                }
+                assert_eq!(canvas.position_rows(), origin as f64 + delta);
+                assert!(!canvas.animating());
+                assert_eq!(canvas.frame, None);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_reversal_starts_at_the_visible_position_and_drops_elapsed_time() {
+        let mut canvas = TranscriptCanvas::default();
+        canvas.reconcile(20, 1_000, 25, 80);
+        canvas.applied(20);
+        let now = Instant::now();
+        canvas.scroll(3.0, false, now);
+        canvas.present_wheel_start(now);
+        let before = canvas.position_rows();
+        let reversed = now + Duration::from_millis(400);
+        canvas.scroll(-3.0, false, reversed);
+        assert_eq!(canvas.position_rows(), before);
+        canvas.advance(reversed + Duration::from_millis(16));
+        assert!(canvas.position_rows() < before);
+        canvas.advance(reversed + Duration::from_secs(2));
+        assert!((canvas.position_rows() - (before - 3.0)).abs() < 1e-10);
+        assert!(!canvas.animating());
+    }
+
+    #[test]
+    fn timely_wheels_and_live_follow_keep_the_shared_spring_clock() {
+        let mut canvas = TranscriptCanvas::default();
+        canvas.reconcile(20, 1_000, 25, 80);
+        let start = Instant::now();
+        canvas.scroll(3.0, false, start);
+        let mut reference = canvas.motion.clone();
+        let mut now = start;
+        for ms in [8, 16, 33, 40, 8, 16] {
+            let interval = Duration::from_millis(ms);
+            now += interval;
+            canvas.advance(now);
+            reference.advance(interval.as_secs_f64());
+            assert_eq!(canvas.motion.position(), reference.position());
+            assert_eq!(canvas.motion.velocity(), reference.velocity());
+        }
+        canvas.follow_live(now);
+        canvas.advance(now + Duration::from_millis(450));
+        assert_eq!(canvas.position_rows(), 0.0);
+        assert!(!canvas.animating());
     }
 
     #[test]
