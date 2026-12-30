@@ -7105,10 +7105,17 @@ impl TerminalState {
         // the prefix-eviction shift used when real rows move into history.
         let selection = self.selection.take();
         for row in first..=last {
-            let line = ScrollbackLine::compress_frost_legacy(
-                &self.vt.screen.grid[row],
-                self.vt.screen.grid.row_wrapped[row],
-            );
+            let line = if self.native_rich_enabled {
+                let mut copy = self.vt.screen.archive_frost_rich_text_row(row);
+                // Unlike a scroll transfer, a snapshot leaves its source row live.
+                copy.set_raw_row_id(RawRowId::allocate_process_unique());
+                copy
+            } else {
+                ScrollbackLine::compress_frost_legacy(
+                    &self.vt.screen.grid[row],
+                    self.vt.screen.grid.row_wrapped[row],
+                )
+            };
             self.push_scrollback_compressed_with_options(line, allow_alt_buffer);
         }
         let appended = self.scrollback_pushes.wrapping_sub(before) as usize;
@@ -19775,6 +19782,32 @@ mod tests {
             Some((0x77, 0x88, 0x99))
         );
         assert_eq!(terminal.colors.dynamic_palette[1], Some((0xab, 0xcd, 0xef)));
+    }
+
+    #[test]
+    fn rich_screen_snapshots_preserve_original_text_with_independent_row_ids() {
+        let mut terminal = TerminalState::new(8, 3);
+        assert!(terminal.enable_native_grapheme_model());
+        let text = "e\u{301}👩\u{200d}💻X";
+        terminal.process_input(text.as_bytes());
+        let live = terminal.vt.screen.grid.row_ids()[0];
+        terminal.archive_visible_screen_to_scrollback();
+        assert_eq!(terminal.vt.screen.grid.row_ids()[0], live);
+        terminal.process_input(b"\x1b[2J");
+        assert_eq!(terminal.scrollback.len(), 2);
+        for row in 0..2 {
+            let id = terminal.scrollback[row].raw_row_id();
+            assert!(id.is_tracked());
+            assert_ne!(id, live);
+            assert_eq!(
+                terminal.native_grapheme_copy_columns(row, 0..4, 64).unwrap(),
+                text
+            );
+        }
+        assert_ne!(
+            terminal.scrollback[0].raw_row_id(),
+            terminal.scrollback[1].raw_row_id()
+        );
     }
 
     #[test]
