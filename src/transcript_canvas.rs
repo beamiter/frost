@@ -22,6 +22,7 @@ pub struct TranscriptCanvas {
     columns: usize,
     text_selection_active: bool,
     frame: Option<Instant>,
+    last_scroll: Option<Instant>,
     // Distance from the visible position to the last discrete input target.
     // Live output and explicit follow-live use the unmodified wall clock.
     discrete_travel: Option<f64>,
@@ -45,6 +46,12 @@ impl TranscriptCanvas {
     }
     pub fn position_rows(&self) -> f64 {
         self.motion.position() / ROW
+    }
+
+    /// Only user-driven travel should defer background animation. Live PTY
+    /// output uses the same frame clock, but must not renew this timestamp.
+    pub fn last_scroll(&self) -> Option<Instant> {
+        self.last_scroll.filter(|_| self.enabled)
     }
 
     /// Restore a newly visible pane before its first paint. Hidden output is
@@ -152,6 +159,7 @@ impl TranscriptCanvas {
             return false;
         }
         let before = self.row();
+        let position = self.motion.position();
         if precise {
             self.motion
                 .jump_to(self.motion.position() + delta_rows * ROW);
@@ -177,6 +185,9 @@ impl TranscriptCanvas {
             .then(|| (self.motion.target() - self.motion.position()).abs());
         if self.frame.is_none_or(|previous| now > previous) {
             self.frame = Some(now);
+        }
+        if self.motion.position() != position || self.discrete_travel.is_some() {
+            self.last_scroll = self.frame;
         }
         before != self.row()
     }
@@ -220,6 +231,9 @@ impl TranscriptCanvas {
             elapsed
         };
         self.frame = Some(now);
+        if self.discrete_travel.is_some() {
+            self.last_scroll = Some(now);
+        }
         self.motion.advance(dt);
         if !self.motion.is_animating() {
             self.discrete_travel = None;
@@ -341,6 +355,28 @@ impl CanvasGeometry {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn user_scroll_activity_tracks_subrow_input_and_wheel_frames_but_not_output() {
+        let mut canvas = TranscriptCanvas::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        canvas.reconcile(0, 100, 25, 80);
+        canvas.scroll(-1., true, start);
+        assert_eq!(canvas.last_scroll(), None, "clamped at the live edge");
+        assert!(!canvas.scroll(0.25, true, at(1)));
+        assert_eq!(canvas.last_scroll(), Some(at(1)));
+        canvas.scroll(3., false, at(2));
+        assert_eq!(canvas.last_scroll(), Some(at(2)));
+        canvas.advance(at(410));
+        assert_eq!(canvas.last_scroll(), Some(at(410)));
+        canvas.follow_live(at(420));
+        canvas.reconcile(0, 101, 25, 80);
+        canvas.advance(at(550));
+        assert_eq!(canvas.last_scroll(), Some(at(410)));
+        canvas.park();
+        assert_eq!(canvas.last_scroll(), None);
+    }
 
     #[test]
     fn remapped_live_canvas_does_not_replay_hidden_output() {

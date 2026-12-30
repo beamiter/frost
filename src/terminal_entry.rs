@@ -177,8 +177,10 @@ pub(crate) struct WallpaperClock {
 }
 
 impl WallpaperClock {
+    const ACTIVITY: Duration = Duration::from_millis(320);
+
     pub(crate) fn busy(&mut self) {
-        self.busy_until = Some(Instant::now() + Duration::from_millis(320));
+        self.busy_until = Some(Instant::now() + Self::ACTIVITY);
     }
 
     pub(crate) fn typing(&mut self) {
@@ -276,6 +278,7 @@ struct WallpaperState {
     sprites: RefCell<HashMap<[u8; 3], Handle>>,
     last_frame: Option<Instant>,
     requested_frame: Option<Instant>,
+    scroll_until: Option<Instant>,
     slow_until: Option<Instant>,
     elapsed: Cell<Duration>,
     pointer: Option<[f32; 2]>,
@@ -342,10 +345,12 @@ impl canvas::Program<Message> for Wallpaper {
                 )
             });
         }
-        // Reuse the last workspace scene on the key and its echo. Output
-        // alone still animates and cannot extend this typing deadline.
+        // Keep the moving layer cached across a key and its echo, or a
+        // software scroll. Rebuilding it damages the whole workspace even
+        // when only a few columns of text moved. Output renews neither hold.
         if self.paper.is_some() && self.theme != WelcomeTheme::Daylight {
-            if let Some(until) = self.playback.clock.typing_until.filter(|until| now < until) {
+            let hold = self.playback.clock.typing_until.max(state.scroll_until);
+            if let Some(until) = hold.filter(|until| now < until) {
                 if cursor.land().position_in(bounds).is_none() && state.pointer.take().is_some() {
                     state.moving.clear();
                 }
@@ -501,7 +506,10 @@ mod workspace_canvas {
     use iced_tiny_skia::core::Renderer as _;
     use iced_tiny_skia::graphics::geometry::Renderer as _;
 
-    pub(super) struct Layers(pub(super) Wallpaper);
+    pub(super) struct Layers {
+        pub(super) scene: Wallpaper,
+        pub(super) last_scroll: Option<Instant>,
+    }
 
     impl Widget<Message, Theme, Renderer> for Layers {
         fn tag(&self) -> tree::Tag {
@@ -526,15 +534,17 @@ mod workspace_canvas {
             event: &Event,
             layout: Layout<'_>,
             cursor: mouse::Cursor,
-            _: &Renderer,
+            renderer: &Renderer,
             _: &mut dyn Clipboard,
             shell: &mut Shell<'_, Message>,
             _: &Rectangle,
         ) {
-            if let Some(action) =
-                self.0
-                    .update(tree.state.downcast_mut(), event, layout.bounds(), cursor)
-            {
+            let state: &mut WallpaperState = tree.state.downcast_mut();
+            state.scroll_until = self
+                .last_scroll
+                .filter(|_| matches!(renderer, Renderer::Secondary(_)))
+                .map(|at| at + WallpaperClock::ACTIVITY);
+            if let Some(action) = self.scene.update(state, event, layout.bounds(), cursor) {
                 let (_, redraw, _) = action.into_inner();
                 shell.request_redraw_at(redraw);
             }
@@ -558,9 +568,9 @@ mod workspace_canvas {
                 return;
             }
             let offset = Vector::new(bounds.x, bounds.y);
-            for geometry in self
-                .0
-                .draw(tree.state.downcast_ref(), renderer, theme, bounds, cursor)
+            for geometry in
+                self.scene
+                    .draw(tree.state.downcast_ref(), renderer, theme, bounds, cursor)
             {
                 renderer.with_layer(clip, |renderer| {
                     renderer.with_translation(offset, |renderer| renderer.draw_geometry(geometry));
@@ -575,12 +585,16 @@ pub(crate) fn workspace(
     paper: [u8; 3],
     opacity: f32,
     playback: Playback,
+    last_scroll: Option<Instant>,
 ) -> Element<'static, Message> {
-    Element::new(workspace_canvas::Layers(Wallpaper {
-        theme,
-        paper: Some((paper, opacity)),
-        playback,
-    }))
+    Element::new(workspace_canvas::Layers {
+        scene: Wallpaper {
+            theme,
+            paper: Some((paper, opacity)),
+            playback,
+        },
+        last_scroll,
+    })
 }
 
 fn surface(background: Color, outline: Color, radius: f32) -> container::Style {
@@ -1353,6 +1367,7 @@ mod tests {
             [12, 22, 36],
             1.0,
             WallpaperClock::default().playback(true, true),
+            None,
         );
         let widget = wallpaper.as_widget();
         let mut tree = Tree::new(widget);
@@ -1452,6 +1467,60 @@ mod tests {
             assert_eq!(tick(ms), window::RedrawRequest::At(at(ms + 110)));
         }
         assert_eq!(tick(1410), window::RedrawRequest::At(at(1443)));
+    }
+
+    #[test]
+    fn software_scroll_reuses_particles_then_resumes_without_a_time_jump() {
+        use iced::advanced::{layout, widget::Tree, Layout, Shell};
+        use iced::{mouse, window};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut wallpaper = workspace(
+            WelcomeTheme::Winter,
+            [12, 22, 36],
+            1.0,
+            WallpaperClock::default().playback(true, true),
+            Some(start),
+        );
+        let mut tree = Tree::new(wallpaper.as_widget());
+        let size = iced::Size::new(120., 80.);
+        let renderer = Renderer::Secondary(crate::test_renderer::software_renderer());
+        let node = layout::Node::new(size);
+        let mut tick = |tree: &mut Tree, ms| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            wallpaper.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(window::Event::RedrawRequested(at(ms))),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            shell.redraw_request()
+        };
+        let draws = Cell::new(0);
+        let paint = |tree: &Tree| {
+            let state = tree.state.downcast_ref::<WallpaperState>();
+            let _ = state
+                .moving
+                .draw(&renderer, size, |_| draws.set(draws.get() + 1));
+            state.elapsed.get()
+        };
+        paint(&tree);
+        for ms in [0, 110, 319] {
+            assert_eq!(tick(&mut tree, ms), window::RedrawRequest::At(at(320)));
+            assert_eq!(paint(&tree), Duration::ZERO);
+        }
+        assert_eq!(draws.get(), 1);
+        assert_eq!(tick(&mut tree, 320), window::RedrawRequest::At(at(353)));
+        assert_eq!(paint(&tree), Duration::ZERO);
+        assert_eq!(draws.get(), 2);
+        tick(&mut tree, 353);
+        assert_eq!(paint(&tree), Duration::from_millis(33));
     }
 
     #[test]
