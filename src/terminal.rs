@@ -7025,12 +7025,15 @@ impl TerminalState {
 
     fn line_is_blank(&self, row: usize) -> bool {
         let blank = self.create_blank_cell();
-        self.vt.screen.grid[row].iter().all(|cell| {
+        let grid = &self.vt.screen.grid;
+        grid[row].iter().enumerate().all(|(col, cell)| {
             cell.character == blank.character
                 && cell.foreground == blank.foreground
                 && cell.background == blank.background
                 && cell.flags == blank.flags
                 && cell.hyperlink_id.is_none()
+                && (!self.native_rich_enabled
+                    || NativeRichRow::live_cluster(grid, row, col).is_none())
         })
     }
 
@@ -7038,38 +7041,51 @@ impl TerminalState {
         self.archive_visible_screen_to_scrollback_with_options(false, false);
     }
 
+    fn visible_screen_bounds(&self) -> Option<(usize, usize)> {
+        let mut rows = 0..self.vt.screen.grid.rows();
+        let first = rows.find(|&row| !self.line_is_blank(row))?;
+        let last = rows.rfind(|&row| !self.line_is_blank(row)).unwrap_or(first);
+        Some((first, last))
+    }
+
+    // This is only a deduplication key. Keep the existing maximum UTF-8
+    // payload (one scalar per physical cell) even when clusters are longer.
+    // A frame that cannot fit must still be archived, never compared partially.
+    fn snapshot_key(&self, first: usize, last: usize) -> Option<Vec<String>> {
+        let mut remaining = MAX_TERMINAL_ROWS * MAX_TERMINAL_COLS * char::MAX.len_utf8();
+        let grid = &self.vt.screen.grid;
+        (first..=last)
+            .map(|row| {
+                let cells = &grid[row];
+                if !self.native_rich_enabled {
+                    return Some(cells.iter().map(|cell| cell.character).collect());
+                }
+                let mut text = String::with_capacity(cells.len());
+                for (col, cell) in cells.iter().enumerate() {
+                    if let Some(original) = NativeRichRow::live_cluster(grid, row, col) {
+                        text.push_str(original);
+                    } else {
+                        text.push(cell.character);
+                    }
+                }
+                remaining = remaining.checked_sub(text.len())?;
+                Some(text)
+            })
+            .collect()
+    }
+
     fn visible_screen_snapshot(&self) -> Option<Vec<String>> {
-        if self.vt.screen.grid.rows() == 0 {
-            return None;
-        }
-
-        let first = (0..self.vt.screen.grid.rows()).find(|&row| !self.line_is_blank(row));
-        let last = (0..self.vt.screen.grid.rows()).rfind(|&row| !self.line_is_blank(row));
-        let (Some(first), Some(last)) = (first, last) else {
-            return None;
-        };
-
-        Some(
-            (first..=last)
-                .map(|row| {
-                    self.vt.screen.grid[row]
-                        .iter()
-                        .map(|cell| cell.character)
-                        .collect()
-                })
-                .collect(),
-        )
+        let (first, last) = self.visible_screen_bounds()?;
+        self.snapshot_key(first, last)
     }
 
     fn archive_primary_screen_unless_last_synced_snapshot(&mut self) {
-        let Some(snapshot) = self.visible_screen_snapshot() else {
-            return;
-        };
-
-        if snapshot == self.last_synced_primary_screen_snapshot {
+        if self
+            .visible_screen_snapshot()
+            .is_some_and(|snapshot| snapshot == self.last_synced_primary_screen_snapshot)
+        {
             return;
         }
-
         self.archive_visible_screen_to_scrollback();
     }
 
@@ -7085,18 +7101,21 @@ impl TerminalState {
             return 0;
         }
 
-        let first = (0..self.vt.screen.grid.rows()).find(|&row| !self.line_is_blank(row));
-        let last = (0..self.vt.screen.grid.rows()).rfind(|&row| !self.line_is_blank(row));
-        let (Some(first), Some(last)) = (first, last) else {
+        let Some((first, last)) = self.visible_screen_bounds() else {
             return 0;
         };
 
         if dedupe_snapshot {
-            let snapshot = self.visible_screen_snapshot().unwrap_or_default();
-            if snapshot == self.last_archived_screen_snapshot {
+            let snapshot = self.snapshot_key(first, last);
+            if snapshot.as_ref() == Some(&self.last_archived_screen_snapshot) {
                 return 0;
             }
-            self.last_archived_screen_snapshot = snapshot;
+            // Only supersede an alternate snapshot after proving this is
+            // a changed, nonblank frame. A duplicate keeps its live anchor.
+            if allow_alt_buffer {
+                self.retire_provisional_alt_snapshot();
+            }
+            self.last_archived_screen_snapshot = snapshot.unwrap_or_default();
         }
 
         let before = self.scrollback_pushes;
@@ -7155,16 +7174,10 @@ impl TerminalState {
         if self.scroll_offset > 0 {
             return;
         }
-        let Some(snapshot) = self.visible_screen_snapshot() else {
-            return;
-        };
-        if snapshot == self.last_archived_screen_snapshot {
-            return;
-        }
-        self.retire_provisional_alt_snapshot();
         let appended = self.archive_visible_screen_to_scrollback_with_options(true, true);
-        self.provisional_alt_snapshot =
-            (appended > 0).then_some((appended, self.scrollback_pushes));
+        if appended > 0 {
+            self.provisional_alt_snapshot = Some((appended, self.scrollback_pushes));
+        }
     }
 
     /// Synchronized alternate-screen frames are copied into (and superseded
@@ -19813,6 +19826,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keys_distinguish_suffix_changes_and_nonempty_spaces() {
+        let mut term = TerminalState::new(8, 3);
+        assert!(term.enable_native_grapheme_model());
+        term.process_input("e\u{301}".as_bytes());
+        term.last_synced_primary_screen_snapshot = term.visible_screen_snapshot().unwrap();
+        term.archive_primary_screen_unless_last_synced_snapshot();
+        assert!(term.scrollback.is_empty());
+        term.process_input("\re\u{308}".as_bytes());
+        term.archive_primary_screen_unless_last_synced_snapshot();
+        assert_eq!(term.scrollback.len(), 1);
+        assert_eq!(
+            term.native_grapheme_copy_columns(0, 0..1, 64).unwrap(),
+            "e\u{308}"
+        );
+        term.process_input("\r \u{301}".as_bytes());
+        assert_eq!(term.visible_screen_bounds(), Some((0, 0)));
+        term.archive_visible_screen_to_scrollback();
+        assert_eq!(
+            term.native_grapheme_copy_columns(1, 0..1, 64).unwrap(),
+            " \u{301}"
+        );
+    }
+
+    #[test]
     fn rich_screen_snapshots_preserve_original_text_with_independent_row_ids() {
         let mut terminal = TerminalState::new(8, 3);
         assert!(terminal.enable_native_grapheme_model());
@@ -19828,7 +19865,9 @@ mod tests {
             assert!(id.is_tracked());
             assert_ne!(id, live);
             assert_eq!(
-                terminal.native_grapheme_copy_columns(row, 0..4, 64).unwrap(),
+                terminal
+                    .native_grapheme_copy_columns(row, 0..4, 64)
+                    .unwrap(),
                 text
             );
         }
