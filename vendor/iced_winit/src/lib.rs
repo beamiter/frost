@@ -1059,12 +1059,10 @@ async fn run_instance<P>(
                         let waiting = (resizing || slow)
                             && physical_size.width > 0 && physical_size.height > 0
                             && !subscription::Event::input_overloaded()
-                            && (!messages.is_empty() || events.iter().any(|(target, event, ..)| {
-                                *target == id && matches!(event,
-                                    core::Event::Window(window::Event::Resized(_))
-                                    | core::Event::Keyboard(core::keyboard::Event::KeyPressed { .. }))
-                            }));
+                            && (!messages.is_empty()
+                                || redraw_control::has_pending_window_update(id, slow, &events));
                         if window.pending_update.defer(Instant::now(), waiting) {
+                            redraw_control::trace_stage(id, "defer");
                             continue;
                         }
 
@@ -1254,6 +1252,7 @@ async fn run_instance<P>(
                         }
                         let draw_span = debug::draw(id);
                         presentation_observer::begin_draw(id);
+                        redraw_control::trace_stage(id, "draw");
                         interface.draw(
                             &mut window.renderer,
                             window.state.theme(),
@@ -1322,6 +1321,7 @@ async fn run_instance<P>(
                             if !known { presentation_observer::cancel(id, serial); }
                         }
                         if result.is_ok() {
+                            redraw_control::trace_stage(id, "submitted");
                             window.output_monitor.presented(
                                 draw_started,
                                 Instant::now(),
@@ -1534,6 +1534,9 @@ async fn run_instance<P>(
                             ) {
                                 let pointer = pointer_batch::needs_position(&event)
                                     .then(|| window.state.cursor());
+                                if matches!(event, core::Event::Mouse(core::mouse::Event::ButtonReleased(core::mouse::Button::Left))) {
+                                    redraw_control::trace_stage(id, "release");
+                                }
                                 events.push((id, event, keyboard, pointer));
                             }
                         }
@@ -1587,6 +1590,9 @@ async fn run_instance<P>(
                             let mut remaining = Vec::new();
                             for (window_id, event, keyboard, pointer) in events.drain(..) {
                                 if window_id == id {
+                                    if matches!(event, core::Event::Mouse(core::mouse::Event::ButtonReleased(core::mouse::Button::Left))) {
+                                        redraw_control::trace_stage(id, "dispatch");
+                                    }
                                     if let Some(snapshot) = keyboard {
                                         key_snapshots.push((window_events.len(), snapshot));
                                     }

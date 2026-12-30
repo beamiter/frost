@@ -113,6 +113,51 @@ const OUTPUT_INTERVAL: Duration = Duration::from_micros(33_333);
 const BURST_THRESHOLD: u8 = 3;
 const ECHO_WAIT: Duration = Duration::from_millis(4);
 
+/// Opt-in correlation with an external pixel probe. Never record positions,
+/// input contents or window titles. Wall time is diagnostic only and never
+/// participates in the monotonic redraw deadlines.
+#[inline]
+pub(crate) fn trace_stage(id: crate::core::window::Id, stage: &'static str) {
+    log::trace!(
+        target: "iced_winit::timeline",
+        "stage={stage} id={id:?} unix_us={}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+    );
+}
+
+/// Let an expensive surface apply the final drag position before painting.
+/// The press may belong to an earlier batch. A new press starts another
+/// gesture, so a hover preceding a stationary click does not count.
+pub(crate) fn has_pending_window_update(
+    id: crate::core::window::Id,
+    slow: bool,
+    events: &[crate::QueuedEvent],
+) -> bool {
+    use crate::core::{Event, keyboard, mouse, window};
+
+    let mut moved = false;
+    for (target, event, ..) in events {
+        if *target != id {
+            continue;
+        }
+        match event {
+            Event::Window(window::Event::Resized(_))
+            | Event::Keyboard(keyboard::Event::KeyPressed { .. }) => return true,
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if slow => moved = true,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Window(window::Event::Unfocused) => moved = false,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if moved => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 // X11 delivers redraws before AboutToWait, which is where queued widget
 // events and program messages are applied. Give the update the first chance
 // to request a fresh frame. A quiet subscription or a continuing drag must
@@ -439,6 +484,65 @@ mod tests {
     use winit::dpi::{PhysicalPosition, PhysicalSize};
 
     const TEST_SPACING: Duration = Duration::from_micros(17_500);
+
+    #[test]
+    fn pending_drag_requires_ordered_motion_and_left_release_in_one_slow_window() {
+        use crate::core::{Event, Point, mouse, window};
+
+        let a = window::Id::unique();
+        let b = window::Id::unique();
+        let queued = |id, event| (id, Event::Mouse(event), None, None);
+        let moved = |id| {
+            queued(
+                id,
+                mouse::Event::CursorMoved {
+                    position: Point::new(1082.0, 758.0),
+                },
+            )
+        };
+        let down = |id| queued(id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        let up = |id| queued(id, mouse::Event::ButtonReleased(mouse::Button::Left));
+        let right = queued(a, mouse::Event::ButtonReleased(mouse::Button::Right));
+        let blur = Event::Window(window::Event::Unfocused);
+        let pending = |events: &[crate::QueuedEvent]| has_pending_window_update(a, true, events);
+
+        assert!(pending(&[moved(a), up(a)]));
+        assert!(pending(&[down(a), moved(a), down(b), up(a)]));
+        assert!(!has_pending_window_update(a, false, &[moved(a), up(a)]));
+        assert!(!pending(&[moved(b), up(a)]));
+        assert!(!pending(&[moved(a), up(b)]));
+        assert!(!pending(&[up(a), moved(a)]));
+        assert!(!pending(&[moved(a), down(a), up(a)]));
+        assert!(!pending(&[moved(a), (a, blur, None, None), up(a)]));
+        assert!(!pending(&[moved(a), right]));
+        assert!(!pending(&[moved(a)]));
+        assert!(!pending(&[up(a)]));
+    }
+
+    #[test]
+    fn pending_resize_and_key_press_remain_window_scoped_on_either_surface() {
+        use crate::core::{Event, Size, keyboard, window};
+
+        let a = window::Id::unique();
+        let b = window::Id::unique();
+        let key = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let resize = window::Event::Resized(Size::new(600.0, 400.0));
+        for event in [Event::Window(resize), Event::Keyboard(key)] {
+            let events = [(a, event, None, None)];
+            for slow in [false, true] {
+                assert!(has_pending_window_update(a, slow, &events));
+                assert!(!has_pending_window_update(b, slow, &events));
+            }
+        }
+    }
 
     #[test]
     fn monitor_moves_defer_the_cached_query_until_after_event_delivery() {

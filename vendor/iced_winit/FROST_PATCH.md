@@ -102,6 +102,24 @@ survive across groups. The native admission limits still apply to the batch.
 
 Run `cargo test --locked -p iced_winit --lib pointer_batch` for the focused tests.
 
+## Drag completion before a pending redraw
+
+X11 can request a redraw before `AboutToWait` delivers queued widget input.
+On a slow surface, a cursor move followed by a left release in the same
+window and batch gives the update a chance to apply the final drag position
+before painting. A new left press or focus loss clears the motion evidence.
+The existing `PendingUpdate` gate can wake immediately for a fresh frame and
+keeps its original 4 ms deadline. Motion alone, stationary clicks and other
+windows do not trigger this rule. Resize and key handling stay unchanged.
+
+Run `cargo test --locked -p iced_winit --lib redraw_control` for these checks.
+
+For a short isolated measurement, `RUST_LOG=iced_winit::timeline=trace` reports
+window ID and wall-clock microseconds when a left release enters the queue,
+dispatch begins, a redraw is deferred, drawing starts or submission succeeds.
+Submission does not imply display. Check window pixels separately. The trace
+does not include coordinates, key values, titles or terminal contents.
+
 ## Linux portal theme detection
 
 The patched `linux-theme-detection` feature uses the same zbus 6 transport

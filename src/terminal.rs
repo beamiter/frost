@@ -7707,7 +7707,30 @@ impl TerminalState {
                     let NativeRichInput::Legacy(legacy) = &mut state.input else {
                         unreachable!("private profile/input invariant")
                     };
-                    NativeTerminal::feed_frost_graphemes_reversible_with_wrap(
+                    // ObserveIdle and Written only change host metadata
+                    // (geometry, dirty rows and provenance), never the VT.
+                    // Wrap retains its ordinary checked scroll path.
+                    use jterm_engine::native_graphemes::{FeedReport, NativeGraphemeInput};
+
+                    // Keep the pinned pre-optimization engine buildable. Its
+                    // checked feed is shadowed by the newer inherent method.
+                    #[allow(dead_code)]
+                    trait CheckedFeed {
+                        fn feed_frost_graphemes_with_passive_observers(
+                            host: &mut TerminalState,
+                            bytes: &[u8],
+                            start: Option<u64>,
+                            input: &mut NativeGraphemeInput,
+                            scope: &mut std::num::NonZeroU64,
+                        ) -> FeedReport {
+                            NativeTerminal::feed_frost_graphemes_reversible_with_wrap(
+                                host, bytes, start, input, scope,
+                            )
+                        }
+                    }
+                    impl CheckedFeed for NativeTerminal {}
+
+                    NativeTerminal::feed_frost_graphemes_with_passive_observers(
                         self,
                         input,
                         stream_start,
