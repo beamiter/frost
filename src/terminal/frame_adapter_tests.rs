@@ -244,6 +244,52 @@ fn frame_adapter_retained_copy_control() {
 }
 
 #[test]
+fn live_projection_reuses_geometry_but_freezes_fresh_text_and_wraps() {
+    let mut t = TerminalState::new(6, 3);
+    assert!(t.enable_native_grapheme_model());
+    t.process_batch(b"old");
+    let first = t.get_projected_viewport(true);
+    t.process_batch("\re\u{301}bcdefg".as_bytes());
+    let next = t.get_projected_viewport(true);
+    assert!(Arc::ptr_eq(&first.provenance, &next.provenance));
+    assert!(Arc::ptr_eq(&first.raw_span_index, &next.raw_span_index));
+    assert!(Arc::ptr_eq(&first.raw_row_index, &next.raw_row_index));
+    assert!(Arc::ptr_eq(&first.row_kinds, &next.row_kinds));
+    assert_ne!(first.view_revision(), next.view_revision());
+    assert_eq!(first.row_view()[0][0].character, 'o');
+    assert_eq!(first.native_cluster_text(0, 0), None);
+    assert_eq!(next.native_cluster_text(0, 0), Some("e\u{301}"));
+    assert!(!first.row_wrapped()[0]);
+    assert!(next.row_wrapped()[0]);
+    assert_eq!(next.row_view()[1][0].character, 'g');
+    assert!(!next.cells.compatibility_materialized());
+}
+
+#[test]
+fn live_projection_rechecks_physical_rows_even_at_the_same_size() {
+    let mut t = TerminalState::new(8, 3);
+    t.process_batch(b"one\r\ntwo\r\nthree");
+    let first = t.get_projected_viewport(true);
+    let point = ViewportCell { row: 1, col: 0 };
+    let old = first.view_to_raw(point).unwrap();
+    // A partial scroll rotates identities without appending history.
+    t.process_batch(b"\x1b[2;3r\x1b[3;1H\n");
+    let shifted = t.get_projected_viewport(true);
+    assert!(!Arc::ptr_eq(&first.provenance, &shifted.provenance));
+    assert_eq!(shifted.raw_to_view(old), None);
+    assert_eq!(first.raw_to_view(old), Some(point));
+    assert_eq!(shifted.row_view()[1][0].character, 't');
+    let current = shifted.view_to_raw(point).unwrap();
+    assert_ne!(old.row, current.row);
+    assert_eq!(shifted.raw_to_view(current), Some(point));
+    t.vt.screen.grid.row_ids_mut()[1] = RawRowId::UNTRACKED;
+    t.process_batch(b"\r");
+    let untracked = t.get_projected_viewport(true);
+    assert_eq!(untracked.view_to_raw(point), None);
+    assert_eq!(untracked.raw_to_view(current), None);
+}
+
+#[test]
 fn frame_adapter_held_snapshot_is_immutable() {
     let mut terminal = TerminalState::new(9, 3);
     terminal.process_batch(b"first\r\nsecond");

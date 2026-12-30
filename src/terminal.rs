@@ -9422,11 +9422,8 @@ impl TerminalState {
         result
     }
 
-    fn live_view_provenance(&self, rows: usize, cols: usize) -> ProjectedProvenance {
-        let mut origin_spans = Vec::with_capacity(rows);
-        let mut row_sources = Vec::with_capacity(rows);
-        for (view_row, raw_row) in self
-            .vt
+    fn live_row_sources(&self, rows: usize) -> impl Iterator<Item = Option<RowSource>> + '_ {
+        self.vt
             .screen
             .grid
             .row_ids()
@@ -9434,12 +9431,18 @@ impl TerminalState {
             .copied()
             .take(rows)
             .enumerate()
-        {
-            let source = raw_row.is_tracked().then_some(RowSource {
-                raw_row,
-                raw_absolute_row: self.scrollback.len() + view_row,
-            });
-            row_sources.push(source);
+            .map(|(view_row, raw_row)| {
+                raw_row.is_tracked().then_some(RowSource {
+                    raw_row,
+                    raw_absolute_row: self.scrollback.len() + view_row,
+                })
+            })
+    }
+
+    fn live_view_provenance(&self, rows: usize, cols: usize) -> ProjectedProvenance {
+        let mut origin_spans = Vec::with_capacity(rows);
+        let row_sources: Vec<_> = self.live_row_sources(rows).collect();
+        for (view_row, source) in row_sources.iter().enumerate() {
             if let Some(source) = source {
                 origin_spans.push(OriginSpan {
                     view_row,
@@ -9636,16 +9639,50 @@ impl TerminalState {
         }
 
         let cells = self.get_visible_cells();
-        let row_wrapped = std::sync::Arc::new(self.get_visible_row_wrapped());
-        let provenance = if self.scroll_offset == 0 {
-            std::sync::Arc::new(self.live_view_provenance(rows, cols))
+        // A keystroke can change the cursor, text and clusters without moving
+        // a single physical row. In a live raw view, each tracked row owns
+        // exactly one full-width span. Check the actual identities and history
+        // positions before sharing their immutable indexes with a new frame.
+        let previous = self
+            .projected_viewport_cache
+            .as_ref()
+            .and_then(|(old, view)| {
+                (self.scroll_offset == 0
+                    && view.identity_fast_path
+                    && old.cols == cols
+                    && old.rows == rows
+                    && old.use_alt_buffer == key.use_alt_buffer
+                    && self
+                        .live_row_sources(rows)
+                        .eq(view.provenance.row_sources.iter().copied()))
+                .then_some(view)
+            });
+        let (provenance, raw_span_index, raw_row_index, row_kinds) = if let Some(view) = previous {
+            (
+                Arc::clone(&view.provenance),
+                Arc::clone(&view.raw_span_index),
+                Arc::clone(&view.raw_row_index),
+                Arc::clone(&view.row_kinds),
+            )
         } else {
-            self.visible_cells_cache
-                .as_ref()
-                .and_then(|(_, _, _, provenance)| provenance.as_ref())
-                .map(std::sync::Arc::clone)
-                .expect("scrolled visible cache includes projection provenance")
+            let provenance = if self.scroll_offset == 0 {
+                Arc::new(self.live_view_provenance(rows, cols))
+            } else {
+                self.visible_cells_cache
+                    .as_ref()
+                    .and_then(|(_, _, _, provenance)| provenance.as_ref())
+                    .map(Arc::clone)
+                    .expect("scrolled visible cache includes projection provenance")
+            };
+            let (spans, sources) = Self::projection_indexes(&provenance);
+            (
+                provenance,
+                Arc::new(spans),
+                Arc::new(sources),
+                Arc::new(vec![ProjectedRowKind::Raw; cells.len()]),
+            )
         };
+        let row_wrapped = Arc::new(self.get_visible_row_wrapped());
         debug_assert_eq!(provenance.row_sources.len(), cells.len());
         debug_assert!(provenance.origin_spans.iter().all(|span| {
             span.view_row < cells.len()
@@ -9653,32 +9690,6 @@ impl TerminalState {
                 && span.view_col_end <= cells[span.view_row].len()
                 && span.raw_row.is_tracked()
         }));
-        let mut raw_span_index: Vec<_> = (0..provenance.origin_spans.len()).collect();
-        raw_span_index.sort_unstable_by_key(|index| {
-            let span = provenance.origin_spans[*index];
-            (
-                span.raw_row,
-                span.raw_col_start,
-                span.view_row,
-                span.view_col_start,
-            )
-        });
-        // Cell spans cover every non-empty raw row represented on a display
-        // row, including a later raw-row suffix/prefix after reflow. Row
-        // sources add the empty-line case without making structural padding
-        // selectable. Sorting and deduplication keep lookup logarithmic and
-        // storage proportional to row/span count rather than cell count.
-        let mut raw_row_index: Vec<_> =
-            provenance
-                .origin_spans
-                .iter()
-                .map(|span| (span.raw_row, span.view_row))
-                .chain(provenance.row_sources.iter().enumerate().filter_map(
-                    |(view_row, source)| source.map(|source| (source.raw_row, view_row)),
-                ))
-                .collect();
-        raw_row_index.sort_unstable();
-        raw_row_index.dedup();
 
         let view_revision = self.next_projected_view_revision;
         if view_revision != 0 {
@@ -9690,12 +9701,12 @@ impl TerminalState {
             canvas_head: false,
             chat_rows: std::sync::Arc::new(Vec::new()),
             document_row_map: std::sync::Arc::new(Vec::new()),
-            row_kinds: std::sync::Arc::new(vec![ProjectedRowKind::Raw; cells.len()]),
+            row_kinds,
             cells,
             row_wrapped,
             provenance,
-            raw_span_index: std::sync::Arc::new(raw_span_index),
-            raw_row_index: std::sync::Arc::new(raw_row_index),
+            raw_span_index,
+            raw_row_index,
             source_revision: ProjectionSourceRevision {
                 grid: self.grid_version,
                 history: self.history_revision,
@@ -10008,6 +10019,8 @@ impl TerminalState {
         }
     }
 
+    // Spans include secondary sources of a reflowed row. Row sources also
+    // cover empty lines without making structural padding selectable.
     fn projection_indexes(
         provenance: &ProjectedProvenance,
     ) -> (Vec<usize>, Vec<(RawRowId, usize)>) {
