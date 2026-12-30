@@ -253,13 +253,26 @@ fn geometry_refs(t: &mut TerminalState) -> GeometryRefs<'_> {
     }
 }
 pub(super) fn echo(t: &mut TerminalState, a: usize, b: usize) {
+    // Every write retires the old ownership proof, even without shell markers.
+    // Only a primary-screen command or its output has an extent to maintain.
     bump(t);
+    if t.vt.screen.use_alt_buffer
+        || matches!(
+            t.current_zone_state,
+            ZoneState::Idle | ZoneState::PromptStarted(_)
+        )
+    {
+        return;
+    }
     let ctx = RowContext::read(t, t.vt.screen.cursor_row);
     let z = zone_key(&t.current_zone_state);
     geometry_refs(t).echo(ctx, z, a..b)
 }
 pub(super) fn idle(t: &mut TerminalState, a: usize, b: usize, nonblank: bool) {
     bump(t);
+    if !t.idle_background_capture_active() {
+        return;
+    }
     let ctx = RowContext::read(t, t.vt.screen.cursor_row);
     let z = zone_key(&t.current_zone_state);
     let dirty = t.idle_prompt_input_dirty;
@@ -697,5 +710,81 @@ impl RetractionHost for Adapter<'_> {
                 ],
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_geometry_matches_unconditional_observers_across_shell_states() {
+        for zone in [
+            ZoneState::Idle,
+            ZoneState::PromptStarted(0),
+            ZoneState::CommandStarted(0, 0),
+            ZoneState::OutputStarted(0, 0, 1),
+        ] {
+            for flags in 0..8 {
+                let mut t = TerminalState::new(80, 4);
+                t.current_zone_state = zone.clone();
+                t.vt.screen.use_alt_buffer = flags & 1 != 0;
+                t.idle_prompt_input_dirty = flags & 2 != 0;
+                t.idle_background_output =
+                    (flags & 4 != 0).then(|| IdleBackgroundOutput::new(0, 0, 80));
+                t.native_owner_epoch = Some(1);
+                // A space before the first glyph, a wide glyph, a leftward
+                // rewrite and a trailing blank on the following row.
+                for (row, start, end, nonblank) in [
+                    (1, 0, 1, false),
+                    (1, 4, 6, true),
+                    (1, 2, 3, true),
+                    (2, 0, 1, false),
+                ] {
+                    t.vt.screen.cursor_row = row;
+                    let ctx = RowContext::read(&t, row);
+                    let key = zone_key(&zone);
+                    let dirty = t.idle_prompt_input_dirty;
+                    // Run the original observers on the same physical rows,
+                    // then restore their inputs before testing the fast path.
+                    let mut geometry = geometry_refs(&mut t);
+                    let before = geometry.snapshot();
+                    geometry.idle(ctx, key, dirty, start..end, nonblank);
+                    let after_idle = geometry.snapshot();
+                    geometry.echo(ctx, key, start..end);
+                    let after_echo = geometry.snapshot();
+                    geometry.restore(before);
+
+                    let epoch = t.native_owner_epoch.unwrap();
+                    idle(&mut t, start, end, nonblank);
+                    assert_eq!(t.native_owner_epoch, Some(epoch + 1));
+                    assert_eq!(
+                        geometry_refs(&mut t).snapshot(),
+                        after_idle,
+                        "{zone:?} flags={flags}"
+                    );
+                    echo(&mut t, start, end);
+                    assert_eq!(t.native_owner_epoch, Some(epoch + 2));
+                    assert_eq!(
+                        geometry_refs(&mut t).snapshot(),
+                        after_echo,
+                        "{zone:?} flags={flags}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_geometry_skipped_observers_still_retire_exhausted_epochs() {
+        let mut t = TerminalState::new(80, 4);
+        for epoch in [None, Some(u64::MAX)] {
+            t.native_owner_epoch = epoch;
+            idle(&mut t, 0, 2, true);
+            assert_eq!(t.native_owner_epoch, None);
+            t.native_owner_epoch = epoch;
+            echo(&mut t, 0, 2);
+            assert_eq!(t.native_owner_epoch, None);
+        }
     }
 }
