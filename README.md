@@ -570,7 +570,7 @@ sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev \
   fonts-noto-color-emoji ffmpeg
 ```
 
-Cargo 从 `jterm_core` 的同一提交 `147ff80852e0f980259fd6b7aeeaee34ef7e8389` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
+Cargo 从 `jterm_core` 的同一提交 `5271d1a4016de264b0d998c164e2b954f6a144ab` 加载引擎、协议和媒体库。下文的 Python 发送与验证命令假设已将该提交检出到 `../jterm_core`。
 
 ```bash
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy

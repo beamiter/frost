@@ -6,6 +6,7 @@ use super::{
 };
 use iced::keyboard::{key::Physical, Key};
 use jterm_core::vim9::Vim9EntryRequest;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,11 +48,11 @@ impl Press {
 
 impl Input {
     pub(super) fn native_open_deadline(&self) -> Option<Instant> {
-        self.pending
-            .as_ref()?
-            .native_open
-            .as_ref()
-            .map(NativeOpen::next_wake)
+        let pending = self.pending.as_ref()?;
+        let open = pending.native_open.as_ref()?;
+        // The path may turn out to require an external viewer. Re-read the
+        // core's original-gesture deadline after each path/reader transition.
+        Some(open.next_wake(pending.preview.deadline()))
     }
 
     pub(super) fn native_open_tick(&mut self, due: Instant) {
@@ -100,24 +101,34 @@ struct Pending {
     recheck: PathCheck,
 }
 
+impl Pending {
+    fn native_timed_out(&self) -> bool {
+        self.native_open.is_some() && self.preview.expired()
+    }
+}
+
 // Only a matching presentation tick can consume the hint. An idle poll can
 // run after the deadline without requesting a redraw. Advancing there would
 // mark the queued tick stale and leave the hint invisible until timeout.
 struct NativeOpen {
     hint_at: Option<Instant>,
-    timeout: Instant,
 }
 
 impl NativeOpen {
     fn start(action: Action, now: Instant) -> Option<Self> {
-        Some(Self {
-            timeout: native_open_due(action, now)?,
+        crate::codex_document::native_open(action).then(|| Self {
             hint_at: Some(now + Duration::from_millis(600)),
         })
     }
 
-    fn next_wake(&self) -> Instant {
-        self.hint_at.unwrap_or(self.timeout).min(self.timeout)
+    // Use the same predicate at path verification and at final dispatch.
+    // HTML opens in a separate WebKit viewer and keeps the shorter deadline.
+    fn accepts(path: &Path) -> bool {
+        !crate::codex_document::is_html(path)
+    }
+
+    fn next_wake(&self, deadline: Instant) -> Instant {
+        self.hint_at.unwrap_or(deadline).min(deadline)
     }
 
     fn presentation_tick(&mut self, due: Instant) {
@@ -126,15 +137,9 @@ impl NativeOpen {
         }
     }
 
-    fn waiting(&self, now: Instant) -> bool {
-        self.hint_at.is_none() && now < self.timeout
+    fn waiting(&self, now: Instant, deadline: Instant) -> bool {
+        self.hint_at.is_none() && now < deadline
     }
-}
-
-// This wake is only a backstop for a silent PTY. Preview remains the
-// authority for the lifetime of the request, including before this wake.
-fn native_open_due(action: Action, now: Instant) -> Option<Instant> {
-    crate::codex_document::native_open(action).then(|| now + Duration::from_secs(2))
 }
 
 fn timeout_owner(
@@ -410,7 +415,12 @@ impl Frost {
         {
             return None;
         }
-        let mut preview = Preview::begin(&session.preview_screen()?, session.child_pid, action)?;
+        let mut preview = Preview::begin_with_viewer(
+            &session.preview_screen()?,
+            session.child_pid,
+            action,
+            NativeOpen::accepts,
+        )?;
         preview
             .capture(|row, col| session.preview_style(row, col))
             .then_some(preview)
@@ -774,8 +784,7 @@ impl Frost {
             pending
                 .native_open
                 .as_ref()
-                .is_some_and(|open| open.waiting(Instant::now()))
-                && !pending.preview.expired()
+                .is_some_and(|open| open.waiting(Instant::now(), pending.preview.deadline()))
                 && self.native_open_owner(pending).is_some()
         })
     }
@@ -783,15 +792,13 @@ impl Frost {
     // No PTY input is sent on expiry. In particular, a late path page is
     // not proof that it is still safe to toggle it or launch a viewer.
     fn expire_native_open(&mut self) {
-        let Some(pending) = self.preview_input.pending.as_ref() else {
-            return;
-        };
-        if pending.native_open.is_none() || !pending.preview.expired() {
-            return;
+        if let Some(pending) = self.preview_input.pending.take_if(|p| p.native_timed_out()) {
+            self.notify_native_timeout(&pending);
         }
-        let owner = self.native_open_owner(pending);
-        self.preview_input.pending = None;
-        if let Some(id) = owner {
+    }
+
+    fn notify_native_timeout(&mut self, pending: &Pending) {
+        if let Some(id) = self.native_open_owner(pending) {
             self.push_toast_for(
                 "Codex preview timed out. If the path is visible, press Esc. Focus the file and press o to retry.",
                 ToastKind::CodexPreview(id),
@@ -895,11 +902,18 @@ impl Frost {
                 return self.open_preview_path(pending);
             }
             Stage::ReadingPath => {
-                match pending
+                let result = pending
                     .preview
                     .poll(&screen, session.child_pid, |row, col| {
                         session.preview_style(row, col)
-                    }) {
+                    });
+                // Resolving a path outside the inspector can shorten the
+                // deadline during poll. Surface the timeout without typing p.
+                if pending.native_timed_out() {
+                    self.notify_native_timeout(&pending);
+                    return None;
+                }
+                match result {
                     Poll::ShowPath => return self.open_preview_path(pending),
                     Poll::Cancel => return None,
                     Poll::Waiting => {
@@ -948,7 +962,7 @@ impl Frost {
         let collected = matches!(target, Some(Target::Collect(_)));
         match target {
             Some(Target::System(path) | Target::Vim(path, _))
-                if pending.native_open.is_some() && !crate::codex_document::is_html(&path) =>
+                if pending.native_open.is_some() && NativeOpen::accepts(&path) =>
             {
                 return Some(self.preview_codex_document(id, &path));
             }
@@ -1042,34 +1056,35 @@ mod tests {
     fn native_open_hint_wakes_once_without_extending_the_timeout() {
         let start = Instant::now();
         let hint = start + Duration::from_millis(600);
-        let timeout = native_open_due(Action::Open, start).unwrap();
+        let deadline = start + Preview::NATIVE_WAIT;
         let mut open = NativeOpen::start(Action::Open, start).unwrap();
-        assert_eq!(open.next_wake(), hint);
+        assert_eq!(open.next_wake(deadline), hint);
         open.presentation_tick(hint - Duration::from_millis(1));
-        assert!(!open.waiting(hint));
-        assert_eq!(open.next_wake(), hint);
+        assert!(!open.waiting(hint, deadline));
+        assert_eq!(open.next_wake(deadline), hint);
         open.presentation_tick(hint);
-        assert!(open.waiting(hint));
-        assert_eq!(open.next_wake(), timeout);
+        assert!(open.waiting(hint, deadline));
+        assert_eq!(open.next_wake(deadline), deadline);
         open.presentation_tick(hint + Duration::from_millis(40));
-        assert_eq!(open.next_wake(), timeout);
-        assert!(!open.waiting(timeout));
+        assert_eq!(open.next_wake(deadline), deadline);
+        assert!(!open.waiting(deadline, deadline));
     }
 
     #[test]
     fn native_open_hint_survives_idle_poll_after_deadline_until_matching_tick() {
         let start = Instant::now();
+        let deadline = start + Preview::NATIVE_WAIT;
         let mut open = NativeOpen::start(Action::Open, start).unwrap();
-        let queued = open.next_wake();
+        let queued = open.next_wake(deadline);
         let now = queued + Duration::from_millis(5);
         // An idle poll or unrelated wake must leave the queued tick current.
-        assert!(!open.waiting(now));
+        assert!(!open.waiting(now, deadline));
         open.presentation_tick(now);
-        assert_eq!(open.next_wake(), queued);
-        assert!(!open.waiting(now));
+        assert_eq!(open.next_wake(deadline), queued);
+        assert!(!open.waiting(now, deadline));
         open.presentation_tick(queued);
-        assert!(open.waiting(now));
-        assert_eq!(open.next_wake(), open.timeout);
+        assert!(open.waiting(now, deadline));
+        assert_eq!(open.next_wake(deadline), deadline);
     }
 
     #[test]
@@ -1084,26 +1099,31 @@ mod tests {
             double: true,
         };
         let mut open = NativeOpen::start(title, start).unwrap();
-        let late = open.timeout + Duration::from_millis(1);
+        let deadline = start + Preview::NATIVE_WAIT;
+        let late = deadline + Duration::from_millis(1);
         open.presentation_tick(late);
-        assert!(!open.waiting(late));
+        assert!(!open.waiting(late, deadline));
     }
 
     #[test]
-    fn timeout_wake_is_only_for_native_file_open_intent() {
-        let now = Instant::now();
-        let due = Some(now + Duration::from_secs(2));
-        assert_eq!(native_open_due(Action::Open, now), due);
-        let title = Action::Click {
-            row: 0,
-            col: 3,
-            double: true,
-        };
-        assert_eq!(native_open_due(title, now), due);
-        for action in [Action::Add, Action::Clear, Action::Edit, Action::Folder] {
-            assert_eq!(native_open_due(action, now), None);
+    fn native_open_follows_shortened_deadline_for_external_paths() {
+        let start = Instant::now();
+        let mut open = NativeOpen::start(Action::Open, start).unwrap();
+        let native = start + Preview::NATIVE_WAIT;
+        let external = start + Duration::from_secs(2);
+        let delayed = start + Duration::from_secs(3);
+        open.presentation_tick(open.next_wake(native));
+        assert_eq!(open.next_wake(native), native);
+        assert!(open.waiting(delayed, native));
+        // Learning the path must shorten the existing timer, not reset it.
+        assert_eq!(open.next_wake(external), external);
+        assert!(!open.waiting(delayed, external));
+        for path in ["file.HTML", "index.htm", "reader.Xhtml"] {
+            assert!(!NativeOpen::accepts(Path::new(path)));
         }
-        assert!(Input::default().native_open_deadline().is_none());
+        for path in ["source.rs", "flight.cbz", "README"] {
+            assert!(NativeOpen::accepts(Path::new(path)));
+        }
     }
 
     #[test]
