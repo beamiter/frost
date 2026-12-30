@@ -6789,7 +6789,14 @@ impl Session {
         #[cfg(feature = "native-grapheme-stable")]
         {
             let profile = std::env::var_os("FROST_NATIVE_GRAPHEME_PROFILE");
-            if let Some(layout) = native_grapheme_layout(profile.as_deref())? {
+            if profile.is_none()
+                && std::env::var_os("JTERM_UNICODE_PROFILE").as_deref() == Some("vte".as_ref())
+            {
+                anyhow::ensure!(
+                    terminal.enable_native_vte_widths(),
+                    "native VTE widths unavailable before PTY launch"
+                );
+            } else if let Some(layout) = native_grapheme_layout(profile.as_deref())? {
                 anyhow::ensure!(
                     terminal.enable_native_grapheme_layout(layout),
                     "native grapheme model unavailable before PTY launch"

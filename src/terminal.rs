@@ -7536,6 +7536,34 @@ impl TerminalState {
         self.enable_native_grapheme_layout(NativeGraphemeLayout::StableWidth)
     }
 
+    /// Select widths only while constructing the default native PTY.
+    /// Preserve rich annotations, including original combining sequences.
+    #[cfg(feature = "native-grapheme-stable")]
+    pub(crate) fn enable_native_vte_widths(&mut self) -> bool {
+        use jterm_engine::native_graphemes::NativeGraphemeInput;
+
+        // Remove this fallback when the release pin includes the inherent
+        // constructor. Keep older locked builds usable.
+        #[allow(dead_code)]
+        trait LegacyWidths: Default {
+            fn vte_widths() -> Self {
+                log::warn!("VTE widths require a newer jterm_engine");
+                Self::default()
+            }
+        }
+        impl LegacyWidths for NativeGraphemeInput {}
+        if self.native_rich_enabled
+            || !self.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap)
+        {
+            return false;
+        }
+        let Some(state) = self.native_rich.as_mut() else {
+            return false;
+        };
+        state.input = NativeRichInput::Legacy(Box::new(NativeGraphemeInput::vte_widths()));
+        true
+    }
+
     #[cfg_attr(not(any(test, feature = "native-grapheme-stable")), allow(dead_code))]
     pub(crate) fn enable_native_grapheme_layout(&mut self, layout: NativeGraphemeLayout) -> bool {
         if self.native_rich_enabled {
