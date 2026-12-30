@@ -21,6 +21,7 @@ struct Input<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
+    on_pointer_focus: Option<Box<Message>>,
     picker: Option<PickerKeys>,
     switcher: Option<SwitcherKeys>,
 }
@@ -330,15 +331,18 @@ pub(crate) fn query_input<
     content: text_input::TextInput<'a, Message, Theme, Renderer>,
     shortcut: Option<Shortcut<'a, Message>>,
     interaction_enabled: bool,
+    on_pointer_focus: Option<Message>,
 ) -> Element<'a, Message, Theme, Renderer> {
-    input_with_keys(
-        id,
-        value,
-        content,
+    Element::new(Input {
+        id: id.clone(),
+        value: Value::new(value),
+        content: content.id(id).into(),
         shortcut,
         interaction_enabled,
-        Some(PickerKeys::PreviewFind),
-    )
+        on_pointer_focus: on_pointer_focus.map(Box::new),
+        picker: Some(PickerKeys::PreviewFind),
+        switcher: None,
+    })
 }
 
 pub(crate) fn input_with_keys<
@@ -360,6 +364,7 @@ pub(crate) fn input_with_keys<
         content: content.id(id).into(),
         shortcut,
         interaction_enabled,
+        on_pointer_focus: None,
         picker,
         switcher: None,
     })
@@ -397,12 +402,13 @@ pub(crate) fn switcher_input<
         content: content.id(id).into(),
         shortcut: None,
         interaction_enabled: true,
+        on_pointer_focus: None,
         picker: None,
         switcher: Some(keys),
     })
 }
 
-impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
+impl<Message: Clone, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
     for Input<'_, Message, Theme, Renderer>
 {
     fn tag(&self) -> tree::Tag {
@@ -778,6 +784,21 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
         } else {
             clipboard
         };
+        // A terminal click can transfer app-level shortcuts while Iced keeps
+        // the caret. Reclaim them only on an editor press accepted by the child.
+        let pointer_focus = self.on_pointer_focus.as_deref().filter(|_| {
+            state.window_focused
+                && !shell.is_event_captured()
+                && match event {
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                        cursor.is_over(layout.bounds()) && cursor.is_over(*viewport)
+                    }
+                    Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
+                        layout.bounds().contains(*position) && viewport.contains(*position)
+                    }
+                    _ => false,
+                }
+        });
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -788,7 +809,11 @@ impl<Message, Theme, Renderer: text::Renderer> Widget<Message, Theme, Renderer>
             shell,
             viewport,
         );
-        sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
+        let owns_input =
+            sync_input_ownership::<Renderer::Paragraph>(tree, self.interaction_enabled);
+        if let Some(message) = pointer_focus.filter(|_| owns_input && shell.is_event_captured()) {
+            shell.publish(message.clone());
+        }
     }
 
     fn mouse_interaction(
@@ -1513,6 +1538,92 @@ mod tests {
                     .is_focused(),
                 !expected
             );
+        }
+    }
+
+    #[test]
+    fn preview_query_reports_only_accepted_pointer_presses() {
+        use iced::touch;
+        let renderer = software_renderer();
+        let viewport = Rectangle::with_size(Size::new(320.0, 48.0));
+        let inside = iced::Point::new(15.0, 10.0);
+        let outside = iced::Point::new(210.0, 10.0);
+        let left = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let touch = |position| {
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position,
+            })
+        };
+        for (enabled, notify) in [(true, true), (false, true), (true, false)] {
+            let id = Id::new("preview-page");
+            let mut element: Element<'_, Message, iced::Theme, HeadlessRenderer> = query_input(
+                id.clone(),
+                "12",
+                text_input("", "12").width(100).on_input(Message::Input),
+                None,
+                enabled,
+                notify.then_some(Message::Toggle),
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::focusable::focus(id),
+            );
+            let mut send = |event: &Event, point, viewport: Rectangle| {
+                let mut messages = Vec::new();
+                element.as_widget_mut().update(
+                    &mut tree,
+                    event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+                let focused = tree.children[0]
+                    .state
+                    .downcast_ref::<InputState>()
+                    .is_focused();
+                (focused, messages)
+            };
+            // Neither restoring focus nor a keyboard event claims app shortcuts.
+            let key = Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL));
+            assert_eq!(send(&key, inside, viewport), (true, vec![]));
+            let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+            assert_eq!(send(&right, inside, viewport), (true, vec![]));
+            assert_eq!(send(&left, outside, viewport), (false, vec![]));
+            assert_eq!(send(&touch(inside), outside, viewport), (false, vec![]));
+
+            let expected = if enabled && notify {
+                vec![Message::Toggle]
+            } else {
+                vec![]
+            };
+            assert_eq!(send(&left, inside, viewport), (true, expected.clone()));
+            let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            assert_eq!(send(&release, inside, viewport), (true, vec![]));
+            // A new press on an already focused field still restores app ownership.
+            assert_eq!(send(&touch(inside), inside, viewport), (true, expected));
+            assert!(send(&touch(outside), inside, viewport).1.is_empty());
+            assert!(send(&left, inside, Rectangle::with_size(Size::ZERO))
+                .1
+                .is_empty());
+            send(
+                &Event::Window(iced::window::Event::Unfocused),
+                inside,
+                viewport,
+            );
+            assert!(send(&left, inside, viewport).1.is_empty());
+            assert!(send(&touch(inside), inside, viewport).1.is_empty());
         }
     }
 

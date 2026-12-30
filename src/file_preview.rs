@@ -1089,6 +1089,7 @@ pub(crate) enum Action {
     Reload,
     OpenDefault,
     FocusDocument,
+    FocusDocumentInput,
     FocusPageNumber,
     DocumentPage(PageStep),
     TogglePageMark,
@@ -1367,6 +1368,7 @@ impl Page {
         // first click starts a read. Snapshot actions must still expire.
         match action {
             Action::DocumentPage(_)
+            | Action::FocusDocumentInput
             | Action::FocusPageNumber
             | Action::EditDocumentPage(_)
             | Action::JumpDocumentPage => self.view_token,
@@ -3023,6 +3025,7 @@ impl Frost {
             action,
             Action::OpenDefault
                 | Action::FocusDocument
+                | Action::FocusDocumentInput
                 | Action::FocusPageNumber
                 | Action::Reload
                 | Action::DocumentPage(_)
@@ -3078,6 +3081,9 @@ impl Frost {
         }
         match action {
             Action::FocusDocument => return Self::focus_terminal_input_widget(),
+            // A real click in a field has already focused its editor. Reclaim
+            // document shortcuts above without sending focus to the PTY.
+            Action::FocusDocumentInput => return Task::none(),
             Action::Confirm if matches!(page.phase, Phase::Confirm) => {
                 let still_local = active.is_some_and(|session| {
                     !session.managed_remote
@@ -3508,6 +3514,12 @@ impl Frost {
             )
             .style(preview_surface_style)
         };
+        let input_focus = || {
+            page.target
+                .document_page
+                .is_some()
+                .then(|| event(Action::FocusDocumentInput))
+        };
         // Focused native text fields may capture keys before WindowKey.
         let document_shortcut = move |key: &keyboard::Event| {
             if !self.file_preview.owns_keyboard() {
@@ -3687,6 +3699,7 @@ impl Frost {
                             }
                         })),
                         !self.overlay_owns_escape(),
+                        input_focus(),
                     );
                     let pager = row![
                         shortcut_button("Prev", "Alt+PageUp", turn(PageStep::Previous)),
@@ -3955,6 +3968,7 @@ impl Frost {
                                 }
                             })),
                             !self.overlay_owns_escape(),
+                            input_focus(),
                         );
                         let navigation = row![
                             line_input,
@@ -4047,6 +4061,7 @@ impl Frost {
                                         .or_else(|| document_shortcut(key)),
                                 })),
                                 !self.overlay_owns_escape(),
+                                input_focus(),
                             );
                             search = search.push(
                                 row![
@@ -7051,6 +7066,7 @@ mod tests {
         let batch = [
             next.clone(),
             next,
+            Action::FocusDocumentInput,
             Action::FocusPageNumber,
             Action::EditDocumentPage("4".into()),
             Action::JumpDocumentPage,
