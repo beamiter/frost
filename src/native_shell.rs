@@ -2999,6 +2999,7 @@ impl Frost {
                 self.config.opacity,
                 self.wallpaper_playback(),
                 session.transcript_canvas.last_scroll(),
+                session.last_plain_echo,
             )
         } else {
             Space::new().width(Length::Fill).height(Length::Fill).into()

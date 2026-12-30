@@ -278,7 +278,7 @@ struct WallpaperState {
     sprites: RefCell<HashMap<[u8; 3], Handle>>,
     last_frame: Option<Instant>,
     requested_frame: Option<Instant>,
-    scroll_until: Option<Instant>,
+    software_hold_until: Option<Instant>,
     slow_until: Option<Instant>,
     elapsed: Cell<Duration>,
     pointer: Option<[f32; 2]>,
@@ -346,10 +346,13 @@ impl canvas::Program<Message> for Wallpaper {
             });
         }
         // Keep the moving layer cached across a key and its echo, or a
-        // software scroll. Rebuilding it damages the whole workspace even
-        // when only a few columns of text moved. Output renews neither hold.
+        // software scroll. Output alone must never extend either hold.
         if self.paper.is_some() && self.theme != WelcomeTheme::Daylight {
-            let hold = self.playback.clock.typing_until.max(state.scroll_until);
+            let hold = self
+                .playback
+                .clock
+                .typing_until
+                .max(state.software_hold_until);
             if let Some(until) = hold.filter(|until| now < until) {
                 if cursor.land().position_in(bounds).is_none() && state.pointer.take().is_some() {
                     state.moving.clear();
@@ -508,7 +511,7 @@ mod workspace_canvas {
 
     pub(super) struct Layers {
         pub(super) scene: Wallpaper,
-        pub(super) last_scroll: Option<Instant>,
+        pub(super) last_interaction: Option<Instant>,
     }
 
     impl Widget<Message, Theme, Renderer> for Layers {
@@ -540,8 +543,8 @@ mod workspace_canvas {
             _: &Rectangle,
         ) {
             let state: &mut WallpaperState = tree.state.downcast_mut();
-            state.scroll_until = self
-                .last_scroll
+            state.software_hold_until = self
+                .last_interaction
                 .filter(|_| matches!(renderer, Renderer::Secondary(_)))
                 .map(|at| at + WallpaperClock::ACTIVITY);
             if let Some(action) = self.scene.update(state, event, layout.bounds(), cursor) {
@@ -586,6 +589,7 @@ pub(crate) fn workspace(
     opacity: f32,
     playback: Playback,
     last_scroll: Option<Instant>,
+    last_plain_echo: Option<Instant>,
 ) -> Element<'static, Message> {
     Element::new(workspace_canvas::Layers {
         scene: Wallpaper {
@@ -593,7 +597,7 @@ pub(crate) fn workspace(
             paper: Some((paper, opacity)),
             playback,
         },
-        last_scroll,
+        last_interaction: last_scroll.max(last_plain_echo),
     })
 }
 
@@ -1368,6 +1372,7 @@ mod tests {
             1.0,
             WallpaperClock::default().playback(true, true),
             None,
+            None,
         );
         let widget = wallpaper.as_widget();
         let mut tree = Tree::new(widget);
@@ -1471,17 +1476,31 @@ mod tests {
 
     #[test]
     fn software_scroll_reuses_particles_then_resumes_without_a_time_jump() {
+        let start = Instant::now();
+        assert_software_hold(start, Some(start), None);
+    }
+
+    #[test]
+    fn software_plain_echo_reuses_particles_until_the_latest_key_or_scroll() {
+        let previous = Instant::now();
+        let start = previous + Duration::from_millis(100);
+        assert_software_hold(start, None, Some(start));
+        assert_software_hold(start, Some(previous), Some(start));
+        assert_software_hold(start, Some(start), Some(previous));
+    }
+
+    fn assert_software_hold(start: Instant, scroll: Option<Instant>, echo: Option<Instant>) {
         use iced::advanced::{layout, widget::Tree, Layout, Shell};
         use iced::{mouse, window};
 
-        let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut wallpaper = workspace(
             WelcomeTheme::Winter,
             [12, 22, 36],
             1.0,
             WallpaperClock::default().playback(true, true),
-            Some(start),
+            scroll,
+            echo,
         );
         let mut tree = Tree::new(wallpaper.as_widget());
         let size = iced::Size::new(120., 80.);

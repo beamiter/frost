@@ -6332,6 +6332,8 @@ struct Session {
     projection_policy: ProjectionPolicy,
     projection_view_state: ProjectionViewState,
     transcript_canvas: transcript_canvas::TranscriptCanvas,
+    /// Only this pane's software wallpaper pauses for ordinary typing.
+    last_plain_echo: Option<std::time::Instant>,
     scroll_identity: relative_scroll_admission::Identity,
     scroll_admission: relative_scroll_admission::Admission,
     cursor: (usize, usize),
@@ -6948,6 +6950,7 @@ impl Session {
             projection_policy,
             projection_view_state,
             transcript_canvas: transcript_canvas::TranscriptCanvas::default(),
+            last_plain_echo: None,
             scroll_identity: relative_scroll_admission::Identity::default(),
             scroll_admission: relative_scroll_admission::Admission::default(),
             cursor,
@@ -24932,6 +24935,8 @@ impl Frost {
                                 iced_winit::redraw_control::note_echo_key(true);
                                 if sess.reading_agent() {
                                     self.wallpaper_clock.typing();
+                                } else {
+                                    sess.last_plain_echo = Some(std::time::Instant::now());
                                 }
                             }
                             sess.note_cli_keyboard_input(&prepared.bytes, accepted);
