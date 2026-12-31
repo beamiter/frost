@@ -20,7 +20,7 @@ pub(super) enum Payload {
     Text(String),
     RemoteImage {
         keyboard: (u16, u64),
-        target: Target,
+        target: Box<Target>,
         path: String,
     },
     Failed(String),
@@ -216,7 +216,7 @@ fn ssh_paste(target: Target, keyboard: (u16, u64), physical: bool) -> Task<Optio
                 let path = target.upload(&image)?;
                 Ok(Payload::RemoteImage {
                     keyboard,
-                    target,
+                    target: Box::new(target),
                     path,
                 })
             })
@@ -334,7 +334,7 @@ impl Frost {
             }) => {
                 let session = &self.sessions[self.active];
                 if session.terminal.keyboard_report_state() != keyboard
-                    || session.remote_image_target().as_ref() != Some(&target)
+                    || session.remote_image_target().as_ref() != Some(target.as_ref())
                 {
                     self.push_toast("SSH image paste target changed", ToastKind::Warning);
                     return false;

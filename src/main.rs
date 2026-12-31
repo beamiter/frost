@@ -8943,6 +8943,7 @@ struct Frost {
     image_budget_waiting: bool,
     /// Last destination and session snapshot, to skip redundant disk writes.
     last_session_save: Option<(std::path::PathBuf, String)>,
+    pending_session_save: Option<session_persistence::PendingSave>,
     /// Warn only when crossing the restore limit, even if the set of
     /// selected panes changes every time the user switches tabs.
     session_limit_notified: bool,
@@ -9362,6 +9363,7 @@ impl Frost {
             image_presentation_blocked: std::collections::HashSet::new(),
             image_budget_waiting: false,
             last_session_save: None,
+            pending_session_save: None,
             session_limit_notified: false,
             pane_history: completed_history::PaneHistory::default(),
             session_dirty: true,
@@ -12200,6 +12202,36 @@ impl Frost {
         }
     }
 
+    fn finish_session_save(&mut self, deadline: Option<std::time::Instant>) {
+        let Some(pending) = self.pending_session_save.take() else {
+            return;
+        };
+        let Some(result) = pending.poll(deadline) else {
+            self.pending_session_save = Some(pending);
+            return;
+        };
+        match result {
+            Ok(json) => {
+                // A later change may already be dirty. Never acknowledge it
+                // with the result of an earlier generation.
+                self.pane_history
+                    .bind_layout(&pending.path, &pending.snapshot);
+                self.last_session_save = Some((pending.path, json));
+                self.notify_session_limit(pending.snapshot.sessions.len(), pending.omitted);
+            }
+            Err(error) => {
+                // A directory sync can fail after rename. The previous bytes
+                // may no longer be on disk, even if we switched back to them.
+                self.last_session_save = None;
+                self.session_dirty = true;
+                log::warn!(
+                    "[SessionPersistence] Cannot save {}: {error}",
+                    pending.path.display()
+                );
+            }
+        }
+    }
+
     /// Persist the current tabs (live cwd of each + active index) when enabled.
     /// De-duplicated against the last write to avoid redundant disk churn.
     fn save_session_snapshot(&mut self) {
@@ -12215,6 +12247,12 @@ impl Frost {
         // dirty first. Any serialization, path or write failure must retain
         // this generation for the periodic retry, even after a clean save.
         self.session_dirty = true;
+        self.finish_session_save(None);
+        if self.pending_session_save.is_some() {
+            // Coalesce further changes into one fresh snapshot on the next
+            // tick. Do not compare against stale bytes or queue more writers.
+            return;
+        }
         // Task-bound terminals (Agent CLI fallback, validation runs) and any
         // held-open exited transcript stay out of the snapshot: their task
         // metadata is runtime-only, so restoring one would produce a plain
@@ -12314,20 +12352,22 @@ impl Frost {
             self.notify_session_limit(snapshot.sessions.len(), omitted);
             return;
         }
-        match encoded.save(&path) {
-            Ok(json) => {
-                self.pane_history.bind_layout(&path, &snapshot);
-                self.last_session_save = Some((path, json));
+        let Some(owner) = self._instance_lock.as_ref() else {
+            return;
+        };
+        match session_persistence::PendingSave::start(
+            Arc::clone(owner),
+            path,
+            snapshot,
+            encoded,
+            omitted,
+        ) {
+            Ok(pending) => {
+                self.pending_session_save = Some(pending);
                 self.session_dirty = false;
-                self.notify_session_limit(snapshot.sessions.len(), omitted);
             }
             Err(error) => {
-                // Keep dirty so the periodic tick retries transient I/O
-                // failures instead of silently abandoning this generation.
-                log::warn!(
-                    "[SessionPersistence] Cannot save {}: {error}",
-                    path.display()
-                );
+                log::warn!("[SessionPersistence] Cannot start session writer: {error}");
             }
         }
     }
@@ -12876,7 +12916,13 @@ impl Frost {
         close_diagnostics::record(false, || "flush_chats".into());
         self.ai_chats.persist(self.config.ai_redact_secrets);
         close_diagnostics::record(false, || "flush_session".into());
+        let deadline = std::time::Instant::now() + EXIT_FLUSH_TIMEOUT;
+        self.finish_session_save(Some(deadline));
         self.save_session_snapshot();
+        self.finish_session_save(Some(deadline));
+        if self.pending_session_save.is_some() {
+            log::warn!("[SessionPersistence] Session write did not finish before exit");
+        }
         if self.config.restore_session
             && !self.session_writes_blocked
             && jterm_core::execution_journal::output_capture_enabled()
@@ -27209,6 +27255,7 @@ impl Frost {
                 }
                 // Detect quiet working-directory changes during the same poll
                 // used by the tab labels, before checking if a save is needed.
+                self.finish_session_save(None);
                 if self.session_dirty {
                     self.save_session_snapshot();
                 }
@@ -58341,27 +58388,52 @@ expect(b'.')
             .0;
         assert!(tick.contains("if self.session_dirty {"));
         assert!(tick.contains("self.save_session_snapshot();"));
+        assert!(
+            tick.find("self.finish_session_save(None);").unwrap()
+                < tick.find("if self.session_dirty {").unwrap()
+        );
         let eligible = save
             .split_once("        if self.session_writes_blocked {")
             .unwrap()
             .1;
         let pending = eligible.find("self.session_dirty = true;").unwrap();
         for failure_boundary in [
+            "self.pending_session_save.is_some()",
             "snapshot.encode()",
             "self.config.session_history_path()",
-            "encoded.save(&path)",
+            "session_persistence::PendingSave::start(",
         ] {
             assert!(pending < eligible.find(failure_boundary).unwrap());
         }
-        // After admission only a cached exact match or a successful save may
-        // clear pending work; all error returns retain it for ConfigTick.
+        // An exact match needs no work. Otherwise only a successfully
+        // started worker may take responsibility for this generation.
+        assert!(!eligible.contains("encoded.save("));
         assert_eq!(eligible.matches("self.session_dirty = false;").count(), 2);
-        let (cached, write) = eligible.split_once("match encoded.save(&path) {").unwrap();
-        let (success, failure) = write.split_once("            Err(error) => {").unwrap();
-        // An extra background pane can leave the bytes unchanged. In both
-        // success paths report the limit, but never claim a failed write.
-        for action in ["self.session_dirty = false;", "self.notify_session_limit("] {
-            assert!(cached.contains(action));
+        let (cached, start) = eligible
+            .split_once("match session_persistence::PendingSave::start(")
+            .unwrap();
+        assert!(cached.contains("self.session_dirty = false;"));
+        assert!(cached.contains("self.notify_session_limit("));
+        let (started, refused) = start.split_once("            Err(error) => {").unwrap();
+        assert!(started.contains("self.pending_session_save = Some(pending);"));
+        assert!(started.contains("self.session_dirty = false;"));
+        assert!(!refused.contains("self.session_dirty = false;"));
+
+        let finish = source
+            .split_once("    fn finish_session_save(")
+            .unwrap()
+            .1
+            .split_once("    fn save_session_snapshot(")
+            .unwrap()
+            .0;
+        let (success, failure) = finish.split_once("            Err(error) => {").unwrap();
+        assert!(!finish.contains("self.session_dirty = false;"));
+        assert!(failure.contains("self.session_dirty = true;"));
+        assert!(failure.contains("self.last_session_save = None;"));
+        for action in [
+            "self.last_session_save = Some(",
+            "self.notify_session_limit(",
+        ] {
             assert!(success.contains(action));
             assert!(!failure.contains(action));
         }

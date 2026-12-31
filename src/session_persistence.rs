@@ -5,6 +5,8 @@ pub use crate::recovery_report::{PreservationOutcome, RecoveryReport};
 pub use jterm_core::pty_instance_lock::InstanceLock;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 #[cfg(test)]
 use jterm_core::snapshot_file;
@@ -246,6 +248,65 @@ impl EncodedSnapshot {
         }
         crate::persistence::write_snapshot_atomic(path, self.json.as_bytes(), MAX_SNAPSHOT_BYTES)?;
         Ok(self.json)
+    }
+}
+
+/// At most one publisher per window. Keep the exact layout with the result
+/// so pane history is only bound to a layout that actually reached disk.
+pub(crate) struct PendingSave {
+    pub path: std::path::PathBuf,
+    pub snapshot: SessionsSnapshot,
+    pub omitted: usize,
+    result: mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl PendingSave {
+    pub fn start(
+        owner: Arc<InstanceLock>,
+        path: std::path::PathBuf,
+        snapshot: SessionsSnapshot,
+        encoded: EncodedSnapshot,
+        omitted: usize,
+    ) -> std::io::Result<Self> {
+        let (sender, result) = mpsc::channel();
+        let destination = path.clone();
+        std::thread::Builder::new()
+            .name("frost-session".into())
+            .spawn(move || {
+                // Keep exclusive ownership through rename and directory sync,
+                // even if the window exits before the write completes.
+                let saved = encoded.save(&destination);
+                drop(owner);
+                let _ = sender.send(saved);
+            })?;
+        Ok(Self {
+            path,
+            snapshot,
+            omitted,
+            result,
+        })
+    }
+
+    /// Only shutdown supplies a deadline. Input and timer events never wait
+    /// for a directory lock, a file sync or a worker thread to finish.
+    pub fn poll(&self, deadline: Option<Instant>) -> Option<std::io::Result<String>> {
+        if let Some(deadline) = deadline {
+            match self
+                .result
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(result) => return Some(result),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+        } else {
+            match self.result.try_recv() {
+                Ok(result) => return Some(result),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        Some(Err(std::io::Error::other("session writer exited")))
     }
 }
 
@@ -2671,6 +2732,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The PTY launcher registers a single instance lock per process.
+    #[cfg(unix)]
+    static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_save_does_not_block_on_a_busy_directory_or_lose_its_result() {
+        use std::time::Duration;
+
+        let _registration = REGISTRATION.lock().unwrap();
+        let root = scratch("pending-save");
+        let path = root.join("session_history.json");
+        let file = try_acquire_instance_lock_at(&root.join("instance.lock")).unwrap();
+        let owner = Arc::new(InstanceLock::register(file).unwrap());
+        let mut snapshot =
+            SessionsSnapshot::new(vec![SessionSnapshot::default()], Some(0), Vec::new(), None);
+        let encoded = snapshot.encode().unwrap();
+        let expected = encoded.json().to_owned();
+        let directory = std::fs::File::open(&root).unwrap();
+        directory.lock().unwrap();
+        let pending =
+            PendingSave::start(owner.clone(), path.clone(), snapshot, encoded, 0).unwrap();
+        assert!(pending.poll(None).is_none());
+        assert!(pending.poll(Some(Instant::now())).is_none());
+        assert!(!path.exists());
+        drop(directory);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(pending.poll(Some(deadline)).unwrap().unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        // A worker-side failure is reported, not mistaken for a clean save.
+        let mut snapshot = pending.snapshot;
+        let encoded = snapshot.encode().unwrap();
+        let invalid = path.join("nested.json");
+        let failed = PendingSave::start(owner, invalid, snapshot, encoded, 0).unwrap();
+        assert!(failed.poll(Some(deadline)).unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_round_trips_and_leaves_the_snapshot_private() {
@@ -2833,6 +2934,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forked_child_can_close_its_registered_instance_lock_copy() {
+        let _registration = REGISTRATION.lock().unwrap();
         let root = scratch("fork-inheritance");
         let path = root.join("instance.lock");
         let file = try_acquire_instance_lock_at(&path).expect("first owner acquires lock");
