@@ -24902,6 +24902,18 @@ impl Frost {
                     let Some(sess) = self.sessions.get_mut(self.active) else {
                         return Task::none();
                     };
+                    // Only a physical Ctrl+V in remote Codex may turn into
+                    // an upload. Keep subsequent input behind the same FIFO.
+                    if modifiers == keyboard::Modifiers::CTRL
+                        && matches!(&key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                    {
+                        if let Some(target) = sess.remote_image_target() {
+                            if repeat {
+                                return Task::none();
+                            }
+                            return sess.paste_ssh_image(target, &self.keyboard_reports);
+                        }
+                    }
                     let prepared = self.keyboard_reports.prepare(
                         &sess.terminal,
                         keyboard_reports::Press {

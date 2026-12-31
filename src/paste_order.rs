@@ -10,6 +10,7 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
     Key,
 };
+use jterm_core::ssh_image::{self, Target};
 use std::{collections::VecDeque, sync::Arc};
 
 const MAX_READS: usize = 8;
@@ -17,14 +18,23 @@ const MAX_READS: usize = 8;
 #[derive(Debug, Clone)]
 pub(super) enum Payload {
     Text(String),
-    CodexImage { keyboard: (u16, u64) },
+    RemoteImage {
+        keyboard: (u16, u64),
+        target: Target,
+        path: String,
+    },
+    Failed(String),
+    CodexImage {
+        keyboard: (u16, u64),
+    },
 }
 
 impl Payload {
     fn len(&self) -> usize {
         match self {
             Self::Text(text) => text.len(),
-            Self::CodexImage { .. } => 0,
+            Self::RemoteImage { path, .. } => path.len(),
+            Self::CodexImage { .. } | Self::Failed(_) => 0,
         }
     }
 }
@@ -194,14 +204,53 @@ impl Queue {
     }
 }
 
+fn ssh_paste(target: Target, keyboard: (u16, u64), physical: bool) -> Task<Option<Payload>> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let image = match ssh_image::read_clipboard()? {
+                    Some(image) => image,
+                    None if physical => return Ok(Payload::CodexImage { keyboard }),
+                    None => return Err("No image on the clipboard".into()),
+                };
+                let path = target.upload(&image)?;
+                Ok(Payload::RemoteImage {
+                    keyboard,
+                    target,
+                    path,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Err("SSH image worker stopped".into()))
+        },
+        |r| Some(r.unwrap_or_else(Payload::Failed)),
+    )
+}
+
 impl Session {
+    pub(super) fn remote_image_target(&self) -> Option<Target> {
+        self.terminal.codex_state?;
+        self.terminal
+            .is_bracketed_paste_enabled()
+            .then(|| Target::observe(self.child_pid))?
+    }
+
+    pub(super) fn paste_ssh_image(&mut self, target: Target, reports: &Reports) -> Task<Message> {
+        let read = ssh_paste(target, self.terminal.keyboard_report_state(), true);
+        self.request_paste(read, reports)
+    }
+
     pub(super) fn request_clipboard_paste(&mut self, reports: &Reports) -> Task<Message> {
         let keyboard = self
             .terminal
             .codex_state
             .map(|_| self.terminal.keyboard_report_state());
+        let remote = self.remote_image_target();
         let read = iced::clipboard::read().then(move |text| {
             if let Some(keyboard) = keyboard.filter(|_| text.as_deref().is_none_or(str::is_empty)) {
+                if let Some(target) = remote.clone() {
+                    return ssh_paste(target, keyboard, false);
+                }
                 return Task::perform(
                     async {
                         tokio::task::spawn_blocking(clipboard_image_only)
@@ -274,6 +323,26 @@ impl Frost {
 
     fn deliver_paste(&mut self, id: usize, read: &mut Read) -> bool {
         match read.result.take().flatten() {
+            Some(Payload::Failed(reason)) => {
+                self.push_toast(reason, ToastKind::Warning);
+                return false;
+            }
+            Some(Payload::RemoteImage {
+                keyboard,
+                target,
+                path,
+            }) => {
+                let session = &self.sessions[self.active];
+                if session.terminal.keyboard_report_state() != keyboard
+                    || session.remote_image_target().as_ref() != Some(&target)
+                {
+                    self.push_toast("SSH image paste target changed", ToastKind::Warning);
+                    return false;
+                }
+                if !self.deliver_text(id, &path) {
+                    return false;
+                }
+            }
             Some(Payload::CodexImage { keyboard }) => {
                 let session = &mut self.sessions[self.active];
                 if session.terminal.codex_state.is_none()
