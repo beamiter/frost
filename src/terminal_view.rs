@@ -2315,16 +2315,24 @@ impl<'a, Message> TermWidget<'a, Message> {
             return None;
         }
         let pad = self.metrics.padding;
-        let rows = self
-            .grid
-            .len()
+        let track_top = bounds.y + pad;
+        // The docked input surface clips history at the original prompt row.
+        // Keep both the thumb and its drag range inside that same clip.
+        let dock = self.canvas.dock_start.filter(|_| {
+            self.shared_shell && self.terminal_mode == crate::config::TerminalMode::Block
+        });
+        let rows = dock
+            .unwrap_or(self.grid.len())
             .saturating_sub(usize::from(self.canvas.head));
-        let total = self.scrollback_len + rows;
-        if total == 0 {
+        if rows == 0 {
             return None;
         }
-        let track_top = bounds.y + pad;
-        let track_h = (bounds.height - pad * 2.0).max(1.0);
+        let total = self.scrollback_len + rows;
+        let mut track_h = bounds.height - pad * 2.0;
+        if let Some(row) = dock {
+            track_h = track_h.min(self.row_y(bounds, row) - track_top);
+        }
+        let track_h = track_h.max(1.0);
         let x = bounds.x + bounds.width - pad - SCROLLBAR_WIDTH;
         let thumb_h = ((rows as f32 / total as f32) * track_h)
             .clamp(SCROLLBAR_MIN_THUMB.min(track_h), track_h);
@@ -3851,6 +3859,31 @@ mod tests {
                 assert_eq!(widget.offset_from_y(top + grab, bounds, grab), 200);
                 assert_eq!(widget.offset_from_y(top - 100.0, bounds, grab), 200);
                 assert_eq!(widget.offset_from_y(top + height + 100.0, bounds, grab), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn block_scrollbar_live_thumb_and_drag_fit_above_the_docked_prompt() {
+        with_native_body(|widget, bounds| {
+            widget.terminal_mode = crate::config::TerminalMode::Block;
+            widget.shared_shell = true;
+            widget.scrollback_len = 2_000;
+            widget.canvas_position = Some(0.0);
+            widget.canvas.dock_start = Some(6);
+            for head in [false, true] {
+                widget.canvas.head = head;
+                let dock_y = widget.row_y(bounds, 6);
+                let (top, height, _, thumb_y, thumb_height) =
+                    widget.scrollbar_geometry(bounds).unwrap();
+                assert!(top + height <= dock_y);
+                assert_eq!(thumb_y + thumb_height, top + height);
+                let grab = thumb_height / 2.0;
+                assert_eq!(widget.exact_offset_from_y(dock_y - grab, bounds, grab), 0.0);
+                assert_eq!(
+                    widget.exact_offset_from_y(top + grab, bounds, grab),
+                    2_000.0
+                );
             }
         });
     }

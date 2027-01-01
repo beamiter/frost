@@ -329,7 +329,8 @@ Unicode 替代字符或可能误导显示的不可见字符，剪贴板会保持
   缺少保留文本或超出索引预算的块可能计入数量，但不会出现在结果列表中。
   `Tab` / `Shift+Tab` 遍历筛选。Success 只接受明确的成功退出状态，未知状态不计入成功。
 - **Unread** 与标题栏共享阅读进度。查看历史时新完成的块保留为未读，点击 **Reading** 状态胶囊回到底部并
-  标记已看到的完成块。
+  标记已看到的完成块。在 Block 模式下，编辑命令时可以继续查阅历史。按 Enter 或点击发送按钮提交命令后，
+  视图会自动回到底部并跟随新输出。
 - **All / Cmd / Out** 限制搜索与浏览的文本范围；大小写、正则、全词和书签操作继续可用。
   **Slow** 旁显示当前耗时门槛，**Refresh** / `F5` 刷新完成块索引。
 - 日志中有大量重复行时，点击 **1 per block** 或按 `Ctrl+G`，每个命令块只显示第一处命中。搜索会跳过该块的其余行，避免重复日志占满 500 条结果。
@@ -1929,7 +1930,9 @@ Large previews are explicitly clipped; images remain in the terminal grid.
 skip evicted records. Reading a selected block pins the viewport even if it began
 at the live edge. New retained completions are counted without pulling the reader
 to the bottom. Going live (the Reading pill) explicitly clears block selection and
-resumes following.
+resumes following. In Block mode, you can keep reading while editing a command.
+Submitting it with Enter or the send button returns to the bottom and follows
+the new output.
 
 Finished cards select with a left click on their prompt row (Shift extends,
 Ctrl+Shift toggles); the focused selection gets an accent outline and glow. When

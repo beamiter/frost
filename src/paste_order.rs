@@ -96,7 +96,7 @@ struct Read {
     // Outer None means still pending. Some(None) is a failed native read.
     result: Option<Option<Payload>>,
     following: Vec<u8>,
-    chat_submit: bool,
+    docked_submit: bool,
     before: Reports,
     releases: Vec<u8>,
 }
@@ -144,7 +144,7 @@ impl Queue {
             _task: handle.abort_on_drop(),
             result: None,
             following: Vec::new(),
-            chat_submit: false,
+            docked_submit: false,
             before: before.clone(),
             releases: Vec::new(),
         });
@@ -164,9 +164,9 @@ impl Queue {
         true
     }
 
-    pub(super) fn defer_chat_submit(&mut self) {
+    pub(super) fn defer_docked_submit(&mut self) {
         if let Some(read) = self.reads.back_mut() {
-            read.chat_submit = true;
+            read.docked_submit = true;
         }
     }
 
@@ -371,8 +371,9 @@ impl Frost {
             self.push_toast("Input after paste was rejected", ToastKind::Warning);
             return false;
         }
-        if read.chat_submit {
-            session.terminal.note_chat_submit();
+        if read.docked_submit {
+            session.note_docked_submit(self.config.effective_terminal_mode());
+            session.refresh();
         }
         true
     }
@@ -531,11 +532,11 @@ mod tests {
         queue.cancel();
         drop(queue.start(view, Task::none(), &Reports::default()));
         assert!(queue.defer(b"x"));
-        queue.defer_chat_submit();
+        queue.defer_docked_submit();
         let token = queue.reads[0].token.clone();
         assert!(queue.complete(&token, Some(Payload::Text("中".into()))));
         assert_eq!(queue.bytes, "中x".len());
-        assert!(queue.pop_ready().unwrap().chat_submit);
+        assert!(queue.pop_ready().unwrap().docked_submit);
         assert_eq!(queue.bytes, 0);
     }
 }

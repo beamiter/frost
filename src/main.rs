@@ -7692,13 +7692,24 @@ impl Session {
         })
     }
 
-    /// Input follows the native cursor. A Chat reader keeps their separate
-    /// transcript anchor while the dock or a fullscreen child handles it.
+    /// Editing a docked prompt leaves the transcript at the reader's position.
     fn scroll_after_input(&mut self) {
         self.terminal.scroll_to_bottom();
         if !self.projection_policy.is_chat() {
             self.transcript_canvas.navigate(0);
             self.projection_view_state.scroll_to_bottom();
+        }
+    }
+
+    /// Only an accepted Block prompt submission returns to live output. Chat
+    /// keeps its reading position, as does input owned by a running program.
+    fn note_docked_submit(&mut self, mode: config::TerminalMode) {
+        self.terminal.note_chat_submit();
+        if mode == config::TerminalMode::Block
+            && !self.terminal.is_alt_buffer_active()
+            && self.terminal.live_prompt_row().is_some()
+        {
+            self.resume_live_input();
         }
     }
 
@@ -8210,9 +8221,6 @@ impl Session {
             self.note_cli_keyboard_input(&bytes, true);
             self.entry = terminal_entry::Phase::Dismissed;
             self.terminal.note_user_input(&bytes);
-            if displayed.kind() == chat_mode::ControlKind::Submit {
-                self.terminal.note_chat_submit();
-            }
         }
         accepted
     }
@@ -8224,10 +8232,13 @@ impl Session {
         if !accepted || bytes.is_empty() || !self.terminal.inline_cli_owner_active() {
             return;
         }
+        self.resume_live_input();
+    }
+
+    fn resume_live_input(&mut self) {
+        // Either kind of selection would pause following again on refresh.
         self.block_selection.clear();
         self.terminal.clear_text_selection();
-        // This key belongs to the native CLI, so it explicitly releases even
-        // a card-mode reading anchor. Ordinary dock typing keeps its policy.
         self.terminal.scroll_to_bottom();
         self.transcript_canvas.navigate(0);
         self.projection_view_state.scroll_to_bottom();
@@ -25091,14 +25102,14 @@ impl Frost {
                             sess.note_cli_keyboard_input(&prepared.bytes, accepted);
                             self.keyboard_reports.admit(prepared, accepted);
                             if accepted
-                                && self.config.is_chat_mode()
+                                && mode.docked()
                                 && no_modifier
                                 && matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter))
                             {
                                 if sess.paste_order.is_empty() {
-                                    sess.terminal.note_chat_submit();
+                                    sess.note_docked_submit(mode);
                                 } else {
-                                    sess.paste_order.defer_chat_submit();
+                                    sess.paste_order.defer_docked_submit();
                                 }
                             }
                             if accepted
@@ -26907,6 +26918,7 @@ impl Frost {
                 if token.kind() == chat_mode::ControlKind::Submit {
                     sess.block_selection.clear();
                     sess.scroll_after_input();
+                    sess.note_docked_submit(self.config.effective_terminal_mode());
                 }
                 if !sess.managed_remote
                     && self.organism.is_local(sess.id)
@@ -46025,6 +46037,100 @@ mod tests {
             drop(session);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn docked_history(mode: super::config::TerminalMode) -> super::Session {
+        let mut config = super::Config {
+            terminal_mode: Some(mode),
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        };
+        config.vim9.auto_gui = false;
+        let mut session =
+            super::Session::spawn(&config, &Default::default(), 0, 40, 10, Some("/tmp")).unwrap();
+        session.transcript_canvas.set_reduced_motion(true);
+        for _ in 0..24 {
+            session.terminal.process_batch(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07echo old\r\n\x1b]133;C\x07old\r\n\x1b]133;D;0\x07",
+            );
+        }
+        session
+            .terminal
+            .process_batch(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        session.refresh();
+        assert!(session.projection.max_scroll_offset() > 40);
+        assert!(session.transcript_canvas.following());
+        session
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_submit_resumes_live_after_reading_or_clicking_at_the_bottom() {
+        use super::config::TerminalMode::Block;
+
+        let mut session = docked_history(Block);
+        for offset in [40, 0] {
+            if offset > 0 {
+                session.set_scroll_offset(offset);
+                session.terminal.select_text((1, 0), (1, 2));
+            } else {
+                // A plain click pauses the canvas even at offset zero.
+                session.transcript_canvas.cancel();
+                session.hold_transcript_reading_position();
+            }
+            session.scroll_after_input();
+            session.terminal.note_user_input(b"echo newest");
+            session.terminal.process_batch(b"echo newest");
+            session.refresh();
+            assert!(!session.transcript_canvas.following(), "editing a draft");
+            assert_eq!(session.projection.scroll_offset(), offset);
+
+            session.terminal.note_user_input(b"\r");
+            session.note_docked_submit(Block);
+            session.refresh();
+            assert!(!session.terminal.has_text_selection());
+            assert!(session.transcript_canvas.following());
+            assert_eq!(session.projection.scroll_offset(), 0);
+            for chunk in [
+                b"\r\n\x1b]133;C\x07".as_slice(),
+                b"newest\r\n\x1b]133;D;0\x07",
+                b"\x1b]133;A\x07$ \x1b]133;B\x07",
+            ] {
+                session.terminal.process_batch(chunk);
+                session.refresh();
+                assert!(session.transcript_canvas.following());
+                assert_eq!(session.projection.scroll_offset(), 0);
+            }
+            let latest = session.terminal.command_zones.back().unwrap();
+            assert_eq!(session.block_reading.seen_through, Some(latest.id));
+            let output = session
+                .terminal
+                .raw_cell_origin_at_absolute(latest.output_start.unwrap(), 0)
+                .unwrap();
+            assert!(session.projection.raw_to_view(output).is_some());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docked_submit_keeps_chat_and_running_program_readers_in_place() {
+        use super::config::TerminalMode::{Block, Chat};
+
+        for mode in [Block, Chat] {
+            let mut session = docked_history(mode);
+            if mode == Block {
+                session.terminal.process_batch(b"cat\r\n\x1b]133;C\x07");
+                session.refresh();
+            }
+            session.set_scroll_offset(40);
+            session.scroll_after_input();
+            session.terminal.note_user_input(b"\r");
+            session.note_docked_submit(mode);
+            session.refresh();
+            assert!(!session.transcript_canvas.following());
+            assert_eq!(session.projection.scroll_offset(), 40);
+        }
     }
 
     #[cfg(target_os = "linux")]
