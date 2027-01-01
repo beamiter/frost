@@ -7231,6 +7231,7 @@ impl Session {
     fn service_phone(&mut self, job: terminal_remote::Job) {
         use terminal_remote::Reply;
         let history = job.history_cursor();
+        let codex = job.wants_codex();
         let writable = self.view_attachment.attached() && !self.transcript_read_only();
         job.answer(
             self.view_attachment.ticket().generation,
@@ -7244,7 +7245,10 @@ impl Session {
                         &self.terminal.vt,
                         &self.terminal.scrollback,
                         history.as_deref(),
-                    );
+                    )
+                    .for_native_codex(&self.terminal.vt, || {
+                        codex && codex_preview::foreground_codex(self.child_pid).is_some()
+                    });
                 };
                 if self.terminal.vt.screen.use_alt_buffer != write.alternate {
                     return Reply::Gone;
