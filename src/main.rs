@@ -12411,6 +12411,64 @@ impl Frost {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_phone_tab(
+        &mut self,
+        source: &str,
+        start: terminal_remote::wire::Start,
+    ) -> Result<String, terminal_remote::Reply> {
+        use terminal_remote::{wire::Start, Reply};
+        let mode = match start {
+            Start::Shell | Start::Codex | Start::Agy => config::TerminalMode::Shell,
+            Start::Block => config::TerminalMode::Block,
+            Start::Unified => config::TerminalMode::Unified,
+            Start::Chat => config::TerminalMode::Chat,
+        };
+        let index = self
+            .sessions
+            .iter()
+            .position(|s| s.phone.id() == Some(source))
+            .ok_or(Reply::Gone)?;
+        let tab = self.tab_of_session(index).ok_or(Reply::Gone)?;
+        let session = &self.sessions[index];
+        if self.tabs[tab].private_title
+            || session.managed_remote
+            || session.transcript_read_only()
+            || !session.view_attachment.attached()
+        {
+            return Err(Reply::ReadOnly);
+        }
+        let id = self.next_id;
+        match start {
+            Start::Shell | Start::Block | Start::Unified | Start::Chat => {
+                let cwd = jterm_core::process::process_cwd(session.child_pid).ok_or(Reply::Gone)?;
+                self.new_session_at_with_mode(Some(&cwd), Some(mode));
+            }
+            Start::Codex | Start::Agy => {
+                let cli = if start == Start::Codex {
+                    cli_tab::Cli::Codex
+                } else {
+                    cli_tab::Cli::Agy
+                };
+                let launch = cli
+                    .prepare(Some(session.child_pid))
+                    .map_err(|_| Reply::Unavailable)?;
+                self.spawn_cli_tab(launch.label, launch.argv, Some(&launch.cwd));
+            }
+        }
+        // Native launch only advances the id on success. A split or a
+        // concurrent focus change may put the new tab anywhere in the strip.
+        if self.next_id == id {
+            return Err(Reply::Unavailable);
+        }
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.phone.id())
+            .map(str::to_owned)
+            .ok_or(Reply::Unconfirmed)
+    }
+
     fn new_session(&mut self) {
         let cwd = self.sessions.get(self.active).and_then(|s| s.cwd());
         self.new_session_at(cwd.as_deref());
@@ -21881,6 +21939,10 @@ impl Frost {
             Message::PhoneRequest => {
                 for session in &mut self.sessions {
                     if let Some(job) = session.phone_output.take(&session.phone) {
+                        if job.tab().is_some() {
+                            job.open_tab(|source, start| self.open_phone_tab(source, start));
+                            break;
+                        }
                         session.service_phone(job);
                     }
                 }
