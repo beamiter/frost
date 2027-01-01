@@ -4,8 +4,9 @@
 No OS clipboard or PTY is opened. Terminal encoding and platform scheduling are
 explicit test doubles; native cargo tests separately exercise real encoding.
 """
-import os
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -55,7 +56,12 @@ assert '.map(move|c|{Message::Osc52Query(id,fd,generation,terminator,c)}).aborta
 close = item(source, 'fn close_session(')
 assert 'self.sessions.remove(index)' in close
 assert 'self.release_host_clipboard_read(closed_id, closed_fd)' in close
-assert 'self.next_id =' not in source  # runtime IDs never reset/reuse
+# Runtime IDs never reset or get reused. The phone compares the next ID
+# before and after a launch to distinguish success from a failed allocation.
+reset = re.compile(r'\bself\s*\.\s*next_id\s*=(?!=)')
+assert reset.search('self.next_id = 0;') and reset.search('self.next_id=0;')
+assert not reset.search('if self.next_id == id {')
+assert not reset.search(source)
 # Every successful terminal allocation advances the same monotonic source.
 # Keep this audited list explicit when a new attach-only view is introduced.
 allocators = (
@@ -63,11 +69,11 @@ allocators = (
     'split', 'connect_remote_profile', 'spawn_cli_tab',
     'task_open_terminal', 'open_owned_validation_terminal', 'task_start_validation',
 )
-for entry in ('new_session_at', 'new_session_with_mode'):
+for entry in ('new_session_at', 'new_session_with_mode', 'open_phone_tab'):
     assert item(source, 'fn ' + entry + '(').count('self.new_session_at_with_mode(') == 1, entry
 # Direct agent launches and prepared CLI launches share one allocator.
 # The Codex branch reaches it indirectly via open_cli_tab.
-for entry in ('agent_launch_in_tab', 'open_cli_tab'):
+for entry in ('agent_launch_in_tab', 'open_cli_tab', 'open_phone_tab'):
     assert item(source, 'fn ' + entry + '(').count('self.spawn_cli_tab(') == 1, entry
 assert 'self.open_cli_tab(cli_tab::Cli::Codex)' in item(source, 'fn agent_launch_in_tab(')
 assert source.count('self.next_id += 1;') == len(allocators)
