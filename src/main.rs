@@ -6295,6 +6295,8 @@ struct Session {
     view_attachment: terminal_attachment::TerminalViewAttachment,
     #[cfg(target_os = "linux")]
     phone: terminal_remote::Portal,
+    #[cfg(target_os = "linux")]
+    phone_output: PhoneOutput,
     paste_order: paste_order::Queue,
     pane_history_id: uuid::Uuid,
     pane_history_writes_blocked: bool,
@@ -6864,9 +6866,14 @@ impl Session {
         );
         let pty_wake = Arc::new(tokio::sync::Notify::new());
         let wake = Arc::clone(&pty_wake);
+        let wake = WakeSink::new(move || wake.notify_one());
+        #[cfg(target_os = "linux")]
+        let phone_output = PhoneOutput::default();
+        #[cfg(target_os = "linux")]
+        let wake = phone_output.observe(wake);
         let pty = SessionActor::start_with_split_writes(
             pty,
-            WakeSink::new(move || wake.notify_one()),
+            wake,
             SplitWriteLimits {
                 user_bytes: MAX_PTY_WRITE_QUEUE_BYTES,
                 response_bytes: MAX_PTY_RESPONSE_QUEUE_BYTES,
@@ -6917,6 +6924,8 @@ impl Session {
             phone: terminal_remote::Portal::new(terminal_remote::App::Frost, || {
                 PHONE_WAKE.notify_one()
             }),
+            #[cfg(target_os = "linux")]
+            phone_output,
             paste_order: paste_order::Queue::default(),
             pane_history_id: uuid::Uuid::new_v4(),
             pane_history_writes_blocked: false,
@@ -7221,6 +7230,7 @@ impl Session {
     #[cfg(target_os = "linux")]
     fn service_phone(&mut self, job: terminal_remote::Job) {
         use terminal_remote::Reply;
+        let history = job.history_cursor();
         let writable = self.view_attachment.attached() && !self.transcript_read_only();
         job.answer(
             self.view_attachment.ticket().generation,
@@ -7229,18 +7239,24 @@ impl Session {
                 if self.presentation_held() {
                     return Reply::Busy;
                 }
-                let Some(input) = input else {
-                    return Reply::native(&self.terminal.vt, &self.terminal.scrollback);
+                let Some(write) = input else {
+                    return Reply::native(
+                        &self.terminal.vt,
+                        &self.terminal.scrollback,
+                        history.as_deref(),
+                    );
                 };
+                if self.terminal.vt.screen.use_alt_buffer != write.alternate {
+                    return Reply::Gone;
+                }
                 if !self.paste_order.is_empty() || self.clipboard_read_in_flight {
                     return Reply::Busy;
                 }
-                let protocol = &self.terminal.vt.protocol;
-                let Some(bytes) = input.native_bytes(
-                    self.terminal.is_application_cursor_keys(),
-                    protocol.modes().contains(&67),
-                    protocol.keyboard_enhancement_flags(),
-                ) else {
+                let Some(bytes) = write.input.native_bytes(&self.terminal.vt, || {
+                    (self.terminal.is_bracketed_paste_enabled()
+                        && codex_preview::foreground_codex(self.child_pid).is_some())
+                    .then_some(jterm_engine::terminal::BracketedPasteFraming::SevenBit)
+                }) else {
                     return Reply::Invalid;
                 };
                 Reply::admitted(self.write_pty(&bytes))
@@ -21860,7 +21876,7 @@ impl Frost {
             #[cfg(target_os = "linux")]
             Message::PhoneRequest => {
                 for session in &mut self.sessions {
-                    if let Some(job) = session.phone.take() {
+                    if let Some(job) = session.phone_output.take(&session.phone) {
                         session.service_phone(job);
                     }
                 }
@@ -21925,6 +21941,8 @@ impl Frost {
                         sess.block_bookmarks.retain(&retained_block_ids);
                     }
                     sess.flush_responses();
+                    #[cfg(target_os = "linux")]
+                    sess.phone_output.applied();
                     if sess.view_attachment.attached() || observed {
                         sess.refresh();
                         sess.codex_wheel.output(&sess.projection);
@@ -44577,6 +44595,39 @@ fn shell_vim_events() -> impl iced::futures::Stream<Item = Message> {
 
 #[cfg(target_os = "linux")]
 static PHONE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+// Count output batches on this session only. A single phone request can
+// wait for a fixed point in the normal Iced stream. Reading, drawing and
+// local typing never wait on the phone.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PhoneOutput {
+    published: Arc<std::sync::atomic::AtomicU64>,
+    applied: u64,
+    resume_at: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl PhoneOutput {
+    fn observe(&self, wake: WakeSink) -> WakeSink {
+        let published = Arc::clone(&self.published);
+        wake.with_published_output(move || {
+            published.fetch_add(1, std::sync::atomic::Ordering::Release);
+        })
+    }
+
+    fn take(&mut self, portal: &terminal_remote::Portal) -> Option<terminal_remote::Job> {
+        portal.take_after_output(&self.published, self.applied, &mut self.resume_at)
+    }
+
+    fn applied(&mut self) {
+        self.applied += 1;
+        if self.resume_at == Some(self.applied) {
+            self.resume_at = None;
+            PHONE_WAKE.notify_one();
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn phone_requests() -> impl iced::futures::Stream<Item = Message> {

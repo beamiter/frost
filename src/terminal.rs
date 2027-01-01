@@ -12710,11 +12710,32 @@ impl TerminalState {
         if rows != self.vt.screen.grid.rows() || cols != self.vt.screen.grid.row_len() {
             self.retire_native_wheel();
         }
-        let geometry = self
-            .vt
-            .screen
-            .resize_frost_legacy_with_alternate_cursor_gravity(rows, cols)
-            .geometry;
+        // Remove this fallback when the pin carries the inherent method.
+        // Old locked engines still use their original scalar resize contract.
+        #[allow(dead_code)]
+        trait LegacyResize {
+            fn resize_frost_rich_text_with_alternate_cursor_gravity(
+                &mut self,
+                rows: usize,
+                cols: usize,
+            ) -> jterm_engine::screen::FrostLegacyResizeMutation;
+        }
+        impl LegacyResize for ScreenState {
+            fn resize_frost_rich_text_with_alternate_cursor_gravity(
+                &mut self,
+                rows: usize,
+                cols: usize,
+            ) -> jterm_engine::screen::FrostLegacyResizeMutation {
+                self.resize_frost_legacy_with_alternate_cursor_gravity(rows, cols)
+            }
+        }
+        let screen = &mut self.vt.screen;
+        let geometry = if self.native_rich_enabled {
+            screen.resize_frost_rich_text_with_alternate_cursor_gravity(rows, cols)
+        } else {
+            screen.resize_frost_legacy_with_alternate_cursor_gravity(rows, cols)
+        }
+        .geometry;
         if geometry.old_rows != rows {
             let alternate = if self.vt.screen.use_alt_buffer {
                 &self.vt.screen.grid

@@ -10926,6 +10926,49 @@ mod p06_frozen_cluster_renderer_tests {
             .collect()
     }
     #[test]
+    #[ignore = "requires jterm_engine with native Frost text resize"]
+    fn native_resize_keeps_rendered_clusters_in_live_and_transferred_rows() {
+        use crate::terminal::{NativeGraphemeLayout, SelectionMode};
+        let visible = "e\u{301}👩\u{200d}💻";
+        let line = format!("{visible}\x1b[8m👍🏽\x1b[0mX");
+        let mut t = TerminalState::new(12, 3);
+        assert!(t.enable_native_grapheme_layout(NativeGraphemeLayout::ReversibleWrap));
+        t.process_input(format!("{line}\r\n{line}\r\nend").as_bytes());
+        let held = t.get_projected_viewport(true);
+        t.on_resize(10, 2);
+        assert!(t.normalize_scrollback_width());
+        assert_eq!(
+            t.native_grapheme_copy_columns(0, 0..3, 64).unwrap(),
+            visible
+        );
+        assert_eq!(
+            t.native_grapheme_copy_columns(1, 0..3, 64).unwrap(),
+            visible
+        );
+        t.set_scroll_offset(1);
+        let view = t.get_projected_viewport(true);
+        let (texts, pixels) = draw(&view, true, true, false);
+        let calls = cached(&texts);
+        for cluster in ["e\u{301}", "👩\u{200d}💻"] {
+            assert_eq!(calls.iter().filter(|(s, ..)| *s == cluster).count(), 2);
+        }
+        assert!(!calls.iter().any(|(s, ..)| s.contains('👍')));
+        assert!(pixels.data().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        t.start_selection_in_projection(&view, (0, 0), SelectionMode::Normal);
+        t.update_selection_in_projection(&view, (0, 2));
+        assert_eq!(t.copy_selection().as_deref(), Some(visible));
+        t.set_scroll_offset(0);
+        t.on_resize(2, 2);
+        t.on_resize(12, 3);
+        assert_eq!(
+            t.native_grapheme_copy_columns(1, 0..3, 64).unwrap(),
+            "e\u{301}  "
+        );
+        assert_eq!(held.native_cluster_text(0, 1), Some("👩\u{200d}💻"));
+        assert_eq!(view.native_cluster_text(1, 1), Some("👩\u{200d}💻"));
+    }
+
+    #[test]
     fn stable_clusters_reach_actual_iced_shaper_once_with_fixed_head_tail_geometry() {
         for (name, text, width) in [
             ("combining", "e\u{301}", 1usize),
