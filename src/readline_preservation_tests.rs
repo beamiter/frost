@@ -1597,7 +1597,9 @@ fn check_tab_menu_retirement(app: &mut Frost) {
     let _ = app.update(Message::TabMenuClose(gone));
     let _ = app.update(Message::TabMenuAction(gone, TabMenuAction::NewTab));
     assert_eq!(app.tabs.len(), 2);
-    assert_eq!(app.tab_menu, Some(survivor));
+    let target = app.tab_menu.expect("the surviving menu stays open");
+    assert_eq!(target.tab, survivor);
+    assert_eq!(target.session, app.sessions[app.tabs[0].focus].id);
     assert_eq!(app.tab_rename, Some((survivor, "项目".into())));
     let _ = app.update(Message::TabRenameInput(survivor, "discard".into()));
     let _ = app.update(Message::TabMenuClose(survivor));

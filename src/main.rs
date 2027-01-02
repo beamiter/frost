@@ -140,6 +140,8 @@ mod search;
 mod search_replace;
 mod search_replace_panel;
 mod session_persistence;
+#[cfg(target_os = "linux")]
+mod shared_session;
 mod sidebar;
 mod sidebar_resize;
 mod tab_filter;
@@ -6097,6 +6099,13 @@ enum Message {
     TabCloseConfirmNo,
 }
 
+/// Freeze the selected pane before a background tab can change focus or exit.
+#[derive(Clone, Copy)]
+struct TabMenuTarget {
+    tab: usize,
+    session: usize,
+}
+
 /// Context-menu actions that target a stable tab id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabMenuAction {
@@ -6106,6 +6115,10 @@ enum TabMenuAction {
     /// Close every marked tab at once (marking is the multi-select model).
     CloseMarked,
     Duplicate,
+    #[cfg(target_os = "linux")]
+    ShareSession(usize),
+    #[cfg(target_os = "linux")]
+    MirrorSession,
     NewTab,
     TogglePinned,
     ToggleMarked,
@@ -6289,6 +6302,14 @@ impl ConfigTickPane {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionRole {
+    Regular,
+    /// Never publish a mirror or an owner's confirmation prompt as a new
+    /// phone target, or restore either as an unrelated shell on startup.
+    SharedSessionHelper,
+}
+
 /// A single terminal session: its own PTY child and terminal state.
 struct Session {
     id: usize,
@@ -6309,6 +6330,7 @@ struct Session {
     /// Explicit argv owns this PTY as work, even if its root child is the
     /// foreground group. This comes from spawn admission, never a tab title.
     command_owned: bool,
+    role: SessionRole,
     entry: terminal_entry::Phase,
     /// Exact user/task launch argv identifies a direct agent without shell OSC.
     inline_agent_launch: bool,
@@ -6785,6 +6807,31 @@ impl Session {
         extra_env: &[(&str, &str)],
         background: Option<jterm_engine::colors::Rgb>,
     ) -> anyhow::Result<Session> {
+        Self::spawn_with_role(
+            config,
+            id,
+            cols,
+            rows,
+            cwd,
+            command_argv,
+            extra_env,
+            background,
+            SessionRole::Regular,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_role(
+        config: &Config,
+        id: usize,
+        cols: usize,
+        rows: usize,
+        cwd: Option<&str>,
+        command_argv: Option<&[String]>,
+        extra_env: &[(&str, &str)],
+        background: Option<jterm_engine::colors::Rgb>,
+        role: SessionRole,
+    ) -> anyhow::Result<Session> {
         // Construct and opt in before creating the child/reader. No initial
         // PTY byte can enter the scalar route and then switch interpretation.
         let mut terminal = TerminalState::new(cols, rows);
@@ -6921,9 +6968,14 @@ impl Session {
             id,
             view_attachment: terminal_attachment::TerminalViewAttachment::new(runtime_epoch),
             #[cfg(target_os = "linux")]
-            phone: terminal_remote::Portal::new(terminal_remote::App::Frost, || {
-                PHONE_WAKE.notify_one()
-            }),
+            phone: match role {
+                SessionRole::Regular => {
+                    terminal_remote::Portal::new(terminal_remote::App::Frost, || {
+                        PHONE_WAKE.notify_one()
+                    })
+                }
+                SessionRole::SharedSessionHelper => terminal_remote::Portal::default(),
+            },
             #[cfg(target_os = "linux")]
             phone_output,
             paste_order: paste_order::Queue::default(),
@@ -6936,6 +6988,7 @@ impl Session {
             last_app_motion: None,
             child_pid,
             command_owned: command_argv.is_some(),
+            role,
             entry: terminal_entry::Phase::Dismissed,
             inline_agent_launch,
             codex_collection: Default::default(),
@@ -9114,7 +9167,7 @@ struct Frost {
     tab_drag_hover_since: Option<(usize, std::time::Instant)>,
     /// Right-click context menu state: stable id of its target tab, or None.
     /// Rendered as a centered floating panel (Esc / click-outside dismiss).
-    tab_menu: Option<usize>,
+    tab_menu: Option<TabMenuTarget>,
     /// Rename editor inside the open tab menu: target tab id plus the draft.
     /// Lives beside `tab_menu` rather than inside it because dismissing the
     /// menu must also drop a half-typed name.
@@ -12295,6 +12348,7 @@ impl Frost {
             .iter()
             .map(|s| {
                 !s.hold_after_exit
+                    && s.role != SessionRole::SharedSessionHelper
                     && self
                         .task_manager
                         .task_for_terminal_session(&agent_task_ui::terminal_session_id(s.id))
@@ -12464,7 +12518,12 @@ impl Frost {
                 let launch = cli
                     .prepare(Some(session.child_pid))
                     .map_err(|_| Reply::Unavailable)?;
-                self.spawn_cli_tab(launch.label, launch.argv, Some(&launch.cwd));
+                self.spawn_cli_tab(
+                    launch.label,
+                    launch.argv,
+                    Some(&launch.cwd),
+                    SessionRole::Regular,
+                );
             }
         }
         // Native launch only advances the id on success. A split or a
@@ -13178,7 +13237,7 @@ impl Frost {
     // An ordinary shell can exit with its menu or rename field still open.
     // Only the owning tab may retire this state, even after a reindex.
     fn dismiss_tab_menu(&mut self, id: usize) -> bool {
-        if self.tab_menu != Some(id) {
+        if self.tab_menu.map(|target| target.tab) != Some(id) {
             return false;
         }
         self.tab_menu = None;
@@ -13205,6 +13264,24 @@ impl Frost {
             TabMenuAction::CloseToRight => {
                 let targets: Vec<usize> = ((tab + 1)..self.tabs.len()).collect();
                 self.close_tabs("Closed tabs to the right", targets)
+            }
+            #[cfg(target_os = "linux")]
+            TabMenuAction::ShareSession(session) => {
+                match shared_session::Action::manage(&self.tabs[tab], &self.sessions, session) {
+                    Some(action) => self.open_shared_session(action.prepare(std::env::var_os("PATH").as_deref())),
+                    None => self.push_toast(
+                        "Reopen the menu on a live, non-private local pane with terminal sharing enabled.",
+                        ToastKind::Warning,
+                    ),
+                }
+                Task::none()
+            }
+            #[cfg(target_os = "linux")]
+            TabMenuAction::MirrorSession => {
+                self.open_shared_session(
+                    shared_session::Action::Mirror.prepare(std::env::var_os("PATH").as_deref()),
+                );
+                Task::none()
             }
             TabMenuAction::Duplicate => {
                 // Duplicate copies the tab's selected pane, matching the label
@@ -27393,8 +27470,15 @@ impl Frost {
                 // The menu is keyed on the tab id the strip handed out, not on
                 // a session id: a tab with several panes has one id here and a
                 // different one per pane.
-                if self.tab_index_by_id(id).is_some() {
-                    self.tab_menu = Some(id);
+                if let Some(session) = self
+                    .tab_index_by_id(id)
+                    .and_then(|tab| self.tab_focus(tab))
+                    .and_then(|index| self.sessions.get(index))
+                {
+                    self.tab_menu = Some(TabMenuTarget {
+                        tab: id,
+                        session: session.id,
+                    });
                     self.tab_rename = None;
                     // Freeze the anchor now; the pointer moves on toward the
                     // panel as soon as it appears.
@@ -27410,7 +27494,7 @@ impl Frost {
                 }
             }
             Message::TabRenameStart(id) => {
-                if self.tab_menu != Some(id) {
+                if self.tab_menu.map(|target| target.tab) != Some(id) {
                     return Task::none();
                 }
                 let Some(tab) = self.tab_index_by_id(id) else {
@@ -27427,7 +27511,7 @@ impl Frost {
                 }
             }
             Message::TabRenameSubmit(id) => {
-                if self.tab_menu == Some(id) {
+                if self.tab_menu.map(|target| target.tab) == Some(id) {
                     if let Some((_, draft)) = self.tab_rename.take() {
                         self.apply_tab_rename(id, draft);
                         self.tab_menu = None;
@@ -28746,9 +28830,8 @@ impl Frost {
     ///
     /// Background mouse_area dismisses on outside-click; Esc also closes via
     /// the key handler (and backs out of an open rename editor first).
-    fn tab_context_menu(&self, id: usize) -> Element<'_, Message> {
-        // Everything here is keyed on the tab id, never on a session id: a tab
-        // with several panes owns several sessions but only one strip entry.
+    fn tab_context_menu(&self, target: TabMenuTarget) -> Element<'_, Message> {
+        let id = target.tab;
         let Some(i) = self.tab_index_by_id(id) else {
             return Space::new().into();
         };
@@ -28827,6 +28910,17 @@ impl Frost {
             "Duplicate",
             Message::TabMenuAction(id, TabMenuAction::Duplicate),
         ));
+        #[cfg(target_os = "linux")]
+        {
+            menu = menu.push(row_btn(
+                "Share / Manage Session…",
+                Message::TabMenuAction(id, TabMenuAction::ShareSession(target.session)),
+            ));
+            menu = menu.push(row_btn(
+                "Mirror Shared Session",
+                Message::TabMenuAction(id, TabMenuAction::MirrorSession),
+            ));
+        }
         menu = menu.push(row_btn("Rename", Message::TabRenameStart(id)));
         menu = menu.push(row_btn(
             if private_title {
@@ -28893,6 +28987,7 @@ impl Frost {
         // Item count for the height estimate the placement clamps against:
         // the seven always-present entries plus the conditional ones.
         let rows = 7
+            + 2 * usize::from(cfg!(target_os = "linux"))
             + usize::from(!only_one)
             + usize::from(i < last_idx)
             + usize::from(marked_count > 0)
@@ -39782,7 +39877,12 @@ impl Frost {
             })
             .map(|s| s.child_pid);
         match cli.prepare(child) {
-            Ok(launch) => self.spawn_cli_tab(launch.label, launch.argv, Some(&launch.cwd)),
+            Ok(launch) => self.spawn_cli_tab(
+                launch.label,
+                launch.argv,
+                Some(&launch.cwd),
+                SessionRole::Regular,
+            ),
             Err(reason) => self.push_toast(reason, ToastKind::Warning),
         }
     }
@@ -39810,17 +39910,43 @@ impl Frost {
             return;
         };
         let cwd = self.sessions.get(self.active).and_then(|s| s.cwd());
-        self.spawn_cli_tab(provider.display_name(), vec![argv0], cwd.as_deref());
+        self.spawn_cli_tab(
+            provider.display_name(),
+            vec![argv0],
+            cwd.as_deref(),
+            SessionRole::Regular,
+        );
     }
 
-    fn spawn_cli_tab(&mut self, label: &str, argv: Vec<String>, cwd: Option<&str>) {
-        match Session::spawn_argv(
-            &self.config,
+    #[cfg(target_os = "linux")]
+    fn open_shared_session(&mut self, launch: Result<(&str, Vec<String>), &str>) {
+        match launch {
+            Ok((label, argv)) => {
+                self.spawn_cli_tab(label, argv, None, SessionRole::SharedSessionHelper)
+            }
+            Err(message) => self.push_toast(message, ToastKind::Warning),
+        }
+    }
+
+    fn spawn_cli_tab(
+        &mut self,
+        label: &str,
+        argv: Vec<String>,
+        cwd: Option<&str>,
+        role: SessionRole,
+    ) {
+        let helper = role == SessionRole::SharedSessionHelper;
+        let shell = helper.then(|| self.config.for_new_tab(Some(config::TerminalMode::Shell)));
+        match Session::spawn_with_role(
+            shell.as_ref().unwrap_or(&self.config),
             self.next_id,
             self.cols,
             self.rows,
             cwd,
             Some(&argv),
+            &[],
+            None,
+            role,
         ) {
             Ok(session) => {
                 self.session_diagnostic = None;
@@ -39830,6 +39956,10 @@ impl Frost {
                 apply_theme_colors(&mut self.sessions[insert].terminal, &self.theme);
                 self.reindex_tabs_after_insert(insert);
                 self.open_tab_with(insert);
+                if helper {
+                    self.tabs[self.active_tab].title = Some(label.into());
+                    self.tabs[self.active_tab].presentation = Some(config::TerminalMode::Shell);
+                }
                 self.relayout();
                 self.refresh_active_context();
                 self.save_session_snapshot();

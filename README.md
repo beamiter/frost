@@ -26,6 +26,15 @@ jwm-remote terminal serve --apps frost --allow-lan
 
 需要操作时加 `--allow-input`，再在手机上核对目标并启用输入。输入直接送到选中的终端，可能以当前用户身份执行命令。电脑按 Ctrl+C 停止共享。敏感会话可用 `JTERM_REMOTE=off frost` 单独启动。跨网络或跨机器使用请看[五终端公网中继与手机配对](https://github.com/beamiter/jwm/blob/HEAD/docs/terminal-remote.zh-CN.md)。
 
+## 跨终端共享一个标签
+
+Linux 上需要支持 `terminal session` 的 `jwm-remote`。如果本机已运行五终端手机服务，可以直接使用。否则，在一个单独的终端运行 `jwm-remote terminal session serve`。要允许协作者输入，启动服务时加 `--allow-input`。
+
+1. 右键单击要共享的标签，选 **Share / Manage Session…**。分屏时只共享该标签中选中的窗格。先核对预览，再选择只读、提案或编辑。编辑权限允许以你的账户执行命令。
+2. 在同一用户的另一终端右键单击标签，选 **Mirror Shared Session**。只有一个共享会话时会直接打开，有多个时可选择。两端看到同一进程的实时输出，编辑模式下按键会直接发往原窗格。
+3. 按 `Ctrl+G` 切换到提案板，按回车提交想法，原窗格不会执行提案。再按 `Ctrl+G` 返回镜像，按 `Ctrl+Q` 断开。
+4. 要结束共享，在原标签重开 **Share / Manage Session…**，选择结束并按提示确认。单独关闭管理标签不会结束共享。
+
 ## 启动与输入
 
 运行 `frost --terminal` 在当前目录直接进入 Shell，也可用 `frost --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `frost --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
